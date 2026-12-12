@@ -1990,6 +1990,8 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
     const rateItem = hardWs.quiz.find(q => q.attributeKey === 'rate_limit')!;
     expect(scoreQuizItem(retryItem, '-6 retries', '', 0).correct).toBe(false);
     expect(scoreQuizItem(retryItem, '- 6 retries', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(retryItem, 'Idempotency retry cap is - 6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, 'Idempotency retry cap: - 6 retries', '', 0).correct).toBe(false);
     expect(scoreQuizItem(retryItem, 'Idempotency retry cap is >6 retries', '', 0).correct).toBe(false);
     expect(scoreQuizItem(retryItem, '>6 retries', '', 0).correct).toBe(false);
     expect(scoreQuizItem(retryItem, '> 6 retries', '', 0).correct).toBe(false);

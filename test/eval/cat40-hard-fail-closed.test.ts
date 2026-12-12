@@ -437,6 +437,15 @@ describe('GST-6660 #4: HTTP 2xx non-JSON gateway pages become unscored harness_e
     expect(view(http400JsonErr as unknown as Record<string, unknown>).stop).toBe('error');
     expect(view(http400JsonErr as unknown as Record<string, unknown>).harness_clean).toBe(true);
 
+    // Node/V8 JSON.parse error containing status digits inside the quoted HTML body (e.g. 502) still maps to harness_error
+    const html502ParseRec: CellRecordV2 = {
+      ...baseRec,
+      error: 'session 1: Unexpected token \'<\', "<html>502 "... is not valid JSON',
+      run: { ...baseRec.run, error: 'Unexpected token \'<\', "<html>502 "... is not valid JSON' },
+    };
+    expect(isNonJsonGatewayErrorRecord(html502ParseRec)).toBe(true);
+    expect(view(html502ParseRec as unknown as Record<string, unknown>).stop).toBe('harness_error');
+
     // Legacy native Bun JSON Parse error with zero requests maps to harness_error in BOTH canonicalCells and hardResumeState
     const legacyParseRec: CellRecordV2 = {
       ...baseRec,
@@ -540,6 +549,37 @@ describe('GST-6660 #4: HTTP 2xx non-JSON gateway pages become unscored harness_e
     expect(otherModelRes.status).toBe(0);
     const receiptFile = readdirSync(otherModelOut).filter(f => /^receipt-\d+\.json$/.test(f)).sort().pop()!;
     expect(JSON.parse(readFileSync(join(otherModelOut, receiptFile), 'utf8')).complete).toBe(true);
+
+    // Mixed --arms gbrain,fs resume with a bound experiment.json and quarantined gbrain cell still resolves gbrain_commit/slot_commit and completes remaining fs cell
+    const dummyRepo = join(cliDir, 'dummy-gbrain');
+    mkdirSync(dummyRepo, { recursive: true });
+    spawnSync('git', ['init', '-q', dummyRepo]);
+    writeFileSync(join(dummyRepo, 'README.md'), 'dummy\n');
+    spawnSync('git', ['-C', dummyRepo, 'add', '.']);
+    spawnSync('git', ['-C', dummyRepo, '-c', 'user.name=test', '-c', 'user.email=test@example.com', 'commit', '-q', '-m', 'init']);
+    const dummySha = spawnSync('git', ['-C', dummyRepo, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
+    const mixedOut = join(cliDir, 'q-mixed-gbrain-fs');
+    mkdirSync(mixedOut, { recursive: true });
+    const qGbrainKey = ['scripted', 'gbrain', h4Task.id, '0'].join('|');
+    const qGbrainAttempt: CellRecordV2 = {
+      ...qScriptedAttempt,
+      key: qGbrainKey,
+      attempt_id: `${qGbrainKey}#1`,
+      arm: 'gbrain',
+    };
+    writeFileSync(join(mixedOut, 'attempts.jsonl'), JSON.stringify(qGbrainAttempt) + '\n');
+    const mixedArgs = ['eval/runner/cat40-model-ladder.ts', '--scripted', '--keyless-slots', '--gbrain-repo', dummyRepo, '--world', worldFile, '--out', mixedOut, '--arms', 'gbrain,fs', '--tasks', h4Task.id];
+    // Run once to write bound experiment.json and finish fs; then check experiment.json recorded dummySha and fs ran, and a second resume binds cleanly without "different experiment"
+    const mixedRun1 = spawnSync('bun', mixedArgs, { encoding: 'utf8' });
+    expect(mixedRun1.stderr + mixedRun1.stdout).not.toContain('already holds a different experiment');
+    expect(mixedRun1.status).toBe(3);
+    expect(mixedRun1.stderr + mixedRun1.stdout).toContain('HARD_CELLS_INCOMPLETE');
+    const expJson = JSON.parse(readFileSync(join(mixedOut, 'experiment.json'), 'utf8'));
+    expect(expJson.gbrain_commit).toBe(dummySha);
+    expect(expJson.slot_commit).toBe(dummySha);
+    const fsLines = readFileSync(join(mixedOut, 'results.jsonl'), 'utf8').trim().split('\n').filter(Boolean);
+    expect(fsLines).toHaveLength(1);
+    expect(JSON.parse(fsLines[0]!).arm).toBe('fs');
 
     // JSON null arguments on first submit_answer still count as the first submission so a second call is marked duplicate_submit
     const toolEvents: Array<{ name: string; submitted?: boolean; error?: string }> = [];

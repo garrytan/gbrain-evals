@@ -135,9 +135,8 @@ export function isNonJsonGatewayErrorRecord(r: CellRecordV2): boolean {
   if (/\b(?:answered\s+)?2\d\d\s+with a body that is not JSON\b/i.test(err)) return true;
   return errLines.some(line => {
     const body = line.replace(/^session\s+\d+:\s*/i, '').trim();
-    return !/\b(?:HTTP\s+)?[45]\d\d\b/i.test(body)
-      && (/^JSON Parse error:\s*Unrecognized token ['"]?</i.test(body)
-        || /^Unexpected token ['"]?<['"]?,?[^\n]*not valid JSON/i.test(body));
+    return /^JSON Parse error:\s*Unrecognized token ['"]?</i.test(body)
+      || /^Unexpected token ['"]?<['"]?,?[^\n]*not valid JSON/i.test(body);
   });
 }
 

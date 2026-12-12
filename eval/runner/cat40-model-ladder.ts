@@ -670,6 +670,7 @@ export async function main(argv = process.argv.slice(2)) {
 
   // gbrain identity and the slot preflight come first, so a refusal opens no budget run.
   const needsGbrain = buildSlots || cells.some(c => c.arm === 'gbrain' || c.arm === 'gbrain-fs');
+  const hasGbrainArm = buildSlots || arms.includes('gbrain') || arms.includes('gbrain-fs');
   const analyze = !argv.includes('--no-pglite-analyze');
   const nSlots = Number(flag(argv, '--slots') ?? 3);
   // --gbrain-config: brain config applied after every restore (a variant of the same build). --gbrain-build-config:
@@ -680,20 +681,22 @@ export async function main(argv = process.argv.slice(2)) {
   if (lateBuildKeys.length) throw new UsageError(`${lateBuildKeys.join(', ')} takes effect only when the mention pass runs, so a restore cannot apply it; pass it in --gbrain-build-config (its own slot family)`);
   const keyless = argv.includes('--keyless-slots');
   let gbrainCommit: string | null = null, slotCommit: string | null = null, slotDir: string | null = null;
-  if (needsGbrain) {
-    if (scripted && !keyless) throw new Error('the gbrain arm needs real embeddings; run it without --scripted, or add --keyless-slots for a $0 plumbing smoke on keyword-only slots');
-    if (keyless && !scripted) throw new Error('--keyless-slots builds keyword-only slots with no provider keys for the $0 scripted smoke; a model run needs embedded slots');
+  if (hasGbrainArm) {
     const rev = (ref: string) => execFileSync('git', ['-C', repo, 'rev-parse', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
     gbrainCommit = rev(gbrainRef);
     // --slot-ref reuses brains built by another commit (read-path changes only; the commits must share a schema).
     if (buildSlots && flag(argv, '--slot-ref')) throw new Error('--build-slots builds with --gbrain-ref itself; build the --slot-ref commit by passing it as --gbrain-ref');
     slotCommit = flag(argv, '--slot-ref') ? rev(flag(argv, '--slot-ref')!) : gbrainCommit;
-    slotDir = slotRoot(root, slotCommit, world, analyze, { buildConfig, keyless });
+  }
+  if (needsGbrain) {
+    if (scripted && !keyless) throw new Error('the gbrain arm needs real embeddings; run it without --scripted, or add --keyless-slots for a $0 plumbing smoke on keyword-only slots');
+    if (keyless && !scripted) throw new Error('--keyless-slots builds keyword-only slots with no provider keys for the $0 scripted smoke; a model run needs embedded slots');
+    slotDir = slotRoot(root, slotCommit!, world, analyze, { buildConfig, keyless });
     const familyFlags = `${buildConfig.length ? ` --gbrain-build-config ${buildConfig.map(([k, v]) => `${k}=${v}`).join(',')}` : ''}${keyless ? ' --keyless-slots --scripted' : ''}`;
     const missing = missingSlotSnapshots(slotDir, nSlots);
     if (buildSlots && !missing.length && !argv.includes('--rebuild')) { log(`all ${nSlots} slot snapshots exist in ${slotDir}; nothing to build`); return; }
     if (!buildSlots && missing.length) {
-      throw new Error(`gbrain slot snapshots are missing for build ${slotCommit.slice(0, 12)} on world ${worldDigest(world).slice(0, 12)} (${missing.length} of ${nSlots}: ${missing.join(', ')}). `
+      throw new Error(`gbrain slot snapshots are missing for build ${slotCommit!.slice(0, 12)} on world ${worldDigest(world).slice(0, 12)} (${missing.length} of ${nSlots}: ${missing.join(', ')}). `
         + `Build them first as their own step, one at a time: bun eval/runner/cat40-model-ladder.ts --build-slots --gbrain-repo ${repo} --gbrain-ref ${slotCommit} --slots ${nSlots} --world ${relative(process.cwd(), worldPath)}${analyze ? '' : ' --no-pglite-analyze'}${familyFlags} --slot-build-allowance-usd 2 --budget-usd <dollars> --budget-ledger <ledger>`);
     }
     if (!buildSlots) {

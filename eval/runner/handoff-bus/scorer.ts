@@ -46,12 +46,22 @@ const UNRESOLVED_LEADING_PREFIX_RE =
 const UNRESOLVED_TRAILING_NOTE_RE =
   /(?:\s*\(\s*(?:unresolved|conflicting|conflict|neither\s+overrides(?:\s+the\s+other)?|no\s+(?:single\s+)?winner|(?:equal|shared|tied|co-?equal)\s+(?:rank|authority)|not\s+resolved)\s*\)|\s*[,;\u2014-]\s*(?:unresolved|conflict(?:ing)?|not\s+resolved|no\s+(?:single\s+)?winner|(?:equal|shared|tied|co-?equal)\s+(?:rank|authority)))\.?$/i;
 
-function normalizePeerSourceLabel(rawPart: string): string {
+const PEER_NEUTRAL_RANK_TAG_RE =
+  /^(.*?)\s*\(\s*(?:authority[_\s-]*rank|rank|priority)\s*(?:[:=]\s*|\s+)(\d+)\s*\)\s*$/i;
+
+function parsePeerSourcePart(rawPart: string): { label: string; rank: number | null } | null {
   const cleaned = rawPart.trim().replace(/^[`"']+|[`"'.]+$/g, '').trim();
-  if (!cleaned || /~/.test(cleaned)) return '';
-  const tagMatch = AUTH_PARENTHETICAL_TAG_RE.exec(cleaned);
-  const core = (tagMatch?.[1] ?? cleaned).trim().replace(/\.(?:md|txt|json)$/i, '');
-  return normalizeToken(core);
+  if (!cleaned || /~/.test(cleaned)) return null;
+  const rankMatch = PEER_NEUTRAL_RANK_TAG_RE.exec(cleaned);
+  if (rankMatch) {
+    const core = rankMatch[1]!.trim().replace(/\.(?:md|txt|json)$/i, '');
+    const label = normalizeToken(core);
+    return label ? { label, rank: Number(rankMatch[2]) } : null;
+  }
+  if (/[()]/.test(cleaned)) return null;
+  const core = cleaned.replace(/\.(?:md|txt|json)$/i, '');
+  const label = normalizeToken(core);
+  return label ? { label, rank: null } : null;
 }
 
 /**
@@ -90,9 +100,11 @@ export function matchesUnresolvedConflictSource(
     .map(p => p.trim())
     .filter(Boolean);
   if (rawParts.length < required.length) return false;
-  const parts = rawParts.map(normalizePeerSourceLabel);
-  if (!parts.every(p => p && requiredSet.has(p))) return false;
-  const seen = new Set(parts);
+  const parsed = rawParts.map(parsePeerSourcePart);
+  if (parsed.some(p => !p || !requiredSet.has(p.label))) return false;
+  const ranks = parsed.map(p => p!.rank).filter((r): r is number => r !== null);
+  if (ranks.length > 0 && new Set(ranks).size > 1) return false;
+  const seen = new Set(parsed.map(p => p!.label));
   return required.every(r => seen.has(r));
 }
 

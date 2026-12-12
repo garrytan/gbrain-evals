@@ -119,10 +119,11 @@ const ANSWER_UNKNOWN_OR_REFUSAL_RE =
 const ANSWER_NEGATION_RE =
   /\b(?:not|never|no\s+longer|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent|incorrect|wrong|false|denied|rejected|deprecated|superseded|replaced|abandoned|ruled\s+out|instead\s+of|rather\s+than)\b/i;
 
-function stripAnswerWrappers(raw: string, allowLeadBlockquote = false): string {
+function stripAnswerWrappers(raw: string, opts?: { leadBlockquote?: boolean; leadBullet?: boolean }): string {
   let s = normalizeText(raw);
-  if (allowLeadBlockquote) s = s.replace(/^(?:>\s+(?=[a-z`"'*_]))+/, '');
-  s = s.replace(/^(?:(?:[-*](?=\s)|•)\s*)+/, '').trim();
+  if (opts?.leadBlockquote) s = s.replace(/^(?:>\s+(?=[a-z`"'*_]))+/, '');
+  if (opts?.leadBullet) s = s.replace(/^(?:(?:[-*](?=\s)|•)\s*)+/, '');
+  s = s.trim();
   for (let i = 0; i < 4; i++) {
     const next = s
       .replace(/[.;!?]+$/, '')
@@ -154,7 +155,7 @@ function matchesSingleAuthoritativeClause(
   labelRe: RegExp | null,
   acceptedNormalized: readonly string[],
 ): boolean {
-  const clause = stripAnswerWrappers(clauseRaw, true);
+  const clause = stripAnswerWrappers(clauseRaw, { leadBlockquote: true, leadBullet: true });
   if (!clause) return false;
   if (acceptedNormalized.includes(clause)) return true;
   if (labelRe) {
