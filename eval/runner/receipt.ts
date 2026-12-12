@@ -106,6 +106,8 @@ export interface JudgeProvenance {
   temperature: number | null;
   rubric_version?: string;
   seed?: number;
+  /** Every model id the judge provider reported serving across the run (Cat 29); each one matched `model` (providers/served-model.ts). */
+  served_models?: string[];
 }
 
 /**

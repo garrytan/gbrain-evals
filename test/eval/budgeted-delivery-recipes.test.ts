@@ -134,7 +134,7 @@ function fakeProxy() {
     if (path.endsWith('/chat/completions')) {
       const prompt = String(body.messages?.[0]?.content ?? '');
       prompts.push(prompt);
-      return Response.json({ choices: [{ message: { content: prompt.includes('Answer yes or no') || prompt.includes('Is the model response correct') ? 'yes' : 'the answer' } }], usage: { prompt_tokens: 10, completion_tokens: 3 } });
+      return Response.json({ model: body.model, choices: [{ message: { content: prompt.includes('Answer yes or no') || prompt.includes('Is the model response correct') ? 'yes' : 'the answer' } }], usage: { prompt_tokens: 10, completion_tokens: 3 } });
     }
     return Response.json({ error: 'no route' }, { status: 404 });
   } });

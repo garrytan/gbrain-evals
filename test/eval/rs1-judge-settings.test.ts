@@ -39,15 +39,18 @@ function serve(replies: Array<{ content: string; finish: string }>) {
   return bodies;
 }
 
+/** The dated snapshot each scripted judge reports as its response model (a judge reply from another model fails the served-model check). */
+const SERVED: Record<string, string> = { 'openai:gpt-6-astra': 'gpt-6-astra-2026-10-01', 'openai:gpt-4.1-mini': 'gpt-4.1-mini-2025-04-14' };
+
 /** A judge client that records each call's options and answers from a script of finishes and cache flags. */
 function scripted(script: Array<{ finish?: string; cached?: boolean; text?: string }>): ChatLike & { opts: ChatOptions[] } {
   const opts: ChatOptions[] = [];
   return {
     opts,
-    async chat(_model: string, _prompt: string, o: ChatOptions): Promise<ChatResultV2> {
+    async chat(model: string, _prompt: string, o: ChatOptions): Promise<ChatResultV2> {
       const s = script[Math.min(opts.length, script.length - 1)];
       opts.push(o);
-      return { text: s.text ?? '{"score": 1.0, "reason": "ok"}', input_tokens: 1, output_tokens: 1, cached: s.cached ?? false, finish: s.finish ?? 'stop', usage: null, response_model: 'gpt-6-astra-2026-10-01', attempt_errors: [] } as ChatResultV2;
+      return { text: s.text ?? '{"score": 1.0, "reason": "ok"}', input_tokens: 1, output_tokens: 1, cached: s.cached ?? false, finish: s.finish ?? 'stop', usage: null, response_model: SERVED[model] ?? model.replace(/^[a-z]+:/, ''), attempt_errors: [] } as ChatResultV2;
     },
   };
 }
@@ -91,7 +94,7 @@ describe('pinned judge settings', () => {
     const gating = await judgeAnswer(scripted([{}]), BEAM, Q, 'answer', { judge: ASTRA, judgeReplicate: 0, settings: SETTINGS, view: 'gating' });
     expect([gating.view, gating.judge_versions, gating.judge]).toEqual(['gating', ['gpt-6-astra-2026-10-01'], ASTRA]);
     const bridge = await judgeAnswer(scripted([{}]), BEAM, Q, 'answer', { judge: 'openai:gpt-4.1-mini', judgeReplicate: 0, view: 'descriptive' });
-    expect([bridge.view, bridge.judge_versions, 'settings' in bridge]).toEqual(['descriptive', ['gpt-6-astra-2026-10-01'], false]);
+    expect([bridge.view, bridge.judge_versions, 'settings' in bridge]).toEqual(['descriptive', ['gpt-4.1-mini-2025-04-14'], false]);
   });
 
   test('a judge without pinned settings sends what it sent before and records no settings', async () => {

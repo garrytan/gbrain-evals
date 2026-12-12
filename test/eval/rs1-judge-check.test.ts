@@ -237,7 +237,7 @@ function fakeJudges(): ChatLike & { calls: Array<{ model: string; opts: ChatOpti
     async chat(model: string, prompt: string, opts: ChatOptions): Promise<ChatResultV2> {
       calls.push({ model, opts });
       const cut = model === OPUS_JUDGE && prompt.includes('please cut');
-      return { text: cut ? '{"score": 1' : '{"score": 1.0, "reason": "ok"}', input_tokens: 1, output_tokens: 1, cached: model === BRIDGE, finish: cut ? 'max_tokens' : 'stop', usage: null, response_model: model.split(':')[1] + '-snap', attempt_errors: [] } as ChatResultV2;
+      return { text: cut ? '{"score": 1' : '{"score": 1.0, "reason": "ok"}', input_tokens: 1, output_tokens: 1, cached: model === BRIDGE, finish: cut ? 'max_tokens' : 'stop', usage: null, response_model: model.split(':')[1] + '-2026-10-01', attempt_errors: [] } as ChatResultV2;
     },
   };
 }
@@ -260,7 +260,7 @@ describe('grading the pool', () => {
     expect(recs.map(r => [r.candidate, r.judge, r.view, r.settings ?? null])).toEqual(pool.flatMap(c => [
       [c.id, ASTRA, 'gating', { effort: 'medium', max_tokens: 8000 }], [c.id, OPUS_JUDGE, 'gating', { effort: 'medium', max_tokens: 8000 }], [c.id, BRIDGE, 'descriptive', null]]));
     expect(grades[OPUS_JUDGE]['corrupt:2']).toMatchObject({ scores: null, truncated: true });
-    expect(grades[ASTRA]['corrupt:2']).toMatchObject({ scores: [1, 1], truncated: false, versions: ['gpt-6-astra-snap'] });
+    expect(grades[ASTRA]['corrupt:2']).toMatchObject({ scores: [1, 1], truncated: false, versions: ['gpt-6-astra-2026-10-01'] });
     const r = analyzeCheck(pool, grades);
     expect(r.per_judge.find(j => j.judge === OPUS_JUDGE)).toMatchObject({ judgments: 2, judge_errors: 1, truncated: 1, truncation_rate: 0.5 });
     expect(r.stop).toBe(true);

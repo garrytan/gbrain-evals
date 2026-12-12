@@ -646,7 +646,7 @@ describe('review hardening: GBRAIN_SHA pin guard, non-budget error classificatio
     class DegradedShim extends FakeMemorySystem {
       async finishIngest() { return { ready: false, waited_ms: 1, completeness: 'degraded' as const }; }
     }
-    const stubChat = { async chat() { return { text: 'The history does not say.', input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: null, attempt_errors: [] }; } };
+    const stubChat = { async chat(model: string) { return { text: 'The history does not say.', input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: model.replace(/^[a-z]+:/, ''), attempt_errors: [] }; } };
     const out = join(tmp, 'shim-f6-degraded');
     const res = await runCell(def, { out, keyless: true, limit: 1, probeIntervalMs: 5, probeTimeoutMs: 500 }, { corpus: fixtureCorpus, system: new DegradedShim(), reader: stubChat, judge: stubChat });
     expect(res.stopped).toBeNull();

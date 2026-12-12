@@ -93,6 +93,7 @@ import {
 } from './judge.ts';
 import { getDefaultLlmBudget } from './llm-budget.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
+import { assertServedModel } from './providers/served-model.ts';
 import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
 import { assertCat29JudgeInput, assertCat29SutQuestion, CAT29_JUDGE_PAIR, CAT29_SUT_QUESTION, type Cat29JudgeInput } from './evaluator/judge-inputs.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
@@ -405,9 +406,11 @@ interface OrderVerdict {
   first: number;
   second: number;
   preferred: 'first' | 'second' | 'tie';
+  /** The model the provider says answered (`response.model`), checked against the requested judge. */
+  served_model: string;
 }
 
-function parsePairOutput(response: Anthropic.Messages.Message, rubric: RubricCriterion[]): { verdict: OrderVerdict | null; defect: string | null } {
+function parsePairOutput(response: Anthropic.Messages.Message, rubric: RubricCriterion[]): { verdict: Omit<OrderVerdict, 'served_model'> | null; defect: string | null } {
   const block = response.content.find(b => b.type === 'tool_use' && b.name === SCORE_PAIR_TOOL.name) as Anthropic.Messages.ToolUseBlock | undefined;
   if (!block || !block.input || typeof block.input !== 'object') return { verdict: null, defect: 'no score_pair tool_use block in response' };
   const input = block.input as Record<string, unknown>;
@@ -433,7 +436,10 @@ function parsePairOutput(response: Anthropic.Messages.Message, rubric: RubricCri
  * One pairwise judge call for one presentation order, at temperature 0 under
  * the shared LLM budget. Malformed output gets one corrective retry (the
  * judge.ts policy); an API error or a second malformed output throws
- * JudgeFailure.
+ * JudgeFailure. A reply the provider says another model produced (or that
+ * names no model) throws ServedModelMismatch, which is not a JudgeFailure:
+ * the run stops instead of excluding the question, because no verdict from
+ * that judge is evidence for the requested one.
  */
 async function judgeOrder(
   q: Cat29Question,
@@ -464,8 +470,10 @@ async function judgeOrder(
       throw new JudgeFailure(`judge call failed for ${q.id}: ${e?.message ?? e}`);
     }
     cost += priceOf(price, response);
+    const served = typeof (response as { model?: unknown }).model === 'string' ? response.model : null;
+    assertServedModel('Cat 29 judge', judgeConfig.model ?? JUDGE_MODEL, served);
     const parsed = parsePairOutput(response, rubric);
-    if (parsed.verdict) return { verdict: parsed.verdict, cost_usd: cost };
+    if (parsed.verdict) return { verdict: { ...parsed.verdict, served_model: served! }, cost_usd: cost };
     messages.splice(1, 1, {
       role: 'user',
       content: `Your previous response was malformed: ${parsed.defect}. Call score_pair again with complete score sets for both answers.`,
@@ -481,6 +489,8 @@ export interface OrderRow {
   a: number;
   b: number;
   preferred: Side | 'tie';
+  /** The judge model the provider served for this order. */
+  served_model: string;
 }
 
 export interface PairScores {
@@ -492,6 +502,8 @@ export interface PairScores {
   position_consistent: boolean | null;
   preference: Side | 'tie' | 'inconsistent' | null;
   cost_usd: number;
+  /** Distinct judge models the provider served across the orders, in first-seen order; empty when no judge call ran. */
+  served_models: string[];
 }
 
 /**
@@ -510,7 +522,7 @@ export async function judgePair(
   judgeConfig: JudgeConfig,
 ): Promise<PairScores> {
   if (answers.a === null && answers.b === null) {
-    return { a: 0, b: 0, by_order: [], position_consistent: null, preference: null, cost_usd: 0 };
+    return { a: 0, b: 0, by_order: [], position_consistent: null, preference: null, cost_usd: 0, served_models: [] };
   }
   const text = (side: Side) => answers[side] ?? NO_ANSWER_TEXT;
   const orders: Array<[Side, Side]> = seededCoin(q.id) ? [['b', 'a'], ['a', 'b']] : [['a', 'b'], ['b', 'a']];
@@ -525,6 +537,7 @@ export async function judgePair(
       a: answers.a === null ? 0 : score.a,
       b: answers.b === null ? 0 : score.b,
       preferred: verdict.preferred === 'first' ? first : verdict.preferred === 'second' ? second : 'tie',
+      served_model: verdict.served_model,
     });
   }
   const consistent = byOrder[0].preferred === byOrder[1].preferred;
@@ -535,6 +548,7 @@ export async function judgePair(
     position_consistent: consistent,
     preference: consistent ? byOrder[0].preferred : 'inconsistent',
     cost_usd: cost,
+    served_models: [...new Set(byOrder.map(o => o.served_model))],
   };
 }
 
@@ -600,6 +614,8 @@ export function makeStubJudgeClient(hooks?: {
         const preferred = hooks?.prefer?.(userContent)
           ?? (total(one) > total(two) ? 'answer_1' : total(two) > total(one) ? 'answer_2' : 'tie');
         return {
+          // The stub answers as the model it was asked for, so the served-model check passes.
+          model: params?.model,
           content: [{ type: 'tool_use', id: 'stub', name: 'score_pair', input: { answer_1_scores: one, answer_2_scores: two, preferred, rationale: 'stub judge' } }],
           usage: { input_tokens: 0, output_tokens: 0 },
         };
@@ -626,6 +642,8 @@ export interface QuestionResult {
   judge_preference: 'search' | 'think' | 'tie' | 'inconsistent' | null;
   position_consistent: boolean | null;
   judge_orders: Array<{ first: 'search' | 'think'; search_score: number; think_score: number; preferred: 'search' | 'think' | 'tie' }>;
+  /** Judge models the provider served for this question (`response.model`); empty when the question was judge-excluded. */
+  judge_served_models: string[];
 }
 
 const SYSTEM_OF: Record<'a' | 'b', 'search' | 'think'> = { a: 'search', b: 'think' };
@@ -868,6 +886,7 @@ export async function runCat29(options: Cat29Options = {}): Promise<Cat29RunResu
             think_score: o.b,
             preferred: o.preferred === 'tie' ? 'tie' : SYSTEM_OF[o.preferred],
           })),
+          judge_served_models: pair.served_models,
         });
         // Probe score = think - search delta on the 0-5 judge scale. A side
         // that crashed already recorded a sut error (scored 0); do not
@@ -893,6 +912,7 @@ export async function runCat29(options: Cat29Options = {}): Promise<Cat29RunResu
             judge_preference: null,
             position_consistent: null,
             judge_orders: [],
+            judge_served_models: [],
           });
           log(`[cat29]   ${q.id}: JUDGE EXCLUDED (${e.message})\n`);
         } else {
@@ -950,7 +970,11 @@ export async function runCat29(options: Cat29Options = {}): Promise<Cat29RunResu
       judge_pairwise: true,
       judge_both_orders: true,
     },
-    judge: { model: stub ? 'stub-judge' : judgeModel, temperature: stub ? JUDGE_TEMPERATURE : temperatureSent(judgeModel, JUDGE_TEMPERATURE), rubric_version: RUBRIC_VERSION },
+    judge: {
+      model: stub ? 'stub-judge' : judgeModel, temperature: stub ? JUDGE_TEMPERATURE : temperatureSent(judgeModel, JUDGE_TEMPERATURE), rubric_version: RUBRIC_VERSION,
+      // What the provider said answered, every reply checked against the requested judge (assertServedModel).
+      served_models: [...new Set(rows.flatMap(r => r.judge_served_models))],
+    },
     ...(attestation ? { preregistration_attestation: attestation } : {}),
     ...(paidCost ? { cost: paidCost } : {}),
     started_at: startedAt,

@@ -105,6 +105,7 @@ import { Database } from 'bun:sqlite';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
+import { ServedModelMismatch } from '../providers/served-model.ts';
 import { BudgetExceededError, budgetOptionsFrom, startPaidRun, receiptCost, type BudgetRun, type PaidRequestGuard } from '../budget-ledger.ts';
 import { requirePaidArm } from '../paid-arm.ts';
 import { gbrainSpecFrom, HELD_GBRAIN_DEFAULTS, importGbrain, overlaySummary, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
@@ -498,6 +499,8 @@ export async function readAndJudge(p: {
     }
   } catch (e) {
     if ((e as Error).name === 'BudgetExceededError') throw Object.assign(e as Error, { qa_receipts: receipts });
+    // A judge answered by another model invalidates the run, not one question (providers/served-model.ts).
+    if (e instanceof ServedModelMismatch) throw Object.assign(e, { qa_receipts: receipts });
     return { qa_error: (e as Error).message.slice(0, 300), qa_receipts: receipts };
   }
   const answers = receipts.filter(x => x.role !== 'judge' && x.status === 'ok');
@@ -757,7 +760,7 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
                 ...(a.qa.context === 'facts' ? { qa_facts: readFacts.length, qa_facts_tokens: systems.factsContextTokens(readFacts) } : {}) };
             }
           } catch (e) {
-            if (e instanceof DecideError) throw e;
+            if (e instanceof DecideError || e instanceof ServedModelMismatch) throw e;
             const receipts = (e as { qa_receipts?: UsageReceipt[] }).qa_receipts;
             row = { ...base, error: (e as Error).message, error_origin: /budget|BudgetExceeded/i.test((e as Error).message) ? 'harness' : 'sut', ...(receipts ? { qa_receipts: receipts } : {}) };
             if ((e as Error).name === 'BudgetExceededError') { stopped = 'budget'; stopReason = (e as Error).message; }

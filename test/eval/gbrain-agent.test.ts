@@ -248,10 +248,10 @@ describe('two-item keyless smoke through the q1 cell runner', () => {
     return history.length === 1 && slug ? { name: 'get_page', args: { slug } } : answerFrom(history[1]?.result);
   };
   const judge = (): ChatLike => ({
-    async chat(_model, prompt): Promise<ChatResult> {
+    async chat(model, prompt): Promise<ChatResult> {
       const response = /Model Response: ([\s\S]*?)\n\n/.exec(prompt)?.[1] ?? '';
       const reference = /Correct Answer: ([\s\S]*?)\n\n/.exec(prompt)?.[1] ?? '';
-      return { text: response.toLowerCase().includes(reference.toLowerCase()) ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, finish: null, usage: null, response_model: null, attempt_errors: [] };
+      return { text: response.toLowerCase().includes(reference.toLowerCase()) ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, finish: null, usage: null, response_model: model.replace(/^[a-z]+:/, ''), attempt_errors: [] };
     },
   });
   const ndjson = (path: string) => readFileSync(path, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l));

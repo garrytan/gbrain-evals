@@ -366,7 +366,7 @@ describe('Amendment A1: verified read-only v0.60.793.0 brain-snapshot export, re
       extractor: async () => [{ fact: 'Maya visited the park', kind: 'event', entity: 'Maya', entity_slug: 'people/maya', valid_from: new Date('2025-05-01T00:00:00Z') }],
       scripted: () => () => ({ name: 'submit_answer', args: { answer: 'Test answer' } }),
     });
-    const stubJudge = { async chat() { return { text: JSON.stringify({ score: 1, reason: 'ok' }), input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: null, attempt_errors: [] }; } };
+    const stubJudge = { async chat(model: string) { return { text: JSON.stringify({ score: 1, reason: 'ok' }), input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: model.replace(/^[a-z]+:/, ''), attempt_errors: [] }; } };
     try {
       await runCell(prodDef, {
         out: join(tmp, 'cell-prod-out'),
@@ -427,7 +427,7 @@ describe('Amendment A1: verified read-only v0.60.793.0 brain-snapshot export, re
 
     const outProd = join(tmp, 'resume-prod-out');
     const snapDir = join(tmp, 'resume-prod-snaps');
-    const stubJudge = { async chat() { return { text: JSON.stringify({ score: 1, reason: 'ok' }), input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: null, attempt_errors: [] }; } };
+    const stubJudge = { async chat(model: string) { return { text: JSON.stringify({ score: 1, reason: 'ok' }), input_tokens: 10, output_tokens: 5, cached: false, finish: 'stop', usage: null, response_model: model.replace(/^[a-z]+:/, ''), attempt_errors: [] }; } };
 
     // Run 1: ingest + export snapshot, then stop before Phase 2 answers (simulating a VM restart mid-shard).
     let run1ExtractCalls = 0;

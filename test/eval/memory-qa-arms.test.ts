@@ -132,11 +132,11 @@ describe('reading arms without retrieval', () => {
     process.env.GBRAIN_EVALS_QA_CACHE = join(tmp, `${label}-qa-cache`);
     process.env.GEMINI_API_KEY = 'keyless-test';
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body)) as { messages: Array<{ content: string }> };
+      const body = JSON.parse(String(init?.body)) as { model: string; messages: Array<{ content: string }> };
       const prompt = body.messages[0].content;
       prompts.push(prompt);
       const text = prompt.startsWith('I will give you several history chats') ? 'The answer.' : 'yes';
-      return new Response(JSON.stringify({ choices: [{ message: { content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ model: body.model, choices: [{ message: { content: text }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2 } }), { status: 200, headers: { 'content-type': 'application/json' } });
     }) as never;
     try {
       const out = join(tmp, `${label}-out`);
