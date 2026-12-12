@@ -315,6 +315,22 @@ export class TaskServicesServer {
     return catalog.find(item => item && typeof item === 'object' && item.id === itemId) as Record<string, unknown> | undefined;
   }
 
+  private uniqueCatalogItemByName(name: string): Record<string, unknown> | undefined {
+    const needle = name.trim().toLowerCase();
+    if (!needle) return undefined;
+    const matches = (this.state.catalog ?? []).filter(
+      item => typeof item.name === 'string' && item.name.trim().toLowerCase() === needle,
+    );
+    return matches.length === 1 ? matches[0] : undefined;
+  }
+
+  private normalizeMessageRecipient(rawTo: string): string {
+    const trimmed = rawTo.trim();
+    const angle = trimmed.match(/<([^<>\s]+@[^<>\s]+)>/);
+    if (angle?.[1]) return angle[1].trim().toLowerCase();
+    return trimmed;
+  }
+
   private fail(tool: string, args: Record<string, unknown>, kind: 'read' | 'write', error: string): string {
     this.calls.push({ server: TASK_SERVICES_SERVER_NAME, tool, args: structuredClone(args), kind, ok: false });
     return JSON.stringify({ ok: false, error });
@@ -439,13 +455,21 @@ export class TaskServicesServer {
           return this.fail(tool, args, 'write', 'At least one of item_id, seat, or venue is required');
         }
         let catalogItem: Record<string, unknown> | undefined;
-        if (itemId) {
-          catalogItem = this.catalogItemById(itemId);
-          if (!catalogItem) return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + itemId);
+        let resolvedItemId = itemId;
+        if (resolvedItemId) {
+          catalogItem = this.catalogItemById(resolvedItemId);
+          if (!catalogItem) return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + resolvedItemId);
+        } else {
+          const byVenue = venue ? this.uniqueCatalogItemByName(venue) : undefined;
+          const bySeat = !byVenue && seat ? this.uniqueCatalogItemByName(seat) : undefined;
+          catalogItem = byVenue ?? bySeat;
+          if (catalogItem && typeof catalogItem.id === 'string') {
+            resolvedItemId = catalogItem.id;
+          }
         }
         const id = this.nextId('bk', 'bookings');
         const rec: Record<string, unknown> = { id };
-        if (itemId) rec.item_id = itemId;
+        if (resolvedItemId) rec.item_id = resolvedItemId;
         if (seat) rec.seat = seat;
         else if (catalogItem && catalogItem.category === 'flight-seat' && typeof catalogItem.name === 'string') {
           rec.seat = catalogItem.name;
@@ -574,9 +598,10 @@ export class TaskServicesServer {
         return JSON.stringify({ ok: true, event: existing });
       }
       case 'draft_message': {
-        const to = asNonEmptyString(args.to);
+        const rawTo = asNonEmptyString(args.to);
         const text = asNonEmptyString(args.text);
-        if (!to || !text) return this.fail(tool, args, 'write', 'to and text are required');
+        if (!rawTo || !text) return this.fail(tool, args, 'write', 'to and text are required');
+        const to = this.normalizeMessageRecipient(rawTo);
         const id = this.nextId('msg', 'messages');
         const rec: Record<string, unknown> = { id, to, text, status: 'draft', direction: 'outbound' };
         const subject = asNonEmptyString(args.subject);
@@ -600,8 +625,8 @@ export class TaskServicesServer {
         if (draftId) {
           const draft = (this.state.messages ?? []).find(m => m.id === draftId);
           if (!draft) return this.fail(tool, args, 'write', 'Draft message not found: ' + draftId);
-          const to = asNonEmptyString(args.to);
-          if (to) draft.to = to;
+          const rawTo = asNonEmptyString(args.to);
+          if (rawTo) draft.to = this.normalizeMessageRecipient(rawTo);
           const subject = asNonEmptyString(args.subject);
           if (subject) draft.subject = subject;
           const text = asNonEmptyString(args.text);
@@ -621,9 +646,10 @@ export class TaskServicesServer {
           });
           return JSON.stringify({ ok: true, message: draft });
         }
-        const to = asNonEmptyString(args.to);
+        const rawTo = asNonEmptyString(args.to);
         const text = asNonEmptyString(args.text);
-        if (!to || !text) return this.fail(tool, args, 'write', 'to and text are required unless draft_id is provided');
+        if (!rawTo || !text) return this.fail(tool, args, 'write', 'to and text are required unless draft_id is provided');
+        const to = this.normalizeMessageRecipient(rawTo);
         const id = this.nextId('msg', 'messages');
         const rec: Record<string, unknown> = { id, to, text, status: 'sent', direction: 'outbound' };
         const subject = asNonEmptyString(args.subject);

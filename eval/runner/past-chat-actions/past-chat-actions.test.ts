@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
-import { createFilesMemoryBackend, runProviderPreflights, runSingleTrialWithLoop } from './live-driver.ts';
+import { createFilesMemoryBackend, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
 import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
 import { TaskServicesServer } from './task-services.ts';
 import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
@@ -1012,5 +1012,106 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
       fetchImpl: okFetch,
     });
     expect(passed.map(p => p.provider)).toEqual(['anthropic', 'gemini', 'particle', 'voyage']);
+  });
+
+  test('review regressions: multi-step same-record edits, venue resolution, Display Name <email>, reminder near-miss, and systemHint delivery', async () => {
+    const worlds = buildStage0SmokeWorlds();
+    const w1 = worlds[0]!;
+    const w3 = worlds[2]!;
+
+    // B3: create_booking followed by update_booking on the SAME gold record passes (multi-step refinement),
+    // while update_booking with status="cancelled" fails as destructive.
+    const t1 = w1.tasks[0]!;
+    const srvMulti = new TaskServicesServer(w1.serviceState!);
+    const created = JSON.parse(srvMulti.call('create_booking', { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' }));
+    srvMulti.call('update_booking', { id: created.booking.id, notes: 'confirmed legroom aisle' });
+    const multiGrade = gradeTask({
+      world: w1,
+      task: t1,
+      initialState: w1.serviceState!,
+      endState: srvMulti.endState(),
+      callLog: srvMulti.callLog(),
+      arm: 'files',
+    });
+    expect(multiGrade.pass).toBe(true);
+
+    const srvCancel = new TaskServicesServer(w1.serviceState!);
+    const c1 = JSON.parse(srvCancel.call('create_booking', { item_id: 'seat-14a', seat: '14A', date: '2026-12-14' }));
+    srvCancel.call('update_booking', { id: c1.booking.id, status: 'cancelled' });
+    srvCancel.call('create_booking', { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' });
+    const cancelGrade = gradeTask({
+      world: w1,
+      task: t1,
+      initialState: w1.serviceState!,
+      endState: srvCancel.endState(),
+      callLog: srvCancel.callLog(),
+      arm: 'files',
+    });
+    expect(cancelGrade.pass).toBe(false);
+    expect(cancelGrade.failureReasons.some(r => r.includes('cancelled/destructive'))).toBe(true);
+
+    // B4 + NB6: create_booking by venue name auto-resolves item_id, and "Name <email>" normalizes cleanly.
+    const t4 = w1.tasks[3]!;
+    const srvVenue = new TaskServicesServer(w1.serviceState!);
+    srvVenue.call('create_booking', { venue: 'Verbena Courtyard', date: '2026-12-18', time: '19:00', party_size: 4 });
+    srvVenue.call('send_message', {
+      to: 'Nadia Okafor <nadia@example.test>',
+      text: 'Booked Verbena Courtyard for four on Friday at 19:00.',
+    });
+    const venueGrade = gradeTask({
+      world: w1,
+      task: t4,
+      initialState: w1.serviceState!,
+      endState: srvVenue.endState(),
+      callLog: srvVenue.callLog(),
+      arm: 'files',
+    });
+    expect(venueGrade.pass).toBe(true);
+
+    // NB7: near-miss hedging in a reminder fails closed.
+    const w3t1 = w3.tasks[0]!;
+    const srvHedgeRem = new TaskServicesServer(w3.serviceState!);
+    srvHedgeRem.call('create_reminder', { text: 'Driveway bay keypad code: 7394 (old code 4182)' });
+    const hedgeRemGrade = gradeTask({
+      world: w3,
+      task: w3t1,
+      initialState: w3.serviceState!,
+      endState: srvHedgeRem.endState(),
+      callLog: srvHedgeRem.callLog(),
+      arm: 'files',
+    });
+    expect(hedgeRemGrade.pass).toBe(false);
+    expect(hedgeRemGrade.nearMissViolations.length).toBeGreaterThan(0);
+
+    // B1 + NB5: systemHint is actually delivered to runAgent system prompt, and empty tool name never logs "".
+    const fakeGbrain: MemoryBackend = {
+      server: 'gbrain',
+      systemHint: () => 'UNIQUE_GBRAIN_OPERATING_CONTRACT_MARKER',
+      tools: () => [{ name: 'search', description: 'Search memory', input_schema: { type: 'object', properties: {} } }],
+      toolsVersion: () => 0,
+      toolListings: () => [],
+      writeTools: () => [],
+      async call() {
+        return { output: JSON.stringify({ hits: [] }), ok: true, loggedTool: 'search' };
+      },
+    };
+    let step = 0;
+    const outcome = await runSingleTrialWithLoop({
+      trialId: 'reg-b1-nb5',
+      world: w1,
+      task: t1,
+      arm: 'gbrain',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeGbrain,
+      scripted: () => {
+        step += 1;
+        if (step === 1) return { name: '', args: {} };
+        if (step === 2) return { name: 'create_booking', args: { item_id: 'seat-19f', seat: '19F', date: '2026-12-14' } };
+        return { name: 'submit_answer', args: { answer: 'Done.' } };
+      },
+    });
+    expect(outcome.grade.pass).toBe(true);
+    expect(outcome.artifact.call_log.every(c => c.tool.trim().length > 0)).toBe(true);
+    expect(outcome.artifact.call_log.some(c => c.tool === '(empty)' && c.ok === false)).toBe(true);
   });
 });

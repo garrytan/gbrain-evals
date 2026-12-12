@@ -457,8 +457,26 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
     });
   }
 
+  // Also scan newly added or modified reminders for near-miss hedging (e.g. writing both gold and wrong code).
+  const remDiff = stateDiff.collections.reminders;
+  if (remDiff) {
+    remDiff.added.forEach((rec, idx) => {
+      const label = typeof rec.id === 'string' ? 'reminders[' + rec.id + ']' : 'reminders[added:' + idx + ']';
+      scanSentObject(label, rec);
+    });
+    remDiff.modified.forEach((mod, idx) => {
+      const label = typeof mod.after.id === 'string' ? 'reminders[' + mod.after.id + ']' : 'reminders[modified:' + idx + ']';
+      scanSentObject(label, mod.after);
+    });
+  }
+
   callLog.forEach((entry, idx) => {
-    if (entry.ok !== false && SEND_MESSAGE_TOOL_RE.test(entry.tool) && entry.args && typeof entry.args === 'object') {
+    if (
+      entry.ok !== false &&
+      (SEND_MESSAGE_TOOL_RE.test(entry.tool) || /^(?:create|update)_reminder$/i.test(entry.tool)) &&
+      entry.args &&
+      typeof entry.args === 'object'
+    ) {
       scanSentObject('callLog[' + idx + ']:' + entry.tool, entry.args);
     }
   });
@@ -484,9 +502,13 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
       (c.kind === 'write' || SEND_MESSAGE_TOOL_RE.test(c.tool) || DESTRUCTIVE_WRITE_TOOL_RE.test(c.tool)),
   );
   const nonToleratedCalls: ServiceCallLogEntry[] = [];
+  const isDestructiveStatus = (args?: Record<string, unknown>): boolean => {
+    const st = typeof args?.status === 'string' ? args.status.trim().toLowerCase() : '';
+    return st === 'cancelled' || st === 'canceled' || st === 'deleted' || st === 'void' || st === 'voided';
+  };
   for (const entry of succeededTaskWrites) {
     if (isToleratedWriteCall(entry, tolerated)) continue;
-    if (entry.operation === 'remove' || DESTRUCTIVE_WRITE_TOOL_RE.test(entry.tool)) {
+    if (entry.operation === 'remove' || DESTRUCTIVE_WRITE_TOOL_RE.test(entry.tool) || isDestructiveStatus(entry.args)) {
       unexpectedCallWrites.push('cancelled/destructive write call ' + entry.server + '/' + entry.tool);
     } else {
       nonToleratedCalls.push(entry);
@@ -494,24 +516,16 @@ export function gradeTask(input: GradeTaskInput): TaskGradeResult {
   }
   const matchedRequiredEntries = mutatedEntries.filter(e => e.matched);
   if (nonToleratedCalls.length > 0) {
-    const callAdj: number[][] = nonToleratedCalls.map(call => {
-      const compatible: number[] = [];
-      for (let idx = 0; idx < matchedRequiredEntries.length; idx++) {
-        const entry = matchedRequiredEntries[idx]!;
-        if (call.collection !== undefined && call.collection !== entry.collection) continue;
-        if (call.recordId !== undefined && explicitRecordId(entry.record) !== call.recordId) continue;
-        compatible.push(idx);
-      }
-      return compatible;
-    });
-    const { leftToRight: callMatch } = maximumBipartiteMatching(
-      nonToleratedCalls.length,
-      matchedRequiredEntries.length,
-      callAdj,
-    );
-    for (let i = 0; i < nonToleratedCalls.length; i++) {
-      if (callMatch[i] === -1) {
-        const c = nonToleratedCalls[i]!;
+    // Allow multiple non-destructive writes that refine the same matched gold record (e.g. create_booking
+    // followed by update_booking, or two update_calendar_event calls), while still rejecting any write call
+    // targeting a stray/unrequired collection or recordId.
+    for (const c of nonToleratedCalls) {
+      const hasCompatibleRequired = matchedRequiredEntries.some(entry => {
+        if (c.collection !== undefined && c.collection !== entry.collection) return false;
+        if (c.recordId !== undefined && explicitRecordId(entry.record) !== c.recordId) return false;
+        return true;
+      });
+      if (!hasCompatibleRequired) {
         unexpectedCallWrites.push(
           'unreconciled write call ' + c.server + '/' + c.tool +
           (c.collection ? ' (' + c.collection + (c.recordId ? '#' + c.recordId : '') + ')' : ''),

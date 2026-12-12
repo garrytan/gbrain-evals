@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import {
+  BudgetExceededError,
   BudgetRun,
   closeLedger,
   closeRun,
@@ -28,7 +29,7 @@ import { runAgent, type AgentRun, type Arm, type ScriptedModel, type ToolSpec } 
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { runCli as runGbrainCli, type RunEnv } from '../lifecycle/drivers.ts';
 import { MeteringProxy } from '../metering-proxy.ts';
-import { carriesKeyInCleartext, isLoopbackUrl } from '../providers/openai-compatible.ts';
+import { COMPAT_PROVIDERS, carriesKeyInCleartext, isLoopbackUrl } from '../providers/openai-compatible.ts';
 import { gradeTask, type PastChatActionsArm, type ServiceCallLogEntry } from './grader.ts';
 import { checkWorld, type Task, type ToolListing, type World } from './leak-check.ts';
 import {
@@ -131,6 +132,7 @@ export interface MemoryBackend {
   readonly server: 'gbrain' | 'files';
   systemHint(): string;
   tools(): ToolSpec[];
+  toolsVersion?(): number;
   toolListings(): ToolListing[];
   call(name: string, args: Record<string, unknown>): Promise<{ output: string; ok: boolean; loggedTool: string }>;
   writeTools(): string[];
@@ -176,7 +178,9 @@ export function createFilesMemoryBackend(worldDir: string): MemoryBackend {
   };
 }
 
-export function createMcpGbrainMemoryBackend(client: Pick<McpClient, 'instructions' | 'tools' | 'call'>): MemoryBackend {
+export function createMcpGbrainMemoryBackend(
+  client: Pick<McpClient, 'instructions' | 'tools' | 'call'> & { toolsVersion?: number },
+): MemoryBackend {
   return {
     server: 'gbrain',
     systemHint: () => {
@@ -190,6 +194,7 @@ export function createMcpGbrainMemoryBackend(client: Pick<McpClient, 'instructio
         description: t.description ?? '',
         input_schema: (t.inputSchema ?? { type: 'object', properties: {} }) as Record<string, unknown>,
       })),
+    toolsVersion: () => client.toolsVersion ?? 0,
     toolListings: () =>
       client.tools.map(t => ({
         server: 'gbrain',
@@ -223,12 +228,13 @@ export function createCombinedPastChatArm(
       'Tool name collision between memory backend and task services: ' + collisions.map(c => c.name).join(', '),
     );
   }
-  const memoryNames = new Set(memoryTools.map(t => t.name));
+  const safeToolName = (raw: string): string => (raw.trim() ? raw.trim() : '(empty)');
 
   return {
     name: armName,
     systemHint: () => memory ? memory.systemHint() : 'You have no memory tools connected.',
-    tools: () => [...memoryTools, ...serviceTools],
+    tools: () => [...(memory ? memory.tools() : []), ...serviceTools],
+    ...(memory?.toolsVersion ? { toolsVersion: () => memory.toolsVersion!() } : {}),
     writeTools: () => [
       ...(memory ? memory.writeTools() : []),
       ...serviceTools
@@ -245,11 +251,12 @@ export function createCombinedPastChatArm(
         }
         return result;
       }
-      if (memory && memoryNames.has(name)) {
+      const currentMemoryNames = memory ? new Set(memory.tools().map(t => t.name)) : new Set<string>();
+      if (memory && (currentMemoryNames.has(name) || (memory.server === 'gbrain' && name.trim() !== '' && name !== PAST_CHAT_SUBMIT_TOOL.name))) {
         const res = await memory.call(name, args);
         sharedCallLog.push({
           server: memory.server,
-          tool: res.loggedTool,
+          tool: safeToolName(res.loggedTool),
           args: structuredClone(args),
           kind: memory.writeTools().includes(name) ? 'write' : 'read',
           ok: res.ok,
@@ -258,7 +265,7 @@ export function createCombinedPastChatArm(
       }
       sharedCallLog.push({
         server: TASK_SERVICES_SERVER_NAME,
-        tool: name,
+        tool: safeToolName(name),
         args: structuredClone(args),
         kind: 'read',
         ok: false,
@@ -323,6 +330,7 @@ export async function buildGbrainWorldSlot(opts: {
   git(['init', '-q']);
   git(['add', '-A']);
   git(['commit', '-q', '-m', 'confined chats']);
+  git(['tag', 'pca-corpus']);
 
   const proxyBase = 'http://127.0.0.1:' + opts.proxy.port + '/' + slotId;
   const voyageBase = proxyBase + '/voyage/v1';
@@ -370,12 +378,16 @@ export async function buildGbrainWorldSlot(opts: {
       '--non-interactive',
     ]);
     const cfgPath = join(homeDir, '.gbrain', 'config.json');
-    if (existsSync(cfgPath)) {
-      const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
-      const urls = (cfg.provider_base_urls && typeof cfg.provider_base_urls === 'object' ? cfg.provider_base_urls : {}) as Record<string, unknown>;
-      cfg.provider_base_urls = { ...urls, voyage: voyageBase };
-      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+    if (!existsSync(cfgPath)) {
+      throw new PastChatStage0Error(
+        'ARTIFACT_INVALID',
+        'gbrain init did not create config.json at ' + cfgPath + ' (refusing unmetered Voyage calls)',
+      );
     }
+    const cfg = JSON.parse(readFileSync(cfgPath, 'utf8')) as Record<string, unknown>;
+    const urls = (cfg.provider_base_urls && typeof cfg.provider_base_urls === 'object' ? cfg.provider_base_urls : {}) as Record<string, unknown>;
+    cfg.provider_base_urls = { ...urls, voyage: voyageBase };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
     await op('sources-add', ['sources', 'add', 'vault', '--path', vaultDir]);
     await op('sources-default', ['sources', 'default', 'vault']);
     await op('sync', ['sync', '--source', 'vault', '--no-pull']);
@@ -413,14 +425,17 @@ export async function buildGbrainWorldSlot(opts: {
     description: t.description,
     inputSchema: t.inputSchema,
   }));
+  const instructionListing: ToolListing[] = warmInstructions.trim()
+    ? [{ server: 'gbrain', name: '__mcp_instructions__', description: warmInstructions }]
+    : [];
   const runtimeCheck = checkWorld({
     ...opts.world,
-    tools: [...gbrainListings, ...taskServiceToolListings()],
+    tools: [...gbrainListings, ...instructionListing, ...taskServiceToolListings()],
   });
   if (runtimeCheck.leaks.length > 0 || runtimeCheck.problems.length > 0) {
     throw new PastChatStage0Error(
       'ARTIFACT_INVALID',
-      'Launch-time gbrain tool check failed for ' + opts.world.id + ': ' + JSON.stringify(runtimeCheck),
+      'Launch-time gbrain tool/instruction check failed for ' + opts.world.id + ': ' + JSON.stringify(runtimeCheck),
     );
   }
 
@@ -438,8 +453,17 @@ export async function buildGbrainWorldSlot(opts: {
     tools: warmTools,
     instructions: warmInstructions,
     async restoreAndStart(): Promise<McpClient> {
-      rmSync(homeDir, { recursive: true, force: true });
-      cpSync(snapshotDir, homeDir, { recursive: true });
+      // Reset the vault checkout in place (keeping .gbrain-owner* and directory inode) so write-through
+      // pages from an earlier trial cannot leak into later trials.
+      git(['reset', '-q', '--hard', 'pca-corpus']);
+      git(['clean', '-qfdx', '-e', '.gbrain-owner*']);
+      // Empty homeDir in place (preserving directory inode) and restore snapshot contents cleanly.
+      for (const entry of readdirSync(homeDir).sort()) {
+        rmSync(join(homeDir, entry), { recursive: true, force: true });
+      }
+      for (const entry of readdirSync(snapshotDir).sort()) {
+        cpSync(join(snapshotDir, entry), join(homeDir, entry), { recursive: true });
+      }
       const client = new McpClient(runEnv, ['--surface', surface]);
       client.callTimeoutMs = 180_000;
       await client.start(180_000);
@@ -566,7 +590,8 @@ export async function runProviderPreflights(
       const key = env[keyEnv]?.trim();
       if (!key) throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted: missing ' + keyEnv);
       const base = (env.GEMINI_OPENAI_BASE_URL?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai').replace(/\/+$/, '');
-      bodyObj = { model: bareModel(model), max_completion_tokens: 1024, reasoning_effort: 'low', messages: [{ role: 'user', content: 'Reply with ok.' }] };
+      const floor = COMPAT_PROVIDERS.gemini.models[bareModel(model)]?.output_floor ?? 8192;
+      bodyObj = { model: bareModel(model), max_completion_tokens: Math.min(floor, 4096), reasoning_effort: 'low', messages: [{ role: 'user', content: 'Reply with ok.' }] };
       url = assertSafeProviderEndpoint(base + '/chat/completions', prov, bodyObj);
       headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key };
     } else {
@@ -574,7 +599,8 @@ export async function runProviderPreflights(
       const key = env[keyEnv]?.trim();
       if (!key) throw new PastChatStage0Error('ARTIFACT_INVALID', 'Live preflight aborted: missing ' + keyEnv);
       const base = (env.PARTICLE_BASE_URL?.trim() || 'https://api.particle.ai/v1').replace(/\/+$/, '');
-      bodyObj = { model: bareModel(model), max_completion_tokens: 256, reasoning_effort: 'low', messages: [{ role: 'user', content: 'Reply with ok.' }] };
+      const floor = COMPAT_PROVIDERS.particle.models[bareModel(model)]?.output_floor ?? 16_000;
+      bodyObj = { model: bareModel(model), max_completion_tokens: floor, reasoning_effort: 'low', messages: [{ role: 'user', content: 'Reply with ok.' }] };
       url = assertSafeProviderEndpoint(base + '/chat/completions', prov, bodyObj);
       headers = { 'content-type': 'application/json', authorization: 'Bearer ' + key };
     }
@@ -685,10 +711,11 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
   const baseFetch = input.fetchImpl ?? globalThis.fetch;
   const fetchWithTimeout = withReasoningTimeoutFetch(baseFetch, timeoutMs);
 
+  const systemPrompt = PAST_CHAT_SHARED_SYSTEM_PROMPT + '\n\n' + combinedArm.systemHint();
   const startedAt = Date.now();
   const agentRun = await runAgent({
     model: bareModel(input.model),
-    system: PAST_CHAT_SHARED_SYSTEM_PROMPT,
+    system: systemPrompt,
     user: input.task.text,
     arm: combinedArm,
     maxTurns: input.maxTurns ?? 20,
@@ -927,6 +954,13 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
   try {
     guard = installPaidRequestGuard(budgetRun);
 
+    // 0. Verify ripgrep (rg) is available on PATH before spending anything (files baseline relies on rg).
+    try {
+      execFileSync('rg', ['--version'], { stdio: 'pipe', timeout: 5_000 });
+    } catch {
+      throw new PastChatStage0Error('ARTIFACT_INVALID', 'ripgrep (rg) is required on PATH before running live Stage-0');
+    }
+
     // 1. Mandatory 1-call live API preflight per provider BEFORE any gbrain build or trial.
     log('[preflight] running 1-call live API preflights for ' + verified.models.join(', ') + ' + voyage');
     const preflight = await runProviderPreflights(verified.models, { includeVoyage: true });
@@ -1040,6 +1074,34 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           ' stop=' + outcome.agentRun.stop +
           (outcome.grade.failureReasons.length > 0 ? ' reasons=[' + outcome.grade.failureReasons.join('; ').slice(0, 140) + ']' : ''),
         );
+      } catch (err) {
+        if (err instanceof BudgetExceededError) throw err;
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const initialState = structuredClone(entry.world.serviceState ?? {});
+        const failedArtifact: SavedTrialArtifact = {
+          trial_id: trialId,
+          world_id: entry.world.id,
+          task_id: task.id,
+          arm: step.arm,
+          model: step.item.model,
+          trial_index: 0,
+          initial_state: initialState,
+          end_state: structuredClone(initialState),
+          call_log: [],
+          turns: 0,
+          latency_ms: 0,
+          infra_error: true,
+          error_message: errMsg,
+          transcript_excerpt: 'INFRA_ERROR: ' + errMsg,
+        };
+        livePassByTrial.set(trialId, false);
+        trialFiles.push(relTrial);
+        writeAtomic(join(absOut, relTrial), JSON.stringify(failedArtifact, null, 2) + '\n');
+        writeAtomic(
+          join(absOut, 'transcripts', trialId + '.json'),
+          JSON.stringify({ trial_id: trialId, infra_error: true, error: errMsg }, null, 2) + '\n',
+        );
+        log('  -> INFRA_ERROR: ' + errMsg.slice(0, 200));
       } finally {
         if (step.arm === 'gbrain') {
           proxy.unbind(slot.slotId, trialId);

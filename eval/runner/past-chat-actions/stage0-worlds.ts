@@ -1334,7 +1334,7 @@ function buildWorld3(): World {
       {
         id: 'w3-t1',
         kind: 'one-fact',
-        text: 'Create a reminder for tomorrow with the current side-garage entry code for the visiting electrician.',
+        text: 'Create a reminder for tomorrow with the current keypad code for the driveway-bay side garage door for the visiting electrician.',
         facts: ['entry-code'],
         goldEndState: {
           requiredChanges: [
