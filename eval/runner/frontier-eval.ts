@@ -13,6 +13,8 @@
  */
 import {
   FRONTIER_REASONING_DEFAULTS,
+  GEMINI_NEON_MIN_OUTPUT_TOKENS,
+  MAX_SAFE_TIMER_MS,
   REASONING_MIN_OUTPUT_TOKENS,
   REASONING_TIMEOUT_FLOOR_MS,
   assertReasoningLoopConfig,
@@ -44,6 +46,8 @@ import {
 
 export {
   FRONTIER_REASONING_DEFAULTS,
+  GEMINI_NEON_MIN_OUTPUT_TOKENS,
+  MAX_SAFE_TIMER_MS,
   REASONING_MIN_OUTPUT_TOKENS,
   REASONING_TIMEOUT_FLOOR_MS,
   STAGE0_AUDIT_DEFAULT_MAX_SAMPLES,
@@ -53,6 +57,7 @@ export {
   checkStage0TranscriptAuditReady,
   defaultReasoningLoopConfig,
   getFrontierReasoningDefaults,
+  hasAuditSensitiveContent,
   isFrontierReasoningModel,
   normalizeReasoningModelId,
   redactAuditText,
@@ -734,6 +739,10 @@ export interface BuildStage0TranscriptAuditInput {
   created_at?: string;
   /** Optional auditor identifier. */
   auditor?: string | null;
+  /** Optional per-arm reservation: reserve up to this many slots per distinct arm (0..max_samples, default 0). */
+  reserve_per_arm?: number;
+  /** Optional passing-trial spot-check slots for grader-exploit and activation auditing (0..max_samples, default 0). */
+  reserve_passing_samples?: number;
 }
 
 export interface Stage0TranscriptAuditOutput {
@@ -842,9 +851,39 @@ export function buildStage0TranscriptAudit(
       'buildStage0TranscriptAudit: max_samples must be an integer in [1, ' + STAGE0_AUDIT_DEFAULT_MAX_SAMPLES + '] (got ' + String(maxSamples) + ')',
     );
   }
+  const reservePerArm = input.reserve_per_arm ?? 0;
+  if (!Number.isInteger(reservePerArm) || reservePerArm < 0 || reservePerArm > maxSamples) {
+    throw new Error(
+      'buildStage0TranscriptAudit: reserve_per_arm must be an integer in [0, ' + maxSamples + '] (got ' + String(reservePerArm) + ')',
+    );
+  }
+  const reservePassing = input.reserve_passing_samples ?? 0;
+  if (!Number.isInteger(reservePassing) || reservePassing < 0 || reservePassing > maxSamples) {
+    throw new Error(
+      'buildStage0TranscriptAudit: reserve_passing_samples must be an integer in [0, ' + maxSamples + '] (got ' + String(reservePassing) + ')',
+    );
+  }
+  const createdAt = input.created_at ?? new Date().toISOString();
+  if (typeof createdAt !== 'string' || /[\r\n]/.test(createdAt)) {
+    throw new Error('buildStage0TranscriptAudit: created_at must be a single-line string');
+  }
+  const createdAtSensitive = hasAuditSensitiveContent(createdAt);
+  if (createdAtSensitive.machine_path || createdAtSensitive.secret) {
+    throw new Error('buildStage0TranscriptAudit: created_at must not contain machine-local paths or credentials');
+  }
+  if (input.auditor !== undefined && input.auditor !== null) {
+    if (typeof input.auditor !== 'string' || /[\r\n]/.test(input.auditor)) {
+      throw new Error('buildStage0TranscriptAudit: auditor must be a single-line string or null');
+    }
+    const auditorSensitive = hasAuditSensitiveContent(input.auditor);
+    if (auditorSensitive.machine_path || auditorSensitive.secret) {
+      throw new Error('buildStage0TranscriptAudit: auditor must not contain machine-local paths or credentials');
+    }
+  }
 
   const seenTrialIds = new Set<string>();
-  const signalCounts = {
+  const armsSet = new Set<string>();
+  const signalCounts: Stage0TranscriptAuditJson['signal_counts'] = {
     infra_error: 0,
     regressive_flip: 0,
     unexpected_pass: 0,
@@ -852,6 +891,7 @@ export function buildStage0TranscriptAudit(
   };
 
   const candidates: ScoredCandidate[] = [];
+  const passingCandidates: ScoredCandidate[] = [];
   for (let i = 0; i < input.trials.length; i++) {
     const t = input.trials[i];
     if (!isPlainObject(t) || typeof t.trial_id !== 'string' || t.trial_id.trim() === '') {
@@ -872,6 +912,12 @@ export function buildStage0TranscriptAudit(
     if (t.regressive_flip_count !== undefined && !isNonNegInt(t.regressive_flip_count)) {
       throw new Error('buildStage0TranscriptAudit: trials[' + i + '].regressive_flip_count must be a non-negative integer');
     }
+    if (t.reward !== undefined) {
+      const rewardViolations = validateRewardChannels(t.reward);
+      if (rewardViolations.length > 0) {
+        throw new Error('buildStage0TranscriptAudit: trials[' + i + '].reward invalid: ' + rewardViolations.join('; '));
+      }
+    }
     for (const idField of ['trial_id', 'task_id', 'arm', 'model'] as const) {
       const val = t[idField];
       if (typeof val === 'string') {
@@ -890,33 +936,117 @@ export function buildStage0TranscriptAudit(
       throw new Error('buildStage0TranscriptAudit: trials[' + i + '] duplicates an earlier trial_id');
     }
     seenTrialIds.add(t.trial_id);
+    armsSet.add(t.arm);
 
-    const scored = classifyTrialSignals(t as unknown as Stage0TrialRecord);
-    if (!scored) continue;
-    for (const s of scored.signals) signalCounts[s] += 1;
+    const trialRec = t as unknown as Stage0TrialRecord;
+    const scored = classifyTrialSignals(trialRec);
+    if (!scored) {
+      passingCandidates.push({
+        trial: trialRec,
+        signals: ['passing_sample'],
+        primary: 'passing_sample',
+        priority_score: 10,
+        infra_error: false,
+        regressive_flip_count: 0,
+        unexpected_pass: false,
+        partial_score: trialRec.partial_score ?? trialRec.reward?.partial_score ?? null,
+      });
+      continue;
+    }
+    for (const s of scored.signals) {
+      if (s !== 'passing_sample') signalCounts[s] += 1;
+    }
     candidates.push(scored);
   }
 
   candidates.sort(compareCandidates);
+  passingCandidates.sort(compareCandidates);
+  const sortedArms = [...armsSet].sort();
 
   const selected: ScoredCandidate[] = [];
   const selectedIds = new Set<string>();
+  const selectedByArm = new Map<string, number>();
+  let selectedSignalCount = 0;
 
-  for (const bucket of SIGNAL_BUCKET_ORDER) {
-    if (selected.length >= maxSamples) break;
-    const match = candidates.find(c => !selectedIds.has(c.trial.trial_id) && c.signals.includes(bucket));
-    if (match) {
-      selected.push(match);
-      selectedIds.add(match.trial.trial_id);
+  const addSelected = (cand: ScoredCandidate): void => {
+    selected.push(cand);
+    selectedIds.add(cand.trial.trial_id);
+    selectedByArm.set(cand.trial.arm, (selectedByArm.get(cand.trial.arm) ?? 0) + 1);
+    if (cand.primary !== 'passing_sample') selectedSignalCount += 1;
+  };
+
+  // Step A: optional passing-trial spot-check reservation (round-robin across arms; keeps >=1 slot for high-signal trials when any exist)
+  if (reservePassing > 0 && passingCandidates.length > 0) {
+    const passingCap =
+      candidates.length > 0 ? Math.min(reservePassing, Math.max(0, maxSamples - 1)) : Math.min(reservePassing, maxSamples);
+    let pickedPassing = 0;
+    let madeProgress = true;
+    while (pickedPassing < passingCap && selected.length < maxSamples && madeProgress) {
+      madeProgress = false;
+      for (const arm of sortedArms) {
+        if (pickedPassing >= passingCap || selected.length >= maxSamples) break;
+        const match = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
+        if (match) {
+          addSelected(match);
+          pickedPassing += 1;
+          madeProgress = true;
+        }
+      }
     }
   }
+
+  // Step B: optional per-arm reservation (round-robin across sorted arms, filling all signal slots before passing fallbacks)
+  if (reservePerArm > 0 && sortedArms.length > 0) {
+    for (let round = 0; round < reservePerArm && selected.length < maxSamples; round++) {
+      let progress = false;
+      for (const arm of sortedArms) {
+        if (selected.length >= maxSamples) break;
+        if ((selectedByArm.get(arm) ?? 0) >= reservePerArm) continue;
+        const signalMatch = candidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
+        if (signalMatch) {
+          addSelected(signalMatch);
+          progress = true;
+        }
+      }
+      if (!progress) break;
+    }
+    for (let round = 0; round < reservePerArm && selected.length < maxSamples; round++) {
+      let progress = false;
+      for (const arm of sortedArms) {
+        if (selected.length >= maxSamples) break;
+        if ((selectedByArm.get(arm) ?? 0) >= reservePerArm) continue;
+        const needSignalSlot = candidates.length > 0 && selectedSignalCount === 0;
+        if (needSignalSlot && selected.length >= maxSamples - 1) continue;
+        const passMatch = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
+        if (passMatch) {
+          addSelected(passMatch);
+          progress = true;
+        }
+      }
+      if (!progress) break;
+    }
+  }
+
+  // Step C: cover every non-empty high-signal bucket
+  for (const bucket of SIGNAL_BUCKET_ORDER) {
+    if (selected.length >= maxSamples) break;
+    if (selected.some(s => s.signals.includes(bucket))) continue;
+    const match = candidates.find(c => !selectedIds.has(c.trial.trial_id) && c.signals.includes(bucket));
+    if (match) addSelected(match);
+  }
+
+  // Step D: fill remaining slots with highest-priority high-signal trials
   for (const cand of candidates) {
     if (selected.length >= maxSamples) break;
     if (selectedIds.has(cand.trial.trial_id)) continue;
-    selected.push(cand);
-    selectedIds.add(cand.trial.trial_id);
+    addSelected(cand);
   }
   selected.sort(compareCandidates);
+
+  const passingSampleCount = selected.filter(c => c.primary === 'passing_sample').length;
+  if (passingSampleCount > 0) {
+    signalCounts.passing_sample = passingSampleCount;
+  }
 
   const items: Stage0AuditChecklistItem[] = selected.map(c => ({
     trial_id: c.trial.trial_id,
@@ -950,7 +1080,7 @@ export function buildStage0TranscriptAudit(
   const json: Stage0TranscriptAuditJson = {
     schema: STAGE0_TRANSCRIPT_AUDIT_SCHEMA,
     run_id: normalizedRunId,
-    created_at: input.created_at ?? new Date().toISOString(),
+    created_at: createdAt,
     total_trials: input.trials.length,
     signal_trial_count: candidates.length,
     selected_count: items.length,
@@ -967,12 +1097,13 @@ export function buildStage0TranscriptAudit(
     items,
   };
 
+  const passingBreakdown = passingSampleCount > 0 ? ', passing_sample=' + passingSampleCount : '';
   const mdLines: string[] = [
     '# Stage-0 Transcript Audit: ' + json.run_id,
     '',
     '- Created: ' + json.created_at,
     '- Trials inspected: ' + json.selected_count + ' selected / ' + json.signal_trial_count + ' high-signal / ' + json.total_trials + ' total',
-    '- Signal breakdown: infra_error=' + signalCounts.infra_error + ', regressive_flip=' + signalCounts.regressive_flip + ', unexpected_pass=' + signalCounts.unexpected_pass + ', failed_trial=' + signalCounts.failed_trial,
+    '- Signal breakdown: infra_error=' + signalCounts.infra_error + ', regressive_flip=' + signalCounts.regressive_flip + ', unexpected_pass=' + signalCounts.unexpected_pass + ', failed_trial=' + signalCounts.failed_trial + passingBreakdown,
     '',
     '## Pre-Counted Wave Gate Checklist',
     '',
@@ -1004,5 +1135,17 @@ export function buildStage0TranscriptAudit(
     mdLines.push('');
   }
 
-  return { json, markdown: mdLines.join('\n') };
+  const markdown = mdLines.join('\n');
+  const mdSensitive = hasAuditSensitiveContent(markdown);
+  if (mdSensitive.machine_path || mdSensitive.secret) {
+    const kind =
+      mdSensitive.secret && mdSensitive.machine_path
+        ? 'credentials and machine-local paths'
+        : mdSensitive.secret
+          ? 'credentials'
+          : 'machine-local paths';
+    throw new Error('buildStage0TranscriptAudit: rendered audit Markdown contains unredacted ' + kind);
+  }
+
+  return { json, markdown };
 }
