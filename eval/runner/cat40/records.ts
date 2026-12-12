@@ -129,7 +129,9 @@ export function isNonJsonGatewayErrorRecord(r: CellRecordV2): boolean {
   if (hasRequests) return false;
   const err = `${r.error ?? ''}\n${r.run?.error ?? ''}`;
   return /\b2\d\d\s+with a body that is not JSON\b/i.test(err)
-    || /\banswered 2\d\d with a body that is not JSON\b/i.test(err);
+    || /\banswered 2\d\d with a body that is not JSON\b/i.test(err)
+    || /\bJSON Parse error:\s*Unrecognized token ['"]?</i.test(err)
+    || /\bUnexpected token ['"]?<['"]?,?.*not valid JSON/i.test(err);
 }
 
 export function view(raw: Record<string, unknown>): CellView {

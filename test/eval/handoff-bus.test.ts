@@ -2791,6 +2791,10 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     for (const [auth, shouldPreserve] of [
       ['none', true],
       [`${srcA} and ${srcB}`, true],
+      [`neither: ${srcA} and ${srcB} (not resolved)`, true],
+      [`${srcA} and ${srcB} (neither overrides the other)`, true],
+      [`${srcA}_overrides_${srcB}`, false],
+      [`${srcA} is authoritative; ${srcB} is rejected`, false],
       [`${srcA} overrides ${srcB}`, false],
       [`${srcA}, not ${srcB}`, false],
     ] as const) {

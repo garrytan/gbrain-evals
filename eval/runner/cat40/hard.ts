@@ -420,12 +420,36 @@ export async function runHardCell(ctx: HardCtx, model: string, armName: CellArm,
  * (`prior` attempts already recorded count). Every attempt goes to
  * `onAttempt`; the clean one is returned, or null when the retries are spent.
  */
+/** True when a harness_error attempt may already have been billed by a compat provider and must stay quarantined. */
+export function isQuarantinedAttempt(rec: Pick<CellRecordV2, 'stop' | 'run' | 'sessions'>): boolean {
+  return rec.stop === 'harness_error' && Boolean(rec.run?.timed_out || rec.sessions?.some(s => s.run?.timed_out));
+}
+
+/** Partition persisted Hard attempts for resume: harness-clean cells are done, and timed_out harness_error cells stay quarantined against resending. */
+export function hardResumeState(hardAttempts: readonly CellRecordV2[]): {
+  done: Set<string>;
+  quarantined: Set<string>;
+  priorAttempts: Map<string, number>;
+} {
+  const priorAttempts = new Map<string, number>();
+  const done = new Set<string>();
+  const quarantined = new Set<string>();
+  for (const a of hardAttempts) {
+    priorAttempts.set(a.key, (priorAttempts.get(a.key) ?? 0) + 1);
+    if (a.stop !== 'harness_error') done.add(a.key);
+  }
+  for (const a of hardAttempts) {
+    if (!done.has(a.key) && isQuarantinedAttempt(a)) quarantined.add(a.key);
+  }
+  return { done, quarantined, priorAttempts };
+}
+
 export async function runWithRetries(prior: number, runOnce: (attempt: number) => Promise<CellRecordV2>, onAttempt: (rec: CellRecordV2) => void): Promise<CellRecordV2 | null> {
   for (let attempt = prior + 1; attempt <= 1 + HARD_MAX_RETRIES; attempt++) {
     const rec = await runOnce(attempt);
     onAttempt(rec);
     if (rec.stop !== 'harness_error') return rec;
-    if (rec.run?.timed_out || rec.sessions?.some(s => s.run?.timed_out)) return null;
+    if (isQuarantinedAttempt(rec)) return null;
   }
   return null;
 }

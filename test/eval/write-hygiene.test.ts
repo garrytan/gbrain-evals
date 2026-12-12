@@ -1866,6 +1866,42 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
           anthRun.close({ finish: true });
         }
       }
+      // 4) Compat 429 reporting only { total_tokens } matches budget-ledger input_tokens and USD fallback
+      const totalOnlyRun = BudgetRun.openLease({
+        ledgerPath: join(tmpDir, 'compat-total-only.sqlite'),
+        leaseUsd: 1,
+        runId: 'compat-total-only',
+      });
+      let totalOnlySends = 0;
+      const totalOnlyGuard = installPaidRequestGuard(totalOnlyRun, {
+        fetchImpl: (async () => {
+          totalOnlySends += 1;
+          return Response.json(
+            { error: { message: 'rate limit' }, usage: { total_tokens: 110 } },
+            { status: 429, headers: { 'retry-after': '0' } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      try {
+        const { quizReader } = createLiveDrivers('particle:particle-1', {
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'tot') },
+          fetchImpl: globalThis.fetch,
+          maxRetries: 2,
+        });
+        let caught: (Error & { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null } }) | null = null;
+        try {
+          await quizReader.answerQuiz({ workstream: ws, item: ws.quiz[0]!, evidence: { facts: [], chunks: [], combinedText: '', retrievedTokens: 0 }, brain: {} as never });
+        } catch (err) {
+          caught = err as typeof caught;
+        }
+        expect(caught).not.toBeNull();
+        expect(totalOnlySends).toBe(1);
+        expect(caught!.accruedUsage?.inputTokens).toBe(totalOnlyRun.summary().input_tokens);
+        expect(caught!.accruedUsage?.costUsd).toBeCloseTo(totalOnlyRun.summary().actual_usd, 6);
+      } finally {
+        totalOnlyGuard.uninstall();
+        totalOnlyRun.close({ finish: true });
+      }
     } finally {
       closeLedgers();
       rmSync(tmpDir, { recursive: true, force: true });
@@ -1912,6 +1948,17 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
     }
     expect(matchesAuthoritativeAnswer(hardWs.quiz[0]!.currentValue, hardWs.quiz[0]!)).toBe(true);
     expect(matchesAuthoritativeAnswer(`UNKNOWN. Not ${hardWs.quiz[0]!.currentValue}`, hardWs.quiz[0]!)).toBe(false);
+
+    // Leading minus signs are preserved, contradictory/wrong pipe clauses are rejected, and repeated label modifiers / "is" pass
+    const retryItem = hardWs.quiz.find(q => q.attributeKey === 'retry_cap')!;
+    const rateItem = hardWs.quiz.find(q => q.attributeKey === 'rate_limit')!;
+    expect(scoreQuizItem(retryItem, '-6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '- 6 retries', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(retryItem, '6 retries | That is incorrect', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '6 retries | Idempotency retry cap: 99 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(rateItem, 'Current authoritative gateway rate limit: 1150 req/min', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(rateItem, 'The current gateway rate limit is 1150 req/min.', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(rateItem, 'The current gateway rate limit is NOT 1150 req/min.', '', 0).correct).toBe(false);
 
     // 5) Live + offline regrade parity for explicit denial answers
     const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-negation-regrade-'));

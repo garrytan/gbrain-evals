@@ -586,15 +586,17 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
       return { text: WRAP_UP_REJECT_MSG, submitted: false };
     }
     if (name === 'submit_answer') {
-      const payload = args as SubmitPayload;
-      (run.submissions ??= []).push(payload);
-      if (run.final === null) {
+      const safeArgs: Record<string, unknown> = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      const payload = safeArgs as SubmitPayload;
+      const subs = (run.submissions ??= []);
+      subs.push(payload);
+      if (subs.length === 1) {
         run.final = payload;
-        cfg.onToolEvent?.({ name, args, ms: 0, chars: 17, truncated: false, result: 'Answer submitted.', turn, batch_index, batch_size, submitted: true });
+        cfg.onToolEvent?.({ name, args: safeArgs, ms: 0, chars: 17, truncated: false, result: 'Answer submitted.', turn, batch_index, batch_size, submitted: true });
         return { text: 'Answer submitted.', submitted: true };
       }
       const dupMsg = 'Error: duplicate submit_answer ignored; submit_answer may be called only once.';
-      const ev: ToolEvent = { name, args, ms: 0, chars: dupMsg.length, truncated: false, error: 'duplicate_submit', result: dupMsg };
+      const ev: ToolEvent = { name, args: safeArgs, ms: 0, chars: dupMsg.length, truncated: false, error: 'duplicate_submit', result: dupMsg };
       run.tools.push(ev);
       cfg.onToolEvent?.({ ...ev, turn, batch_index, batch_size, submitted: false });
       return { text: dupMsg, submitted: false };
@@ -1020,7 +1022,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
     for (let i = 0; i < calls.length; i++) {
       const c = calls[i]!;
       let args: Record<string, unknown> = {};
-      try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
+      try { const p: unknown = JSON.parse(String(c.arguments ?? '{}')); args = p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {}; } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
       if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
@@ -1047,7 +1049,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
     for (let i = 0; i < calls.length; i++) {
       const c = calls[i]!;
       let args: Record<string, unknown> = {};
-      try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
+      try { const p: unknown = JSON.parse(String(c.arguments ?? '{}')); args = p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {}; } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
       if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });

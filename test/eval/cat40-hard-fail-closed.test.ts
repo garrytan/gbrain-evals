@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { generateHardWorld } from '../../eval/generators/model-ladder-hard.ts';
 import { HARD_SEEDS, type HardTask } from '../../eval/generators/hard/schema.ts';
 import { FileStore, FsArm } from '../../eval/runner/cat40/arms.ts';
-import { runHardCell, runWithRetries, type HardCtx } from '../../eval/runner/cat40/hard.ts';
+import { hardResumeState, isQuarantinedAttempt, runHardCell, runWithRetries, type HardCtx } from '../../eval/runner/cat40/hard.ts';
 import { constructItems, realItems, report, type Grade } from '../../eval/runner/cat40/judge-check-hard.ts';
 import { runAgent } from '../../eval/runner/cat40/loop.ts';
 import {
@@ -422,5 +422,65 @@ describe('GST-6660 #4: HTTP 2xx non-JSON gateway pages become unscored harness_e
     expect(isNonJsonGatewayErrorRecord(normalErr)).toBe(false);
     expect(view(normalErr as unknown as Record<string, unknown>).stop).toBe('error');
     expect(view(normalErr as unknown as Record<string, unknown>).harness_clean).toBe(true);
+
+    // Legacy native Bun JSON Parse error with zero requests maps to harness_error (zero canonical failures)
+    const legacyParseRec: CellRecordV2 = {
+      ...baseRec,
+      error: "session 1: JSON Parse error: Unrecognized token '<'",
+      run: { ...baseRec.run, error: "JSON Parse error: Unrecognized token '<'" },
+    };
+    expect(isNonJsonGatewayErrorRecord(legacyParseRec)).toBe(true);
+    const legacyCanon = canonicalCells([legacyParseRec as unknown as Record<string, unknown>]);
+    expect(legacyCanon.cells).toHaveLength(0);
+    expect(legacyCanon.incomplete).toHaveLength(1);
+
+    // Persisted timed_out harness_error stays quarantined across resume (hardResumeState), while ordinary 501 retries
+    const quarantinedAttempt: CellRecordV2 = {
+      ...baseRec,
+      stop: 'harness_error',
+      run: { ...baseRec.run, stop: 'harness_error', timed_out: true },
+      sessions: [{ ...baseRec.sessions[0]!, stop: 'harness_error', run: { ...baseRec.sessions[0]!.run, stop: 'harness_error', timed_out: true } }],
+    };
+    const retryableKey = ['claude-opus-5-5', 'fs', 'H4-98', '0'].join('|');
+    const retryableAttempt: CellRecordV2 = {
+      ...baseRec,
+      key: retryableKey,
+      attempt_id: `${retryableKey}#1`,
+      stop: 'harness_error',
+      run: { ...baseRec.run, stop: 'harness_error' },
+      sessions: [{ ...baseRec.sessions[0]!, stop: 'harness_error', run: { ...baseRec.sessions[0]!.run, stop: 'harness_error' } }],
+    };
+    expect(isQuarantinedAttempt(quarantinedAttempt)).toBe(true);
+    expect(isQuarantinedAttempt(retryableAttempt)).toBe(false);
+    const resumed = hardResumeState([quarantinedAttempt, retryableAttempt]);
+    expect(resumed.done.has(quarantinedAttempt.key)).toBe(false);
+    expect(resumed.quarantined.has(quarantinedAttempt.key)).toBe(true);
+    expect(resumed.done.has(retryableAttempt.key)).toBe(false);
+    expect(resumed.quarantined.has(retryableAttempt.key)).toBe(false);
+
+    // JSON null arguments on first submit_answer still count as the first submission so a second call is marked duplicate_submit
+    const toolEvents: Array<{ name: string; submitted?: boolean; error?: string }> = [];
+    const nullSubmitRun = await runAgent({
+      model: 'gpt-6.2-sol',
+      arm: new FsArm('fs', new FileStore(new Map())),
+      system: 's',
+      user: 'u',
+      maxTurns: 2,
+      classifyStops: true,
+      onToolEvent: ev => toolEvents.push({ name: ev.name, submitted: ev.submitted, error: ev.error }),
+      fetchImpl: (async () =>
+        Response.json({
+          model: 'gpt-6.2-sol',
+          usage: { input_tokens: 10, output_tokens: 5 },
+          output: [
+            { type: 'function_call', call_id: 's0', name: 'submit_answer', arguments: 'null' },
+            { type: 'function_call', call_id: 's1', name: 'submit_answer', arguments: '{"answer":"2","evidence":[]}' },
+          ],
+        })) as unknown as typeof fetch,
+    });
+    expect(nullSubmitRun.submissions).toHaveLength(2);
+    expect(nullSubmitRun.final).toEqual({} as unknown as typeof nullSubmitRun.final);
+    expect(nullSubmitRun.tools.filter(t => t.name === 'submit_answer' && t.error === 'duplicate_submit')).toHaveLength(1);
+    expect(toolEvents.filter(e => e.submitted)).toHaveLength(1);
   });
 });

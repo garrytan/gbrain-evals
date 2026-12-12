@@ -78,7 +78,7 @@ import { HARD_FAMILIES, HARD_SEEDS, isHardWorld, type HardWorld, type HardTask }
 import { hardWorldDigest } from '../generators/model-ladder-hard.ts';
 import { H4FIX_WORLD_DIGESTS } from './cat40/h4fix-confirm.ts';
 import {
-  HardStop, hardRefusals, checkHardWorld, identityOf, identityRefusal, requiresFreeze, oracleOversize, runHardCell, runWithRetries, hardTranscripts, codeHashes, settingsDigest,
+  HardStop, hardRefusals, checkHardWorld, identityOf, identityRefusal, requiresFreeze, oracleOversize, runHardCell, runWithRetries, hardResumeState, hardTranscripts, codeHashes, settingsDigest,
   type HardCtx,
 } from './cat40/hard.ts';
 import { HARD_MAX_RETRIES, type CellRecordV2 } from './cat40/records.ts';
@@ -643,20 +643,22 @@ export async function main(argv = process.argv.slice(2)) {
   const resultsPath = join(out, 'results.jsonl');
   const attemptsPath = join(out, 'attempts.jsonl');
   const transcripts = argv.includes('--transcripts');
-  // Hard: a cell is done once it has a harness-clean attempt; harness-error attempts count toward its retry limit.
-  const priorAttempts = new Map<string, number>();
+  // Hard: a cell is done once it has a harness-clean attempt; timed_out harness-error attempts stay quarantined across resumes.
   const hardAttempts = hard && existsSync(attemptsPath) ? readFileSync(attemptsPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as CellRecordV2) : [];
-  for (const a of hardAttempts) priorAttempts.set(a.key, (priorAttempts.get(a.key) ?? 0) + 1);
-  const done = hard ? new Set(hardAttempts.filter(a => a.stop !== 'harness_error').map(a => a.key))
+  const resumeState = hard ? hardResumeState(hardAttempts) : null;
+  const priorAttempts = resumeState ? resumeState.priorAttempts : new Map<string, number>();
+  const quarantined = resumeState ? resumeState.quarantined : new Set<string>();
+  const done = resumeState ? resumeState.done
     : new Set(existsSync(resultsPath) ? readFileSync(resultsPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).key as string) : []);
+  const skipOnSchedule = quarantined.size ? new Set([...done, ...quarantined]) : done;
   // --retire-models: a dated preregistration amendment removed these models from the rest of a bound experiment;
   // their finished cells stay as recorded and no new cell of theirs runs.
   const retired = new Set((flag(argv, '--retire-models') ?? '').split(',').filter(Boolean));
   for (const m of retired) if (!models.includes(m)) throw new UsageError(`--retire-models names ${m}, which this experiment does not run`);
-  const cells = buildSlots ? [] : scheduleCells({ tasks, models, arms, repeats, order, gbrainLabel: ctx.gbrainLabel, done }).filter(c => !retired.has(c.model));
-  log(buildSlots ? 'building gbrain slots' : `${cells.length} cells to run (${done.size} already done, order ${order}${retired.size ? `, retired: ${[...retired].join(',')}` : ''}) in ${out}`);
+  const cells = buildSlots ? [] : scheduleCells({ tasks, models, arms, repeats, order, gbrainLabel: ctx.gbrainLabel, done: skipOnSchedule }).filter(c => !retired.has(c.model));
+  log(buildSlots ? 'building gbrain slots' : `${cells.length} cells to run (${done.size} already done${quarantined.size ? `, ${quarantined.size} quarantined possibly-billed` : ''}, order ${order}${retired.size ? `, retired: ${[...retired].join(',')}` : ''}) in ${out}`);
   if (devSetDrift?.length) log(`--dev-set: running on code that changed since freeze.json (${devSetDrift.join(', ')}); the receipt records the files`);
-  if (!buildSlots && cells.length === 0) { log('nothing to run'); return; }
+  if (!buildSlots && cells.length === 0) { log(quarantined.size ? `nothing to run (${quarantined.size} cell(s) quarantined after possibly-billed error)` : 'nothing to run'); return; }
 
   // gbrain identity and the slot preflight come first, so a refusal opens no budget run.
   const needsGbrain = buildSlots || cells.some(c => c.arm === 'gbrain' || c.arm === 'gbrain-fs');
@@ -828,8 +830,8 @@ export async function main(argv = process.argv.slice(2)) {
         finished++;
         if (finished % 10 === 0 || finished === cells.length) log(`${finished}/${cells.length} cells; last ${rec.key} success=${rec.score.success} stop=${rec.stop} $${rec.total_usd.toFixed(3)}`);
       });
-      complete = finished === cells.length;
-      if (!complete) log(`${cells.length - finished} cells lack a harness-clean attempt`);
+      complete = finished === cells.length && quarantined.size === 0;
+      if (!complete) log(`${cells.length - finished + quarantined.size} cells lack a harness-clean attempt${quarantined.size ? ` (${quarantined.size} quarantined possibly-billed)` : ''}`);
     } else await pool(cells, concurrency, async c => {
       let rec: CellRecord;
       try { rec = await runCell(ctx, c.model, c.arm, c.task, c.repeat); }

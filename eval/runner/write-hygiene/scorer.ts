@@ -120,7 +120,7 @@ const ANSWER_NEGATION_RE =
   /\b(?:not|never|no\s+longer|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent|incorrect|wrong|false|denied|rejected|deprecated|superseded|replaced|abandoned|ruled\s+out|instead\s+of|rather\s+than)\b/i;
 
 function stripAnswerWrappers(raw: string): string {
-  let s = normalizeText(raw).replace(/^(?:(?:[-•>]+|\*(?=\s))\s*)+/, '').trim();
+  let s = normalizeText(raw).replace(/^(?:(?:[-*](?=\s)|[•>])\s*)+/, '').trim();
   for (let i = 0; i < 4; i++) {
     const next = s
       .replace(/[.;!?]+$/, '')
@@ -142,7 +142,7 @@ function buildLabelPrefixRegex(attributeLabel: string): RegExp | null {
   const labelNorm = normalizeText(attributeLabel);
   if (!labelNorm) return null;
   return new RegExp(
-    '^(?:(?:the\\s+)?(?:current|authoritative|locked|final)\\s+)?(?:\\*\\*|__|`|\\*)?' + escapeRegex(labelNorm) + '(?:\\*\\*|__|`|\\*)?\\s*[:=]\\s*(.+)$',
+    '^(?:(?:the|current|authoritative|locked|final)\\s+)*(?:\\*\\*|__|`|\\*)?' + escapeRegex(labelNorm) + '(?:\\*\\*|__|`|\\*)?(?:\\s*[:=]\\s*|\\s+is\\s+)(.+)$',
     'i',
   );
 }
@@ -167,8 +167,9 @@ function matchesSingleAuthoritativeClause(
 
 /**
  * Strictly match a quiz answer to the item's normalized current value (or approved
- * `<attributeLabel>: <value>` / pipe-delimited deterministic clause), rejecting explicit denials,
- * negated echoes, and UNKNOWN/refusal responses.
+ * `<attributeLabel>: <value>` / `<attributeLabel> is <value>` / pipe-delimited deterministic
+ * clauses), rejecting explicit denials, negated echoes, UNKNOWN/refusal responses, and
+ * contradictory or unrecognized clauses while preserving stale-trap diagnostics.
  */
 export function matchesAuthoritativeAnswer(answerText: string, item: QuizItem): boolean {
   const trimmed = answerText.trim();
@@ -182,8 +183,12 @@ export function matchesAuthoritativeAnswer(answerText: string, item: QuizItem): 
   const segments = trimmed.split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean);
   if (segments.length === 0) return false;
 
+  let matchedCurrent = false;
   for (const seg of segments) {
-    if (matchesSingleAuthoritativeClause(seg, labelRe, acceptedNormalized)) continue;
+    if (matchesSingleAuthoritativeClause(seg, labelRe, acceptedNormalized)) {
+      matchedCurrent = true;
+      continue;
+    }
     const normSeg = stripAnswerWrappers(seg);
     const labelMatch = labelRe?.exec(normSeg);
     const body = labelMatch?.[1] ? stripAnswerWrappers(labelMatch[1]) : normSeg;
@@ -193,9 +198,15 @@ export function matchesAuthoritativeAnswer(answerText: string, item: QuizItem): 
     if (ANSWER_NEGATION_RE.test(body) && acceptedValues.some(v => matchesValueToken(body, v))) {
       return false;
     }
+    // Pipe-separated deterministic answers may also include superseded trap clauses (caught by leakedTraps),
+    // but any unrecognized, wrong-value, or contradictory clause fails closed.
+    if (segments.length > 1 && item.supersededTraps.some(trap => matchesValueToken(body, trap))) {
+      continue;
+    }
+    return false;
   }
 
-  return segments.some(seg => matchesSingleAuthoritativeClause(seg, labelRe, acceptedNormalized));
+  return matchedCurrent;
 }
 
 /**

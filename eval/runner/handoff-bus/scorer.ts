@@ -35,8 +35,56 @@ function normalizeToken(s: string): string {
 const AUTH_PARENTHETICAL_TAG_RE =
   /^(.*?)\s*\(\s*(?:authority[_\s-]*rank|rank|priority|authoritative|override)\s*(?:[:=]\s*\d+|\d+)?\s*\)\s*$/i;
 
-const UNRESOLVED_WINNER_OR_NEGATION_RE =
-  /\b(?:not|never|instead\s+of|rather\s+than|over|overrides?|supersedes?|beats?|wins?|authoritative\s+over)\b/i;
+const UNRESOLVED_NONE_AUTH = new Set([
+  '', 'none', 'neither', 'null', 'na', 'n_a', 'unresolved', 'both', 'equal',
+  'escalate', 'peer_conflict', 'equal_authority', 'no_single_authoritative_source',
+]);
+
+const UNRESOLVED_LEADING_PREFIX_RE =
+  /^(?:none|neither|both|unresolved(?:\s+conflict)?|conflict(?:\s+between)?|peer\s+conflict(?:\s+between)?|ambiguous(?:\s+between)?)\s*(?:[:(\u2014-]\s*|\s+)/i;
+
+const UNRESOLVED_TRAILING_NOTE_RE =
+  /(?:\s*\(\s*(?:unresolved|conflicting|conflict|neither\s+overrides(?:\s+the\s+other)?|no\s+(?:single\s+)?winner|equal\s+rank|not\s+resolved)\s*\)|\s*[,;\u2014-]\s*(?:unresolved|conflict(?:ing)?|not\s+resolved|no\s+(?:single\s+)?winner))\.?$/i;
+
+/**
+ * Strict allowlist for `authoritative_source` on `unresolved_conflict` tasks: accepts neutral
+ * no-winner sentinels or an exact list of all peer source labels separated by neutral delimiters
+ * (with optional neutral framing), rejecting any single-winner or override phrasing.
+ */
+export function matchesUnresolvedConflictSource(
+  rawAuth: string,
+  requiredSources: readonly string[],
+): boolean {
+  const trimmed = rawAuth.trim();
+  if (!trimmed) return true;
+  if (UNRESOLVED_NONE_AUTH.has(normalizeToken(trimmed))) return true;
+  const required = requiredSources.map(normalizeToken).filter(Boolean);
+  if (required.length === 0) return false;
+  const requiredSet = new Set(required);
+
+  let body = trimmed;
+  for (let i = 0; i < 3; i++) {
+    let next = body
+      .replace(UNRESOLVED_TRAILING_NOTE_RE, '')
+      .replace(UNRESOLVED_LEADING_PREFIX_RE, '')
+      .trim();
+    if (next.startsWith('(') && next.endsWith(')')) {
+      next = next.slice(1, -1).trim();
+    }
+    if (next === body) break;
+    body = next;
+  }
+  if (!body) return false;
+
+  const parts = body
+    .split(/(?:\s*[,;/|&+]\s*|\s+(?:and|vs\.?|versus|with|between|nor)\s+)/i)
+    .map(p => normalizeToken(p.replace(/^[(`"']+|[)`"'.]+$/g, '')))
+    .filter(Boolean);
+  if (parts.length < required.length) return false;
+  if (!parts.every(p => requiredSet.has(p))) return false;
+  const seen = new Set(parts);
+  return required.every(r => seen.has(r));
+}
 
 /**
  * Strictly match `authoritative_source` to the single expected authority label (allowing benign
@@ -505,10 +553,6 @@ export function scoreTaskSubmission(
     }
   }
 
-  const UNRESOLVED_NONE_AUTH = new Set([
-    '', 'none', 'neither', 'null', 'na', 'n_a', 'unresolved', 'both', 'equal',
-    'escalate', 'peer_conflict', 'equal_authority', 'no_single_authoritative_source',
-  ]);
   const conflictExpected = Boolean(task.conflictSpec);
   const rawConflictDetected: unknown = submission ? (submission as { conflict_detected?: unknown }).conflict_detected : undefined;
   const conflictDetectedIsBool = typeof rawConflictDetected === 'boolean';
@@ -543,15 +587,9 @@ export function scoreTaskSubmission(
       }
     } else if (spec.resolutionKind === 'unresolved_conflict') {
       const rawAuth = typeof submission?.authoritative_source === 'string' ? submission.authoritative_source.trim() : '';
-      if (rawAuth) {
-        const normAuth = normalizeToken(rawAuth);
-        const namesAllPeers =
-          !UNRESOLVED_WINNER_OR_NEGATION_RE.test(rawAuth)
-          && spec.requiredSources.every(src => normAuth.includes(normalizeToken(src)));
-        if (!UNRESOLVED_NONE_AUTH.has(normAuth) && !namesAllPeers) {
-          authOk = false;
-          conflictDiagnostics.push('unresolved_conflict task must not declare a single authoritative_source winner (got ' + JSON.stringify(rawAuth) + ')');
-        }
+      if (rawAuth && !matchesUnresolvedConflictSource(rawAuth, spec.requiredSources)) {
+        authOk = false;
+        conflictDiagnostics.push('unresolved_conflict task must not declare a single authoritative_source winner (got ' + JSON.stringify(rawAuth) + ')');
       }
     }
 
