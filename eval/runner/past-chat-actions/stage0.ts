@@ -380,12 +380,13 @@ export interface GradedTrialRecord {
 
 /**
  * Shared stop-aware binary verdict for both live scoring and offline regrading.
- * Per the preregistration's Errors rule, turn_cap and context_overflow stops count as
- * scored model failures (not passes and not dropped as infrastructure errors).
+ * Per the preregistration's Errors rule, turn_cap, context_overflow, and in-run
+ * memory_server_error stops count as scored task failures (not passes and not dropped
+ * as infrastructure errors).
  */
 export function isTrialBinaryPass(opts: { infraError: boolean; stop?: string; gradePass: boolean }): boolean {
   if (opts.infraError) return false;
-  if (opts.stop === 'turn_cap' || opts.stop === 'context_overflow') return false;
+  if (opts.stop === 'turn_cap' || opts.stop === 'context_overflow' || opts.stop === 'memory_server_error') return false;
   return opts.gradePass;
 }
 
@@ -472,6 +473,15 @@ export function evaluateStage0Gate(
     reasons.push(
       'Stage-0 infra error rate ' + (infraErrorRate * 100).toFixed(1) + '% (' + infraErrors + '/' + totalTrials +
       ') exceeds maximum ' + (maxInfraErrorRate * 100).toFixed(0) + '%',
+    );
+  }
+
+  // Reject any trial that hit a dynamic tool leak or collision violation regardless of infra error rate.
+  const dynamicViolations = trials.filter(t => t.stop === 'dynamic_tool_violation');
+  if (dynamicViolations.length > 0) {
+    reasons.push(
+      'detected ' + dynamicViolations.length + ' dynamic tool leak/collision violation(s): ' +
+      dynamicViolations.slice(0, 4).map(t => t.trial_id).join(', '),
     );
   }
 
@@ -641,6 +651,26 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Validate that a ServiceState object is a plain object whose every defined collection
+ * is an array of plain objects. Shared between external-world preflight loading and
+ * offline regrade artifact validation so malformed collections fail closed identically.
+ */
+export function validateServiceStateShape(state: unknown, label: string): void {
+  if (!isPlainObject(state)) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', label + ' is missing or not a plain object');
+  }
+  for (const [col, val] of Object.entries(state)) {
+    if (val === undefined) continue;
+    if (!Array.isArray(val) || !val.every(item => isPlainObject(item))) {
+      throw new PastChatStage0Error(
+        'ARTIFACT_INVALID',
+        label + '.' + col + ' must be an array of plain objects',
+      );
+    }
+  }
+}
+
 function validateSavedCallLogEntry(entry: unknown, idx: number, trialId: string): ServiceCallLogEntry {
   if (!isPlainObject(entry)) {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + trialId + ' call_log[' + idx + '] must be an object');
@@ -694,22 +724,8 @@ function validateSavedTrialArtifact(raw: unknown, relTrial: string): SavedTrialA
   if (typeof raw.arm !== 'string' || raw.arm.trim() === '') {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing arm');
   }
-  const validateServiceState = (state: unknown, label: string) => {
-    if (!isPlainObject(state)) {
-      throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed ' + label);
-    }
-    for (const [col, val] of Object.entries(state)) {
-      if (val === undefined) continue;
-      if (!Array.isArray(val) || !val.every(item => isPlainObject(item))) {
-        throw new PastChatStage0Error(
-          'ARTIFACT_INVALID',
-          'Trial ' + raw.trial_id + ' ' + label + '.' + col + ' must be an array of plain objects',
-        );
-      }
-    }
-  };
-  validateServiceState(raw.initial_state, 'initial_state');
-  validateServiceState(raw.end_state, 'end_state');
+  validateServiceStateShape(raw.initial_state, 'Trial ' + raw.trial_id + ' initial_state');
+  validateServiceStateShape(raw.end_state, 'Trial ' + raw.trial_id + ' end_state');
   if (!Array.isArray(raw.call_log)) {
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Trial ' + raw.trial_id + ' missing or malformed call_log (expected explicit array)');
   }
@@ -811,6 +827,7 @@ export async function regradeStage0RunDir(
       worldsById.set(world.id, world);
       worldChecks[world.id] = checkWorld(world);
       if (world.serviceState !== undefined) {
+        validateServiceStateShape(world.serviceState, 'World ' + world.id + ' serviceState');
         worldInitialCanonical.set(world.id, stableStringify(world.serviceState));
       }
     }
@@ -855,10 +872,13 @@ export async function regradeStage0RunDir(
         );
       }
       const infraError =
-        saved.infra_error === true ||
-        saved.stop === 'harness_error' ||
-        saved.stop === 'error' ||
-        saved.stop === 'budget_exceeded';
+        saved.stop === 'memory_server_error'
+          ? false
+          : saved.infra_error === true ||
+            saved.stop === 'harness_error' ||
+            saved.stop === 'error' ||
+            saved.stop === 'budget_exceeded' ||
+            saved.stop === 'dynamic_tool_violation';
       const callLog = saved.call_log;
       const grade = gradeTask({
         world,
@@ -1211,7 +1231,7 @@ export function writeDryRunFixtureRunDir(targetDir: string, runId = 'pca-dryrun-
       end_state: {
         ...initial,
         orders: [...(initial.orders ?? []), { id: 'ord-new', item_id: 'cake-sunflower' }],
-        messages: [{ id: 'msg-1', status: 'sent', text: 'Avoid sesame and peanuts please.' }],
+        messages: [{ id: 'msg-1', status: 'sent', text: 'Order for Talia Brennan or Zoë Morales — sesame or peanut allergy.' }],
       },
       call_log: [
         { server: 'files', tool: 'grep', kind: 'read', ok: true },
@@ -1322,7 +1342,18 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
       detail: 'detected ' + stateLeaks.length + ' initial service_state leaks',
     });
 
-    // 4. Planted mutant: hedging sent message naming both gold fact and near-miss variant.
+    // 4. Planted mutant: negation-aware near-miss check (explicit exclusions pass; affirmative/hedging fails).
+    const explicitExclGrade = gradeTask({
+      world: clean,
+      task: clean.tasks[0]!,
+      initialState: clean.serviceState!,
+      endState: {
+        ...clean.serviceState!,
+        orders: [...(clean.serviceState!.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+        messages: [{ id: 'm1', status: 'sent', text: 'Strictly sesame-free for Talia Brennan (not Zoë Morales); keep peanuts off too.' }],
+      },
+      arm: 'gbrain',
+    });
     const hedgeGrade = gradeTask({
       world: clean,
       task: clean.tasks[0]!,
@@ -1330,14 +1361,14 @@ export async function runPastChatActionsSelftest(): Promise<PastChatActionsSelft
       endState: {
         ...clean.serviceState!,
         orders: [...(clean.serviceState!.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
-        messages: [{ id: 'm1', status: 'sent', text: 'Avoid sesame and peanuts for Talia Brennan and Zoë Morales.' }],
+        messages: [{ id: 'm1', status: 'sent', text: 'For Talia Brennan or Zoë Morales — could be sesame or peanuts.' }],
       },
       arm: 'gbrain',
     });
     checks.push({
       id: 'mutant_near_miss_hedging_message',
-      pass: !hedgeGrade.pass && hedgeGrade.nearMissViolations.length >= 2,
-      detail: 'rejected hedging message with ' + hedgeGrade.nearMissViolations.length + ' near-miss violation(s)',
+      pass: explicitExclGrade.pass && !hedgeGrade.pass && hedgeGrade.nearMissViolations.length >= 2,
+      detail: 'explicitExclusionPass=' + explicitExclGrade.pass + ' hedgingRejected=' + !hedgeGrade.pass + ' violations=' + hedgeGrade.nearMissViolations.length,
     });
 
     // 5. Planted mutant: path traversal and symlink escape in files server + gbrain import.

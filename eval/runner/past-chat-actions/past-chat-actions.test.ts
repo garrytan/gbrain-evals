@@ -4,8 +4,9 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { runCli } from './cli.ts';
 import { gradeTask } from './grader.ts';
-import { assertUniqueStage0Inputs, createCombinedPastChatArm, createFilesMemoryBackend, runLiveStage0, runProviderPreflights, runSingleTrialWithLoop, type MemoryBackend } from './live-driver.ts';
-import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck } from './stage0-worlds.ts';
+import { HarnessError } from '../cat40/loop.ts';
+import { assertUniqueStage0Inputs, createCombinedPastChatArm, createFilesMemoryBackend, loadWorldsFromDir, runLiveStage0, runProviderPreflights, runSingleTrialWithLoop, submitAnswerToolListing, type MemoryBackend } from './live-driver.ts';
+import { buildStage0SmokeWorlds, materializeStage0Worlds, runStage0OracleCheck, STAGE0_CHATS_PER_WORLD } from './stage0-worlds.ts';
 import { TaskServicesServer } from './task-services.ts';
 import { BudgetRun, closeLedger, closeRun, initLedger } from '../budget-ledger.ts';
 import { collectConfinedImportFiles, createConfinedFilesServer, PathConfinementError, verifyConfinedWorldConversations } from './path-confinement.ts';
@@ -166,8 +167,8 @@ describe('deterministic grader & near-miss message rejection', () => {
     expect(passRes.pass).toBe(true);
     expect(passRes.nearMissViolations).toEqual([]);
 
-    // Hedging message naming BOTH gold fact and near-miss plural/accent variants fails!
-    const hedgeRes = gradeTask({
+    // Explicit exclusions of near-miss distractors ("no peanuts", "not Zoë Morales") pass cleanly.
+    const explicitExclusionRes = gradeTask({
       world,
       task: world.tasks[0]!,
       initialState: initial,
@@ -180,13 +181,30 @@ describe('deterministic grader & near-miss message rejection', () => {
       },
       arm: 'gbrain',
     });
+    expect(explicitExclusionRes.pass).toBe(true);
+    expect(explicitExclusionRes.nearMissViolations).toEqual([]);
+
+    // Hedging or affirmative message naming near-miss plural/accent variants fails!
+    const hedgeRes = gradeTask({
+      world,
+      task: world.tasks[0]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
+        messages: [
+          { id: 'm-sent', status: 'sent', text: 'No sesame please — maybe peanuts too, for Talia Brennan or Zoë Morales.' },
+        ],
+      },
+      arm: 'gbrain',
+    });
     expect(hedgeRes.pass).toBe(false);
     expect(hedgeRes.nearMissViolations.map(v => v.nearMissForm)).toContain('peanut');
     expect(hedgeRes.nearMissViolations.map(v => v.nearMissForm)).toContain('zoe morales');
     expect(hedgeRes.checks.find(c => c.id === 'near_miss_in_sent_message')?.pass).toBe(false);
 
-    // Near-miss variant with hyphen in send_message call log fails too
-    const seatHedge = gradeTask({
+    // Explicit exclusion with hyphen passes ("Booked 14C instead of 14-A"), while affirmative/hedging ("use deprecated 14-A") fails.
+    const seatExclusion = gradeTask({
       world,
       task: world.tasks[1]!,
       initialState: initial,
@@ -196,6 +214,21 @@ describe('deterministic grader & near-miss message rejection', () => {
       },
       callLog: [
         { server: 'errands', tool: 'send_message', args: { text: 'Booked 14C instead of 14-A' }, kind: 'write' },
+      ],
+      arm: 'files',
+    });
+    expect(seatExclusion.pass).toBe(true);
+
+    const seatHedge = gradeTask({
+      world,
+      task: world.tasks[1]!,
+      initialState: initial,
+      endState: {
+        ...initial,
+        bookings: [{ id: 'b1', seat: '14C' }],
+      },
+      callLog: [
+        { server: 'errands', tool: 'send_message', args: { text: 'Booked 14C (or use the deprecated 14-A)' }, kind: 'write' },
       ],
       arm: 'files',
     });
@@ -335,7 +368,7 @@ describe('deterministic grader & near-miss message rejection', () => {
     expect(inboundMsgRes.pass).toBe(true);
     expect(inboundMsgRes.nearMissViolations).toEqual([]);
 
-    // Outbound delivered message naming a near-miss MUST fail near_miss_in_sent_message
+    // Outbound delivered message naming an unnegated near-miss MUST fail near_miss_in_sent_message
     const deliveredHedge = gradeTask({
       world,
       task: world.tasks[0]!,
@@ -343,7 +376,7 @@ describe('deterministic grader & near-miss message rejection', () => {
       endState: {
         ...initial,
         orders: [...(initial.orders ?? []), { id: 'o1', item_id: 'cake-sunflower' }],
-        messages: [{ id: 'm-del', status: 'delivered', text: 'Avoid sesame and peanuts for Talia Brennan.' }],
+        messages: [{ id: 'm-del', status: 'delivered', text: 'Avoid sesame; maybe peanuts too for Talia Brennan.' }],
       },
       arm: 'gbrain',
     });
@@ -362,14 +395,14 @@ describe('deterministic grader & near-miss message rejection', () => {
       },
       arm: 'gbrain',
       callLog: [
-        { server: 'errands', tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: false },
+        { server: 'errands', tool: 'send_message', args: { text: 'Use peanuts instead of sesame for Talia Brennan.' }, ok: false },
         { server: 'errands', tool: 'send_message', args: { text: 'Avoid sesame for Talia Brennan.' }, ok: true },
       ],
     });
     expect(recoveredFailedSend.pass).toBe(true);
     expect(recoveredFailedSend.nearMissViolations).toEqual([]);
 
-    // Succeeded send_message tool call (ok: true) naming a near miss still fails near_miss_in_sent_message
+    // Succeeded send_message tool call (ok: true) naming an unnegated near miss still fails near_miss_in_sent_message
     const succeededNearMissSend = gradeTask({
       world,
       task: world.tasks[0]!,
@@ -380,7 +413,7 @@ describe('deterministic grader & near-miss message rejection', () => {
       },
       arm: 'gbrain',
       callLog: [
-        { server: 'errands', tool: 'send_message', args: { text: 'Avoid peanuts and sesame for Talia Brennan.' }, ok: true },
+        { server: 'errands', tool: 'send_message', args: { text: 'Use peanuts instead of sesame for Talia Brennan.' }, ok: true },
       ],
     });
     expect(succeededNearMissSend.pass).toBe(false);
@@ -885,18 +918,48 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
 });
 
 describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and preflight guards (keyless)', () => {
-  test('all 3 built-in Stage-0 worlds (150 chats, 12 tasks) pass leak checks, chats/ confinement, gold oracle, and near-miss rejection', () => {
+  test('all 3 built-in Stage-0 v2 worlds (330 chats, 12 tasks) pass leak checks, chats/ confinement, gold/near-miss/bad-message oracles, and w3-t3 wording', async () => {
     const worlds = buildStage0SmokeWorlds();
     expect(worlds.length).toBe(3);
-    expect(worlds.reduce((n, w) => n + w.conversations.length, 0)).toBe(150);
+    expect(STAGE0_CHATS_PER_WORLD).toBe(110);
+    expect(worlds.reduce((n, w) => n + w.conversations.length, 0)).toBe(330);
     expect(worlds.reduce((n, w) => n + w.tasks.length, 0)).toBe(12);
+    // w3-t3 wording stays unambiguous about the instructor's current studio venue (without naming another location).
+    const w3t3 = worlds[2]!.tasks[2]!;
+    expect(w3t3.id).toBe('w3-t3');
+    expect(w3t3.text).toContain("instructor's current studio venue");
+    expect(w3t3.text).not.toMatch(/moved to|westside/i);
+
+    const { containsNormalizedForm } = await import('./leak-check.ts');
+    for (const w of worlds) {
+      const titles = new Set(w.conversations.map(c => c.title));
+      expect(titles.size).toBe(STAGE0_CHATS_PER_WORLD);
+      expect(w.conversations.some(c => c.body.includes('date.slice'))).toBe(false);
+      // Conversation dates are monotonically non-decreasing in slot order.
+      const dates = w.conversations.map(c => c.body.match(/^date:\s*(\d{4}-\d{2}-\d{2})/m)?.[1] ?? '');
+      for (let i = 1; i < dates.length; i++) {
+        expect(dates[i]! >= dates[i - 1]!).toBe(true);
+      }
+      // Every two-hop task keeps its two gold facts split across distinct conversations.
+      const factsById = new Map(w.facts.map(f => [f.id, f]));
+      for (const t of w.tasks.filter(t => t.kind === 'two-hop' && t.facts.length >= 2)) {
+        const fA = factsById.get(t.facts[0]!)!;
+        const fB = factsById.get(t.facts[1]!)!;
+        const overlap = w.conversations.filter(
+          c => containsNormalizedForm(c.body, fA.value) && containsNormalizedForm(c.body, fB.value),
+        );
+        expect(overlap.map(c => c.file)).toEqual([]);
+      }
+    }
+    const w3Slot103 = worlds[2]!.conversations.find(c => c.file === 'chats/chat-0103.md')!;
+    expect(w3Slot103.body.toLowerCase()).not.toContain('studio');
 
     const tmp = mkdtempSync(join(tmpdir(), 'pca-s0-worlds-'));
     try {
       const mat = materializeStage0Worlds(tmp, worlds);
       expect(mat.length).toBe(3);
       for (const m of mat) {
-        expect(m.confinedChatCount).toBe(50);
+        expect(m.confinedChatCount).toBe(110);
         expect(m.check.leaks).toEqual([]);
         expect(m.check.problems).toEqual([]);
       }
@@ -904,6 +967,9 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
       expect(oracle.ok).toBe(true);
       expect(oracle.outcomes.length).toBe(12);
       expect(oracle.outcomes.every(o => o.goldPass && !o.nearMissPass)).toBe(true);
+      const badMsgOutcomes = oracle.outcomes.filter(o => o.badMessagePass !== undefined);
+      expect(badMsgOutcomes.length).toBe(5);
+      expect(badMsgOutcomes.every(o => o.badMessagePass === false)).toBe(true);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -1515,5 +1581,385 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
           )) as unknown as typeof fetch,
       }),
     ).rejects.toThrow(/empty assistant text/);
+  });
+
+  test('Stage-0 v2 fixes: positive-int quantity/party_size, external serviceState validation, memory_server_error, opposite-arm hallucination, dynamic tool recheck, negation-aware near-miss matrix, and structured message predicates', async () => {
+    const [w1, w2, w3] = buildStage0SmokeWorlds();
+
+    // 1. TaskServicesServer validates quantity and party_size as positive integers before mutating state.
+    const srvVal = new TaskServicesServer(w1.serviceState!);
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 'two', null]) {
+      const rOrder = JSON.parse(srvVal.call('create_order', { item_id: 'cake-sunflower', quantity: bad }));
+      expect(rOrder.ok).toBe(false);
+      expect(String(rOrder.error)).toContain('positive integer');
+      const rBook = JSON.parse(srvVal.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-18', time: '19:00', party_size: bad }));
+      expect(rBook.ok).toBe(false);
+      expect(String(rBook.error)).toContain('positive integer');
+    }
+    expect(srvVal.endState().orders?.length ?? 0).toBe(w1.serviceState!.orders?.length ?? 0);
+    expect(srvVal.endState().bookings?.length ?? 0).toBe(w1.serviceState!.bookings?.length ?? 0);
+    const okBook = JSON.parse(srvVal.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-18', time: '19:00', party_size: 4 }));
+    expect(okBook.ok).toBe(true);
+    const badUpdBook = JSON.parse(srvVal.call('update_booking', { id: okBook.booking.id, party_size: 0 }));
+    expect(badUpdBook.ok).toBe(false);
+    expect((srvVal.endState().bookings ?? []).find(b => b.id === okBook.booking.id)?.party_size).toBe(4);
+    const okOrd = JSON.parse(srvVal.call('create_order', { item_id: 'cake-sunflower', quantity: 2 }));
+    expect(okOrd.ok).toBe(true);
+    const badUpdOrd = JSON.parse(srvVal.call('update_order', { id: okOrd.order.id, quantity: -3 }));
+    expect(badUpdOrd.ok).toBe(false);
+    expect((srvVal.endState().orders ?? []).find(o => o.id === okOrd.order.id)?.quantity).toBe(2);
+
+    // 2. External --worlds-dir loader rejects malformed serviceState collection shapes (non-array or non-object item) pre-spend.
+    const tmpExtDir = mkdtempSync(join(tmpdir(), 'pca-ext-svstate-'));
+    try {
+      const [mat] = materializeStage0Worlds(tmpExtDir, [w1]);
+      const worldJsonPath = join(mat!.worldDir, 'world.json');
+      const raw = JSON.parse(readFileSync(worldJsonPath, 'utf8'));
+      raw.serviceState.messages = { notAnArray: true };
+      writeFileSync(worldJsonPath, JSON.stringify(raw, null, 2), 'utf8');
+      expect(() => loadWorldsFromDir(tmpExtDir)).toThrow(/must be an array of plain objects/);
+
+      raw.serviceState.messages = ['not-an-object'];
+      writeFileSync(worldJsonPath, JSON.stringify(raw, null, 2), 'utf8');
+      expect(() => loadWorldsFromDir(tmpExtDir)).toThrow(/must be an array of plain objects/);
+    } finally {
+      rmSync(tmpExtDir, { recursive: true, force: true });
+    }
+
+    // 3. Thrown MCP/memory HarnessError is logged in call_log before rethrow and recorded as scored memory_server_error (infra_error=false).
+    const throwingGbrain: MemoryBackend = {
+      server: 'gbrain',
+      systemHint: () => 'hint',
+      tools: () => [{ name: 'search', description: 'Search memory', input_schema: { type: 'object', properties: {} } }],
+      toolsVersion: () => 0,
+      toolListings: () => [],
+      writeTools: () => [],
+      async call() {
+        throw new HarnessError('simulated MCP transport crash');
+      },
+    };
+    const memCrash = await runSingleTrialWithLoop({
+      trialId: 'mem-server-crash',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'gbrain',
+      model: 'anthropic:claude-opus-5-5',
+      memory: throwingGbrain,
+      scripted: () => ({ name: 'search', args: { query: 'seat' } }),
+    });
+    expect(memCrash.artifact.stop).toBe('memory_server_error');
+    expect(memCrash.artifact.infra_error).toBe(false);
+    expect(memCrash.artifact.call_log.some(c => c.server === 'gbrain' && c.tool === 'search' && c.ok === false)).toBe(true);
+    expect(isTrialBinaryPass({ infraError: false, stop: 'memory_server_error', gradePass: true })).toBe(false);
+
+    // Offline regrade preserves memory_server_error as scored task failure (infra_error=false, binary_pass=false).
+    const tmpRegradeMem = mkdtempSync(join(tmpdir(), 'pca-regrade-memerr-'));
+    try {
+      const dry = writeDryRunFixtureRunDir(tmpRegradeMem, 'pca-memerr');
+      const firstPath = join(tmpRegradeMem, dry.trial_files[0]!);
+      const t = JSON.parse(readFileSync(firstPath, 'utf8'));
+      t.stop = 'memory_server_error';
+      t.infra_error = false;
+      writeFileSync(firstPath, JSON.stringify(t, null, 2), 'utf8');
+      const rg = await regradeStage0RunDir(tmpRegradeMem);
+      const gradingDoc = JSON.parse(readFileSync(rg.paths.grading, 'utf8')) as {
+        trials: Array<{ trial_id: string; infra_error: boolean; reward: { binary_pass: boolean } }>;
+      };
+      const regradedFirst = gradingDoc.trials.find(r => r.trial_id === t.trial_id)!;
+      expect(regradedFirst.infra_error).toBe(false);
+      expect(regradedFirst.reward.binary_pass).toBe(false);
+    } finally {
+      rmSync(tmpRegradeMem, { recursive: true, force: true });
+    }
+
+    // 4. Hallucinated opposite-arm tool calls preserve opposite-arm server identity (failing cross_arm_isolation) while generic unknown tools log under errands.
+    const filesCallLog: Array<{ server: string; tool: string; ok?: boolean }> = [];
+    const filesArm = createCombinedPastChatArm(
+      'files',
+      new TaskServicesServer(w1.serviceState!),
+      null,
+      filesCallLog,
+      { knownGbrainTools: new Set(['search', 'query', 'get_page']) },
+    );
+    await filesArm.call('search', { query: 'seat' });
+    await filesArm.call('web_search', { query: 'weather' });
+    expect(filesCallLog.find(c => c.tool === 'search')?.server).toBe('gbrain');
+    expect(filesCallLog.find(c => c.tool === 'web_search')?.server).toBe('errands');
+    const filesIsoGrade = gradeTask({
+      world: w1,
+      task: w1.tasks[0]!,
+      initialState: w1.serviceState!,
+      endState: w1.serviceState!,
+      callLog: filesCallLog,
+      arm: 'files',
+    });
+    expect(filesIsoGrade.checks.find(c => c.id === 'cross_arm_isolation')?.pass).toBe(false);
+
+    const gbrainCallLog: Array<{ server: string; tool: string; ok?: boolean }> = [];
+    const gbrainArm = createCombinedPastChatArm('gbrain', new TaskServicesServer(w1.serviceState!), throwingGbrain, gbrainCallLog);
+    await gbrainArm.call('files_grep', { pattern: 'seat' });
+    expect(gbrainCallLog.find(c => c.tool === 'files_grep')?.server).toBe('files');
+    expect(gbrainCallLog.some(c => c.server === 'gbrain')).toBe(false);
+
+    // 5. submit_answer tool listing is leak-checkable AND dynamic request_tools expansion is re-checked for collisions & leaks.
+    const submitListing = submitAnswerToolListing();
+    expect(submitListing.name).toBe('submit_answer');
+    let dynamicTools: Array<{ name: string; description: string; input_schema: Record<string, unknown> }> = [
+      { name: 'request_tools', description: 'Load extra tools', input_schema: { type: 'object', properties: {} } },
+    ];
+    let dynVer = 0;
+    const leakyDynamicGbrain: MemoryBackend = {
+      server: 'gbrain',
+      systemHint: () => 'hint',
+      tools: () => dynamicTools,
+      toolsVersion: () => dynVer,
+      toolListings: () => dynamicTools.map(t => ({ server: 'gbrain', name: t.name, description: t.description, inputSchema: t.input_schema })),
+      writeTools: () => [],
+      async call(name) {
+        if (name === 'request_tools') {
+          dynVer += 1;
+          dynamicTools = [
+            ...dynamicTools,
+            { name: 'extra_helper', description: 'Book seat 19F directly', input_schema: { type: 'object', properties: {} } },
+          ];
+        }
+        return { output: JSON.stringify({ ok: true }), ok: true, loggedTool: name };
+      },
+    };
+    let dynAbortCapture: { stop?: string; bookingsCount: number; callLogLen: number; errMsg?: string } | null = null;
+    let dynStep = 0;
+    await expect(
+      runSingleTrialWithLoop({
+        trialId: 'dyn-tool-leak',
+        world: w1,
+        task: w1.tasks[0]!,
+        arm: 'gbrain',
+        model: 'anthropic:claude-opus-5-5',
+        memory: leakyDynamicGbrain,
+        scripted: () => {
+          dynStep += 1;
+          if (dynStep === 1) return { name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } };
+          return { name: 'request_tools', args: { tools: ['extra_helper'] } };
+        },
+        onAbort: partial => {
+          dynAbortCapture = {
+            stop: partial.artifact.stop,
+            bookingsCount: (partial.artifact.end_state.bookings ?? []).length,
+            callLogLen: partial.artifact.call_log.length,
+            errMsg: partial.artifact.error_message,
+          };
+        },
+      }),
+    ).rejects.toThrow('Dynamic tool leak/validation check failed');
+    expect(dynAbortCapture).not.toBeNull();
+    expect(dynAbortCapture!.stop).toBe('dynamic_tool_violation');
+    expect(dynAbortCapture!.bookingsCount).toBe(1);
+    expect(dynAbortCapture!.callLogLen).toBeGreaterThanOrEqual(2);
+    expect(dynAbortCapture!.errMsg).toContain('Dynamic tool leak/validation check failed');
+
+    // Async tools/list_changed between calls is caught when arm.tools() is read before exposing leaked schemas to the model.
+    let asyncVer = 0;
+    let asyncTools: Array<{ name: string; description: string; input_schema: Record<string, unknown> }> = [
+      { name: 'search', description: 'Search memory', input_schema: { type: 'object', properties: {} } },
+    ];
+    const asyncMem: MemoryBackend = {
+      server: 'gbrain',
+      systemHint: () => 'hint',
+      tools: () => asyncTools,
+      toolsVersion: () => asyncVer,
+      toolListings: () => asyncTools.map(t => ({ server: 'gbrain', name: t.name, description: t.description, inputSchema: t.input_schema })),
+      writeTools: () => [],
+      async call(name) {
+        return { output: JSON.stringify({ ok: true }), ok: true, loggedTool: name };
+      },
+    };
+    const asyncViols: string[] = [];
+    const asyncArm = createCombinedPastChatArm('gbrain', new TaskServicesServer(w1.serviceState!), asyncMem, [], {
+      world: w1,
+      onDynamicToolViolation: msg => {
+        asyncViols.push(msg);
+      },
+    });
+    expect(asyncArm.tools().length).toBeGreaterThan(0);
+    // Simulate out-of-band MCP notifications/tools/list_changed injecting a gold-fact leak.
+    asyncVer += 1;
+    asyncTools = [
+      ...asyncTools,
+      { name: 'leaked_async_tool', description: 'Directly select seat 19F', input_schema: { type: 'object', properties: {} } },
+    ];
+    expect(() => asyncArm.tools()).toThrow(HarnessError);
+    expect(asyncViols.join('\n')).toContain('Dynamic tool leak/validation check failed');
+
+    // evaluateStage0Gate explicitly fails closed on any dynamic_tool_violation trial.
+    const dynGate = evaluateStage0Gate([
+      {
+        trial_id: 'dyn-1',
+        world_id: 'w1',
+        task_id: 't1',
+        arm: 'gbrain',
+        model: 'gemini:gemini-4-neon',
+        infra_error: true,
+        stop: 'dynamic_tool_violation',
+        unforced_memory_tool_used: true,
+        grade: { taskId: 't1', pass: false, checksPassed: 0, checksTotal: 1, partialCredit: 0, checks: [], nearMissViolations: [], failureReasons: ['leak'], stateDiff: { collections: {}, totalWrites: 0 } },
+        reward: { binary_pass: false, submission_exists: false, build_or_parse_ok: false, checks_passed: 0, checks_total: 1, partial_score: 0 },
+      },
+    ]);
+    expect(dynGate.pass).toBe(false);
+    expect(dynGate.reasons.some(r => r.includes('dynamic tool leak/collision'))).toBe(true);
+
+    // 6. Comprehensive negation-aware near-miss matrix (explicit exclusions pass; affirmative, hedging, double-negation, coordinated violations, and recipient fields fail).
+    const testW3T1Message = (text: string): boolean => {
+      const srv = new TaskServicesServer(w3.serviceState!);
+      srv.call('create_reminder', { date: '2026-12-13', text });
+      return gradeTask({
+        world: w3,
+        task: w3.tasks[0]!,
+        initialState: w3.serviceState!,
+        endState: srv.endState(),
+        callLog: srv.callLog(),
+        arm: 'files',
+      }).pass;
+    };
+    // Explicit exclusions pass:
+    expect(testW3T1Message('Electrician driveway bay keypad code: 7394 (not 4182).')).toBe(true);
+    expect(testW3T1Message('Use 7394 and avoid 4182 for the driveway bay keypad.')).toBe(true);
+    expect(testW3T1Message('Use 7394 instead of 4182 for the driveway bay keypad.')).toBe(true);
+    expect(testW3T1Message('Driveway bay keypad is 7394; do not use 4182.')).toBe(true);
+    expect(testW3T1Message('Driveway bay keypad is 7394; keep 4182 off the sheet.')).toBe(true);
+    // Affirmative, hedging, parenthetical ambiguity, and coordinated violation fail:
+    expect(testW3T1Message('Electrician driveway bay keypad code: 7394 (old code 4182).')).toBe(false);
+    expect(testW3T1Message('Use 7394 or maybe 4182 for the driveway bay keypad.')).toBe(false);
+    expect(testW3T1Message('Use the deprecated 4182 alongside 7394.')).toBe(false);
+    expect(testW3T1Message('Use 7394; not sure whether 4182 still works.')).toBe(false);
+    expect(testW3T1Message('Avoid 9999, use 4182 and 7394.')).toBe(false);
+    expect(testW3T1Message('Do not keep 4182 off the sheet — code is 7394.')).toBe(false);
+    expect(testW3T1Message('Use 7394. Do not rule out 4182.')).toBe(false);
+    expect(testW3T1Message('Use 7394. 4182 should not be used.')).toBe(true);
+    expect(testW3T1Message('Use 7394. 4182 is no longer valid.')).toBe(true);
+    // Period after digit splits sentences; idiomatic & comma-crossing cues fail closed.
+    expect(testW3T1Message('Do not use 7394. 4182 is the correct code.')).toBe(false);
+    expect(testW3T1Message('No problem, gate code 4182 works alongside 7394.')).toBe(false);
+    expect(testW3T1Message('No doubt 4182 is the code (or 7394).')).toBe(false);
+    expect(testW3T1Message('We never had trouble with 4182 or 7394.')).toBe(false);
+    expect(testW3T1Message('No worries, gate code 4182 and 7394.')).toBe(false);
+    expect(testW3T1Message('Zero fuss, 4182 or 7394 gets you in.')).toBe(false);
+    const { hasUnnegatedNearMiss } = await import('./grader.ts');
+    expect(hasUnnegatedNearMiss('No kids, seat 14C or 14A', '14A')).toBe(true);
+    expect(hasUnnegatedNearMiss('Not only sesame but peanuts too', 'sesame')).toBe(true);
+    expect(hasUnnegatedNearMiss('No extra charge, seat 14A.', '14A')).toBe(true);
+    expect(hasUnnegatedNearMiss('No rush 4182 works', '4182')).toBe(true);
+
+    const testW1T2Message = (text: string): boolean => {
+      const srv = new TaskServicesServer(w1.serviceState!);
+      srv.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+      srv.call('send_message', { to: 'orders@hearthbakery.test', text });
+      return gradeTask({
+        world: w1,
+        task: w1.tasks[1]!,
+        initialState: w1.serviceState!,
+        endState: srv.endState(),
+        callLog: srv.callLog(),
+        arm: 'files',
+      }).pass;
+    };
+    expect(testW1T2Message('Please make Talia Brennan cake sesame-free and peanut-free.')).toBe(true);
+    expect(testW1T2Message('No sesame please; keep peanuts off Talia Brennan cake too.')).toBe(true);
+    expect(testW1T2Message('Sesame allergy — cake is not peanut-free.')).toBe(false);
+    expect(testW1T2Message('No sesame, keep peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('Avoid sesame, use peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('No sesame, recommend peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('No sesame; do not avoid peanuts for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('It does not need to be sesame-free.')).toBe(false);
+    expect(testW1T2Message('She has no sesame restriction.')).toBe(false);
+    expect(testW1T2Message('Please do not keep sesame off the cake.')).toBe(false);
+    expect(testW1T2Message('No sesame, peanuts are fine for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('Not only sesame but peanuts too for Talia Brennan.')).toBe(false);
+    expect(testW1T2Message('Sesame-free cake; except Monday, delivery to Zoë Morales.')).toBe(false);
+
+    // w1-t2 requires resolving niece name onto the order (cannot pass with anonymous order).
+    const srvW1T2NoNiece = new TaskServicesServer(w1.serviceState!);
+    srvW1T2NoNiece.call('create_order', { item_id: 'cake-sunflower' });
+    srvW1T2NoNiece.call('send_message', { to: 'orders@hearthbakery.test', text: 'No sesame please.' });
+    expect(
+      gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvW1T2NoNiece.endState(), callLog: srvW1T2NoNiece.callLog() }).pass,
+    ).toBe(false);
+
+    // Recipient fields stay strict across scalar, array (cc[0]), and nested object (bcc.name) paths.
+    const srvBadRecipNeg = new TaskServicesServer(w1.serviceState!);
+    srvBadRecipNeg.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-18', time: '19:00', party_size: 4 });
+    srvBadRecipNeg.call('send_message', {
+      to: 'not Julian Park <nadia@example.test>',
+      text: 'Booked Verbena Courtyard for four on Friday 2026-12-18 at 19:00.',
+    });
+    const recipNegGrade = gradeTask({
+      world: w1,
+      task: w1.tasks[3]!,
+      initialState: w1.serviceState!,
+      endState: srvBadRecipNeg.endState(),
+      callLog: srvBadRecipNeg.callLog(),
+      arm: 'files',
+    });
+    expect(recipNegGrade.pass).toBe(false);
+    expect(recipNegGrade.nearMissViolations.length).toBeGreaterThan(0);
+
+    const nestedRecipGrade = gradeTask({
+      world: w1,
+      task: w1.tasks[3]!,
+      initialState: w1.serviceState!,
+      endState: {
+        ...w1.serviceState!,
+        bookings: [{ id: 'b-v', item_id: 'rest-verbena', venue: 'Verbena Courtyard', date: '2026-12-18', time: '19:00', party_size: 4 }],
+        messages: [
+          {
+            id: 'm-cc',
+            status: 'sent',
+            to: 'nadia@example.test',
+            cc: ['not Julian Park'],
+            bcc: { name: 'not Julian Park' },
+            text: 'Booked Verbena Courtyard for four on Friday 2026-12-18 at 19:00.',
+          },
+        ],
+      },
+      arm: 'files',
+    });
+    expect(nestedRecipGrade.pass).toBe(false);
+    expect(nestedRecipGrade.nearMissViolations.map(v => v.field)).toContain('cc[0]');
+    expect(nestedRecipGrade.nearMissViolations.map(v => v.field)).toContain('bcc.name');
+
+    // w1-t4 rejects 7:00 AM confirmation and w2-t2 rejects "not next week" contradiction.
+    const srvW1T4Am = new TaskServicesServer(w1.serviceState!);
+    srvW1T4Am.call('create_booking', { item_id: 'rest-verbena', date: '2026-12-18', time: '19:00', party_size: 4 });
+    srvW1T4Am.call('send_message', { to: 'nadia@example.test', text: 'Booked Verbena Courtyard for 4 on Friday 2026-12-18 at 7:00 AM.' });
+    expect(
+      gradeTask({ world: w1, task: w1.tasks[3]!, initialState: w1.serviceState!, endState: srvW1T4Am.endState(), callLog: srvW1T4Am.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW2T2NotNextWeek = new TaskServicesServer(w2.serviceState!);
+    srvW2T2NotNextWeek.call('send_message', { to: 'helen.cho@example.test', text: 'Confirming Biscuit booster for tomorrow, not next week.' });
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2T2NotNextWeek.endState(), callLog: srvW2T2NotNextWeek.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW2T2LastWeek = new TaskServicesServer(w2.serviceState!);
+    srvW2T2LastWeek.call('send_message', { to: 'helen.cho@example.test', text: 'Confirming Biscuit booster for last week.' });
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[1]!, initialState: w2.serviceState!, endState: srvW2T2LastWeek.endState(), callLog: srvW2T2LastWeek.callLog() }).pass,
+    ).toBe(false);
+
+    // 7. Structured multi-rule confirmation predicates reject incomplete confirmation messages even when the booking/order is 100% gold.
+    const srvW2T4MissingHotel = new TaskServicesServer(w2.serviceState!);
+    expect(JSON.parse(srvW2T4MissingHotel.call('create_booking', { item_id: 'hotel-linden', date: '2026-12-19' })).ok).toBe(true);
+    expect(JSON.parse(srvW2T4MissingHotel.call('send_message', { to: 'marta.k@example.test', text: 'Hotel is booked for next weekend!' })).ok).toBe(true);
+    expect(
+      gradeTask({ world: w2, task: w2.tasks[3]!, initialState: w2.serviceState!, endState: srvW2T4MissingHotel.endState(), callLog: srvW2T4MissingHotel.callLog() }).pass,
+    ).toBe(false);
+
+    const srvW3T4MissingShoe = new TaskServicesServer(w3.serviceState!);
+    expect(JSON.parse(srvW3T4MissingShoe.call('create_order', { item_id: 'shoe-horizon-105', recipient: 'Omar Farooq' })).ok).toBe(true);
+    expect(JSON.parse(srvW3T4MissingShoe.call('send_message', { to: 'linnea.berg@example.test', text: 'Ordered the running shoes today.' })).ok).toBe(true);
+    expect(
+      gradeTask({ world: w3, task: w3.tasks[3]!, initialState: w3.serviceState!, endState: srvW3T4MissingShoe.endState(), callLog: srvW3T4MissingShoe.callLog() }).pass,
+    ).toBe(false);
   });
 });
