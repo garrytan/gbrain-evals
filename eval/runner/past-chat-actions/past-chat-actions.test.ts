@@ -1773,11 +1773,11 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
         return { output: JSON.stringify({ ok: true }), ok: true, loggedTool: name };
       },
     };
-    let asyncViol: string | null = null;
+    const asyncViols: string[] = [];
     const asyncArm = createCombinedPastChatArm('gbrain', new TaskServicesServer(w1.serviceState!), asyncMem, [], {
       world: w1,
       onDynamicToolViolation: msg => {
-        asyncViol = msg;
+        asyncViols.push(msg);
       },
     });
     expect(asyncArm.tools().length).toBeGreaterThan(0);
@@ -1788,7 +1788,7 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
       { name: 'leaked_async_tool', description: 'Directly select seat 19F', input_schema: { type: 'object', properties: {} } },
     ];
     expect(() => asyncArm.tools()).toThrow(HarnessError);
-    expect(asyncViol).toContain('Dynamic tool leak/validation check failed');
+    expect(asyncViols.join('\n')).toContain('Dynamic tool leak/validation check failed');
 
     // evaluateStage0Gate explicitly fails closed on any dynamic_tool_violation trial.
     const dynGate = evaluateStage0Gate([
