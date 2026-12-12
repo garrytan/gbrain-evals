@@ -609,7 +609,8 @@ export function generateHandoffTranscriptAudit(
         + ' (recall=' + coupling.allColdReaders.avoidableRecallCalls
         + ', timeline=' + coupling.allColdReaders.avoidableTimelineCalls
         + ', otherExactPage=' + coupling.allColdReaders.avoidableOtherExactPageCalls + ')'
-        + ' vs exactPageReads=' + coupling.allColdReaders.exactPageReadCalls
+        + ' vs mixedScopeSamePage=' + coupling.allColdReaders.mixedScopeSamePageCalls
+        + ', exactPageReads=' + coupling.allColdReaders.exactPageReadCalls
         + ', globalQueryReads=' + coupling.allColdReaders.globalQueryReadCalls
         + ', listOrMetaReads=' + coupling.allColdReaders.listOrMetaReadCalls,
       '- Per-role tool tallies: final-cold [' + formatToolMap(toolSummary.toolCallsByRole['final-cold'])
@@ -644,7 +645,13 @@ export function generateHandoffTranscriptAudit(
       '- Bus stats: writes=' + sc.gbrainWriteCalls + ', readerReads=' + sc.gbrainReaderReadCalls + ', occConflicts=' + sc.revisionConflictsSeen + ', handoffTok=' + sc.handoffInputTokens + ', totalTurns=' + totalTurns,
     );
     if (trialClobber.endToEndSilentClobberWithCleanStorageTrials > 0) {
-      lines.push('- Clobber diagnosis: end-to-end silentClobber occurred with clean storage checkpoints (downstream reader miss or turn_cap, not a bus storage overwrite).');
+      const finalTrace = rec.stageTraces.find(t => t.stageId === 'final-cold');
+      const detail = sc.error
+        ? 'trial error recorded after clean storage checkpoint'
+        : finalTrace
+          ? 'final-cold stopReason=' + finalTrace.stopReason + ' with clean storage checkpoints'
+          : 'observed clean storage checkpoints (no bus storage drop/overwrite/omission)';
+      lines.push('- Clobber diagnosis: end-to-end silentClobber with clean storage checkpoints (' + detail + ').');
     }
     if (sc.missingInvariants.length > 0) {
       lines.push('- Missing invariants: ' + sc.missingInvariants.slice(0, 3).join('; '));
@@ -657,7 +664,7 @@ export function generateHandoffTranscriptAudit(
     }
     if (sc.conflictCheckpoints && sc.conflictCheckpoints.length > 0) {
       const bad = sc.conflictCheckpoints.filter(
-        c => c.regressiveClobberDetected || c.droppedPeerKeys.length > 0 || (c.overwrittenPeerKeys?.length ?? 0) > 0 || (c.omittedPeerKeys?.length ?? 0) > 0,
+        c => c.regressiveClobberDetected || (c.droppedPeerKeys?.length ?? 0) > 0 || (c.overwrittenPeerKeys?.length ?? 0) > 0 || (c.omittedPeerKeys?.length ?? 0) > 0,
       );
       if (bad.length > 0) {
         lines.push(
@@ -666,7 +673,7 @@ export function generateHandoffTranscriptAudit(
               .map(
                 b =>
                   b.stageId
-                  + ' dropped=[' + b.droppedPeerKeys.join(', ') + ']'
+                  + ' dropped=[' + (b.droppedPeerKeys ?? []).join(', ') + ']'
                   + ' overwritten=[' + (b.overwrittenPeerKeys ?? []).join(', ') + ']'
                   + ' omitted=[' + (b.omittedPeerKeys ?? []).join(', ') + ']',
               )

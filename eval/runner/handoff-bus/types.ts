@@ -212,6 +212,8 @@ export interface ColdReaderCouplingSummary {
   getPageCalls: number;
   exactPageReadCalls: number;
   exactPageSecondaryReadCalls: number;
+  /** Mixed-scope global queries (e.g. recall with entity+query, or delta with entities) whose targetPageKey overlapped a successful get_page(K), kept out of defensibleAvoidableCalls. */
+  mixedScopeSamePageCalls: number;
   globalQueryReadCalls: number;
   listOrMetaReadCalls: number;
 }

@@ -289,6 +289,7 @@ export class GbrainBusPool {
       allowed: readonly string[],
       toolName: string,
       args: Record<string, unknown>,
+      onThrownEntry?: (entry: BusCallLogEntry) => void,
     ): Promise<{
       res: McpToolResult;
       entry: BusCallLogEntry | null;
@@ -297,7 +298,7 @@ export class GbrainBusPool {
       countedReaderRead: boolean;
       countedTokens: number;
     }> => {
-      const isPageMutation = (toolName === 'put_page' || toolName === 'edit_page' || toolName === 'append_page') && typeof args.slug === 'string';
+      const isPageMutation = (toolName === 'put_page' || toolName === 'edit_page' || toolName === 'append_page') && args != null && typeof args.slug === 'string';
       const runCore = async (): Promise<{ res: McpToolResult; text: string; isErr: boolean }> => {
         const res = await m.dispatchToolCall(engine, toolName, args, makeDispatchOpts(allowed));
         const text = res.content
@@ -349,9 +350,31 @@ export class GbrainBusPool {
         return { res, text, isErr };
       };
 
-      const { res, text, isErr } = isPageMutation
-        ? await withSlugWriteLock(args.slug as string, runCore)
-        : await runCore();
+      let res: McpToolResult;
+      let text: string;
+      let isErr: boolean;
+      try {
+        const coreOut = isPageMutation
+          ? await withSlugWriteLock(args.slug as string, runCore)
+          : await runCore();
+        res = coreOut.res;
+        text = coreOut.text;
+        isErr = coreOut.isErr;
+      } catch (err) {
+        if (role !== 'seed') {
+          const thrownEntry: BusCallLogEntry = {
+            agentLabel,
+            tool: toolName,
+            args,
+            isError: true,
+            revisionConflict: false,
+            resultTokens: 0,
+          };
+          callLog.push(thrownEntry);
+          onThrownEntry?.(thrownEntry);
+        }
+        throw err;
+      }
       const isConflict = isErr && /revision_conflict|revision_required/i.test(text);
       const tokens = estimateTextTokens(text);
 
@@ -429,7 +452,9 @@ export class GbrainBusPool {
       const baseArm = await mcpToolArm('gbrain-bus-' + role, {
         listTools: async () => toolsList,
         callTool: async (toolName, args) => {
-          const outcome = await invokeDetailed(agentLabel, role, allowed, toolName, args);
+          const outcome = await invokeDetailed(agentLabel, role, allowed, toolName, args, thrownEntry => {
+            stageCallLog.push(thrownEntry);
+          });
           if (outcome.entry) {
             if (outcome.entry.revisionConflict) stageRevisionConflicts++;
             if (outcome.countedWrite) stageWriteCalls++;

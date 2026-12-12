@@ -544,9 +544,10 @@ export async function runTaskArmScripted(
         return { name: 'get_page', args: { slug: target } };
       }
       if (history.length === 2) {
+        // Pure entity-scoped recall on the same page as get_page (also acts as selftest canary for Decision-B coupling).
         const slugs = extractSlugsFromListPagesResult(history[0]!.result);
         const target = slugs.find(s => s.startsWith('handoff/')) ?? slugs[0] ?? '';
-        return { name: 'recall', args: { query: task.id, entity: target } };
+        return { name: 'recall', args: { entity: target } };
       }
       const pageBody = extractBodyFromGetPageResult(history[1]!.result);
       const blocks = parseProvenanceBlocks(pageBody);

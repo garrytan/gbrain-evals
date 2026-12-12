@@ -38,6 +38,10 @@ import {
   runKeylessSelftest,
   runStage0Paid,
   runTaskArmLive,
+  DECLARED_TOOL_ARG_KEYS,
+  READER_GBRAIN_TOOLS,
+  UNDECLARED_ARG_KEY,
+  WRITER_GBRAIN_TOOLS,
   classifyBusToolCall,
   classifyHandoffError,
   deriveTargetPageKey,
@@ -1891,14 +1895,14 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       },
       {
         tool: 'recall',
-        args: { entity: sentinelSlug, query: sentinelQuery, limit: 10 },
+        args: { entity: sentinelSlug, question: sentinelQuery, limit: 10 },
         isError: false,
         revisionConflict: false,
         resultTokens: 120,
       },
       {
         tool: 'recall',
-        args: { query: sentinelQuery },
+        args: { entity: sentinelSlug, query: sentinelQuery },
         isError: false,
         revisionConflict: false,
         resultTokens: 90,
@@ -1919,14 +1923,14 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       },
       {
         tool: 'context_pack',
-        args: { entities: [sentinelSlug] },
+        args: { entities: sentinelSlug },
         isError: false,
         revisionConflict: false,
         resultTokens: 150,
       },
       {
         tool: 'context_pack',
-        args: { entities: [sentinelSlug, 'handoff/seq-02/other'] },
+        args: { entities: 'handoff/seq-02/other', entity_refs: [{ slug: sentinelSlug }] },
         isError: false,
         revisionConflict: false,
         resultTokens: 200,
@@ -1947,7 +1951,7 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       },
       {
         tool: 'search',
-        args: { query: sentinelQuery, [sentinelBadKey]: 'ignored' },
+        args: { query: sentinelQuery, [sentinelQuery]: 'id-shaped-secret-key', [sentinelBadKey]: 'ignored' },
         isError: false,
         revisionConflict: false,
         resultTokens: 95,
@@ -2041,9 +2045,10 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
 
     expect(sanitized[1]!.targetPageKey).toBe(expectedDefaultKey);
     expect(sanitized[1]!.scopeKind).toBe('exact_page');
+    // recall(entity + question, no query) stays exact_page; recall(entity + query) is mixed global_query with targetPageKey preserved
     expect(sanitized[2]!.targetPageKey).toBe(expectedDefaultKey);
     expect(sanitized[2]!.scopeKind).toBe('exact_page');
-    expect(sanitized[3]!.targetPageKey).toBeNull();
+    expect(sanitized[3]!.targetPageKey).toBe(expectedDefaultKey);
     expect(sanitized[3]!.scopeKind).toBe('global_query');
 
     expect(sanitized[4]!.targetPageKey).toBe(expectedDefaultKey);
@@ -2051,20 +2056,32 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(sanitized[5]!.targetPageKey).toBeNull();
     expect(sanitized[5]!.scopeKind).toBe('global_query');
 
+    // CSV string context_pack.entities parses single target as exact_page; CSV + distinct entity_ref is 2 targets -> global_query
     expect(sanitized[6]!.targetPageKey).toBe(expectedDefaultKey);
     expect(sanitized[6]!.scopeKind).toBe('exact_page');
     expect(sanitized[7]!.targetPageKey).toBeNull();
     expect(sanitized[7]!.scopeKind).toBe('global_query');
 
+    // delta always reads source-wide pages/facts -> global_query with single-entity targetPageKey preserved for overlap only
     expect(sanitized[8]!.targetPageKey).toBe(expectedDefaultKey);
-    expect(sanitized[8]!.scopeKind).toBe('exact_page');
+    expect(sanitized[8]!.scopeKind).toBe('global_query');
 
     expect(sanitized[9]!.targetPageKey).toBeNull();
     expect(sanitized[9]!.scopeKind).toBe('list_or_meta');
 
+    // Both identifier-shaped and space-containing undeclared keys collapse to UNDECLARED_ARG_KEY
     expect(sanitized[10]!.targetPageKey).toBeNull();
     expect(sanitized[10]!.scopeKind).toBe('global_query');
-    expect(sanitized[10]!.argKeys).toEqual(['<non_standard_key>', 'query']);
+    expect(sanitized[10]!.argKeys).toEqual([UNDECLARED_ARG_KEY, 'query']);
+
+    // Every exposed bus tool in WRITER_GBRAIN_TOOLS and READER_GBRAIN_TOOLS has a declared arg allowlist
+    for (const toolName of [...WRITER_GBRAIN_TOOLS, ...READER_GBRAIN_TOOLS]) {
+      expect(DECLARED_TOOL_ARG_KEYS[toolName]).toBeDefined();
+    }
+    expect(classifyBusToolCall('context_pack', { entities: sentinelSlug, profile: true }, 'run-alpha-1')).toEqual({
+      targetPageKey: expectedDefaultKey,
+      scopeKind: 'global_query',
+    });
 
     expect(sanitized[11]!.targetPageKey).toBe(expectedDefaultKey);
     expect(sanitized[11]!.scopeKind).toBe('write_fact_or_event');
@@ -2132,14 +2149,14 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
           ])),
           trace('stage-2', mk([
             { tool: 'get_page', args: { slug: 'handoff/seq-07/cutover' } },
-            { tool: 'recall', args: { entity: 'handoff/seq-07/cutover', query: 'check' } },
+            { tool: 'recall', args: { entity: 'handoff/seq-07/cutover' } },
             { tool: 'edit_page', args: { slug: 'handoff/seq-07/cutover', edits: [] }, isError: true, revisionConflict: true },
             { tool: 'edit_page', args: { slug: 'handoff/seq-07/cutover', edits: [] } },
           ])),
           trace('final-cold', mk([
             { tool: 'list_pages', args: {} },
             { tool: 'get_page', args: { slug: 'handoff/seq-07/cutover' } },
-            { tool: 'recall', args: { entity: 'handoff/seq-07/cutover', query: 'constraints' } },
+            { tool: 'recall', args: { entity: 'handoff/seq-07/cutover' } },
             { tool: 'get_timeline', args: { slug: 'handoff/seq-07/cutover' } },
             { tool: 'search', args: { query: 'global check' } },
           ])),
@@ -2162,7 +2179,8 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
             { tool: 'get_page', args: { slug: 'handoff/par-04/log-retention', source_id: 'default' } },
             { tool: 'recall', args: { entity: 'handoff/par-04/other-page', source_id: 'default' } },
             { tool: 'recall', args: { entity: 'handoff/par-04/log-retention', source_id: 'work' } },
-            { tool: 'recall', args: { query: 'unscoped global query' } },
+            { tool: 'recall', args: { entity: 'handoff/par-04/log-retention', query: 'mixed-scope page+global search' } },
+            { tool: 'delta', args: { entities: ['handoff/par-04/log-retention'], since: '2026-12-01' } },
             { tool: 'get_page', args: { slug: 'handoff/par-04/missing' }, isError: true },
             { tool: 'recall', args: { entity: 'handoff/par-04/missing' } },
           ])),
@@ -2185,6 +2203,7 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
 
     // Exact per-role tool partition
     expect(summary.toolCallsByRole['final-cold']).toEqual({
+      delta: 1,
       get_page: 3,
       get_timeline: 1,
       list_pages: 1,
@@ -2215,8 +2234,27 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(summary.coldReaderCoupling.finalCold.defensibleAvoidableCalls).toBe(2);
     expect(summary.coldReaderCoupling.finalCold.avoidableRecallCalls).toBe(1);
     expect(summary.coldReaderCoupling.finalCold.avoidableTimelineCalls).toBe(1);
-    expect(summary.coldReaderCoupling.finalCold.globalQueryReadCalls).toBe(2);
+    // Mixed-scope recall(entity+query) and delta(entities) stay in globalQueryReadCalls + mixedScopeSamePageCalls, NEVER defensibleAvoidableCalls
+    expect(summary.coldReaderCoupling.finalCold.mixedScopeSamePageCalls).toBe(2);
+    expect(summary.coldReaderCoupling.finalCold.globalQueryReadCalls).toBe(3);
     expect(summary.coldReaderCoupling.finalCold.listOrMetaReadCalls).toBe(1);
+
+    // Defensive resilience against malformed/corrupted JSONL call entries (__proto__, null, invalid scopeKind)
+    const corruptedSummary = summarizeToolCallMetrics([
+      {
+        arm: 'gbrain_bus',
+        taskId: 'seq-01',
+        stageTraces: [
+          trace('final-cold', [
+            null as unknown as SanitizedToolCallRecord,
+            { seq: 0, tool: '__proto__', argKeys: [], targetPageKey: null, scopeKind: 'exact_page', isError: false, revisionConflict: false, resultTokens: 1 },
+            { seq: 1, tool: 'get_page', argKeys: [], targetPageKey: null, scopeKind: 'bogus_scope' as never, isError: false, revisionConflict: false, resultTokens: 1 },
+          ]),
+        ],
+      },
+    ]);
+    expect(corruptedSummary.totalToolCalls).toBe(1);
+    expect(Object.prototype.hasOwnProperty.call(corruptedSummary.toolCallsByRole['final-cold'], '__proto__')).toBe(false);
 
     expect(summary.coldReaderCoupling.stage2.stagesWithToolCalls).toBe(1);
     expect(summary.coldReaderCoupling.stage2.samePageCoupledStages).toBe(1);
@@ -2381,12 +2419,31 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(grading.trials[1]!.end_to_end_silent_clobber_with_clean_storage).toBe(false);
     expect(grading.trials[2]!.end_to_end_silent_clobber_with_clean_storage).toBe(false);
 
-    const auditMd = generateHandoffTranscriptAudit([recCleanStorage, recOmittedOnly], { scale: 'default', runId: 'clobber-sep' });
+    const recPostCheckpointErr: Stage0JobRecord = {
+      ...recCleanStorage,
+      taskId: 'par-03',
+      score: {
+        ...recCleanStorage.score,
+        taskId: 'par-03',
+        error: 'provider 503 after checkpoint',
+        conflictCheckpoints: [{
+          stageId: 'parallel-post-merge',
+          agentLabel: 'gbrain-bus-audit',
+          targetSlug: par1.conflictSpec!.sharedSlug,
+          keysExpectedBefore: ['k1'],
+          keysPresentAfter: ['k1'],
+          droppedPeerKeys: undefined as unknown as string[],
+          regressiveClobberDetected: false,
+        }],
+      },
+    };
+    const auditMd = generateHandoffTranscriptAudit([recCleanStorage, recOmittedOnly, recPostCheckpointErr], { scale: 'default', runId: 'clobber-sep' });
     expect(auditMd).toContain('## Clobber Separation (Storage vs End-to-End');
-    expect(auditMd).toContain('clean storage: 1, storage loss: 1');
+    expect(auditMd).toContain('clean storage: 2, storage loss: 1');
     expect(auditMd).toContain('omittedPeerKeys=3');
     expect(auditMd).toContain('omitted=[k2, k3, k4]');
-    expect(auditMd).toContain('end-to-end silentClobber occurred with clean storage checkpoints');
+    expect(auditMd).toContain('end-to-end silentClobber with clean storage checkpoints');
+    expect(auditMd).toContain('trial error recorded after clean storage checkpoint');
   });
 
   test('live parallel_conflict isolates per-stage toolCalls with zero raw leakage and offline regrade stays 100% backward compatible', async () => {
@@ -2443,7 +2500,7 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
           if (toolResults === 2) {
             return Response.json({
               id: 'r_' + reqSeq,
-              choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc3', type: 'function', function: { name: 'recall', arguments: JSON.stringify({ entity: sharedSlug, query: secretQueryMarker }) } }] } }],
+              choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc3', type: 'function', function: { name: 'recall', arguments: JSON.stringify({ entity: sharedSlug, question: secretQueryMarker }) } }] } }],
               usage: { prompt_tokens: 40, completion_tokens: 15 },
             });
           }
@@ -2598,6 +2655,27 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       expect(persistedReward.tool_call_summary.coverageComplete).toBe(true);
       expect(persistedReward.tool_call_summary.coldReaderCoupling.finalCold.defensibleAvoidableCalls).toBe(1);
       expect(persistedReward.clobber_separation.parallelTrialsTotal).toBe(1);
+
+      // 4. Both MCP isError results (e.g. closed bus) and raw thrown dispatch exceptions record error entries in stageStats().callLog
+      const closedBus = await sharedPool.openTaskBus('thrown-call-check', []);
+      const closedReader = await closedBus.readerArm('Closed Reader');
+      await closedBus.close();
+      await expect(closedReader.call('get_page', { slug: sharedSlug })).rejects.toThrow();
+      const badArgs: Record<string, unknown> = {};
+      Object.defineProperty(badArgs, 'query', {
+        enumerable: true,
+        get() { throw new Error('simulated transport throw'); },
+      });
+      await expect(closedReader.call('search', badArgs)).rejects.toThrow('simulated transport throw');
+      const closedStats = closedReader.stageStats();
+      expect(closedStats.callLog).toHaveLength(2);
+      expect(closedStats.callLog[0]!.tool).toBe('get_page');
+      expect(closedStats.callLog[0]!.isError).toBe(true);
+      expect(closedStats.callLog[0]!.resultTokens).toBeGreaterThan(0);
+      expect(closedStats.callLog[1]!.tool).toBe('search');
+      expect(closedStats.callLog[1]!.isError).toBe(true);
+      expect(closedStats.callLog[1]!.resultTokens).toBe(0);
+      expect(closedBus.stats().callLog).toHaveLength(2);
     } finally {
       closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
       rmSync(tmp, { recursive: true, force: true });

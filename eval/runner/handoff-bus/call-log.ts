@@ -3,9 +3,10 @@
  * for Investigation 2 (Multi-Agent Handoff Bus).
  *
  * Privacy invariant (GBRA-108):
- *   - Persists ONLY structural tool metadata, sorted top-level argument key names,
- *     opaque salted within-run equality keys derived solely from canonical (source, slug),
- *     scope classifications, error/conflict flags, and token counts.
+ *   - Persists ONLY structural tool metadata, schema-declared top-level argument key names
+ *     (all undeclared keys replaced with "<undeclared_key>"), opaque salted within-run equality
+ *     keys derived solely from canonical (source, slug), scope classifications, error/conflict
+ *     flags, and token counts.
  *   - Persists ZERO raw page bodies, ZERO query/question strings, ZERO fact/timeline text,
  *     ZERO prompt text, ZERO errorText, and ZERO raw slug/secret literals.
  */
@@ -30,8 +31,106 @@ export interface SanitizeCallLogInput {
   resultTokens: number;
 }
 
-const SAFE_ARG_KEY_RE = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
-const NON_STANDARD_ARG_KEY = '<non_standard_key>';
+export const UNDECLARED_ARG_KEY = '<undeclared_key>' as const;
+
+/**
+ * Strict allowlist of declared top-level parameter names per recognized gbrain MCP tool.
+ * Any undeclared top-level key (including identifier-shaped private values) is replaced by
+ * UNDECLARED_ARG_KEY so no raw text can ever survive into persisted argKeys.
+ */
+export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>>> = {
+  get_page: new Set([
+    'slug', 'fuzzy', 'include_content', 'content_only', 'body', 'lines', 'bytes',
+    'around_chunk_id', 'context_lines', 'cursor', 'max_bytes', 'view', 'outline_from',
+    'section', 'grep', 'context', 'include_deleted', 'include_timeline_entries',
+    'include_facts', 'grammar_diagnostics', 'source_id', 'include_quarantined',
+    'min_trust', 'known_as_of', 'as_of',
+  ]),
+  list_pages: new Set([
+    'type', 'tag', 'limit', 'offset', 'updated_after', 'updated_after_slug', 'sort',
+    'include_deleted', 'slug_prefix', 'where', 'source_id', 'source_ids',
+  ]),
+  find_pages: new Set(['pattern', 'type', 'types', 'limit', 'source_id']),
+  wanted_pages: new Set(['source_id', 'limit', 'offset', 'count_only']),
+  resolve_slugs: new Set(['slugs', 'source_id', 'source_ids', 'prefer_source_id']),
+  search: new Set([
+    'query', 'limit', 'offset', 'match', 'cursor', 'mode', 'source_id', 'source_ids',
+    'types', 'where', 'snippet_chars', 'return_unit', 'return_window', 'token_budget',
+    'salience', 'recency', 'fields', 'include_meta', 'min_trust',
+  ]),
+  query: new Set([
+    'query', 'image', 'image_mime', 'limit', 'offset', 'types', 'where', 'snippet_chars',
+    'return_unit', 'return_window', 'token_budget', 'expand', 'detail', 'fields', 'mode',
+    'lang', 'symbol_kind', 'near_symbol', 'walk_depth', 'salience', 'recency', 'since',
+    'until', 'source_id', 'source_ids', 'cross_modal', 'embedding_column',
+    'adaptive_return', 'autocut', 'relational', 'include_meta', 'min_trust', 'explain',
+    'explain_target',
+  ]),
+  recall: new Set([
+    'entity', 'question', 'query', 'budget_tokens', 'budget_policy', 'source_id',
+    'source_ids', 'since', 'include_undated', 'session_id', 'include_expired',
+    'supersessions', 'limit', 'grep', 'include_pending', 'return_unit', 'return_window',
+    'include_meta', 'min_trust', 'max_chars',
+  ]),
+  memory_recall: new Set([
+    'query', 'max_chars', 'query_keep', 'acting_user', 'source_id', 'source_ids',
+  ]),
+  context_pack: new Set([
+    'entities', 'budget_tokens', 'since', 'session_id', 'include_private', 'min_trust',
+    'include_quarantined', 'counterparty', 'intent', 'source_id', 'entity_refs',
+    'prefer_source_id', 'profile', 'include_rules', 'at_risk',
+  ]),
+  delta: new Set([
+    'since', 'since_slug', 'cursor', 'entities', 'budget_tokens', 'session_id',
+    'include_private', 'min_trust', 'beliefs',
+  ]),
+  entity: new Set([
+    'name', 'names', 'include_meta', 'source_id', 'prefer_source_id', 'variants',
+  ]),
+  get_timeline: new Set([
+    'slug', 'after', 'before', 'since', 'until', 'limit', 'min_trust', 'source_id',
+    'source_ids',
+  ]),
+  entity_timeline: new Set(['slug', 'after', 'before', 'source_id', 'limit']),
+  timeline: new Set([
+    'slug', 'after', 'before', 'since', 'until', 'limit', 'min_trust', 'source_id',
+    'source_ids',
+  ]),
+  put_page: new Set([
+    'source_id', 'expected_revision', 'force', 'request_id', 'content_origin', 'slug',
+    'content', 'allow_empty', 'allow_shrink', 'drop_timeline', 'wait_ms', 'reason',
+    'source_kind', 'source_uri', 'ingested_via',
+  ]),
+  edit_page: new Set([
+    'slug', 'expected_revision', 'edits', 'section', 'within', 'source_id',
+    'request_id', 'reason',
+  ]),
+  append_page: new Set([
+    'slug', 'text', 'request_id', 'expected_revision', 'expected_tail_sha256',
+    'region', 'separator', 'source_id', 'wait_ms',
+  ]),
+  delete_page: new Set([
+    'source_id', 'expected_revision', 'force', 'request_id', 'slug', 'purge',
+    'approval_id',
+  ]),
+  restore_page: new Set([
+    'source_id', 'expected_revision', 'force', 'request_id', 'slug', 'detach',
+  ]),
+  remember: new Set([
+    'source_id', 'expected_revision', 'force', 'request_id', 'content_origin', 'fact',
+    'items', 'provenance', 'ttl', 'valid_from', 'entity', 'infer_entity', 'kind',
+    'share', 'visibility', 'replaces', 'claim_metric', 'claim_value', 'claim_unit',
+    'claim_period', 'facet',
+  ]),
+  add_timeline_entry: new Set([
+    'request_id', 'expected_revision', 'force', 'slug', 'date', 'summary', 'detail',
+    'source',
+  ]),
+  forget: new Set([
+    'source_id', 'expected_revision', 'force', 'request_id', 'id', 'ids', 'fact_id',
+    'entity', 'reason',
+  ]),
+};
 
 const PAGE_WRITE_TOOLS = new Set([
   'put_page',
@@ -82,6 +181,15 @@ const READ_SCOPE_KINDS = new Set<ToolCallScopeKind>([
   'list_or_meta',
 ]);
 
+const VALID_SCOPE_KINDS = new Set<ToolCallScopeKind>([
+  'exact_page',
+  'global_query',
+  'list_or_meta',
+  'write_page',
+  'write_fact_or_event',
+  'unknown',
+]);
+
 function round4(n: number): number {
   return Math.round(n * 10_000) / 10_000;
 }
@@ -121,14 +229,18 @@ export function deriveTargetPageKey(sourceId: string, slug: string, salt: string
   return 'pg_' + digest;
 }
 
-/** Return sorted unique top-level argument key names, redacting any non-identifier key strings. */
-export function sanitizeArgKeys(args: unknown): string[] {
+/**
+ * Return sorted unique schema-declared top-level argument key names for the given tool.
+ * Any undeclared key (or any key on an unknown tool) is collapsed to UNDECLARED_ARG_KEY.
+ */
+export function sanitizeArgKeys(tool: string, args: unknown): string[] {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return [];
+  const allowed = DECLARED_TOOL_ARG_KEYS[tool];
   const rec = args as Record<string, unknown>;
   const keys = new Set<string>();
   for (const [k, v] of Object.entries(rec)) {
     if (v === undefined) continue;
-    keys.add(SAFE_ARG_KEY_RE.test(k) ? k : NON_STANDARD_ARG_KEY);
+    keys.add(allowed && allowed.has(k) ? k : UNDECLARED_ARG_KEY);
   }
   return [...keys].sort();
 }
@@ -156,19 +268,35 @@ function stringArg(v: unknown): string | null {
   return typeof v === 'string' ? v : null;
 }
 
+function nonEmptyStringArg(v: unknown): boolean {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+/** Match gbrain parseEntityList(): accepts either string[] or comma-separated string. */
+function parseEntityListArg(raw: unknown): string[] {
+  if (typeof raw === 'string') {
+    return raw.split(',').map(s => s.trim()).filter(Boolean);
+  }
+  if (Array.isArray(raw)) {
+    return raw
+      .filter((x): x is string => typeof x === 'string')
+      .map(s => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
 function extractContextPackSingleTarget(
   args: Record<string, unknown>,
   defaultSource: { ok: boolean; source: string | null },
 ): { source: string; slug: string } | null {
   const targets = new Map<string, { source: string; slug: string }>();
 
-  if (Array.isArray(args.entities)) {
-    for (const item of args.entities) {
-      const slug = normalizeTargetSlug(stringArg(item));
-      if (!slug) continue;
-      if (!defaultSource.ok || !defaultSource.source) return null;
-      targets.set(defaultSource.source + '\0' + slug, { source: defaultSource.source, slug });
-    }
+  for (const item of parseEntityListArg(args.entities)) {
+    const slug = normalizeTargetSlug(item);
+    if (!slug) continue;
+    if (!defaultSource.ok || !defaultSource.source) return null;
+    targets.set(defaultSource.source + '\0' + slug, { source: defaultSource.source, slug });
   }
 
   if (Array.isArray(args.entity_refs)) {
@@ -280,49 +408,55 @@ export function classifyBusToolCall(
 
   if (tool === 'recall') {
     const slug = normalizeTargetSlug(stringArg(safeArgs.entity) ?? stringArg(safeArgs.slug));
-    if (slug && src.ok && src.source) {
-      return { targetPageKey: deriveTargetPageKey(src.source, slug, salt), scopeKind: 'exact_page' };
+    const targetPageKey = slug && src.ok && src.source ? deriveTargetPageKey(src.source, slug, salt) : null;
+    // In pinned gbrain (src/core/ops/facts.ts), recall with a non-empty query also runs
+    // source-wide hybrid page search without an entity filter, and supersessions=true lists
+    // source-wide supersessions. Keep targetPageKey for overlap visibility, but classify mixed
+    // calls as global_query so they never inflate exact-page avoidable counts.
+    const widensToGlobalSearch = nonEmptyStringArg(safeArgs.query) || safeArgs.supersessions === true;
+    if (targetPageKey && !widensToGlobalSearch) {
+      return { targetPageKey, scopeKind: 'exact_page' };
     }
-    return { targetPageKey: null, scopeKind: 'global_query' };
+    return { targetPageKey, scopeKind: 'global_query' };
   }
 
   if (tool === 'context_pack') {
     const single = extractContextPackSingleTarget(safeArgs, src);
-    if (single) {
-      return {
-        targetPageKey: deriveTargetPageKey(single.source, single.slug, salt),
-        scopeKind: 'exact_page',
-      };
+    const targetPageKey = single ? deriveTargetPageKey(single.source, single.slug, salt) : null;
+    const hasGlobalBriefFlag = nonEmptyStringArg(safeArgs.counterparty)
+      || safeArgs.profile === true
+      || safeArgs.include_rules === true
+      || safeArgs.at_risk === true;
+    if (targetPageKey && !hasGlobalBriefFlag) {
+      return { targetPageKey, scopeKind: 'exact_page' };
     }
-    return { targetPageKey: null, scopeKind: 'global_query' };
+    return { targetPageKey, scopeKind: 'global_query' };
   }
 
   if (tool === 'delta') {
-    if (Array.isArray(safeArgs.entities)) {
-      const uniqueSlugs = [
-        ...new Set(
-          safeArgs.entities
-            .map(item => normalizeTargetSlug(stringArg(item)))
-            .filter((s): s is string => s !== null),
-        ),
-      ];
-      if (uniqueSlugs.length === 1 && src.ok && src.source) {
-        return {
-          targetPageKey: deriveTargetPageKey(src.source, uniqueSlugs[0]!, salt),
-          scopeKind: 'exact_page',
-        };
-      }
-    }
-    return { targetPageKey: null, scopeKind: 'global_query' };
+    // In pinned gbrain (src/core/context/turn-context.ts), delta always reads source-wide page
+    // and fact changes regardless of entities. Keep single-entity targetPageKey for overlap
+    // visibility while always classifying delta as global_query (never avoidable exact_page).
+    const uniqueSlugs = [
+      ...new Set(
+        parseEntityListArg(safeArgs.entities)
+          .map(item => normalizeTargetSlug(item))
+          .filter((s): s is string => s !== null),
+      ),
+    ];
+    const targetPageKey = uniqueSlugs.length === 1 && src.ok && src.source
+      ? deriveTargetPageKey(src.source, uniqueSlugs[0]!, salt)
+      : null;
+    return { targetPageKey, scopeKind: 'global_query' };
   }
 
   if (tool === 'entity') {
     let singleSlug = normalizeTargetSlug(stringArg(safeArgs.name));
-    if (!singleSlug && Array.isArray(safeArgs.names)) {
+    if (!singleSlug) {
       const unique = [
         ...new Set(
-          safeArgs.names
-            .map(item => normalizeTargetSlug(stringArg(item)))
+          parseEntityListArg(safeArgs.names)
+            .map(item => normalizeTargetSlug(item))
             .filter((s): s is string => s !== null),
         ),
       ];
@@ -361,7 +495,7 @@ export function sanitizeBusCallLog(
     return {
       seq,
       tool,
-      argKeys: sanitizeArgKeys(entry.args),
+      argKeys: sanitizeArgKeys(tool, entry.args),
       targetPageKey,
       scopeKind,
       isError: Boolean(entry.isError),
@@ -393,9 +527,16 @@ function emptyColdReaderCoupling(): ColdReaderCouplingSummary {
     getPageCalls: 0,
     exactPageReadCalls: 0,
     exactPageSecondaryReadCalls: 0,
+    mixedScopeSamePageCalls: 0,
     globalQueryReadCalls: 0,
     listOrMetaReadCalls: 0,
   };
+}
+
+function isSanitizedCallLike(raw: unknown): raw is SanitizedToolCallRecord {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return typeof r.tool === 'string' && typeof r.scopeKind === 'string' && VALID_SCOPE_KINDS.has(r.scopeKind as ToolCallScopeKind);
 }
 
 function accumulateColdReaderStage(
@@ -411,12 +552,17 @@ function accumulateColdReaderStage(
 
   const successfulGetPageKeys = new Set<string>();
   const secondaryByKey = new Map<string, { recall: number; timeline: number; other: number }>();
+  const mixedGlobalByKey = new Map<string, number>();
 
   for (const call of toolCalls) {
+    if (!isSanitizedCallLike(call)) continue;
     if (!READ_SCOPE_KINDS.has(call.scopeKind)) continue;
     bucket.totalReadCalls += 1;
     if (call.scopeKind === 'global_query') {
       bucket.globalQueryReadCalls += 1;
+      if (!call.isError && typeof call.targetPageKey === 'string' && call.targetPageKey.length > 0) {
+        mixedGlobalByKey.set(call.targetPageKey, (mixedGlobalByKey.get(call.targetPageKey) ?? 0) + 1);
+      }
       continue;
     }
     if (call.scopeKind === 'list_or_meta') {
@@ -427,13 +573,13 @@ function accumulateColdReaderStage(
     bucket.exactPageReadCalls += 1;
     if (call.tool === 'get_page') {
       bucket.getPageCalls += 1;
-      if (!call.isError && call.targetPageKey) {
+      if (!call.isError && typeof call.targetPageKey === 'string' && call.targetPageKey.length > 0) {
         successfulGetPageKeys.add(call.targetPageKey);
       }
       continue;
     }
     bucket.exactPageSecondaryReadCalls += 1;
-    if (!call.isError && call.targetPageKey) {
+    if (!call.isError && typeof call.targetPageKey === 'string' && call.targetPageKey.length > 0) {
       const slot = secondaryByKey.get(call.targetPageKey) ?? { recall: 0, timeline: 0, other: 0 };
       if (call.tool === 'recall') slot.recall += 1;
       else if (TIMELINE_READ_TOOLS.has(call.tool)) slot.timeline += 1;
@@ -444,6 +590,10 @@ function accumulateColdReaderStage(
 
   let stageCoupled = false;
   for (const key of successfulGetPageKeys) {
+    const mixedCount = mixedGlobalByKey.get(key) ?? 0;
+    if (mixedCount > 0) {
+      bucket.mixedScopeSamePageCalls += mixedCount;
+    }
     const sec = secondaryByKey.get(key);
     if (!sec) continue;
     const avoidable = sec.recall + sec.timeline + sec.other;
@@ -487,36 +637,39 @@ function mergeCouplingBuckets(
     getPageCalls: a.getPageCalls + b.getPageCalls,
     exactPageReadCalls: a.exactPageReadCalls + b.exactPageReadCalls,
     exactPageSecondaryReadCalls: a.exactPageSecondaryReadCalls + b.exactPageSecondaryReadCalls,
+    mixedScopeSamePageCalls: a.mixedScopeSamePageCalls + b.mixedScopeSamePageCalls,
     globalQueryReadCalls: a.globalQueryReadCalls + b.globalQueryReadCalls,
     listOrMetaReadCalls: a.listOrMetaReadCalls + b.listOrMetaReadCalls,
   });
 }
 
-function incrementRecord(map: Record<string, number>, key: string): void {
-  map[key] = (map[key] ?? 0) + 1;
+function incrementMap(map: Map<string, number>, key: string): void {
+  map.set(key, (map.get(key) ?? 0) + 1);
 }
 
-function sortRecordKeys(map: Record<string, number>): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const k of Object.keys(map).sort()) {
-    out[k] = map[k]!;
+function sortedRecordFromMap(map: Map<string, number>): Record<string, number> {
+  const out: Record<string, number> = Object.create(null) as Record<string, number>;
+  for (const k of [...map.keys()].sort()) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    out[k] = map.get(k)!;
   }
-  return out;
+  return { ...out };
 }
 
 /**
  * Deterministically aggregate per-role tool tallies, Decision-B exact same-page coupling,
- * defensible avoidable calls vs global/discovery reads, and writer split / OCC conflicts
- * across gbrain_bus records. Preserves backward compatibility with legacy records lacking toolCalls.
+ * defensible avoidable calls vs mixed-scope/global/discovery reads, and writer split / OCC
+ * conflicts across gbrain_bus records. Preserves backward compatibility with legacy records
+ * lacking toolCalls and tolerates malformed entries defensively.
  */
 export function summarizeToolCallMetrics(
   records: ReadonlyArray<Pick<Stage0JobRecord, 'arm' | 'taskId' | 'stageTraces'>>,
 ): HandoffToolCallSummary {
   const busRecords = records.filter(r => r.arm === 'gbrain_bus');
-  const toolCallsByRole: Record<StageRoleBucket, Record<string, number>> = {
-    'final-cold': {},
-    'stage-2': {},
-    writers: {},
+  const toolCallsByRole: Record<StageRoleBucket, Map<string, number>> = {
+    'final-cold': new Map(),
+    'stage-2': new Map(),
+    writers: new Map(),
   };
   const callsByScopeKind: Record<ToolCallScopeKind, number> = {
     exact_page: 0,
@@ -530,29 +683,28 @@ export function summarizeToolCallMetrics(
   const finalCold = emptyColdReaderCoupling();
   const stage2 = emptyColdReaderCoupling();
 
-  const writerSplit: WriterSplitSummary = {
-    totalWriteCalls: 0,
-    successfulWriteCalls: 0,
-    pageWriteCalls: 0,
-    successfulPageWriteCalls: 0,
-    standaloneWriteCalls: 0,
-    successfulStandaloneWriteCalls: 0,
-    pageWritesByTool: {
-      append_page: 0,
-      edit_page: 0,
-      put_page: 0,
-    },
-    standaloneWritesByTool: {
-      add_timeline_entry: 0,
-      remember: 0,
-    },
-    totalRevisionConflicts: 0,
-    revisionConflictsByTool: {
-      append_page: 0,
-      edit_page: 0,
-      put_page: 0,
-    },
-  };
+  const pageWritesMap = new Map<string, number>([
+    ['append_page', 0],
+    ['edit_page', 0],
+    ['put_page', 0],
+  ]);
+  const standaloneWritesMap = new Map<string, number>([
+    ['add_timeline_entry', 0],
+    ['remember', 0],
+  ]);
+  const revConflictsMap = new Map<string, number>([
+    ['append_page', 0],
+    ['edit_page', 0],
+    ['put_page', 0],
+  ]);
+
+  let totalWriteCalls = 0;
+  let successfulWriteCalls = 0;
+  let pageWriteCalls = 0;
+  let successfulPageWriteCalls = 0;
+  let standaloneWriteCalls = 0;
+  let successfulStandaloneWriteCalls = 0;
+  let totalRevisionConflicts = 0;
 
   let stagesTotal = 0;
   let stagesWithToolCalls = 0;
@@ -562,6 +714,7 @@ export function summarizeToolCallMetrics(
   for (const rec of busRecords) {
     const traces = Array.isArray(rec.stageTraces) ? rec.stageTraces : [];
     for (const trace of traces) {
+      if (!trace || typeof trace !== 'object') continue;
       stagesTotal += 1;
       const role = classifyStageRole(trace.stageId);
       if (role === 'final-cold') {
@@ -577,31 +730,32 @@ export function summarizeToolCallMetrics(
       stagesWithToolCalls += 1;
 
       for (const call of trace.toolCalls) {
+        if (!isSanitizedCallLike(call)) continue;
         totalToolCalls += 1;
-        incrementRecord(toolCallsByRole[role], call.tool);
-        callsByScopeKind[call.scopeKind] = (callsByScopeKind[call.scopeKind] ?? 0) + 1;
+        incrementMap(toolCallsByRole[role], call.tool);
+        callsByScopeKind[call.scopeKind] += 1;
 
         if (call.scopeKind === 'write_page') {
-          writerSplit.totalWriteCalls += 1;
-          writerSplit.pageWriteCalls += 1;
+          totalWriteCalls += 1;
+          pageWriteCalls += 1;
           if (!call.isError) {
-            writerSplit.successfulWriteCalls += 1;
-            writerSplit.successfulPageWriteCalls += 1;
+            successfulWriteCalls += 1;
+            successfulPageWriteCalls += 1;
           }
-          incrementRecord(writerSplit.pageWritesByTool, call.tool);
+          incrementMap(pageWritesMap, call.tool);
         } else if (call.scopeKind === 'write_fact_or_event') {
-          writerSplit.totalWriteCalls += 1;
-          writerSplit.standaloneWriteCalls += 1;
+          totalWriteCalls += 1;
+          standaloneWriteCalls += 1;
           if (!call.isError) {
-            writerSplit.successfulWriteCalls += 1;
-            writerSplit.successfulStandaloneWriteCalls += 1;
+            successfulWriteCalls += 1;
+            successfulStandaloneWriteCalls += 1;
           }
-          incrementRecord(writerSplit.standaloneWritesByTool, call.tool);
+          incrementMap(standaloneWritesMap, call.tool);
         }
 
         if (call.revisionConflict) {
-          writerSplit.totalRevisionConflicts += 1;
-          incrementRecord(writerSplit.revisionConflictsByTool, call.tool);
+          totalRevisionConflicts += 1;
+          incrementMap(revConflictsMap, call.tool);
         }
       }
     }
@@ -611,6 +765,19 @@ export function summarizeToolCallMetrics(
   finalizeCouplingRates(stage2);
   const allColdReaders = mergeCouplingBuckets(finalCold, stage2);
 
+  const writerSplit: WriterSplitSummary = {
+    totalWriteCalls,
+    successfulWriteCalls,
+    pageWriteCalls,
+    successfulPageWriteCalls,
+    standaloneWriteCalls,
+    successfulStandaloneWriteCalls,
+    pageWritesByTool: sortedRecordFromMap(pageWritesMap),
+    standaloneWritesByTool: sortedRecordFromMap(standaloneWritesMap),
+    totalRevisionConflicts,
+    revisionConflictsByTool: sortedRecordFromMap(revConflictsMap),
+  };
+
   return {
     gbrainBusTrialsTotal: busRecords.length,
     stagesTotal,
@@ -619,9 +786,9 @@ export function summarizeToolCallMetrics(
     coverageComplete: stagesTotal > 0 && stagesMissingToolCalls === 0,
     totalToolCalls,
     toolCallsByRole: {
-      'final-cold': sortRecordKeys(toolCallsByRole['final-cold']),
-      'stage-2': sortRecordKeys(toolCallsByRole['stage-2']),
-      writers: sortRecordKeys(toolCallsByRole.writers),
+      'final-cold': sortedRecordFromMap(toolCallsByRole['final-cold']),
+      'stage-2': sortedRecordFromMap(toolCallsByRole['stage-2']),
+      writers: sortedRecordFromMap(toolCallsByRole.writers),
     },
     callsByScopeKind,
     coldReaderCoupling: {
@@ -629,19 +796,15 @@ export function summarizeToolCallMetrics(
       finalCold,
       stage2,
     },
-    writerSplit: {
-      ...writerSplit,
-      pageWritesByTool: sortRecordKeys(writerSplit.pageWritesByTool),
-      standaloneWritesByTool: sortRecordKeys(writerSplit.standaloneWritesByTool),
-      revisionConflictsByTool: sortRecordKeys(writerSplit.revisionConflictsByTool),
-    },
+    writerSplit,
   };
 }
 
 /**
  * Separate storage-level bus clobbers/omissions (busRegressiveClobbers, droppedPeerKeys,
  * overwrittenPeerKeys, omittedPeerKeys) from end-to-end task silentClobber (which also fires
- * on downstream reader misses or turn caps even when shared-page storage is intact).
+ * on downstream reader misses, turn caps, or post-checkpoint errors even when shared-page
+ * storage is intact).
  */
 export function summarizeClobberSeparation(
   records: ReadonlyArray<Pick<Stage0JobRecord, 'arm' | 'taskId' | 'score'>>,
@@ -667,15 +830,16 @@ export function summarizeClobberSeparation(
 
   for (const rec of parallelRecords) {
     const sc = rec.score;
-    const checkpoints = sc.conflictCheckpoints ?? [];
+    const checkpoints = Array.isArray(sc.conflictCheckpoints) ? sc.conflictCheckpoints : [];
     storageCheckpointsTotal += checkpoints.length;
 
     let trialStorageRegressive = 0;
     let trialStorageLossAny = false;
     for (const cp of checkpoints) {
-      const dropped = cp.droppedPeerKeys?.length ?? 0;
-      const overwritten = cp.overwrittenPeerKeys?.length ?? 0;
-      const omitted = cp.omittedPeerKeys?.length ?? 0;
+      if (!cp || typeof cp !== 'object') continue;
+      const dropped = Array.isArray(cp.droppedPeerKeys) ? cp.droppedPeerKeys.length : 0;
+      const overwritten = Array.isArray(cp.overwrittenPeerKeys) ? cp.overwrittenPeerKeys.length : 0;
+      const omitted = Array.isArray(cp.omittedPeerKeys) ? cp.omittedPeerKeys.length : 0;
       droppedPeerKeysTotal += dropped;
       overwrittenPeerKeysTotal += overwritten;
       omittedPeerKeysTotal += omitted;
