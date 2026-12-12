@@ -587,6 +587,12 @@ export async function runWorkstreamArm(options: RunWorkstreamArmOptions): Promis
     return baseResult;
   } catch (err) {
     if (!hasLiveMetering) throw err;
+    const errAccrued = err && typeof err === 'object'
+      ? (err as { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null; provenance?: CallModelProvenance } }).accruedUsage
+      : undefined;
+    if (errAccrued) {
+      recordUsage(errAccrued);
+    }
     const telemetry = await brain.snapshotTelemetry().catch(() => ({
       putPageCalls: 0,
       editPageCalls: 0,

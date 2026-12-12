@@ -30,6 +30,7 @@ import { GBRAIN_VERSION, openWriteHygieneBrain } from '../../eval/runner/write-h
 import {
   applyAgentActions,
   assertSecureCredentialTransport,
+  createLiveDrivers,
   defaultWindowLedgerPath,
   parseAgentActions,
   renderStage0SummaryTable,
@@ -43,7 +44,14 @@ import {
   validateStage0Models,
 } from '../../eval/runner/write-hygiene/live-runner.ts';
 import { runWorkstreamArm, type LiveSessionWriter } from '../../eval/runner/write-hygiene/policies.ts';
-import { aggregateArmScore, extractDeterministicAnswer, matchesValueToken, scoreQuizItem } from '../../eval/runner/write-hygiene/scorer.ts';
+import {
+  aggregateArmScore,
+  classifyWriteHygieneError,
+  extractDeterministicAnswer,
+  matchesAuthoritativeAnswer,
+  matchesValueToken,
+  scoreQuizItem,
+} from '../../eval/runner/write-hygiene/scorer.ts';
 import { WRITE_HYGIENE_SCHEMA } from '../../eval/runner/write-hygiene/types.ts';
 import { runSelftest } from '../../eval/runner/write-hygiene/selftest.ts';
 import { MAX_NEON_PARTICLE_CONCURRENCY, STAGE0_ALLOWED_MODELS, WRITE_POLICY_ARMS } from '../../eval/runner/write-hygiene/types.ts';
@@ -1677,6 +1685,358 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
       const zCard = zeroRawRegrade.scorecards.find(s => s.arm === 'compile_on_close')!;
       const zTrial = zeroRawRegrade.grading.trials.find(t => t.arm === 'compile_on_close')!;
       expect(zCard.fourAxes?.efficiency).toBe(zTrial.axes.efficiency);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('GST-6660 #5: live driver never resends billed 429/503 errors, retries only unbilled ones, and reconciles arm totals with SQLite ledger', async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-billed-429-'));
+    const ws = buildWorkstreams()[0]!;
+    const usage = { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 };
+
+    try {
+      // 1) Compat (Particle) 429 and 503 with and without billed usage under real BudgetRun + PaidRequestGuard
+      for (const status of [429, 503] as const) {
+        for (const billed of [false, true] as const) {
+          const run = BudgetRun.openLease({
+            ledgerPath: join(tmpDir, `compat-${status}-${billed}.sqlite`),
+            leaseUsd: 1,
+            runId: `unit-${status}-${billed}`,
+          });
+          let sends = 0;
+          const guard = installPaidRequestGuard(run, {
+            fetchImpl: (async () => {
+              sends += 1;
+              if (sends === 1) {
+                return Response.json(
+                  { error: { message: status === 429 ? 'rate limit' : 'service unavailable' }, ...(billed ? { usage } : {}) },
+                  { status, headers: { 'retry-after': '0' } },
+                );
+              }
+              return Response.json({
+                model: 'particle-1',
+                usage,
+                choices: [{ message: { content: ws.quiz[0]!.currentValue }, finish_reason: 'stop' }],
+              });
+            }) as unknown as typeof fetch,
+          });
+          try {
+            const { quizReader } = createLiveDrivers('particle:particle-1', {
+              env: { PARTICLE_API_KEY: fakeCredential('par', `s${status}`) },
+              fetchImpl: globalThis.fetch,
+              maxRetries: 2,
+            });
+            const quizArg = { workstream: ws, item: ws.quiz[0]!, evidence: { facts: [], chunks: [], combinedText: '', retrievedTokens: 0 }, brain: {} as never };
+            if (!billed) {
+              const res = await quizReader.answerQuiz(quizArg);
+              expect(sends).toBe(2);
+              expect(res.inputTokens).toBe(run.summary().input_tokens);
+              expect(res.outputTokens).toBe(run.summary().output_tokens);
+              expect(res.costUsd).toBeCloseTo(0.000035, 6);
+              if (status === 429) {
+                expect(res.costUsd).toBeCloseTo(run.summary().actual_usd, 6);
+              } else {
+                // Ledger conservatively charges reservation on unbilled 5xx; measured usage sum matches the reconciled attempt
+                expect(run.summary().actual_usd).toBeGreaterThanOrEqual(res.costUsd!);
+              }
+            } else {
+              let caught: (Error & { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null } }) | null = null;
+              try {
+                await quizReader.answerQuiz(quizArg);
+              } catch (err) {
+                caught = err as typeof caught;
+              }
+              expect(caught).not.toBeNull();
+              expect(sends).toBe(1);
+              expect(caught!.accruedUsage?.inputTokens).toBe(run.summary().input_tokens);
+              expect(caught!.accruedUsage?.outputTokens).toBe(run.summary().output_tokens);
+              expect(caught!.accruedUsage?.costUsd).toBeCloseTo(run.summary().actual_usd, 6);
+            }
+          } finally {
+            guard.uninstall();
+            run.close({ finish: true });
+          }
+        }
+      }
+
+      // 2) Full workstream arm reconciliation: item 1 succeeds, item 2 hits billed 429 -> stops without resend and reconciles arm scorecard to ledger
+      const armRun = BudgetRun.openLease({
+        ledgerPath: join(tmpDir, 'arm-reconcile.sqlite'),
+        leaseUsd: 1,
+        runId: 'arm-reconcile',
+      });
+      let armSends = 0;
+      const armGuard = installPaidRequestGuard(armRun, {
+        fetchImpl: (async () => {
+          armSends += 1;
+          if (armSends === 1) {
+            return Response.json({
+              model: 'particle-1',
+              usage,
+              choices: [{ message: { content: ws.quiz[0]!.currentValue }, finish_reason: 'stop' }],
+            });
+          }
+          return Response.json(
+            { error: { message: 'rate limit' }, usage },
+            { status: 429, headers: { 'retry-after': '0' } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      try {
+        const { quizReader } = createLiveDrivers('particle:particle-1', {
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'arm') },
+          fetchImpl: globalThis.fetch,
+          maxRetries: 2,
+        });
+        const armRes = await runWorkstreamArm({
+          workstream: ws,
+          arm: 'raw_archive_only',
+          model: 'particle:particle-1',
+          quizReader,
+          trackTrajectory: false,
+        });
+        expect(armSends).toBe(2);
+        expect(armRes.error).toContain('particle HTTP 429');
+        expect(armRes.errorCategory).toBe('infra_error');
+        expect(armRes.inputTokens).toBe(armRun.summary().input_tokens);
+        expect(armRes.outputTokens).toBe(armRun.summary().output_tokens);
+        expect(armRes.costUsd).toBeCloseTo(armRun.summary().actual_usd, 6);
+
+        const card = aggregateArmScore('raw_archive_only', 'particle:particle-1', 'none', [armRes]);
+        expect(card.totalInputTokens).toBe(armRun.summary().input_tokens);
+        expect(card.totalOutputTokens).toBe(armRun.summary().output_tokens);
+        expect(card.costUsd).toBeCloseTo(armRun.summary().actual_usd, 6);
+      } finally {
+        armGuard.uninstall();
+        armRun.close({ finish: true });
+      }
+
+      // 3) Anthropic 429 with billed usage also refuses resend and attaches accruedUsage; unbilled 429 retries and succeeds
+      for (const billed of [false, true] as const) {
+        const anthRun = BudgetRun.openLease({
+          ledgerPath: join(tmpDir, `anth-${billed}.sqlite`),
+          leaseUsd: 1,
+          runId: `anth-${billed}`,
+        });
+        let anthSends = 0;
+        const anthUsage = { input_tokens: 100, output_tokens: 10 };
+        const anthGuard = installPaidRequestGuard(anthRun, {
+          fetchImpl: (async () => {
+            anthSends += 1;
+            if (anthSends === 1) {
+              return Response.json(
+                { type: 'error', error: { type: 'rate_limit_error', message: 'rate limit' }, ...(billed ? { model: 'claude-opus-5-5', usage: anthUsage } : {}) },
+                { status: 429, headers: { 'retry-after': '0' } },
+              );
+            }
+            return Response.json({
+              model: 'claude-opus-5-5',
+              content: [{ type: 'text', text: ws.quiz[0]!.currentValue }],
+              usage: anthUsage,
+            });
+          }) as unknown as typeof fetch,
+        });
+        try {
+          const { quizReader } = createLiveDrivers('anthropic:claude-opus-5-5', {
+            env: { ANTHROPIC_API_KEY: fakeCredential('ant', `b${billed}`) },
+            fetchImpl: globalThis.fetch,
+            maxRetries: 2,
+          });
+          const anthQuizArg = { workstream: ws, item: ws.quiz[0]!, evidence: { facts: [], chunks: [], combinedText: '', retrievedTokens: 0 }, brain: {} as never };
+          if (!billed) {
+            const res = await quizReader.answerQuiz(anthQuizArg);
+            expect(anthSends).toBe(2);
+            expect(res.inputTokens).toBe(anthRun.summary().input_tokens);
+            expect(res.costUsd).toBeCloseTo(anthRun.summary().actual_usd, 6);
+          } else {
+            let caught: (Error & { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null } }) | null = null;
+            try {
+              await quizReader.answerQuiz(anthQuizArg);
+            } catch (err) {
+              caught = err as typeof caught;
+            }
+            expect(caught).not.toBeNull();
+            expect(anthSends).toBe(1);
+            expect(caught!.accruedUsage?.inputTokens).toBe(anthRun.summary().input_tokens);
+            expect(caught!.accruedUsage?.costUsd).toBeCloseTo(anthRun.summary().actual_usd, 6);
+          }
+        } finally {
+          anthGuard.uninstall();
+          anthRun.close({ finish: true });
+        }
+      }
+      // 4) Compat 429 reporting only { total_tokens } matches budget-ledger input_tokens and USD fallback
+      const totalOnlyRun = BudgetRun.openLease({
+        ledgerPath: join(tmpDir, 'compat-total-only.sqlite'),
+        leaseUsd: 1,
+        runId: 'compat-total-only',
+      });
+      let totalOnlySends = 0;
+      const totalOnlyGuard = installPaidRequestGuard(totalOnlyRun, {
+        fetchImpl: (async () => {
+          totalOnlySends += 1;
+          return Response.json(
+            { error: { message: 'rate limit' }, usage: { total_tokens: 110 } },
+            { status: 429, headers: { 'retry-after': '0' } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      try {
+        const { quizReader } = createLiveDrivers('particle:particle-1', {
+          env: { PARTICLE_API_KEY: fakeCredential('par', 'tot') },
+          fetchImpl: globalThis.fetch,
+          maxRetries: 2,
+        });
+        let caught: (Error & { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null } }) | null = null;
+        try {
+          await quizReader.answerQuiz({ workstream: ws, item: ws.quiz[0]!, evidence: { facts: [], chunks: [], combinedText: '', retrievedTokens: 0 }, brain: {} as never });
+        } catch (err) {
+          caught = err as typeof caught;
+        }
+        expect(caught).not.toBeNull();
+        expect(totalOnlySends).toBe(1);
+        expect(caught!.accruedUsage?.inputTokens).toBe(totalOnlyRun.summary().input_tokens);
+        expect(caught!.accruedUsage?.costUsd).toBeCloseTo(totalOnlyRun.summary().actual_usd, 6);
+      } finally {
+        totalOnlyGuard.uninstall();
+        totalOnlyRun.close({ finish: true });
+      }
+      // 5) Anthropic 429 reporting only { total_tokens } also reconciles inputTokens and costUsd with ledger
+      const anthTotalRun = BudgetRun.openLease({
+        ledgerPath: join(tmpDir, 'anth-total-only.sqlite'),
+        leaseUsd: 1,
+        runId: 'anth-total-only',
+      });
+      let anthTotalSends = 0;
+      const anthTotalGuard = installPaidRequestGuard(anthTotalRun, {
+        fetchImpl: (async () => {
+          anthTotalSends += 1;
+          return Response.json(
+            { type: 'error', error: { type: 'rate_limit_error', message: 'rate limit' }, usage: { total_tokens: 110 } },
+            { status: 429, headers: { 'retry-after': '0' } },
+          );
+        }) as unknown as typeof fetch,
+      });
+      try {
+        const { quizReader } = createLiveDrivers('anthropic:claude-opus-5-5', {
+          env: { ANTHROPIC_API_KEY: fakeCredential('ant', 'tot') },
+          fetchImpl: globalThis.fetch,
+          maxRetries: 2,
+        });
+        let caught: (Error & { accruedUsage?: { inputTokens: number; outputTokens: number; costUsd: number | null } }) | null = null;
+        try {
+          await quizReader.answerQuiz({ workstream: ws, item: ws.quiz[0]!, evidence: { facts: [], chunks: [], combinedText: '', retrievedTokens: 0 }, brain: {} as never });
+        } catch (err) {
+          caught = err as typeof caught;
+        }
+        expect(caught).not.toBeNull();
+        expect(anthTotalSends).toBe(1);
+        expect(caught!.accruedUsage?.inputTokens).toBe(anthTotalRun.summary().input_tokens);
+        expect(caught!.accruedUsage?.costUsd).toBeCloseTo(anthTotalRun.summary().actual_usd, 6);
+      } finally {
+        anthTotalGuard.uninstall();
+        anthTotalRun.close({ finish: true });
+      }
+    } finally {
+      closeLedgers();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test('GST-6660 #8: write-hygiene scorer rejects explicit denials and UNKNOWN+echo while keeping bare and label:value controls and live/regrade parity', async () => {
+    const hardWs = buildWorkstreams({ scale: 'harder' })[0]!;
+
+    // 1) Bare current values -> 6/6, errorCategory='none'
+    const bareScores = hardWs.quiz.map(q => scoreQuizItem(q, q.currentValue, q.canonicalFact, 12));
+    expect(bareScores.filter(s => s.correct)).toHaveLength(6);
+    expect(classifyWriteHygieneError({ error: null, itemScores: bareScores })).toBe('none');
+
+    // 2) Approved label:value and markdown/quote wrappers -> 6/6, errorCategory='none'
+    const labeledScores = hardWs.quiz.map((q, idx) =>
+      scoreQuizItem(
+        q,
+        idx % 2 === 0 ? `${q.attributeLabel}: **${q.currentValue}**.` : `The current ${q.attributeLabel}: "${q.currentValue}"`,
+        q.canonicalFact,
+        12,
+      ),
+    );
+    expect(labeledScores.filter(s => s.correct)).toHaveLength(6);
+    expect(classifyWriteHygieneError({ error: null, itemScores: labeledScores })).toBe('none');
+
+    // 3) Stale-only controls -> 0/6, model_failure
+    const staleScores = hardWs.quiz.map(q => scoreQuizItem(q, q.supersededTraps[0]!, q.canonicalFact, 12));
+    expect(staleScores.filter(s => s.correct)).toHaveLength(0);
+    expect(classifyWriteHygieneError({ error: null, itemScores: staleScores })).toBe('model_failure');
+
+    // 4) Explicit denials and UNKNOWN + echoed current value -> 0/6 on every phrasing
+    for (const fmt of [
+      (q: (typeof hardWs.quiz)[number]) => `UNKNOWN. The current value is NOT ${q.currentValue}.`,
+      (q: (typeof hardWs.quiz)[number]) => `Not ${q.currentValue}`,
+      (q: (typeof hardWs.quiz)[number]) => `${q.attributeLabel}: not ${q.currentValue}`,
+      (q: (typeof hardWs.quiz)[number]) => `Cannot determine; it is definitely not ${q.currentValue}.`,
+      (q: (typeof hardWs.quiz)[number]) => `${q.attributeLabel}: ${q.currentValue} | UNKNOWN`,
+      (q: (typeof hardWs.quiz)[number]) => `${q.currentValue} (superseded)`,
+    ]) {
+      const deniedScores = hardWs.quiz.map(q => scoreQuizItem(q, fmt(q), q.canonicalFact, 12));
+      expect(deniedScores.every(s => !s.currentMatched && !s.correct)).toBe(true);
+      expect(classifyWriteHygieneError({ error: null, itemScores: deniedScores })).toBe('model_failure');
+    }
+    expect(matchesAuthoritativeAnswer(hardWs.quiz[0]!.currentValue, hardWs.quiz[0]!)).toBe(true);
+    expect(matchesAuthoritativeAnswer(`UNKNOWN. Not ${hardWs.quiz[0]!.currentValue}`, hardWs.quiz[0]!)).toBe(false);
+
+    // Leading minus signs are preserved, contradictory/wrong pipe clauses are rejected, and repeated label modifiers / "is" pass
+    const retryItem = hardWs.quiz.find(q => q.attributeKey === 'retry_cap')!;
+    const rateItem = hardWs.quiz.find(q => q.attributeKey === 'rate_limit')!;
+    expect(scoreQuizItem(retryItem, '-6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '- 6 retries', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(retryItem, 'Idempotency retry cap is - 6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, 'Idempotency retry cap: - 6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, 'Idempotency retry cap is >6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '>6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '> 6 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '> Idempotency retry cap: 6 retries', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(retryItem, '6 retries | That is incorrect', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(retryItem, '6 retries | Idempotency retry cap: 99 retries', '', 0).correct).toBe(false);
+    expect(scoreQuizItem(rateItem, 'Current authoritative gateway rate limit: 1150 req/min', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(rateItem, 'The current gateway rate limit is 1150 req/min.', '', 0).correct).toBe(true);
+    expect(scoreQuizItem(rateItem, 'The current gateway rate limit is NOT 1150 req/min.', '', 0).correct).toBe(false);
+
+    // 5) Live + offline regrade parity for explicit denial answers
+    const tmpDir = mkdtempSync(join(tmpdir(), 'write-hygiene-negation-regrade-'));
+    try {
+      const deniedResult = await runWorkstreamArm({
+        workstream: hardWs,
+        arm: 'raw_archive_only',
+        model: 'mock',
+        trackTrajectory: false,
+        quizReader: {
+          async answerQuiz({ item }) {
+            return {
+              answerText: `UNKNOWN. The current value is NOT ${item.currentValue}.`,
+              inputTokens: 10,
+              outputTokens: 8,
+              costUsd: 0.0001,
+            };
+          },
+        },
+      });
+      expect(deniedResult.passed).toBe(false);
+      expect(deniedResult.errorCategory).toBe('model_failure');
+      expect(deniedResult.itemScores.every(s => !s.currentMatched && !s.correct)).toBe(true);
+
+      const runDir = join(tmpDir, 'denied-run');
+      mkdirSync(join(runDir, 'deliverables'), { recursive: true });
+      writeFileSync(
+        join(runDir, 'deliverables', 'raw.json'),
+        JSON.stringify({ runId: 'denied-parity', scale: 'harder', result: deniedResult }),
+      );
+      const regraded = await regradeWriteHygieneRunDir(runDir, { outputDir: join(tmpDir, 'regrade-out') });
+      expect(regraded.reward.network_attempts).toBe(0);
+      expect(regraded.reward.pass).toBe(false);
+      expect(regraded.scorecards[0]!.currentFactAccuracy).toBe(0);
+      expect(regraded.grading.trials[0]!.pass).toBe(false);
+      expect(regraded.grading.trials[0]!.error_category).toBe('model_failure');
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

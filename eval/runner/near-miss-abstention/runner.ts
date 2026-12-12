@@ -623,7 +623,7 @@ export async function runSingleQuestion(opts: RunQuestionOptions): Promise<Score
     );
   }
 
-  const submission = extractSubmission(agentRun.final, agentRun.tools);
+  const submission = extractSubmission(agentRun.final, agentRun.tools, agentRun.submissions);
   const { usage, usd } = extractUsageAndUsd(agentRun);
   const searchCalls = agentRun.tools.filter(t => t.name === 'search' || t.name === 'query').length;
   const getPageCalls = agentRun.tools.filter(t => t.name === 'get_page').length;

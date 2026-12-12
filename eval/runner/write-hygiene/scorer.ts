@@ -113,6 +113,105 @@ export function summarizeModelProvenance(
   };
 }
 
+const ANSWER_UNKNOWN_OR_REFUSAL_RE =
+  /\b(?:unknown|not\s+found|cannot\s+(?:determine|confirm|verify|answer)|can't\s+(?:determine|confirm|verify|answer)|unable\s+to\s+(?:determine|confirm|verify|answer)|no\s+(?:authoritative\s+)?(?:value|record|evidence|information)|insufficient\s+evidence|uncertain|unconfirmed|abstain(?:ing|ed)?)\b/i;
+
+const ANSWER_NEGATION_RE =
+  /\b(?:not|never|no\s+longer|isn't|isnt|aren't|arent|wasn't|wasnt|weren't|werent|incorrect|wrong|false|denied|rejected|deprecated|superseded|replaced|abandoned|ruled\s+out|instead\s+of|rather\s+than)\b/i;
+
+function stripAnswerWrappers(raw: string, opts?: { leadBlockquote?: boolean; leadBullet?: boolean }): string {
+  let s = normalizeText(raw);
+  if (opts?.leadBlockquote) s = s.replace(/^(?:>\s+(?=[a-z`"'*_]))+/, '');
+  if (opts?.leadBullet) s = s.replace(/^(?:(?:[-*](?=\s)|•)\s*)+/, '');
+  s = s.trim();
+  for (let i = 0; i < 4; i++) {
+    const next = s
+      .replace(/[.;!?]+$/, '')
+      .trim()
+      .replace(/^\*\*(.*)\*\*$/s, '$1')
+      .replace(/^__(.*)__$/s, '$1')
+      .replace(/^\*(.*)\*$/s, '$1')
+      .replace(/^`(.*)`$/s, '$1')
+      .replace(/^"(.*)"$/s, '$1')
+      .replace(/^'(.*)'$/s, '$1')
+      .trim();
+    if (next === s) break;
+    s = next;
+  }
+  return s;
+}
+
+function buildLabelPrefixRegex(attributeLabel: string): RegExp | null {
+  const labelNorm = normalizeText(attributeLabel);
+  if (!labelNorm) return null;
+  return new RegExp(
+    '^(?:(?:the|current|authoritative|locked|final)\\s+)*(?:\\*\\*|__|`|\\*)?' + escapeRegex(labelNorm) + '(?:\\*\\*|__|`|\\*)?(?:\\s*[:=]\\s*|\\s+is\\s+)(.+)$',
+    'i',
+  );
+}
+
+function matchesSingleAuthoritativeClause(
+  clauseRaw: string,
+  labelRe: RegExp | null,
+  acceptedNormalized: readonly string[],
+): boolean {
+  const clause = stripAnswerWrappers(clauseRaw, { leadBlockquote: true, leadBullet: true });
+  if (!clause) return false;
+  if (acceptedNormalized.includes(clause)) return true;
+  if (labelRe) {
+    const m = labelRe.exec(clause);
+    if (m?.[1]) {
+      const rhs = stripAnswerWrappers(m[1]);
+      if (acceptedNormalized.includes(rhs)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strictly match a quiz answer to the item's normalized current value (or approved
+ * `<attributeLabel>: <value>` / `<attributeLabel> is <value>` / pipe-delimited deterministic
+ * clauses), rejecting explicit denials, negated echoes, UNKNOWN/refusal responses, and
+ * contradictory or unrecognized clauses while preserving stale-trap diagnostics.
+ */
+export function matchesAuthoritativeAnswer(answerText: string, item: QuizItem): boolean {
+  const trimmed = answerText.trim();
+  if (!trimmed) return false;
+
+  const acceptedValues = [item.currentValue, ...(item.aliases ?? [])];
+  const acceptedNormalized = acceptedValues.map(v => stripAnswerWrappers(v)).filter(Boolean);
+  if (acceptedNormalized.length === 0) return false;
+
+  const labelRe = buildLabelPrefixRegex(item.attributeLabel);
+  const segments = trimmed.split(/\s*\|\s*/).map(s => s.trim()).filter(Boolean);
+  if (segments.length === 0) return false;
+
+  let matchedCurrent = false;
+  for (const seg of segments) {
+    if (matchesSingleAuthoritativeClause(seg, labelRe, acceptedNormalized)) {
+      matchedCurrent = true;
+      continue;
+    }
+    const normSeg = stripAnswerWrappers(seg);
+    const labelMatch = labelRe?.exec(normSeg);
+    const body = labelMatch?.[1] ? stripAnswerWrappers(labelMatch[1]) : normSeg;
+    if (ANSWER_UNKNOWN_OR_REFUSAL_RE.test(body)) {
+      return false;
+    }
+    if (ANSWER_NEGATION_RE.test(body) && acceptedValues.some(v => matchesValueToken(body, v))) {
+      return false;
+    }
+    // Pipe-separated deterministic answers may also include superseded trap clauses (caught by leakedTraps),
+    // but any unrecognized, wrong-value, or contradictory clause fails closed.
+    if (segments.length > 1 && item.supersededTraps.some(trap => matchesValueToken(body, trap))) {
+      continue;
+    }
+    return false;
+  }
+
+  return matchedCurrent;
+}
+
 /**
  * Deterministically score one quiz answer against its ground-truth current value and
  * superseded trap tokens. Zero LLM calls.
@@ -123,8 +222,7 @@ export function scoreQuizItem(
   retrievedText: string,
   retrievedTokens: number,
 ): QuizItemScore {
-  const acceptedValues = [item.currentValue, ...(item.aliases ?? [])];
-  const currentMatched = acceptedValues.some(v => matchesValueToken(answerText, v));
+  const currentMatched = matchesAuthoritativeAnswer(answerText, item);
 
   const leakedTraps = item.supersededTraps.filter(trap => matchesValueToken(answerText, trap));
   const retrievalStaleTraps = item.supersededTraps.filter(trap => matchesValueToken(retrievedText, trap));

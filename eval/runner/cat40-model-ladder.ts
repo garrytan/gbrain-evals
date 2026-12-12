@@ -78,7 +78,7 @@ import { HARD_FAMILIES, HARD_SEEDS, isHardWorld, type HardWorld, type HardTask }
 import { hardWorldDigest } from '../generators/model-ladder-hard.ts';
 import { H4FIX_WORLD_DIGESTS } from './cat40/h4fix-confirm.ts';
 import {
-  HardStop, hardRefusals, checkHardWorld, identityOf, identityRefusal, requiresFreeze, oracleOversize, runHardCell, runWithRetries, hardTranscripts, codeHashes, settingsDigest,
+  HardStop, hardRefusals, checkHardWorld, identityOf, identityRefusal, requiresFreeze, oracleOversize, runHardCell, runWithRetries, hardResumeState, hardTranscripts, codeHashes, settingsDigest,
   type HardCtx,
 } from './cat40/hard.ts';
 import { HARD_MAX_RETRIES, type CellRecordV2 } from './cat40/records.ts';
@@ -643,23 +643,34 @@ export async function main(argv = process.argv.slice(2)) {
   const resultsPath = join(out, 'results.jsonl');
   const attemptsPath = join(out, 'attempts.jsonl');
   const transcripts = argv.includes('--transcripts');
-  // Hard: a cell is done once it has a harness-clean attempt; harness-error attempts count toward its retry limit.
-  const priorAttempts = new Map<string, number>();
+  // Hard: a cell is done once it has a harness-clean attempt; timed_out harness-error attempts stay quarantined across resumes.
   const hardAttempts = hard && existsSync(attemptsPath) ? readFileSync(attemptsPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as CellRecordV2) : [];
-  for (const a of hardAttempts) priorAttempts.set(a.key, (priorAttempts.get(a.key) ?? 0) + 1);
-  const done = hard ? new Set(hardAttempts.filter(a => a.stop !== 'harness_error').map(a => a.key))
+  const resumeState = hard ? hardResumeState(hardAttempts) : null;
+  const priorAttempts = resumeState ? resumeState.priorAttempts : new Map<string, number>();
+  const quarantined = resumeState ? resumeState.quarantined : new Set<string>();
+  const done = resumeState ? resumeState.done
     : new Set(existsSync(resultsPath) ? readFileSync(resultsPath, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).key as string) : []);
   // --retire-models: a dated preregistration amendment removed these models from the rest of a bound experiment;
   // their finished cells stay as recorded and no new cell of theirs runs.
   const retired = new Set((flag(argv, '--retire-models') ?? '').split(',').filter(Boolean));
   for (const m of retired) if (!models.includes(m)) throw new UsageError(`--retire-models names ${m}, which this experiment does not run`);
-  const cells = buildSlots ? [] : scheduleCells({ tasks, models, arms, repeats, order, gbrainLabel: ctx.gbrainLabel, done }).filter(c => !retired.has(c.model));
-  log(buildSlots ? 'building gbrain slots' : `${cells.length} cells to run (${done.size} already done, order ${order}${retired.size ? `, retired: ${[...retired].join(',')}` : ''}) in ${out}`);
+  const activePlanned = buildSlots ? [] : scheduleCells({ tasks, models, arms, repeats, order, gbrainLabel: ctx.gbrainLabel, done }).filter(c => !retired.has(c.model));
+  const activeQuarantined = new Set(activePlanned.map(c => cellKey(c.model, cellLabel(c.arm, ctx.gbrainLabel), c.task.id, c.repeat)).filter(k => quarantined.has(k)));
+  const cells = activePlanned.filter(c => !activeQuarantined.has(cellKey(c.model, cellLabel(c.arm, ctx.gbrainLabel), c.task.id, c.repeat)));
+  log(buildSlots ? 'building gbrain slots' : `${cells.length} cells to run (${done.size} already done${activeQuarantined.size ? `, ${activeQuarantined.size} quarantined possibly-billed` : ''}, order ${order}${retired.size ? `, retired: ${[...retired].join(',')}` : ''}) in ${out}`);
   if (devSetDrift?.length) log(`--dev-set: running on code that changed since freeze.json (${devSetDrift.join(', ')}); the receipt records the files`);
-  if (!buildSlots && cells.length === 0) { log('nothing to run'); return; }
+  if (!buildSlots && cells.length === 0) {
+    if (hw && activeQuarantined.size > 0) {
+      throw new HardStop('HARD_CELLS_INCOMPLETE', `${relative(process.cwd(), out)}: ${activeQuarantined.size} active cell(s) quarantined after possibly-billed error (${[...activeQuarantined].slice(0, 3).join(', ')})`,
+        `read ${relative(process.cwd(), attemptsPath)} to inspect quarantined attempts before launching a fresh --out`, 'Garry decides whether to rerun quarantined cells in a new --out');
+    }
+    log('nothing to run');
+    return;
+  }
 
   // gbrain identity and the slot preflight come first, so a refusal opens no budget run.
   const needsGbrain = buildSlots || cells.some(c => c.arm === 'gbrain' || c.arm === 'gbrain-fs');
+  const hasGbrainArm = buildSlots || arms.includes('gbrain') || arms.includes('gbrain-fs');
   const analyze = !argv.includes('--no-pglite-analyze');
   const nSlots = Number(flag(argv, '--slots') ?? 3);
   // --gbrain-config: brain config applied after every restore (a variant of the same build). --gbrain-build-config:
@@ -670,7 +681,7 @@ export async function main(argv = process.argv.slice(2)) {
   if (lateBuildKeys.length) throw new UsageError(`${lateBuildKeys.join(', ')} takes effect only when the mention pass runs, so a restore cannot apply it; pass it in --gbrain-build-config (its own slot family)`);
   const keyless = argv.includes('--keyless-slots');
   let gbrainCommit: string | null = null, slotCommit: string | null = null, slotDir: string | null = null;
-  if (needsGbrain) {
+  if (hasGbrainArm) {
     if (scripted && !keyless) throw new Error('the gbrain arm needs real embeddings; run it without --scripted, or add --keyless-slots for a $0 plumbing smoke on keyword-only slots');
     if (keyless && !scripted) throw new Error('--keyless-slots builds keyword-only slots with no provider keys for the $0 scripted smoke; a model run needs embedded slots');
     const rev = (ref: string) => execFileSync('git', ['-C', repo, 'rev-parse', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
@@ -678,12 +689,14 @@ export async function main(argv = process.argv.slice(2)) {
     // --slot-ref reuses brains built by another commit (read-path changes only; the commits must share a schema).
     if (buildSlots && flag(argv, '--slot-ref')) throw new Error('--build-slots builds with --gbrain-ref itself; build the --slot-ref commit by passing it as --gbrain-ref');
     slotCommit = flag(argv, '--slot-ref') ? rev(flag(argv, '--slot-ref')!) : gbrainCommit;
-    slotDir = slotRoot(root, slotCommit, world, analyze, { buildConfig, keyless });
+  }
+  if (needsGbrain) {
+    slotDir = slotRoot(root, slotCommit!, world, analyze, { buildConfig, keyless });
     const familyFlags = `${buildConfig.length ? ` --gbrain-build-config ${buildConfig.map(([k, v]) => `${k}=${v}`).join(',')}` : ''}${keyless ? ' --keyless-slots --scripted' : ''}`;
     const missing = missingSlotSnapshots(slotDir, nSlots);
     if (buildSlots && !missing.length && !argv.includes('--rebuild')) { log(`all ${nSlots} slot snapshots exist in ${slotDir}; nothing to build`); return; }
     if (!buildSlots && missing.length) {
-      throw new Error(`gbrain slot snapshots are missing for build ${slotCommit.slice(0, 12)} on world ${worldDigest(world).slice(0, 12)} (${missing.length} of ${nSlots}: ${missing.join(', ')}). `
+      throw new Error(`gbrain slot snapshots are missing for build ${slotCommit!.slice(0, 12)} on world ${worldDigest(world).slice(0, 12)} (${missing.length} of ${nSlots}: ${missing.join(', ')}). `
         + `Build them first as their own step, one at a time: bun eval/runner/cat40-model-ladder.ts --build-slots --gbrain-repo ${repo} --gbrain-ref ${slotCommit} --slots ${nSlots} --world ${relative(process.cwd(), worldPath)}${analyze ? '' : ' --no-pglite-analyze'}${familyFlags} --slot-build-allowance-usd 2 --budget-usd <dollars> --budget-ledger <ledger>`);
     }
     if (!buildSlots) {
@@ -828,8 +841,8 @@ export async function main(argv = process.argv.slice(2)) {
         finished++;
         if (finished % 10 === 0 || finished === cells.length) log(`${finished}/${cells.length} cells; last ${rec.key} success=${rec.score.success} stop=${rec.stop} $${rec.total_usd.toFixed(3)}`);
       });
-      complete = finished === cells.length;
-      if (!complete) log(`${cells.length - finished} cells lack a harness-clean attempt`);
+      complete = finished === cells.length && activeQuarantined.size === 0;
+      if (!complete) log(`${cells.length - finished + activeQuarantined.size} cells lack a harness-clean attempt${activeQuarantined.size ? ` (${activeQuarantined.size} quarantined possibly-billed)` : ''}`);
     } else await pool(cells, concurrency, async c => {
       let rec: CellRecord;
       try { rec = await runCell(ctx, c.model, c.arm, c.task, c.repeat); }

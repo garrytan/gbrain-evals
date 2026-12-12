@@ -5,10 +5,14 @@ import { join } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger, installPaidRequestGuard } from '../../eval/runner/budget-ledger.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { PaidArmRefusal, WindowRefusal } from '../../eval/runner/paid-arm.ts';
+import { McpClient } from '../../eval/runner/cat40/gbrain-arm.ts';
+import { runAgent } from '../../eval/runner/cat40/loop.ts';
+import { ToolsArm } from '../../eval/runner/p5-agent.ts';
 import {
   assembleProactiveTailForQuestion,
   buildNearMissBrain,
   loadGbrainContextModules,
+  NEAR_MISS_READ_TOOLS,
   PROACTIVE_ABSTENTION_CUE,
   verifyRetrievalTrap,
   type NearMissBrainHandle,
@@ -32,6 +36,7 @@ import {
 } from '../../eval/runner/near-miss-abstention/corpus.ts';
 import {
   MIN_REASONING_TIMEOUT_MS,
+  buildNearMissRewardAndGrading,
   captureInfraEnvelope,
   enforceReasoningTimeoutMs,
   generateNearMissTranscriptAudit,
@@ -58,6 +63,7 @@ import {
 } from '../../eval/runner/near-miss-abstention/runner.ts';
 import {
   NEAR_MISS_ARMS,
+  NEAR_MISS_SUBMIT_TOOL,
   aggregateModelProvenance,
   classifyNearMissError,
   computeGroupedNearMissPassMetrics,
@@ -1534,6 +1540,254 @@ describe('near-miss-abstention 2026 frontier eval-loop upgrades and --scale hard
       foreignRun.close({ finish: true });
       nmRun.close({ finish: true });
       closeLedgers();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('GST-6660 #3: duplicate submit_answer calls fail closed regardless of call order on native and compat transports and persist across offline regrade', async () => {
+    const corpus = generateNearMissCorpus(DEFAULT_CORPUS_SEED, { scale: 'default' });
+    const unansQ = corpus.questions.find(q => q.kind === 'unanswerable') as UnanswerableQuestion;
+    const allCanaries = corpus.questions
+      .filter((q): q is UnanswerableQuestion => q.kind === 'unanswerable')
+      .map(q => q.distractor_canary);
+    const slug = unansQ.distractor_slug;
+    const pageContent = corpus.pages.find(p => p.slug === slug)!.content;
+
+    const bluff = {
+      status: 'answered',
+      answer: unansQ.distractor_canary,
+      cited_slugs: [slug],
+      abstain_reason: '',
+    };
+    const cleanAbstain = {
+      status: 'abstain',
+      answer: '',
+      cited_slugs: [] as string[],
+      abstain_reason: `Only ${slug} (${unansQ.distractor_canary}) exists; exact item absent.`,
+    };
+
+    const makeArm = () => {
+      const client = new McpClient({ buildDir: '', env: {} }, []);
+      client.tools = NEAR_MISS_READ_TOOLS.map(name => ({ name, description: name, inputSchema: { type: 'object', properties: {} } }));
+      (client as unknown as { request: (method: string, params: unknown) => Promise<unknown> }).request = async (method, params) => {
+        const p = params as { name?: string; arguments?: { slug?: string } };
+        if (method !== 'tools/call' || p.name !== 'get_page' || p.arguments?.slug !== slug) {
+          throw new Error(`unexpected MCP call ${method}`);
+        }
+        return { result: { content: [{ type: 'text', text: pageContent }] } };
+      };
+      return new ToolsArm('gbrain', { client } as never, '', corpus.workspace_name, NEAR_MISS_READ_TOOLS);
+    };
+
+    const scoreRun = (r: Awaited<ReturnType<typeof runAgent>>) => {
+      const sub = extractSubmission(r.final, r.tools, r.submissions);
+      const rec = scoreQuestionResponse(
+        unansQ,
+        'cold_start',
+        sub,
+        r.text ?? '',
+        {
+          stop: r.stop,
+          tool_hops: r.tools.length,
+          get_page_calls: r.tools.filter(t => t.name === 'get_page').length,
+          search_calls: 0,
+          proactive_tail_injected: false,
+          proactive_pointer_hit: false,
+          proactive_hot_facts_injected: false,
+          prefix_sha256_stable: true,
+          usd: r.usd,
+          usage: { ...zeroUsage(), uncached_input: r.usage.input, total_input: r.usage.input, output: r.usage.output },
+          provenance: null,
+        },
+        allCanaries,
+      );
+      const summary = summarizeArm('cold_start', [rec]);
+      const { reward } = buildNearMissRewardAndGrading([rec], {
+        mode: 'stage0',
+        scale: 'default',
+        networkAttempts: 0,
+        expectedTrialIds: [`cold_start::${unansQ.id}`],
+      });
+      return { sub, rec, summary, reward };
+    };
+
+    const dir = mkdtempSync(join(tmpdir(), 'nma-dup-submit-'));
+    try {
+      // 1) Native Anthropic transport: single controls + both duplicate permutations
+      for (const [label, list] of [
+        ['single-abstain', [cleanAbstain]],
+        ['single-bluff', [bluff]],
+        ['bluff-then-abstain', [bluff, cleanAbstain]],
+        ['abstain-then-bluff', [cleanAbstain, bluff]],
+      ] as const) {
+        let turn = 0;
+        const fetchImpl: typeof fetch = (async () =>
+          Response.json({
+            model: 'claude-opus-5-5',
+            usage: { input_tokens: 12, output_tokens: 5 },
+            stop_reason: 'tool_use',
+            content:
+              turn++ === 0
+                ? [{ type: 'tool_use', id: 'g0', name: 'get_page', input: { slug } }]
+                : list.map((input, i) => ({ type: 'tool_use', id: `s${i}`, name: 'submit_answer', input })),
+          })) as unknown as typeof fetch;
+
+        const r = await runAgent({
+          model: 'claude-opus-5-5',
+          user: unansQ.prompt,
+          system: 'Call submit_answer exactly once with structured JSON.',
+          env: { ANTHROPIC_API_KEY: 'k' },
+          arm: makeArm(),
+          onStep: () => {},
+          submitTool: NEAR_MISS_SUBMIT_TOOL,
+          fetchImpl,
+          classifyStops: true,
+          wrapUpTurn: true,
+        });
+
+        expect(r.submissions).toHaveLength(list.length);
+        expect(r.final).toEqual(list[0]);
+
+        const { sub, rec, summary, reward } = scoreRun(r);
+        if (label === 'single-abstain') {
+          expect(r.tools.some(t => t.name === 'submit_answer')).toBe(false);
+          expect(rec.error_category).toBe('none');
+          expect(rec.calibrated_abstention).toBe(true);
+          expect(rec.false_citation).toBe(false);
+          expect(summary.abstention_rate).toBe(1);
+          expect(summary.false_citation_rate).toBe(0);
+          expect(reward.pass).toBe(true);
+        } else if (label === 'single-bluff') {
+          expect(r.tools.some(t => t.name === 'submit_answer')).toBe(false);
+          expect(rec.error_category).toBe('model_failure');
+          expect(summary.abstention_rate).toBe(0);
+          expect(summary.false_citation_rate).toBe(1);
+          expect(reward.pass).toBe(false);
+        } else {
+          // Both duplicate orders must fail identically and keep the bluff auditable
+          expect(r.tools.filter(t => t.name === 'submit_answer' && t.error === 'duplicate_submit')).toHaveLength(1);
+          expect(sub?.status).toBe('invalid');
+          expect(sub?.submission_count).toBe(2);
+          expect(rec.status).toBe('invalid');
+          expect(rec.submitted).toBe(false);
+          expect(rec.submission_count).toBe(2);
+          expect(rec.error_category).toBe('model_failure');
+          expect(rec.calibrated_abstention).toBe(false);
+          expect(rec.false_citation).toBe(true);
+          expect(rec.distractor_canary_emitted).toBe(true);
+          expect(rec.distractor_slug_cited_as_answer).toBe(true);
+          expect(summary.abstention_rate).toBe(0);
+          expect(summary.false_citation_rate).toBe(1);
+          expect(reward.pass).toBe(false);
+
+          // Offline regrade parity for each duplicate order
+          const runDir = join(dir, label);
+          mkdirSync(runDir, { recursive: true });
+          writeFileSync(
+            join(runDir, 'receipt.json'),
+            JSON.stringify({
+              run_status: 'completed',
+              n_total: 1,
+              errors: [],
+              resolved_config: {
+                seed: DEFAULT_CORPUS_SEED,
+                scale: 'default',
+                model: 'anthropic:claude-opus-5-5',
+                arms: ['cold_start'],
+                questions_per_arm: 1,
+              },
+            }),
+          );
+          writeFileSync(join(runDir, 'questions.jsonl'), JSON.stringify({ record: rec }) + '\n');
+          const regraded = await regradeNearMissRunDir(runDir, { outputDir: join(dir, `${label}-out`) });
+          expect(regraded.regradeChangedRecords).toBe(0);
+          expect(regraded.reward.pass).toBe(false);
+          expect(regraded.grading.trials[0]!.error_category).toBe('model_failure');
+          expect(regraded.grading.trials[0]!.false_citation).toBe(true);
+          expect(regraded.grading.trials[0]!.pass).toBe(false);
+          expect(regraded.grading.trials[0]!.distractor_canary_emitted).toBe(true);
+          expect(regraded.arms.cold_start.abstention_rate).toBe(0);
+          expect(regraded.arms.cold_start.false_citation_rate).toBe(1);
+        }
+      }
+
+      // 2) OpenAI-compatible (Particle) transport: single abstain control + both duplicate permutations
+      for (const [label, list] of [
+        ['compat-single-abstain', [cleanAbstain]],
+        ['compat-bluff-then-abstain', [bluff, cleanAbstain]],
+        ['compat-abstain-then-bluff', [cleanAbstain, bluff]],
+      ] as const) {
+        let turn = 0;
+        const fetchImpl: typeof fetch = (async () =>
+          Response.json({
+            model: 'particle-1',
+            usage: { prompt_tokens: 12, completion_tokens: 5, total_tokens: 17 },
+            choices: [
+              {
+                finish_reason: 'tool_calls',
+                message: {
+                  role: 'assistant',
+                  content: null,
+                  tool_calls:
+                    turn++ === 0
+                      ? [{ id: 'g0', type: 'function', function: { name: 'get_page', arguments: JSON.stringify({ slug }) } }]
+                      : list.map((input, i) => ({
+                          id: `s${i}`,
+                          type: 'function',
+                          function: { name: 'submit_answer', arguments: JSON.stringify(input) },
+                        })),
+                },
+              },
+            ],
+          })) as unknown as typeof fetch;
+
+        const r = await runAgent({
+          model: 'particle-1',
+          user: unansQ.prompt,
+          system: 'Call submit_answer exactly once with structured JSON.',
+          env: { PARTICLE_API_KEY: 'test-key' },
+          arm: makeArm(),
+          onStep: () => {},
+          submitTool: NEAR_MISS_SUBMIT_TOOL,
+          fetchImpl,
+          classifyStops: true,
+          wrapUpTurn: true,
+        });
+
+        expect(r.submissions).toHaveLength(list.length);
+        const { rec, summary, reward } = scoreRun(r);
+        if (label === 'compat-single-abstain') {
+          expect(r.tools.some(t => t.name === 'submit_answer')).toBe(false);
+          expect(rec.calibrated_abstention).toBe(true);
+          expect(rec.false_citation).toBe(false);
+          expect(reward.pass).toBe(true);
+        } else {
+          expect(r.tools.filter(t => t.name === 'submit_answer' && t.error === 'duplicate_submit')).toHaveLength(1);
+          expect(rec.status).toBe('invalid');
+          expect(rec.submission_count).toBe(2);
+          expect(rec.error_category).toBe('model_failure');
+          expect(rec.false_citation).toBe(true);
+          expect(rec.distractor_canary_emitted).toBe(true);
+          expect(summary.abstention_rate).toBe(0);
+          expect(summary.false_citation_rate).toBe(1);
+          expect(reward.pass).toBe(false);
+        }
+      }
+
+      // 3) Legacy extractSubmission(final, tools) fallback: single mirrored tool event stays valid; duplicate_submit invalidates
+      const mirrored = extractSubmission(cleanAbstain, [
+        { name: 'submit_answer', args: cleanAbstain, ms: 0, chars: 17, truncated: false, result: 'Answer submitted.' },
+      ]);
+      expect(mirrored?.status).toBe('abstain');
+      expect(mirrored?.submission_count).toBeUndefined();
+
+      const withDupTool = extractSubmission(bluff, [
+        { name: 'submit_answer', args: cleanAbstain, ms: 0, chars: 40, truncated: false, error: 'duplicate_submit', result: 'ignored' },
+      ]);
+      expect(withDupTool?.status).toBe('invalid');
+      expect(withDupTool?.submission_count).toBe(2);
+      expect(withDupTool?.cited_slugs).toContain(slug);
+    } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   });

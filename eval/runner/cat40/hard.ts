@@ -15,7 +15,7 @@ import { PgArm, type PgStore } from './pg-arm.ts';
 import { GbrainArm, GbrainFsArm, cellLabel, type CellArm, type GbrainPool, type GbrainSlot, type MeteringProxy } from './gbrain-arm.ts';
 import { scoreHardTask, HARD_SCORER_VERSION } from './score-hard.ts';
 import { judgeHardClaims, type JudgeRequestLog } from './judge-hard.ts';
-import { CELL_SCHEMA_V2, HARD_MAX_RETRIES, type CellRecordV2, type SessionRecord, type StrippedRun } from './records.ts';
+import { CELL_SCHEMA_V2, HARD_MAX_RETRIES, isNonJsonGatewayErrorRecord, type CellRecordV2, type SessionRecord, type StrippedRun } from './records.ts';
 import { CHAT_PRICE_OVERRIDES } from '../budget-ledger.ts';
 import { COMPAT_PROVIDERS } from '../providers/openai-compatible.ts';
 import { renderDoc } from '../../generators/model-ladder-gen.ts';
@@ -420,11 +420,39 @@ export async function runHardCell(ctx: HardCtx, model: string, armName: CellArm,
  * (`prior` attempts already recorded count). Every attempt goes to
  * `onAttempt`; the clean one is returned, or null when the retries are spent.
  */
+/** True when a harness_error attempt (including legacy reclassified non-JSON gateway records) may already have been billed and must stay quarantined. */
+export function isQuarantinedAttempt(rec: Pick<CellRecordV2, 'stop' | 'run' | 'sessions'> & { error?: string }): boolean {
+  const effectiveHarnessError = rec.stop === 'harness_error'
+    || (rec.stop === 'error' && isNonJsonGatewayErrorRecord(rec as CellRecordV2));
+  return effectiveHarnessError && Boolean(rec.run?.timed_out || rec.sessions?.some(s => s.run?.timed_out));
+}
+
+/** Partition persisted Hard attempts for resume using the same effective stop classification as records.view(). */
+export function hardResumeState(hardAttempts: readonly CellRecordV2[]): {
+  done: Set<string>;
+  quarantined: Set<string>;
+  priorAttempts: Map<string, number>;
+} {
+  const priorAttempts = new Map<string, number>();
+  const done = new Set<string>();
+  const quarantined = new Set<string>();
+  for (const a of hardAttempts) {
+    priorAttempts.set(a.key, (priorAttempts.get(a.key) ?? 0) + 1);
+    const isHarnessErr = a.stop === 'harness_error' || (a.stop === 'error' && isNonJsonGatewayErrorRecord(a));
+    if (!isHarnessErr) done.add(a.key);
+  }
+  for (const a of hardAttempts) {
+    if (!done.has(a.key) && isQuarantinedAttempt(a)) quarantined.add(a.key);
+  }
+  return { done, quarantined, priorAttempts };
+}
+
 export async function runWithRetries(prior: number, runOnce: (attempt: number) => Promise<CellRecordV2>, onAttempt: (rec: CellRecordV2) => void): Promise<CellRecordV2 | null> {
   for (let attempt = prior + 1; attempt <= 1 + HARD_MAX_RETRIES; attempt++) {
     const rec = await runOnce(attempt);
     onAttempt(rec);
     if (rec.stop !== 'harness_error') return rec;
+    if (isQuarantinedAttempt(rec)) return null;
   }
   return null;
 }

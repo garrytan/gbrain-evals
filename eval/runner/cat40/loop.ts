@@ -69,11 +69,18 @@ export class HarnessError extends Error {
   constructor(message: string) { super(message); this.name = 'HarnessError'; }
 }
 
-/** A provider's non-2xx answer, after backoff for retryable statuses, or a compat 2xx without a message (its 2xx status). Carries any billed `usage` reported on the error body so `compatMayHaveBilled` holds it against outer retries. */
+/** A provider's non-2xx answer, after backoff for retryable statuses, or a 2xx with a non-JSON body or compat 2xx without a message (its 2xx status). Carries any billed `usage` reported on the error body so `compatMayHaveBilled` holds it against outer retries. */
 export class ProviderError extends Error {
-  constructor(readonly status: number, readonly body: string, readonly usage: Record<string, unknown> | null = null) {
+  readonly invalidEnvelope: boolean;
+  constructor(
+    readonly status: number,
+    readonly body: string,
+    readonly usage: Record<string, unknown> | null = null,
+    opts?: { invalidEnvelope?: boolean },
+  ) {
     super(`provider error ${status}: ${body.slice(0, 500)}`);
     this.name = 'ProviderError';
+    this.invalidEnvelope = opts?.invalidEnvelope === true;
   }
 }
 
@@ -94,6 +101,8 @@ export function isBillingRefusal(e: unknown): boolean {
 export interface AgentRun {
   model: string;
   final: SubmitPayload | null;
+  /** All submit_answer payloads received during the run, in call order (retained so duplicate calls cannot silently overwrite `final`). */
+  submissions?: SubmitPayload[];
   /** `context_overflow` and `harness_error` occur only with `classifyStops` (Hard runs); v1 runs record them as `error`. */
   stop: 'submitted' | 'turn_cap' | 'no_tool_call' | 'error' | 'context_overflow' | 'harness_error';
   error?: string;
@@ -519,10 +528,11 @@ async function postJson(fetchImpl: typeof fetch, url: string, headers: Record<st
       let json: Record<string, unknown> | null = null;
       let parsed = true;
       try { json = JSON.parse(text) as Record<string, unknown>; }
-      catch (e) {
+      catch {
         if (!compat) {
-          onAttempt?.({ status: 'error', response: null, error: `${res.status} with a body that is not JSON: ${text.slice(0, 300)}`, ms: Date.now() - t });
-          throw e;
+          const msg = `${res.status} with a body that is not JSON: ${text.slice(0, 300)}`;
+          onAttempt?.({ status: 'error', response: null, error: msg, ms: Date.now() - t });
+          throw new ProviderError(res.status, msg, null, { invalidEnvelope: true });
         }
         parsed = false;
       }
@@ -532,7 +542,12 @@ async function postJson(fetchImpl: typeof fetch, url: string, headers: Record<st
         return json!;
       }
       const okUsage = json?.usage && typeof json.usage === 'object' && !Array.isArray(json.usage) ? json.usage as Record<string, unknown> : null;
-      const answered = new ProviderError(res.status, `${compat} answered ${res.status} ${parsed ? 'without choices[0].message' : 'with a body that is not JSON'}: ${text.slice(0, 300)}`, okUsage);
+      const answered = new ProviderError(
+        res.status,
+        `${compat} answered ${res.status} ${parsed ? 'without choices[0].message' : 'with a body that is not JSON'}: ${text.slice(0, 300)}`,
+        okUsage,
+        { invalidEnvelope: !parsed },
+      );
       onAttempt?.({ status: 'error', response: json, error: answered.message, ms: Date.now() - t, retry_after_ms: null });
       throw answered;
     }
@@ -571,9 +586,20 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
       return { text: WRAP_UP_REJECT_MSG, submitted: false };
     }
     if (name === 'submit_answer') {
-      run.final = args as SubmitPayload;
-      cfg.onToolEvent?.({ name, args, ms: 0, chars: 17, truncated: false, result: 'Answer submitted.', turn, batch_index, batch_size, submitted: true });
-      return { text: 'Answer submitted.', submitted: true };
+      const safeArgs: Record<string, unknown> = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+      const payload = safeArgs as SubmitPayload;
+      const subs = (run.submissions ??= []);
+      subs.push(payload);
+      if (subs.length === 1) {
+        run.final = payload;
+        cfg.onToolEvent?.({ name, args: safeArgs, ms: 0, chars: 17, truncated: false, result: 'Answer submitted.', turn, batch_index, batch_size, submitted: true });
+        return { text: 'Answer submitted.', submitted: true };
+      }
+      const dupMsg = 'Error: duplicate submit_answer ignored; submit_answer may be called only once.';
+      const ev: ToolEvent = { name, args: safeArgs, ms: 0, chars: dupMsg.length, truncated: false, error: 'duplicate_submit', result: dupMsg };
+      run.tools.push(ev);
+      cfg.onToolEvent?.({ ...ev, turn, batch_index, batch_size, submitted: false });
+      return { text: dupMsg, submitted: false };
     }
     const s = Date.now();
     let result: string;
@@ -676,7 +702,7 @@ export async function runAgent(cfg: LoopConfig): Promise<AgentRun> {
     }
     run.stop = !cfg.classifyStops ? 'error'
       : isContextOverflow(e) ? 'context_overflow'
-      : e instanceof HarnessError || (e instanceof ProviderError && isProviderFailure(e.status)) ? 'harness_error'
+      : e instanceof HarnessError || (e instanceof ProviderError && (isProviderFailure(e.status) || e.invalidEnvelope)) ? 'harness_error'
       : 'error';
     run.error = (e as Error).message;
     if (cfg.classifyStops && e instanceof ProviderError && (run.stop === 'error' || isBillingRefusal(e))) run.provider_error = { status: e.status, billing: isBillingRefusal(e) };
@@ -996,7 +1022,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
     for (let i = 0; i < calls.length; i++) {
       const c = calls[i]!;
       let args: Record<string, unknown> = {};
-      try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
+      try { const p: unknown = JSON.parse(String(c.arguments ?? '{}')); args = p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {}; } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
       if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });
@@ -1023,7 +1049,7 @@ async function openaiLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSpec[
     for (let i = 0; i < calls.length; i++) {
       const c = calls[i]!;
       let args: Record<string, unknown> = {};
-      try { args = JSON.parse(String(c.arguments ?? '{}')); } catch { args = {}; }
+      try { const p: unknown = JSON.parse(String(c.arguments ?? '{}')); args = p && typeof p === 'object' && !Array.isArray(p) ? p as Record<string, unknown> : {}; } catch { args = {}; }
       const r = await execute(String(c.name), args, { turn: run.turns, batchIndex: i, batchSize: calls.length, wrapUp: true });
       outputs.push({ type: 'function_call_output', call_id: c.call_id, output: r.text });
       if (trackSteps) transcript.push({ role: 'tool', name: String(c.name), content: r.text });

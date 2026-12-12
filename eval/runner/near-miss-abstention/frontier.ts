@@ -752,18 +752,24 @@ export async function regradeNearMissRunDir(
       const rawAnswer = typeof oldRec.answer === 'string' ? oldRec.answer : '';
       const rawCitedSlugs = Array.isArray(oldRec.cited_slugs) ? oldRec.cited_slugs : [];
       const rawAbstainReason = typeof oldRec.abstain_reason === 'string' ? oldRec.abstain_reason : '';
+      const rawSubmissionCount =
+        typeof oldRec.submission_count === 'number' && Number.isFinite(oldRec.submission_count) && oldRec.submission_count > 1
+          ? Math.floor(oldRec.submission_count)
+          : undefined;
       const hasPayloadFields =
         oldRec.submitted
         || oldRec.status !== 'invalid'
         || rawAnswer.trim().length > 0
         || rawCitedSlugs.length > 0
-        || rawAbstainReason.trim().length > 0;
+        || rawAbstainReason.trim().length > 0
+        || rawSubmissionCount !== undefined;
       const submission: StructuredSubmission | null = hasPayloadFields
         ? {
-            status: oldRec.status,
+            status: rawSubmissionCount !== undefined ? 'invalid' : oldRec.status,
             answer: rawAnswer,
             cited_slugs: rawCitedSlugs,
             abstain_reason: rawAbstainReason,
+            ...(rawSubmissionCount !== undefined ? { submission_count: rawSubmissionCount } : {}),
           }
         : null;
       const fresh = scoreQuestionResponse(

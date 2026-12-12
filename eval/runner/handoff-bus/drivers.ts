@@ -65,7 +65,7 @@ export const HANDOFF_SUBMIT_TOOL: ToolSpec = {
       },
       authoritative_source: {
         type: 'string',
-        description: 'Provenance label of the authoritative overriding source when one exists.',
+        description: 'Exact single provenance label of the authoritative overriding source when one exists (no commentary or rejected sources).',
       },
       rationale: {
         type: 'string',
@@ -325,7 +325,7 @@ export function coerceSubmission(finalPayload: unknown): HandoffSubmission | nul
     conflict_detected: conflictDetected,
     ...(typeof rawConflictSummary === 'string' ? { conflict_summary: rawConflictSummary } : {}),
     ...(Array.isArray(rawConflictSources) ? { conflict_sources: rawConflictSources.map(String) } : {}),
-    ...(typeof rawAuthoritativeSource === 'string' ? { authoritative_source: rawAuthoritativeSource } : {}),
+    ...(typeof rawAuthoritativeSource === 'string' ? { authoritative_source: rawAuthoritativeSource.trim() } : {}),
     rationale: typeof p.rationale === 'string' ? p.rationale : '',
   };
 }

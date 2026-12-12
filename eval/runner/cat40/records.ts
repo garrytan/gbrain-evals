@@ -121,12 +121,32 @@ export function isV2(r: unknown): r is CellRecordV2 {
 type V1Like = { key: string; model: string; arm: string; task: string; family: string; repeat: number; score: { success: boolean }; total_usd: number; judge_usd?: number; wall_ms: number; restore_ms?: number;
   run: { stop: string; turns: number; usd: number; tool_calls?: unknown[] }; session1?: { stop: string; turns: number; usd: number; tool_calls?: unknown[] } };
 
+/** True when a v2 record logged `stop: "error"` from a 2xx non-JSON gateway response before any model response was counted. */
+export function isNonJsonGatewayErrorRecord(r: CellRecordV2): boolean {
+  if (r.stop !== 'error') return false;
+  const hasNon2xxStatus = [r.run?.provider_error?.status, ...(r.sessions ?? []).map(s => s.run?.provider_error?.status)]
+    .some(st => typeof st === 'number' && (st < 200 || st >= 300));
+  if (hasNon2xxStatus) return false;
+  const hasRequests = (r.run?.usage?.requests ?? 0) > 0
+    || (r.sessions ?? []).some(s => (s.run?.usage?.requests ?? 0) > 0);
+  if (hasRequests) return false;
+  const errLines = [r.error, r.run?.error].filter((s): s is string => typeof s === 'string' && s.trim().length > 0).map(s => s.trim());
+  const err = errLines.join('\n');
+  if (/\b(?:answered\s+)?2\d\d\s+with a body that is not JSON\b/i.test(err)) return true;
+  return errLines.some(line => {
+    const body = line.replace(/^session\s+\d+:\s*/i, '').trim();
+    return /^JSON Parse error:\s*Unrecognized token ['"]?</i.test(body)
+      || /^Unexpected token ['"]?<['"]?,?[^\n]*not valid JSON/i.test(body);
+  });
+}
+
 export function view(raw: Record<string, unknown>): CellView {
   if (isV2(raw)) {
     const r = raw;
+    const stop = isNonJsonGatewayErrorRecord(r) ? 'harness_error' : r.stop;
     return {
       version: 2, key: r.key, attempt_id: r.attempt_id, attempt: r.attempt, model: r.model, arm: r.arm, task: r.task, family: r.family, repeat: r.repeat,
-      stop: r.stop, success: r.score.success, harness_clean: r.stop !== 'harness_error', total_usd: r.total_usd, judge_usd: r.judge_usd ?? 0,
+      stop, success: r.score.success, harness_clean: stop !== 'harness_error', total_usd: r.total_usd, judge_usd: r.judge_usd ?? 0,
       agent_ms: r.timings?.agent_ms ?? r.wall_ms, wall_ms: r.wall_ms,
       turns: r.sessions.reduce((s, x) => s + x.run.turns, 0), tool_calls: r.sessions.reduce((s, x) => s + x.run.tool_calls.length, 0),
       sessions: r.sessions.map(s => ({ index: s.index, stop: s.stop, usd: s.usd, turns: s.run.turns, tool_calls: s.run.tool_calls.length })),
