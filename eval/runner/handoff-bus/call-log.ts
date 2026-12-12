@@ -12,6 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import type {
+  BusConflictCheckpoint,
   ClobberSeparationSummary,
   ColdReaderCouplingSummary,
   HandoffArm,
@@ -233,13 +234,28 @@ export function deriveTargetPageKey(sourceId: string, slug: string, salt: string
  * Return sorted unique schema-declared top-level argument key names for the given tool.
  * Any undeclared key (or any key on an unknown tool) is collapsed to UNDECLARED_ARG_KEY.
  */
+function safePlainArgs(args: unknown): Record<string, unknown> {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return {};
+  const src = args as Record<string, unknown>;
+  const out: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+  for (const k of Object.keys(src)) {
+    try {
+      out[k] = src[k];
+    } catch {
+      // Preserve key presence without invoking or propagating a throwing getter.
+      out[k] = null;
+    }
+  }
+  return out;
+}
+
 export function sanitizeArgKeys(tool: string, args: unknown): string[] {
   if (!args || typeof args !== 'object' || Array.isArray(args)) return [];
-  const allowed = DECLARED_TOOL_ARG_KEYS[tool];
-  const rec = args as Record<string, unknown>;
+  const allowed = Object.hasOwn(DECLARED_TOOL_ARG_KEYS, tool) ? DECLARED_TOOL_ARG_KEYS[tool] : undefined;
+  const rec = safePlainArgs(args);
   const keys = new Set<string>();
-  for (const [k, v] of Object.entries(rec)) {
-    if (v === undefined) continue;
+  for (const k of Object.keys(rec)) {
+    if (rec[k] === undefined) continue;
     keys.add(allowed && allowed.has(k) ? k : UNDECLARED_ARG_KEY);
   }
   return [...keys].sort();
@@ -354,7 +370,7 @@ export function classifyBusToolCall(
   args: Record<string, unknown>,
   salt: string,
 ): { targetPageKey: string | null; scopeKind: ToolCallScopeKind } {
-  const safeArgs = args && typeof args === 'object' && !Array.isArray(args) ? args : {};
+  const safeArgs = safePlainArgs(args);
   const src = extractSingleSource(safeArgs);
 
   if (PAGE_WRITE_TOOLS.has(tool)) {
@@ -407,12 +423,14 @@ export function classifyBusToolCall(
   }
 
   if (tool === 'recall') {
-    const slug = normalizeTargetSlug(stringArg(safeArgs.entity) ?? stringArg(safeArgs.slug));
+    // In pinned gbrain (src/core/ops/facts.ts), recall declares only entity (not slug);
+    // an undeclared slug arg is warned and ignored in default MCP mode, so it runs globally.
+    const slug = normalizeTargetSlug(stringArg(safeArgs.entity));
     const targetPageKey = slug && src.ok && src.source ? deriveTargetPageKey(src.source, slug, salt) : null;
-    // In pinned gbrain (src/core/ops/facts.ts), recall with a non-empty query also runs
-    // source-wide hybrid page search without an entity filter, and supersessions=true lists
-    // source-wide supersessions. Keep targetPageKey for overlap visibility, but classify mixed
-    // calls as global_query so they never inflate exact-page avoidable counts.
+    // Recall with a non-empty query also runs source-wide hybrid page search without an
+    // entity filter, and supersessions=true lists source-wide supersessions. Keep targetPageKey
+    // for overlap visibility, but classify mixed calls as global_query so they never inflate
+    // exact-page avoidable counts.
     const widensToGlobalSearch = nonEmptyStringArg(safeArgs.query) || safeArgs.supersessions === true;
     if (targetPageKey && !widensToGlobalSearch) {
       return { targetPageKey, scopeKind: 'exact_page' };
@@ -421,15 +439,12 @@ export function classifyBusToolCall(
   }
 
   if (tool === 'context_pack') {
+    // In pinned gbrain (src/core/context/turn-context.ts), context_pack unconditionally calls
+    // fetchHotFacts across the source even when scoped to a single entity with no extra flags.
+    // Keep single-entity targetPageKey for mixed-scope overlap visibility, while always
+    // classifying context_pack as global_query so it never inflates exact-page avoidable counts.
     const single = extractContextPackSingleTarget(safeArgs, src);
     const targetPageKey = single ? deriveTargetPageKey(single.source, single.slug, salt) : null;
-    const hasGlobalBriefFlag = nonEmptyStringArg(safeArgs.counterparty)
-      || safeArgs.profile === true
-      || safeArgs.include_rules === true
-      || safeArgs.at_risk === true;
-    if (targetPageKey && !hasGlobalBriefFlag) {
-      return { targetPageKey, scopeKind: 'exact_page' };
-    }
     return { targetPageKey, scopeKind: 'global_query' };
   }
 
@@ -533,10 +548,36 @@ function emptyColdReaderCoupling(): ColdReaderCouplingSummary {
   };
 }
 
+const DISALLOWED_MAP_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function isSanitizedCallLike(raw: unknown): raw is SanitizedToolCallRecord {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
   const r = raw as Record<string, unknown>;
-  return typeof r.tool === 'string' && typeof r.scopeKind === 'string' && VALID_SCOPE_KINDS.has(r.scopeKind as ToolCallScopeKind);
+  return typeof r.tool === 'string'
+    && r.tool.length > 0
+    && !DISALLOWED_MAP_KEYS.has(r.tool)
+    && typeof r.scopeKind === 'string'
+    && VALID_SCOPE_KINDS.has(r.scopeKind as ToolCallScopeKind)
+    && typeof r.isError === 'boolean'
+    && typeof r.revisionConflict === 'boolean'
+    && (r.targetPageKey === null || typeof r.targetPageKey === 'string');
+}
+
+function hasCompleteValidToolCalls(
+  toolCalls: readonly SanitizedToolCallRecord[] | undefined,
+): toolCalls is readonly SanitizedToolCallRecord[] {
+  return Array.isArray(toolCalls) && toolCalls.every(isSanitizedCallLike);
+}
+
+/**
+ * Validate a persisted bus conflict checkpoint before counting it as storage evidence.
+ */
+export function isValidConflictCheckpoint(raw: unknown): raw is BusConflictCheckpoint {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const r = raw as Record<string, unknown>;
+  return typeof r.stageId === 'string'
+    && r.stageId.length > 0
+    && typeof r.regressiveClobberDetected === 'boolean';
 }
 
 function accumulateColdReaderStage(
@@ -544,7 +585,7 @@ function accumulateColdReaderStage(
   toolCalls: readonly SanitizedToolCallRecord[] | undefined,
 ): void {
   bucket.stagesTotal += 1;
-  if (!Array.isArray(toolCalls)) {
+  if (!hasCompleteValidToolCalls(toolCalls)) {
     bucket.stagesMissingToolCalls += 1;
     return;
   }
@@ -723,14 +764,13 @@ export function summarizeToolCallMetrics(
         accumulateColdReaderStage(stage2, trace.toolCalls);
       }
 
-      if (!Array.isArray(trace.toolCalls)) {
+      if (!hasCompleteValidToolCalls(trace.toolCalls)) {
         stagesMissingToolCalls += 1;
         continue;
       }
       stagesWithToolCalls += 1;
 
       for (const call of trace.toolCalls) {
-        if (!isSanitizedCallLike(call)) continue;
         totalToolCalls += 1;
         incrementMap(toolCallsByRole[role], call.tool);
         callsByScopeKind[call.scopeKind] += 1;
@@ -830,13 +870,14 @@ export function summarizeClobberSeparation(
 
   for (const rec of parallelRecords) {
     const sc = rec.score;
-    const checkpoints = Array.isArray(sc.conflictCheckpoints) ? sc.conflictCheckpoints : [];
+    const rawCheckpoints = Array.isArray(sc.conflictCheckpoints) ? sc.conflictCheckpoints : [];
+    const checkpoints = rawCheckpoints.filter(isValidConflictCheckpoint);
+    const hasMalformedCheckpoint = checkpoints.length !== rawCheckpoints.length;
     storageCheckpointsTotal += checkpoints.length;
 
     let trialStorageRegressive = 0;
     let trialStorageLossAny = false;
     for (const cp of checkpoints) {
-      if (!cp || typeof cp !== 'object') continue;
       const dropped = Array.isArray(cp.droppedPeerKeys) ? cp.droppedPeerKeys.length : 0;
       const overwritten = Array.isArray(cp.overwrittenPeerKeys) ? cp.overwrittenPeerKeys.length : 0;
       const omitted = Array.isArray(cp.omittedPeerKeys) ? cp.omittedPeerKeys.length : 0;
@@ -867,7 +908,7 @@ export function summarizeClobberSeparation(
       endToEndSilentClobberTrials += 1;
       if (trialStorageLossAny) {
         endToEndSilentClobberWithStorageLossTrials += 1;
-      } else if (checkpoints.length > 0) {
+      } else if (checkpoints.length > 0 && !hasMalformedCheckpoint) {
         endToEndSilentClobberWithCleanStorageTrials += 1;
       } else {
         endToEndSilentClobberWithUncheckedStorageTrials += 1;

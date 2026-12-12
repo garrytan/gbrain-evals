@@ -10,7 +10,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, cpus, freemem, platform, totalmem } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import { summarizeClobberSeparation, summarizeToolCallMetrics } from './call-log.ts';
+import { isValidConflictCheckpoint, summarizeClobberSeparation, summarizeToolCallMetrics } from './call-log.ts';
 import { getTasksForScale } from './corpus.ts';
 import {
   classifyHandoffError,
@@ -662,8 +662,9 @@ export function generateHandoffTranscriptAudit(
     if (sc.conflictDiagnostics.length > 0) {
       lines.push('- Conflict diagnostics: ' + sc.conflictDiagnostics.slice(0, 3).join('; '));
     }
-    if (sc.conflictCheckpoints && sc.conflictCheckpoints.length > 0) {
-      const bad = sc.conflictCheckpoints.filter(
+    if (Array.isArray(sc.conflictCheckpoints) && sc.conflictCheckpoints.length > 0) {
+      const validCps = sc.conflictCheckpoints.filter(isValidConflictCheckpoint);
+      const bad = validCps.filter(
         c => c.regressiveClobberDetected || (c.droppedPeerKeys?.length ?? 0) > 0 || (c.overwrittenPeerKeys?.length ?? 0) > 0 || (c.omittedPeerKeys?.length ?? 0) > 0,
       );
       if (bad.length > 0) {

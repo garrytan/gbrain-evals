@@ -362,10 +362,20 @@ export class GbrainBusPool {
         isErr = coreOut.isErr;
       } catch (err) {
         if (role !== 'seed') {
+          const safeThrownArgs: Record<string, unknown> = {};
+          if (args && typeof args === 'object' && !Array.isArray(args)) {
+            for (const k of Object.keys(args)) {
+              try {
+                safeThrownArgs[k] = args[k];
+              } catch {
+                safeThrownArgs[k] = null;
+              }
+            }
+          }
           const thrownEntry: BusCallLogEntry = {
             agentLabel,
             tool: toolName,
-            args,
+            args: safeThrownArgs,
             isError: true,
             revisionConflict: false,
             resultTokens: 0,

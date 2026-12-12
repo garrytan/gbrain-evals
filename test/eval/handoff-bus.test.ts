@@ -45,6 +45,7 @@ import {
   classifyBusToolCall,
   classifyHandoffError,
   deriveTargetPageKey,
+  sanitizeArgKeys,
   generateHandoffTranscriptAudit,
   sanitizeBusCallLog,
   scoreTaskSubmission,
@@ -1869,7 +1870,7 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
 });
 
 describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupling, writer split, and clobber separation', () => {
-  test('sanitizeBusCallLog strips all raw content/query/error/secret text and derives canonical salted targetPageKey', () => {
+  test('sanitizeBusCallLog strips all raw content/query/error/secret text and derives canonical salted targetPageKey', async () => {
     const sentinelBody = 'PRIVATE_PAGE_BODY_DO_NOT_PERSIST_99182';
     const sentinelQuery = 'PRIVATE_QUERY_STRING_77412';
     const sentinelFact = 'PRIVATE_FACT_TEXT_55201';
@@ -2056,9 +2057,9 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(sanitized[5]!.targetPageKey).toBeNull();
     expect(sanitized[5]!.scopeKind).toBe('global_query');
 
-    // CSV string context_pack.entities parses single target as exact_page; CSV + distinct entity_ref is 2 targets -> global_query
+    // context_pack always fetches source-wide hot facts -> global_query; single CSV target keeps targetPageKey for mixed overlap, multi-target sets null
     expect(sanitized[6]!.targetPageKey).toBe(expectedDefaultKey);
-    expect(sanitized[6]!.scopeKind).toBe('exact_page');
+    expect(sanitized[6]!.scopeKind).toBe('global_query');
     expect(sanitized[7]!.targetPageKey).toBeNull();
     expect(sanitized[7]!.scopeKind).toBe('global_query');
 
@@ -2074,9 +2075,34 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(sanitized[10]!.scopeKind).toBe('global_query');
     expect(sanitized[10]!.argKeys).toEqual([UNDECLARED_ARG_KEY, 'query']);
 
-    // Every exposed bus tool in WRITER_GBRAIN_TOOLS and READER_GBRAIN_TOOLS has a declared arg allowlist
+    // Undeclared recall({ slug }) must NOT derive targetPageKey or exact_page (pinned gbrain recall ignores slug)
+    expect(classifyBusToolCall('recall', { slug: sentinelSlug, question: 'recent' }, 'run-alpha-1')).toEqual({
+      targetPageKey: null,
+      scopeKind: 'global_query',
+    });
+    expect(classifyBusToolCall('recall', { slug: sentinelSlug, query: 'recent' }, 'run-alpha-1')).toEqual({
+      targetPageKey: null,
+      scopeKind: 'global_query',
+    });
+    // Object.prototype tool names must not throw in sanitizeArgKeys
+    expect(sanitizeArgKeys('toString', { secret: 'x' })).toEqual([UNDECLARED_ARG_KEY]);
+    expect(sanitizeArgKeys('constructor', { query: 'x' })).toEqual([UNDECLARED_ARG_KEY]);
+    expect(sanitizeArgKeys('__proto__', { slug: 'x' })).toEqual([UNDECLARED_ARG_KEY]);
+
+    // Every exposed bus tool's declared OPERATION_MANIFEST params must be covered by DECLARED_TOOL_ARG_KEYS
+    const manifestPath = resolve(import.meta.dir, '../../node_modules/gbrain/src/core/operation-manifest.generated.ts');
+    const manifestMod = await import(manifestPath);
+    const opsByName = new Map(
+      (manifestMod.OPERATION_MANIFEST as Array<{ name: string; params?: Record<string, unknown> }>).map(op => [op.name, op]),
+    );
     for (const toolName of [...WRITER_GBRAIN_TOOLS, ...READER_GBRAIN_TOOLS]) {
-      expect(DECLARED_TOOL_ARG_KEYS[toolName]).toBeDefined();
+      const allowed = DECLARED_TOOL_ARG_KEYS[toolName];
+      expect(allowed).toBeDefined();
+      const op = opsByName.get(toolName);
+      expect(op).toBeDefined();
+      for (const paramKey of Object.keys(op?.params ?? {})) {
+        expect(allowed!.has(paramKey)).toBe(true);
+      }
     }
     expect(classifyBusToolCall('context_pack', { entities: sentinelSlug, profile: true }, 'run-alpha-1')).toEqual({
       targetPageKey: expectedDefaultKey,
@@ -2239,7 +2265,7 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
     expect(summary.coldReaderCoupling.finalCold.globalQueryReadCalls).toBe(3);
     expect(summary.coldReaderCoupling.finalCold.listOrMetaReadCalls).toBe(1);
 
-    // Defensive resilience against malformed/corrupted JSONL call entries (__proto__, null, invalid scopeKind)
+    // Malformed/corrupted toolCalls mark stage coverage incomplete and are excluded from coupling denominators
     const corruptedSummary = summarizeToolCallMetrics([
       {
         arm: 'gbrain_bus',
@@ -2250,10 +2276,18 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
             { seq: 0, tool: '__proto__', argKeys: [], targetPageKey: null, scopeKind: 'exact_page', isError: false, revisionConflict: false, resultTokens: 1 },
             { seq: 1, tool: 'get_page', argKeys: [], targetPageKey: null, scopeKind: 'bogus_scope' as never, isError: false, revisionConflict: false, resultTokens: 1 },
           ]),
+          trace('stage-2', [
+            { seq: 0, tool: 'get_page', argKeys: ['slug'], targetPageKey: 'pg_1234', scopeKind: 'exact_page', isError: undefined as unknown as boolean, revisionConflict: false, resultTokens: 10 },
+          ]),
         ],
       },
     ]);
-    expect(corruptedSummary.totalToolCalls).toBe(1);
+    expect(corruptedSummary.coverageComplete).toBe(false);
+    expect(corruptedSummary.stagesWithToolCalls).toBe(0);
+    expect(corruptedSummary.stagesMissingToolCalls).toBe(2);
+    expect(corruptedSummary.totalToolCalls).toBe(0);
+    expect(corruptedSummary.coldReaderCoupling.finalCold.samePageCouplingRate).toBeNull();
+    expect(corruptedSummary.coldReaderCoupling.stage2.samePageCouplingRate).toBeNull();
     expect(Object.prototype.hasOwnProperty.call(corruptedSummary.toolCallsByRole['final-cold'], '__proto__')).toBe(false);
 
     expect(summary.coldReaderCoupling.stage2.stagesWithToolCalls).toBe(1);
@@ -2437,9 +2471,25 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
         }],
       },
     };
-    const auditMd = generateHandoffTranscriptAudit([recCleanStorage, recOmittedOnly, recPostCheckpointErr], { scale: 'default', runId: 'clobber-sep' });
+    // Malformed checkpoints ([{}] / [null]) must classify as unchecked storage (not clean) and never crash audit
+    const recMalformedCp: Stage0JobRecord = {
+      ...recCleanStorage,
+      taskId: 'par-04',
+      score: {
+        ...recCleanStorage.score,
+        taskId: 'par-04',
+        conflictCheckpoints: [{} as never, null as never],
+      },
+    };
+    const malformedSep = summarizeClobberSeparation([recMalformedCp]);
+    expect(malformedSep.storageCheckpointsTotal).toBe(0);
+    expect(malformedSep.endToEndSilentClobberWithCleanStorageTrials).toBe(0);
+    expect(malformedSep.endToEndSilentClobberWithUncheckedStorageTrials).toBe(1);
+
+    const auditMd = generateHandoffTranscriptAudit([recCleanStorage, recOmittedOnly, recPostCheckpointErr, recMalformedCp], { scale: 'default', runId: 'clobber-sep' });
     expect(auditMd).toContain('## Clobber Separation (Storage vs End-to-End');
     expect(auditMd).toContain('clean storage: 2, storage loss: 1');
+    expect(auditMd).toContain('unchecked storage: 1');
     expect(auditMd).toContain('omittedPeerKeys=3');
     expect(auditMd).toContain('omitted=[k2, k3, k4]');
     expect(auditMd).toContain('end-to-end silentClobber with clean storage checkpoints');
@@ -2676,6 +2726,13 @@ describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupli
       expect(closedStats.callLog[1]!.isError).toBe(true);
       expect(closedStats.callLog[1]!.resultTokens).toBe(0);
       expect(closedBus.stats().callLog).toHaveLength(2);
+      // Persisting thrown-call entries through sanitizeBusCallLog must succeed even when original args had a throwing getter
+      const sanitizedThrown = sanitizeBusCallLog(closedStats.callLog, { salt: 'thrown-run' });
+      expect(sanitizedThrown).toHaveLength(2);
+      expect(sanitizedThrown[1]!.tool).toBe('search');
+      expect(sanitizedThrown[1]!.argKeys).toEqual(['query']);
+      expect(sanitizedThrown[1]!.isError).toBe(true);
+      expect(sanitizedThrown[1]!.resultTokens).toBe(0);
     } finally {
       closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
       rmSync(tmp, { recursive: true, force: true });
