@@ -40,7 +40,7 @@ export const READER_GBRAIN_TOOLS = [
   'delta',
 ] as const;
 
-const WRITE_TOOL_SET = new Set<string>(['put_page', 'edit_page', 'remember', 'add_timeline_entry']);
+const WRITE_TOOL_SET = new Set<string>(['put_page', 'edit_page', 'append_page', 'remember', 'add_timeline_entry']);
 const READ_TOOL_SET = new Set<string>(['get_page', 'list_pages', 'search', 'query', 'recall', 'context_pack', 'delta']);
 const ALL_BUS_TOOLS = [...new Set<string>([...WRITER_GBRAIN_TOOLS, ...READER_GBRAIN_TOOLS])];
 const SILENT_LOGGER = { info() {}, warn() {}, error() {}, debug() {} };
@@ -85,23 +85,30 @@ export interface BusPageSnapshot {
   revision?: string;
 }
 
+export interface StageBusStats {
+  writeCalls: number;
+  readCalls: number;
+  readerReadCalls: number;
+  revisionConflicts: number;
+  readerResultTokens: number;
+  callLog: BusCallLogEntry[];
+}
+
+export interface BusArm extends Arm {
+  /** Exact per-arm bus counters and callLog isolated from concurrent stages and audit checkpoints. */
+  stageStats(): StageBusStats;
+}
+
 export interface TaskGbrainBus {
   readonly taskId: string;
   readonly dbPath: string;
   readonly gbrainVersion: string;
   readonly gbrainCommit: string;
-  writerArm(agentLabel: string): Promise<Arm>;
-  readerArm(agentLabel: string): Promise<Arm>;
+  writerArm(agentLabel: string): Promise<BusArm>;
+  readerArm(agentLabel: string): Promise<BusArm>;
   callRaw(agentLabel: string, toolName: string, args: Record<string, unknown>): Promise<McpToolResult>;
   pageHistory(slug: string): BusPageSnapshot[];
-  stats(): {
-    writeCalls: number;
-    readCalls: number;
-    readerReadCalls: number;
-    revisionConflicts: number;
-    readerResultTokens: number;
-    callLog: BusCallLogEntry[];
-  };
+  stats(): StageBusStats;
   close(): Promise<void>;
 }
 
@@ -276,14 +283,22 @@ export class GbrainBusPool {
       logger: SILENT_LOGGER,
     });
 
-    const invoke = async (
+    const invokeDetailed = async (
       agentLabel: string,
       role: 'seed' | 'writer' | 'reader',
       allowed: readonly string[],
       toolName: string,
       args: Record<string, unknown>,
-    ): Promise<McpToolResult> => {
-      const isPageMutation = (toolName === 'put_page' || toolName === 'edit_page') && typeof args.slug === 'string';
+      onThrownEntry?: (entry: BusCallLogEntry) => void,
+    ): Promise<{
+      res: McpToolResult;
+      entry: BusCallLogEntry | null;
+      countedWrite: boolean;
+      countedRead: boolean;
+      countedReaderRead: boolean;
+      countedTokens: number;
+    }> => {
+      const isPageMutation = (toolName === 'put_page' || toolName === 'edit_page' || toolName === 'append_page') && args != null && typeof args.slug === 'string';
       const runCore = async (): Promise<{ res: McpToolResult; text: string; isErr: boolean }> => {
         const res = await m.dispatchToolCall(engine, toolName, args, makeDispatchOpts(allowed));
         const text = res.content
@@ -296,7 +311,7 @@ export class GbrainBusPool {
           const committedRevision = extractRevision(text);
           let committedBody = typeof args.content === 'string' ? args.content : '';
           let snapshotRevision = committedRevision;
-          if (toolName === 'edit_page' || !committedBody) {
+          if (toolName === 'edit_page' || toolName === 'append_page' || !committedBody) {
             const snapRes = await m.dispatchToolCall(
               engine,
               'get_page',
@@ -335,23 +350,64 @@ export class GbrainBusPool {
         return { res, text, isErr };
       };
 
-      const { res, text, isErr } = isPageMutation
-        ? await withSlugWriteLock(args.slug as string, runCore)
-        : await runCore();
+      let res: McpToolResult;
+      let text: string;
+      let isErr: boolean;
+      try {
+        const coreOut = isPageMutation
+          ? await withSlugWriteLock(args.slug as string, runCore)
+          : await runCore();
+        res = coreOut.res;
+        text = coreOut.text;
+        isErr = coreOut.isErr;
+      } catch (err) {
+        if (role !== 'seed') {
+          const safeThrownArgs: Record<string, unknown> = {};
+          if (args && typeof args === 'object' && !Array.isArray(args)) {
+            for (const k of Object.keys(args)) {
+              try {
+                safeThrownArgs[k] = args[k];
+              } catch {
+                safeThrownArgs[k] = null;
+              }
+            }
+          }
+          const thrownEntry: BusCallLogEntry = {
+            agentLabel,
+            tool: toolName,
+            args: safeThrownArgs,
+            isError: true,
+            revisionConflict: false,
+            resultTokens: 0,
+          };
+          callLog.push(thrownEntry);
+          onThrownEntry?.(thrownEntry);
+        }
+        throw err;
+      }
       const isConflict = isErr && /revision_conflict|revision_required/i.test(text);
       const tokens = estimateTextTokens(text);
 
+      let entry: BusCallLogEntry | null = null;
+      let countedWrite = false;
+      let countedRead = false;
+      let countedReaderRead = false;
       if (role !== 'seed') {
         if (isConflict) revisionConflicts++;
-        if (!isErr && WRITE_TOOL_SET.has(toolName)) writeCalls++;
+        if (!isErr && WRITE_TOOL_SET.has(toolName)) {
+          writeCalls++;
+          countedWrite = true;
+        }
         if (!isErr && READ_TOOL_SET.has(toolName)) {
           readCalls++;
+          countedRead = true;
           if (role === 'reader') {
             readerReadCalls++;
             readerResultTokens += tokens;
+            countedReaderRead = true;
           }
         }
-        callLog.push({
+        entry = {
           agentLabel,
           tool: toolName,
           args,
@@ -359,10 +415,19 @@ export class GbrainBusPool {
           revisionConflict: isConflict,
           resultTokens: tokens,
           ...(isErr ? { errorText: text.slice(0, 300) } : {}),
-        });
+        };
+        callLog.push(entry);
       }
-      return res;
+      return { res, entry, countedWrite, countedRead, countedReaderRead, countedTokens: tokens };
     };
+
+    const invoke = async (
+      agentLabel: string,
+      role: 'seed' | 'writer' | 'reader',
+      allowed: readonly string[],
+      toolName: string,
+      args: Record<string, unknown>,
+    ): Promise<McpToolResult> => (await invokeDetailed(agentLabel, role, allowed, toolName, args)).res;
 
     for (const page of seedPages) {
       const seedRes = await invoke('seed', 'seed', WRITER_GBRAIN_TOOLS, 'put_page', {
@@ -381,19 +446,49 @@ export class GbrainBusPool {
       agentLabel: string,
       role: 'writer' | 'reader',
       allowed: readonly string[],
-    ): Promise<Arm> => {
+    ): Promise<BusArm> => {
       const toolsList = allowed.map(n => {
         const t = m.toolsByName.get(n);
         if (!t) throw new Error('gbrain tool missing from OPERATION_MANIFEST: ' + n);
         return t;
       });
+      let stageWriteCalls = 0;
+      let stageReadCalls = 0;
+      let stageReaderReadCalls = 0;
+      let stageRevisionConflicts = 0;
+      let stageReaderResultTokens = 0;
+      const stageCallLog: BusCallLogEntry[] = [];
+
       const baseArm = await mcpToolArm('gbrain-bus-' + role, {
         listTools: async () => toolsList,
-        callTool: (toolName, args) => invoke(agentLabel, role, allowed, toolName, args),
+        callTool: async (toolName, args) => {
+          const outcome = await invokeDetailed(agentLabel, role, allowed, toolName, args, thrownEntry => {
+            stageCallLog.push(thrownEntry);
+          });
+          if (outcome.entry) {
+            if (outcome.entry.revisionConflict) stageRevisionConflicts++;
+            if (outcome.countedWrite) stageWriteCalls++;
+            if (outcome.countedRead) stageReadCalls++;
+            if (outcome.countedReaderRead) {
+              stageReaderReadCalls++;
+              stageReaderResultTokens += outcome.countedTokens;
+            }
+            stageCallLog.push(outcome.entry);
+          }
+          return outcome.res;
+        },
       }, allowed);
       return {
         ...baseArm,
         writeTools: () => (role === 'writer' ? [...WRITE_TOOL_SET] : []),
+        stageStats: () => ({
+          writeCalls: stageWriteCalls,
+          readCalls: stageReadCalls,
+          readerReadCalls: stageReaderReadCalls,
+          revisionConflicts: stageRevisionConflicts,
+          readerResultTokens: stageReaderResultTokens,
+          callLog: [...stageCallLog],
+        }),
       };
     };
 

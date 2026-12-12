@@ -160,6 +160,114 @@ export interface HandoffSubmission {
   rationale: string;
 }
 
+export type ToolCallScopeKind =
+  | 'exact_page'
+  | 'global_query'
+  | 'list_or_meta'
+  | 'write_page'
+  | 'write_fact_or_event'
+  | 'unknown';
+
+/**
+ * Fixture-safe, privacy-sanitized per-call metadata persisted on StageExecutionTrace.
+ * Strictly omits raw page content, query text, fact text, prompt text, errorText, and secrets.
+ */
+export interface SanitizedToolCallRecord {
+  /** 0-based sequential call index within the stage. */
+  seq: number;
+  /** Tool name invoked on the gbrain bus (e.g. get_page, recall, put_page, edit_page). */
+  tool: string;
+  /** Sorted top-level argument key names only (values strictly omitted). */
+  argKeys: string[];
+  /**
+   * Opaque within-run equality key derived solely from canonical (source, slug) when the call
+   * targets a single page/slug (e.g. "pg_<16-hex>"), or null for global/unscoped calls.
+   */
+  targetPageKey: string | null;
+  /** Structural scope classification for Decision-B coupling and writer split analytics. */
+  scopeKind: ToolCallScopeKind;
+  isError: boolean;
+  revisionConflict: boolean;
+  resultTokens: number;
+}
+
+export type StageRoleBucket = 'final-cold' | 'stage-2' | 'writers';
+
+export interface ColdReaderCouplingSummary {
+  stagesTotal: number;
+  stagesWithToolCalls: number;
+  stagesMissingToolCalls: number;
+  /** Cold-reader stages calling non-error get_page(K) AND >=1 non-error secondary exact-page read on the same non-null K. */
+  samePageCoupledStages: number;
+  /** Fraction of stagesWithToolCalls exhibiting exact same-page coupling, or null when stagesWithToolCalls === 0. */
+  samePageCouplingRate: number | null;
+  /** Distinct (stage, targetPageKey) pairs exhibiting exact same-page coupling. */
+  samePageCoupledPagePairs: number;
+  /** Defensible avoidable secondary exact-page reads on coupled (stage, targetPageKey) pairs. */
+  defensibleAvoidableCalls: number;
+  avoidableRecallCalls: number;
+  avoidableTimelineCalls: number;
+  avoidableOtherExactPageCalls: number;
+  totalReadCalls: number;
+  getPageCalls: number;
+  exactPageReadCalls: number;
+  exactPageSecondaryReadCalls: number;
+  /** Mixed-scope global queries (e.g. recall with entity+query, or delta with entities) whose targetPageKey overlapped a successful get_page(K), kept out of defensibleAvoidableCalls. */
+  mixedScopeSamePageCalls: number;
+  globalQueryReadCalls: number;
+  listOrMetaReadCalls: number;
+}
+
+export interface WriterSplitSummary {
+  totalWriteCalls: number;
+  successfulWriteCalls: number;
+  pageWriteCalls: number;
+  successfulPageWriteCalls: number;
+  standaloneWriteCalls: number;
+  successfulStandaloneWriteCalls: number;
+  pageWritesByTool: Record<string, number>;
+  standaloneWritesByTool: Record<string, number>;
+  totalRevisionConflicts: number;
+  revisionConflictsByTool: Record<string, number>;
+}
+
+export interface HandoffToolCallSummary {
+  gbrainBusTrialsTotal: number;
+  stagesTotal: number;
+  stagesWithToolCalls: number;
+  stagesMissingToolCalls: number;
+  coverageComplete: boolean;
+  totalToolCalls: number;
+  toolCallsByRole: Record<StageRoleBucket, Record<string, number>>;
+  callsByScopeKind: Record<ToolCallScopeKind, number>;
+  coldReaderCoupling: {
+    allColdReaders: ColdReaderCouplingSummary;
+    finalCold: ColdReaderCouplingSummary;
+    stage2: ColdReaderCouplingSummary;
+  };
+  writerSplit: WriterSplitSummary;
+}
+
+export interface ClobberSeparationSummary {
+  parallelTrialsTotal: number;
+  /** End-to-end task-level silentClobber === true (includes downstream reader misses or turn caps). */
+  endToEndSilentClobberTrials: number;
+  /** End-to-end silentClobber === true with >=1 captured storage checkpoint and 0 storage clobbers/omissions. */
+  endToEndSilentClobberWithCleanStorageTrials: number;
+  /** End-to-end silentClobber === true accompanied by storage-level clobber or omission. */
+  endToEndSilentClobberWithStorageLossTrials: number;
+  /** End-to-end silentClobber === true with no captured storage checkpoint (e.g. upstream error or non-bus arm). */
+  endToEndSilentClobberWithUncheckedStorageTrials: number;
+  storageCheckpointsTotal: number;
+  busRegressiveClobberCheckpoints: number;
+  trialsWithBusRegressiveClobber: number;
+  droppedPeerKeysTotal: number;
+  overwrittenPeerKeysTotal: number;
+  omittedPeerKeysTotal: number;
+  checkpointsWithDroppedOrOverwrittenKeys: number;
+  checkpointsWithOmittedKeysOnly: number;
+}
+
 export interface StageExecutionTrace {
   stageId: string;
   agentLabel: string;
@@ -173,6 +281,8 @@ export interface StageExecutionTrace {
   outputTokens: number;
   costUsd: number;
   stopReason: string;
+  /** Fixture-safe per-call tool metadata (absent on legacy pre-GST-6574 artifacts). */
+  toolCalls?: SanitizedToolCallRecord[];
   error?: string;
 }
 
@@ -280,6 +390,11 @@ export interface ArmSummary {
   infraErrorCount?: number;
   modelFailureCount?: number;
   busRegressiveClobberCount?: number;
+  endToEndSilentClobberCount?: number;
+  endToEndSilentClobberWithCleanStorageCount?: number;
+  storageDroppedPeerKeyCount?: number;
+  storageOverwrittenPeerKeyCount?: number;
+  storageOmittedPeerKeyCount?: number;
   fourAxes?: FourAxisScores;
   totalCostUsd: number;
   costPerPassedRelayUsd: number | null;
@@ -310,6 +425,8 @@ export interface SelftestReport {
   armSummaries: Record<HandoffArm, ArmSummary>;
   handoffTokenReductionRatio: number;
   stage0Gates: Stage0GateEvaluation;
+  toolCallSummary?: HandoffToolCallSummary;
+  clobberSeparation?: ClobberSeparationSummary;
   mutants: MutantOutcome[];
   durationMs: number;
 }

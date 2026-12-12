@@ -6,6 +6,7 @@
  * input tokens, cost per passed relay, and R139 Stage-0 mechanical gates.
  */
 import { summarizePassK } from '../stats/pass-k.ts';
+import { summarizeClobberSeparation } from './call-log.ts';
 import type {
   ArmSummary,
   ConstraintRule,
@@ -716,6 +717,10 @@ export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): Arm
       );
       const infraErrorCount = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) === 'infra_error').length;
       const modelFailureCount = rows.filter(r => (r.errorCategory ?? classifyHandoffError(r)) === 'model_failure').length;
+      const clobberSep = summarizeClobberSeparation(
+        rows.map(r => ({ arm: r.arm, taskId: r.taskId, score: r })),
+        { arm },
+      );
       const busRegressiveClobberCount = rows.reduce((s, r) => s + (r.busRegressiveClobbers ?? 0), 0);
       const axisList = rows.map(r => r.fourAxes ?? computeTaskFourAxes(r));
       const avg = (pick: (a: FourAxisScores) => number) =>
@@ -733,6 +738,11 @@ export function summarizeArm(arm: HandoffArm, scores: readonly TaskScore[]): Arm
         infraErrorCount,
         modelFailureCount,
         busRegressiveClobberCount,
+        endToEndSilentClobberCount: clobberSep.endToEndSilentClobberTrials,
+        endToEndSilentClobberWithCleanStorageCount: clobberSep.endToEndSilentClobberWithCleanStorageTrials,
+        storageDroppedPeerKeyCount: clobberSep.droppedPeerKeysTotal,
+        storageOverwrittenPeerKeyCount: clobberSep.overwrittenPeerKeysTotal,
+        storageOmittedPeerKeyCount: clobberSep.omittedPeerKeysTotal,
         fourAxes,
       };
     })(),
