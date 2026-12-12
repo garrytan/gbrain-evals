@@ -60,7 +60,7 @@ import { join, resolve } from 'node:path';
 import { pairedBootstrap } from '../refresh-barrier/analyze.ts';
 import { CAUSE_IDS, TAXONOMY_VERSION, UNCLASSIFIED, classify, nightlyFailure, type Cause } from '../failure-causes/index.ts';
 import { cohenKappa } from '../stats/agreement.ts';
-import { harnessCause, readOutcomes, toolErrorCause, UPSTREAM_CAUSES, type Outcome } from './outcome.ts';
+import { checkSuiteDigest, harnessCause, readOutcomes, toolErrorCause, UPSTREAM_CAUSES, type Outcome } from './outcome.ts';
 import type { FixLedger, FixTarget } from '../sota/ledger.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
@@ -173,6 +173,7 @@ export function cellStats(suite: string, reader: string | null, rows: Outcome[],
 }
 
 export function nightCells(manifest: NightManifest, rows: Outcome[]): CellStats[] {
+  for (const row of rows) checkSuiteDigest(manifest.suites, row);
   const out: CellStats[] = [];
   for (const s of manifest.suites) {
     const mine = rows.filter(r => r.suite === s.id);
@@ -407,7 +408,10 @@ export const heldWatches = (dir: string): Watch[] => {
   return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as { watches?: Watch[] }).watches ?? [] : [];
 };
 
-export const loadNight = (dir: string) => ({ manifest: JSON.parse(readFileSync(join(dir, 'night.json'), 'utf8')) as NightManifest, rows: readOutcomes(join(dir, 'outcomes.jsonl')) });
+export function loadNight(dir: string) {
+  const manifest = JSON.parse(readFileSync(join(dir, 'night.json'), 'utf8')) as NightManifest;
+  return { manifest, rows: readOutcomes(join(dir, 'outcomes.jsonl'), manifest.suites) };
+}
 
 const pct = (x: number | null) => (x === null ? 'n/a' : `${(x * 100).toFixed(1)}%`);
 const usd = (x: number | null) => (x === null ? 'n/a' : `$${x.toFixed(4)}`);

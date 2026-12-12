@@ -1,10 +1,10 @@
 import { afterAll, describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { evaluateFamily, validateFamily, type ComparisonFamily } from '../../eval/runner/stats/gates.ts';
 import { clusteredPairedDelta, superiorityP } from '../../eval/runner/stats/paired.ts';
-import { newSpec, templateSources, validateSpec, type Plan } from '../../eval/runner/decisions/spec.ts';
+import { memoryQaSource, newSpec, templateSources, validateSpec, type Plan } from '../../eval/runner/decisions/spec.ts';
 import { computeSplit, loadSplit, splitOrder } from '../../eval/runner/decisions/splits.ts';
 import { DecideError, exitCodeFor, renderOperatorMessage } from '../../eval/runner/decisions/errors.ts';
 import { beamGroupDates, beamManifest, loadFixture, occurrenceId, renderSessionPage, DATASET_ROOT, LOCOMO_FILE, loadLocomo } from '../../eval/runner/memory-qa/corpus.ts';
@@ -171,6 +171,54 @@ describe('corpus and scoring', () => {
 });
 
 describe('dev workflow', () => {
+  test('matching partial arms cannot pass a development verdict', async () => {
+    const out = join(tmp, 'coverage');
+    mkdirSync(out);
+    const spec = newSpec({ decisionId: 'coverage', plan: 'P2', title: 'coverage', verdictType: 'quality', candidate: null, baseline: null });
+    const source = memoryQaSource('lme-s', { primary: true, embed: 'hash' });
+    spec.sources = [source];
+    writeFileSync(join(out, 'decision.json'), JSON.stringify(spec));
+    const save = (index: number, count: number, run_status = 'complete', expected = 50, offset = index * 50, selection = {}) => {
+      for (const [k, arm] of ['baseline', 'candidate'].entries()) {
+        const dir = join(out, 'runs', source.id, arm, `shard-${index}`);
+        mkdirSync(dir, { recursive: true });
+        writeFileSync(join(dir, 'receipt.json'), JSON.stringify({
+          kind: 'memory-qa-arm', run_status, invalid_reasons: run_status === 'invalid' ? ['invalid'] : [],
+          benchmark: source.benchmark, split: source.split,
+          selection: { shard: { index, count }, questions_expected: expected, limit: null, categories: null, seed: spec.seed, ...selection }, counts: { rows: 50 },
+        }));
+        writeFileSync(join(dir, 'rows.ndjson'), rows(50, i => ({
+          id: `q${offset + i}`, conversation: `c${offset + i}`, abstention: false,
+          recall_all_at_5: k, recall_any_at_5: k, ndcg_at_10: k, latency_ms: 1,
+        })).map(r => JSON.stringify(r)).join('\n'));
+      }
+    };
+    const check = async (pass = false) => {
+      expect(await main(['verdict', '--decision', out])).toBe(pass ? 0 : 4);
+      const verdict = JSON.parse(readFileSync(join(out, 'runs', 'verdict.json'), 'utf8'));
+      expect(verdict.overall).toBe(pass ? 'pass' : 'invalid');
+      if (!pass) expect(verdict.sources[0].family).toBeUndefined();
+    };
+    save(0, 1, 'partial', 100);
+    await check();
+    save(0, 1, 'invalid');
+    await check();
+    save(0, 1, 'complete', 100);
+    await check();
+    for (const selection of [{ limit: 50 }, { ids: 50 }, { seed: spec.seed + 1 }, { categories: ['temporal-reasoning'] }]) {
+      save(0, 1, 'complete', 50, 0, selection);
+      await check();
+    }
+    save(0, 2);
+    await check();
+    save(1, 3);
+    await check();
+    save(1, 2, 'complete', 50, 0);
+    await check();
+    save(1, 2);
+    await check(true);
+  });
+
   test('paid flags reach only sources that spend money, and only with a budget run', () => {
     const spec = newSpec({ decisionId: 'p7-jobs', plan: 'P7', title: 't', verdictType: 'quality', candidate: null, baseline: null });
     const jobs = planJobs(spec, '/r', { shards: 2, only: null, budgetRunId: 'run-1' });

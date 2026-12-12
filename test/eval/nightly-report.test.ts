@@ -199,7 +199,7 @@ describe('the diff against an earlier night', () => {
   });
 
   test('a changed suite digest starts a new baseline: nothing is compared or flagged', () => {
-    const tonight = { manifest: manifest([{ id: 'suite-a', digest: 'digest-b' }]), rows: trials(Array(20).fill(0)) };
+    const tonight = { manifest: manifest([{ id: 'suite-a', digest: 'digest-b' }]), rows: trials(Array(20).fill(0), 3, { suite_digest: 'digest-b' }) };
     const c = compareNights(tonight, previous, 'previous');
     expect(c.flags).toEqual([]);
     expect(c.suites).toEqual([{ suite: 'suite-a', reader: 'gpt-6.1-sol', compared: false, reason: 'suite digest changed (digest-a to digest-b), so tonight starts a new baseline' }]);
@@ -633,4 +633,3 @@ describe('a matrix night whose stable leg was skipped compares master with last 
     expect(compareNights(sameSettings, next, 'previous').suites.find(s => s.reader === 'gemini-4-neon')?.compared).toBe(true);
   });
 });
-

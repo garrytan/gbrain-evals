@@ -1557,6 +1557,43 @@ function geminiUsageCost(request: RequestPrice, responseBody: unknown): { usd: n
   return { usd, input_tokens: inputTokens, output_tokens: outputTokens };
 }
 
+function* streamEvents(text: string): Generator<Record<string, any>> {
+  for (const line of text.split('\n')) {
+    if (!line.startsWith('data:')) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === '[DONE]') continue;
+    let event;
+    try { event = JSON.parse(data); } catch { continue; }
+    if (event && typeof event === 'object') yield event;
+  }
+}
+
+export function sseUsage(text: string, provider?: string): Record<string, unknown> | null {
+  let merged: Record<string, unknown> = {};
+  let anthropic = provider === 'anthropic';
+  let complete = false;
+  for (const event of streamEvents(text)) {
+    if (event.type === 'message_start') {
+      anthropic = true;
+      complete = false;
+      merged = {};
+    } else if (event.type === 'message_delta') {
+      anthropic = true;
+      const output = event.usage?.output_tokens;
+      complete = Number.isSafeInteger(merged.input_tokens) && Number(merged.input_tokens) >= 0 && Number.isSafeInteger(output) && output >= 0;
+    } else if (anthropic) {
+      if (event.type === 'error') break;
+      continue;
+    }
+    for (const u of [event.usage, event.response?.usage, event.message?.usage]) {
+      if (!u || typeof u !== 'object') continue;
+      for (const [k, v] of Object.entries(u)) if (typeof v === 'number' || (v && typeof v === 'object')) merged[k] = v;
+    }
+  }
+  if (anthropic && !complete) return null;
+  return Object.keys(merged).length ? merged : null;
+}
+
 /**
  * Cost from a server-sent-events response body, or null when no usage can be
  * decoded (the caller then charges the reservation). OpenAI chat streams carry
@@ -1566,24 +1603,19 @@ function geminiUsageCost(request: RequestPrice, responseBody: unknown): { usd: n
  * chunk carries `usageMetadata` and the last one is final.
  */
 export function streamUsageCost(price: RequestPrice, sse: string): { usd: number; input_tokens: number; output_tokens: number } | null {
-  let usage: Record<string, unknown> | null = null;
-  let gemini: unknown = null;
-  for (const line of sse.split(/\r?\n/)) {
-    if (!line.startsWith('data:')) continue;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    let event: Record<string, any>;
-    try { event = JSON.parse(data); } catch { continue; }
-    if (!event || typeof event !== 'object') continue;
-    if (price.provider === 'gemini' && price.usage !== 'openai') { if (event.usageMetadata) gemini = event; continue; }
-    if (event.type === 'message_start' && event.message?.usage) usage = { ...event.message.usage };
-    else if (event.type === 'message_delta' && event.usage) usage = { ...(usage ?? {}), ...event.usage };
-    else if (typeof event.type === 'string' && event.type.startsWith('response.') && event.response?.usage) usage = event.response.usage;
-    else if (event.x_groq?.usage) usage = event.x_groq.usage;
-    else if (event.usage && typeof event.usage === 'object') usage = event.usage;
+  if (price.provider === 'anthropic') {
+    const usage = sseUsage(sse, price.provider);
+    return usage ? usageCost(price, { usage }) : null;
   }
-  if (price.provider === 'gemini' && price.usage !== 'openai') return gemini ? usageCost(price, gemini) : null;
-  return usage ? usageCost(price, { usage }) : null;
+  let response: unknown = null;
+  for (const event of streamEvents(sse)) {
+    if (price.provider === 'gemini' && price.usage !== 'openai') {
+      if (event.usageMetadata) response = event;
+    } else if (typeof event.type === 'string' && event.type.startsWith('response.') && event.response?.usage) response = event.response;
+    else if (event.x_groq?.usage) response = event.x_groq;
+    else if (event.usage && typeof event.usage === 'object') response = event;
+  }
+  return response ? usageCost(price, response) : null;
 }
 
 /**
@@ -1699,24 +1731,6 @@ export const paidRequestGuardActive = (): boolean => active !== null && globalTh
 /** Most recent OpenAI responses remembered for continuation pricing. */
 const CHAIN_MEMORY = 100_000;
 
-/** Provider usage from a server-sent-events body: OpenAI `usage` chunks and `response.completed`, Anthropic `message_start` and `message_delta`. */
-export function sseUsage(text: string): Record<string, unknown> | null {
-  const merged: Record<string, unknown> = {};
-  let found = false;
-  for (const line of text.split('\n')) {
-    if (!line.startsWith('data:')) continue;
-    const data = line.slice(5).trim();
-    if (!data || data === '[DONE]') continue;
-    let obj: Record<string, any>;
-    try { obj = JSON.parse(data); } catch { continue; }
-    for (const u of [obj?.usage, obj?.response?.usage, obj?.message?.usage]) {
-      if (!u || typeof u !== 'object') continue;
-      for (const [k, v] of Object.entries(u)) if (typeof v === 'number' || (v && typeof v === 'object')) { merged[k] = v; found = true; }
-    }
-  }
-  return found ? merged : null;
-}
-
 /**
  * Route every fetch to a paid host through the ledger: price, reserve, send,
  * then reconcile from the response usage. A refused reservation rejects the
@@ -1759,7 +1773,7 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
       // A streamed response is read to its end (the caller still gets the whole stream) and settled from its usage events.
       let text: string;
       try { text = await response.clone().text(); } catch { return rejected; }
-      const usage = sseUsage(text);
+      const usage = sseUsage(text, price.provider);
       return (usage ? usageCost(price, { usage }) : null) ?? rejected;
     }
     let parsed: unknown;

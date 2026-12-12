@@ -22,6 +22,7 @@ import { NightlyCache } from '../../eval/runner/nightly/judge-cache.ts';
 import { buildDevSet } from '../../eval/runner/nightly/select-devset.ts';
 import { keylessEnv } from '../../eval/runner/nightly/keyless.ts';
 import { harnessCause, qualifiedModel, readOutcomes, resumable, type Outcome } from '../../eval/runner/nightly/outcome.ts';
+import { loadNight, nightCells } from '../../eval/runner/nightly/report.ts';
 import { main, nightCommit, parseArgs, planSuites, remoteTags, requirementGap, resolveRef, resolveStable, resumePlan, runsReader, STABLE_SKIP_RELEASES, stableLegSkip, TIERS } from '../../eval/runner/nightly/run.ts';
 import { isContentMiss, isExpectedRefusal, recordedCalls, replayItems } from '../../eval/runner/nightly/tool-contract.ts';
 
@@ -60,9 +61,35 @@ describe('tiers and the ancestor check', () => {
     expect(TIERS.nightly.readers).toEqual(['gemini-4-neon']);
     expect(runsReader({ kind: 'agent' }, 'gemini-4-neon')).toBe(true);
     expect(runsReader({ kind: 'agent' }, 'particle-1')).toBe(false);
-    const saved = { fake: false, suites: [{ id: 'cat40-hard-m', digest: 'd', k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'], status: 'pending' as const }] };
+    const saved = { fake: false, suites: [{ id: 'cat40-hard-m', digest: m.find(r => r.suite.id === 'cat40-hard-m')!.digest, k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'], status: 'pending' as const }] };
     expect(resumePlan(m, saved).find(r => r.suite.id === 'cat40-hard-m')?.readers).toEqual(['claude-opus-5-5', 'gpt-6.2-sol']);
     expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'claude-opus-5-5': 'gpt-6.3-astra', 'gemini-4-neon': 'gpt-6.3-astra' });
+  });
+
+  test('nightly resume and reports refuse old rows after the suite changes', () => {
+    const suite = devset.suites.find(s => s.id === 'system-smokes')!;
+    const smoke = (id: string, config = {}) => planSuites({
+      ...devset, suites: [{ ...suite, config, items: [{ id, role: 'canary' }] }],
+    }, parseArgs(['--out', '/tmp/x', '--tier', 'nightly']))[0]!;
+    const status = (r: SuiteRun) => ({ id: r.suite.id, digest: r.digest, k: r.k, readers: r.readers, items: r.items.length, status: 'ran' as const });
+    const old = smoke('removed'), current = smoke('current');
+    for (const fake of [false, true]) {
+      const saved = { fake, suites: [status(old)] };
+      expect(resumePlan([old], saved)).toEqual([old]);
+      expect(() => resumePlan([current], saved)).toThrow(/digest/);
+      expect(() => resumePlan([smoke('removed', { changed: true })], saved)).toThrow(/digest/);
+    }
+    const row = (r: SuiteRun, pass: boolean) => outcome(r, { night: 'unit', ref: 'master', sha: 'same' }, { item: r.items[0]!.id, pass });
+    const dir = tmp();
+    try {
+      writeFileSync(join(dir, 'night.json'), JSON.stringify({ suites: [status(current)] }));
+      const { manifest } = loadNight(dir);
+      const a = row(old, true), b = row(current, false);
+      expect(nightCells(manifest, [b])[0]).toMatchObject({ items: 1, pass1: 0 });
+      expect(() => nightCells(manifest, [a, b])).toThrow(/digest/);
+      writeFileSync(join(dir, 'outcomes.jsonl'), [JSON.stringify({ ...a, item: b.item }), JSON.stringify(b)].join('\n'));
+      expect(() => loadNight(dir)).toThrow(/digest/);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
   test('matrix on stable: Cat 40 world M runs one trial (its config\'s stable_trials), the write-agent suites keep three, master keeps three, and --k still wins', () => {
@@ -758,4 +785,3 @@ describe('a matrix night skips its stable leg when stable is within two releases
     expect(JSON.parse(logged[0]!)).toMatchObject({ skip: true, stable_version: '0.1.0', newer_releases: ['v0.2.0'] });
   }, 60_000);
 });
-

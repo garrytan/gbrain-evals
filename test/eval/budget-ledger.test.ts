@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   BudgetExceededError, BudgetRun, budgetOptionsFrom, CHAT_PRICE_OVERRIDES, chatPrice, closeLedgers, closeRun, HARNESS_CHAT_PRICES, initLedger, installPaidRequestGuard, ledgerStatus, ledgerTestHooks,
-  ledgerPaths, ledgerTotals, priceRequest, readLedger, receiptCost, reservationUsd, responseUsd, runInBatchLane, setProgramCap, setRunBudget, startPaidRun, streamUsageCost, UnpricedUsageError, usageCost, verifyLedger,
+  ledgerPaths, ledgerTotals, priceRequest, readLedger, receiptCost, reservationUsd, responseUsd, runInBatchLane, setProgramCap, setRunBudget, sseUsage, startPaidRun, streamUsageCost, UnpricedUsageError, usageCost, verifyLedger,
 } from '../../eval/runner/budget-ledger.ts';
 import { rowCost } from '../../eval/runner/batch/ledger.ts';
 import Anthropic from '@anthropic-ai/sdk';
@@ -797,8 +797,58 @@ describe('a request the provider rejects before generating does not book its res
 });
 
 describe('streamed responses settle from their usage events', () => {
+  test('the fetch guard does not settle native Gemini from partial stream metadata', async () => {
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:streamGenerateContent?alt=sse';
+    const body = { contents: [{ role: 'user', parts: [{ text: 'hi' }] }], generationConfig: { maxOutputTokens: 1000 } };
+    const sse = 'data: {"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":1}}\n\ndata: {"error":{"code":503}}\n\n';
+    const run = BudgetRun.openLease({ runId: 'unit', leaseUsd: 1, ledgerPath: freshPath() });
+    const guard = installPaidRequestGuard(run, {
+      fetchImpl: (async () => new Response(sse, { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch,
+    });
+    try {
+      await fetch(url, { method: 'POST', body: JSON.stringify(body) });
+      expect(run.summary().charged_reservations).toBe(1);
+    } finally { guard.uninstall(); }
+  });
+
+  test('nullable Anthropic deltas preserve earlier input and cache counts', () => {
+    const price = priceRequest('https://api.anthropic.com/v1/messages', { ...anthropicBody, model: 'claude-opus-5-5' })!;
+    const input = { input_tokens: 150000, cache_creation_input_tokens: 50000, cache_read_input_tokens: 60000 };
+    const sse = [
+      { type: 'message_start', message: { usage: { ...input, output_tokens: 1 } } },
+      { type: 'message_delta', usage: { input_tokens: null, cache_creation_input_tokens: null, cache_read_input_tokens: null, output_tokens: 200 } },
+    ].map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
+    const usage = { ...input, output_tokens: 200 };
+    expect(sseUsage(sse)).toEqual(usage);
+    expect(streamUsageCost(price, sse)).toEqual(usageCost(price, { usage }));
+  });
+
+  test('only cumulative Anthropic output releases the unused reservation', async () => {
+    const url = 'https://api.anthropic.com/v1/messages';
+    const body = { model: 'claude-opus-5-5', messages: [{ role: 'user', content: 'x' }], max_tokens: 8192, stream: true };
+    const price = priceRequest(url, body)!;
+    const reserve = reservationUsd(price);
+    const start = { type: 'message_start', message: { usage: { input_tokens: 12, output_tokens: 1 } } };
+    const text = { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'item '.repeat(1000) } };
+    const end = { type: 'message_delta', usage: { output_tokens: 1001 } };
+    for (const last of [end, { type: 'error', error: { type: 'overloaded_error' } }, null, { type: 'message_delta', usage: {} }]) {
+      const sse = [start, text, last].filter(Boolean).map(e => `data: ${JSON.stringify(e)}\n\n`).join('');
+      const run = BudgetRun.openLease({ runId: 'unit', leaseUsd: reserve * 1.05, ledgerPath: freshPath() });
+      const guard = installPaidRequestGuard(run, {
+        fetchImpl: (async () => new Response(sse, { headers: { 'content-type': 'text/event-stream' } })) as unknown as typeof fetch,
+      });
+      try {
+        await fetch(url, { method: 'POST', body: JSON.stringify(body) });
+        const expected = last === end ? usageCost(price, { usage: { input_tokens: 12, output_tokens: 1001 } }) : null;
+        expect(sseUsage(sse)).toEqual(last === end ? { input_tokens: 12, output_tokens: 1001 } : null);
+        expect(streamUsageCost(price, sse)).toEqual(expected);
+        expect(run.summary()).toMatchObject({ actual_usd: expected?.usd ?? reserve, charged_reservations: expected ? 0 : 1 });
+        expect(() => run.reserve(reserve, 'retry')).toThrow(BudgetExceededError);
+      } finally { guard.uninstall(); }
+    }
+  });
+
   test('Anthropic message_start plus message_delta, and OpenAI response.completed', async () => {
-    const { sseUsage, usageCost, priceRequest } = await import('../../eval/runner/budget-ledger.ts');
     const anthropic = [
       'event: message_start', 'data: {"type":"message_start","message":{"id":"m","usage":{"input_tokens":12,"cache_creation_input_tokens":1000,"cache_read_input_tokens":5000,"output_tokens":1}}}', '',
       'event: content_block_delta', 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}', '',

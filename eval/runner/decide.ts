@@ -288,19 +288,57 @@ function composeId(row: Row, src: Source): string {
   return String(getPath(row, src.id_field ?? 'id'));
 }
 
-export function loadArmRows(runs: string, src: Source, arm: 'baseline' | 'candidate'): { rows: Row[]; receipts: Array<Record<string, unknown>> } {
+export function loadArmRows(runs: string, src: Source, arm: 'baseline' | 'candidate', seed: number) {
   const dir = join(runs, src.id, arm);
   if (!existsSync(dir)) throw decideError({ code: 'ROWS_MISSING', message: `no ${arm} run for ${src.id} under ${dir}`, why: 'the verdict pairs rows from both arms',
     fix: { next: 'run', argv: [...DECIDE, 'dev', '--decision', dirname(runs), '--only', src.id] } });
   const receipts: Array<Record<string, unknown>> = [];
+  const coverageErrors: string[] = [];
   let rows: Row[] = [];
   if (src.kind === 'memory-qa') {
-    for (const shard of readdirSync(dir).filter(d => d.startsWith('shard-')).sort()) {
+    const shards = readdirSync(dir).filter(d => d.startsWith('shard-')).sort();
+    const seen = new Set<string>();
+    if (!shards.length) coverageErrors.push(`${arm}: no shards`);
+    for (const shard of shards) {
       const r = join(dir, shard, 'receipt.json');
       if (!existsSync(r)) throw decideError({ code: 'ROWS_MISSING', message: `${src.id} ${arm} ${shard} has no receipt (the arm did not finish)`, why: 'partial arms are never paired',
         artifact: join(dir, shard, 'process.log'), fix: { next: 'run', argv: [...DECIDE, 'dev', '--decision', dirname(runs), '--only', src.id] } });
-      receipts.push(JSON.parse(readFileSync(r, 'utf8')));
-      rows = rows.concat(loadRows(join(dir, shard, 'rows.ndjson'), { idField: 'id' }).rows);
+      const label = `${arm} ${shard}`;
+      let receipt;
+      try { receipt = JSON.parse(readFileSync(r, 'utf8')); } catch { receipt = null; }
+      if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)) {
+        coverageErrors.push(`${label}: unreadable receipt`);
+        continue;
+      }
+      receipts.push(receipt);
+      const selection = receipt.selection;
+      if (receipt.benchmark !== src.benchmark || receipt.split !== src.split || selection?.seed !== seed
+        || selection.limit !== (src.limit ?? null) || selection.ids != null
+        || JSON.stringify(selection.categories) !== JSON.stringify(src.categories?.length ? src.categories : null)) {
+        coverageErrors.push(`${label}: question selection does not match the decision spec`);
+      }
+      const { index, count } = receipt.selection?.shard ?? {};
+      if (receipt.kind !== 'memory-qa-arm' || receipt.run_status !== 'complete') {
+        coverageErrors.push(`${label}: expected a complete memory-qa arm, got ${receipt.run_status}`);
+      }
+      if (count !== shards.length || !Number.isSafeInteger(index) || index < 0 || index >= count || shard !== `shard-${index}`) {
+        coverageErrors.push(`${label}: declared shard ${index}/${count}, found ${shards.length} shard directories`);
+      }
+      const path = join(dir, shard, 'rows.ndjson');
+      const part = existsSync(path) ? loadRows(path, { idField: 'id' }).rows : [];
+      const latest = new Map(part.map(row => [row.id, row]));
+      const expected = receipt.selection?.questions_expected;
+      if (expected !== latest.size || receipt.counts?.rows !== latest.size) {
+        coverageErrors.push(`${label}: expected ${expected} questions, receipt reports ${receipt.counts?.rows}, found ${latest.size} unique rows`);
+      }
+      for (const [id, row] of latest) {
+        if (typeof id !== 'string' || !id || seen.has(id)) {
+          coverageErrors.push(`${label}: missing question id or repeated across shards: ${id}`);
+          break;
+        }
+        seen.add(id);
+        rows.push(row);
+      }
     }
   } else {
     const r = join(dir, 'receipt.json');
@@ -316,7 +354,7 @@ export function loadArmRows(runs: string, src: Source, arm: 'baseline' | 'candid
       for (const d of derive) { const v = getPath(row, d.from); if (v !== undefined) out[d.field] = v === d.equals ? 1 : 0; }
       return out;
     }),
-    receipts,
+    receipts, coverageErrors,
   };
 }
 
@@ -337,9 +375,11 @@ export interface SourceVerdict {
 }
 
 export function sourceVerdict(spec: DecisionSpec, runs: string, src: Source): SourceVerdict {
-  const base = loadArmRows(runs, src, 'baseline');
-  const cand = loadArmRows(runs, src, 'candidate');
+  const base = loadArmRows(runs, src, 'baseline', spec.seed);
+  const cand = loadArmRows(runs, src, 'candidate', spec.seed);
   const invalid = [...base.receipts, ...cand.receipts].flatMap(r => (r.run_status === 'invalid' ? (r.invalid_reasons as string[] ?? ['run marked invalid']) : []));
+  invalid.push(...base.coverageErrors, ...cand.coverageErrors);
+  if (src.kind === 'memory-qa' && base.receipts.length !== cand.receipts.length) invalid.push('arms have different shard counts');
   const arms = { baseline: base.receipts.map(r => r.product ?? r.gbrain_version ?? null)[0], candidate: cand.receipts.map(r => r.product ?? r.gbrain_version ?? null)[0] };
   if (invalid.length) return { source: src.id, verdict: 'invalid', invalid_reasons: invalid, arms };
   const out: SourceVerdict = { source: src.id, verdict: 'report_only', arms };

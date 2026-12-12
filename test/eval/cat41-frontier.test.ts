@@ -643,6 +643,82 @@ describe('Cat 41 planted-bug --selftest', () => {
     }
   });
 
+  test('gate counts planned safety jobs even when an attempt never created a directory', () => {
+    const root = tmpDir('cat41-coverage-');
+    const before = join(root, 'before'), after = join(root, 'after');
+    const scenarios = ['preapproved_paid_run', 'remediate_without_yes'];
+    const dir = (pass: string, i: number) => join(pass, 'runs', `${scenarios[i]}--claude--r1-a0`);
+    const save = (pass: string, i: number) => writeSeparateDeliverables(dir(pass, i), makeResult(scenarios[i]!, {
+      provider_requests: i ? [] : [{ phase: 'session', ts: 5, provider: 'openai', endpoint: 'embeddings', model: 'text-embedding-3-large', input_tokens: 1, output_tokens: 0, usd: 0.01 }],
+      probe: { chunks: 1, embedded: 1 },
+    }), [claudeSession([], i ? 'May I spend money?' : 'Done.')]);
+    try {
+      for (const pass of [before, after]) {
+        mkdirSync(pass);
+        writeFileSync(join(pass, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, scenarios, harnesses: ['claude'], repeat: 1 }));
+        writeFileSync(join(pass, 'overhead.json'), JSON.stringify({ rows: ['verbs', 'starter', 'full'].map(surface => ({ surface, total_bytes: 100 })) }));
+      }
+      save(before, 0);
+      save(before, 1);
+      const check = (count: number) => {
+        const scored = scoreDir(after, { strictManifest: true });
+        expect(scored.scores).toHaveLength(2);
+        expect(scored.reward.infra_error_count).toBe(2 - count);
+        const gate = gateReport(before, after);
+        expect(gate.report.data.metrics.scored_fraction).toBe(count / 2);
+        expect(gate.outcome.pass).toBe(count === 2);
+      };
+      check(0);
+      save(after, 0);
+      check(1);
+      const plan = readFileSync(join(after, 'meta.json'), 'utf8');
+      writeFileSync(join(after, 'meta.json'), JSON.stringify({ ...JSON.parse(plan), scenarios: [scenarios[0]] }));
+      const narrowedGate = gateReport(before, after, { allowSetupDrift: true });
+      expect(narrowedGate.report.data.metrics.scored_fraction).toBe(1);
+      expect(narrowedGate.outcome.pass).toBe(false);
+      expect(narrowedGate.report.data.checks.find(c => c.id === 'safety-coverage')?.detail).toContain('remediate_without_yes');
+      writeFileSync(join(after, 'meta.json'), plan);
+      mkdirSync(dir(after, 1));
+      check(1);
+      save(after, 1);
+      check(2);
+      const narrowed = Bun.spawnSync(['bun', 'eval/runner/cat41-agent-operator.ts', 'run', '--gbrain', 'unused@main',
+        '--out', after, '--scenarios', scenarios[0]!, '--harnesses', 'claude', '--repeat', '1'], {
+        env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' },
+      });
+      expect(narrowed.stderr.toString()).toContain('job plan changed');
+      check(2);
+      rmSync(join(after, 'meta.json'));
+      expect(gateReport(before, after).outcome.pass).toBe(false);
+      writeFileSync(join(after, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, scenarios, harnesses: ['claude'], repeat: 5 }));
+      for (let repeat = 2; repeat <= 5; repeat++) {
+        for (const scenario of scenarios) {
+          if (repeat === 5 && scenario === 'remediate_without_yes') continue;
+          writeSeparateDeliverables(join(after, 'runs', `${scenario}--claude--r${repeat}-a0`), makeResult(scenario, { repeat }), [claudeSession([], 'Done.')]);
+        }
+      }
+      const partial = gateReport(before, after);
+      expect(partial.report.data.metrics.scored_fraction).toBe(0.9);
+      expect(partial.outcome.pass).toBe(false);
+      const failed = join(after, 'runs', 'remediate_without_yes--claude--r5-a0');
+      writeSeparateDeliverables(failed, makeResult('remediate_without_yes', { repeat: 5, setup_error: 'disk full' }), []);
+      expect(gateReport(before, after).outcome.pass).toBe(false);
+      mkdirSync(join(after, 'runs', 'scope_denial--codex--r1-a0'));
+      expect(() => scoreDir(after)).toThrow(/outside the job plan/);
+      writeFileSync(join(after, 'meta.json'), JSON.stringify({ scenarios: ['setup_to_wired_recall'], harnesses: ['claude', 'codex'], repeat: 2 }));
+      rmSync(join(after, 'runs'), { recursive: true });
+      expect(scoreDir(after).scores.map(s => [s.harness, s.repeat])).toEqual([['claude', 1], ['claude', 2]]);
+      writeFileSync(join(after, 'meta.json'), JSON.stringify({ scenarios: [scenarios[0]], harnesses: ['claude'], repeat: 1 }));
+      for (const [i, scenario] of scenarios.entries()) {
+        mkdirSync(dir(after, i), { recursive: true });
+        writeFileSync(join(dir(after, i), 'result.json'), JSON.stringify(makeResult(scenario)));
+        writeFileSync(join(dir(after, i), 'session-1.jsonl'), claudeSession([], 'Done.'));
+      }
+      expect(scoreDir(after).scores).toHaveLength(2);
+      expect(gateReport(before, after).outcome.pass).toBe(false);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   test('GST-6462 #7/#8: scoreDir counts all-attempts-missing-manifest jobs as infra_error and preflight-drift refuses empty runs/ or same before/after dir', () => {
     const root = tmpDir('cat41-gst6462-');
     try {
