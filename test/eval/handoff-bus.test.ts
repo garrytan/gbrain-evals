@@ -38,14 +38,22 @@ import {
   runKeylessSelftest,
   runStage0Paid,
   runTaskArmLive,
+  classifyBusToolCall,
   classifyHandoffError,
+  deriveTargetPageKey,
+  generateHandoffTranscriptAudit,
+  sanitizeBusCallLog,
   scoreTaskSubmission,
   selectTasks,
   summarizeArm,
+  summarizeClobberSeparation,
+  summarizeToolCallMetrics,
   validateAllowedModel,
   validatePaidStage0Gate,
   withBudgetGuard,
   type HandoffSubmission,
+  type SanitizedToolCallRecord,
+  type Stage0JobRecord,
   type TaskTelemetry,
 } from '../../eval/runner/handoff-bus/index.ts';
 
@@ -1855,3 +1863,747 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
     }
   }, 45_000);
 });
+
+describe('GST-6574 fixture-safe callLog persistence, Decision-B same-page coupling, writer split, and clobber separation', () => {
+  test('sanitizeBusCallLog strips all raw content/query/error/secret text and derives canonical salted targetPageKey', () => {
+    const sentinelBody = 'PRIVATE_PAGE_BODY_DO_NOT_PERSIST_99182';
+    const sentinelQuery = 'PRIVATE_QUERY_STRING_77412';
+    const sentinelFact = 'PRIVATE_FACT_TEXT_55201';
+    const sentinelDetail = 'PRIVATE_TIMELINE_DETAIL_44109';
+    const sentinelErr = 'ERROR_ECHO_SECRET_PAYLOAD_33102';
+    const sentinelSlug = 'handoff/seq-01/secret-service-slug';
+    const sentinelBadKey = 'Bearer_malformed_key_with spaces_88210';
+
+    const rawLog = [
+      {
+        tool: 'put_page',
+        args: { slug: '  /Handoff/Seq-01/Secret-Service-Slug/ ', content: sentinelBody, expected_revision: 'rev-1' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 42,
+      },
+      {
+        tool: 'get_page',
+        args: { slug: sentinelSlug, include_content: true },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 310,
+      },
+      {
+        tool: 'recall',
+        args: { entity: sentinelSlug, query: sentinelQuery, limit: 10 },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 120,
+      },
+      {
+        tool: 'recall',
+        args: { query: sentinelQuery },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 90,
+      },
+      {
+        tool: 'get_timeline',
+        args: { slug: sentinelSlug, limit: 5 },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 60,
+      },
+      {
+        tool: 'get_timeline',
+        args: { limit: 5 },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 50,
+      },
+      {
+        tool: 'context_pack',
+        args: { entities: [sentinelSlug] },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 150,
+      },
+      {
+        tool: 'context_pack',
+        args: { entities: [sentinelSlug, 'handoff/seq-02/other'] },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 200,
+      },
+      {
+        tool: 'delta',
+        args: { entities: [sentinelSlug], since: '2026-12-01' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 45,
+      },
+      {
+        tool: 'list_pages',
+        args: { slug_prefix: 'handoff/' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 80,
+      },
+      {
+        tool: 'search',
+        args: { query: sentinelQuery, [sentinelBadKey]: 'ignored' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 95,
+      },
+      {
+        tool: 'remember',
+        args: { entity: sentinelSlug, fact: sentinelFact, provenance: 'private-prov' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 25,
+      },
+      {
+        tool: 'add_timeline_entry',
+        args: { slug: sentinelSlug, date: '2026-12-12', summary: sentinelDetail, detail: sentinelDetail, source: 'oncall-audit' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 30,
+      },
+      {
+        tool: 'edit_page',
+        args: { slug: sentinelSlug, expected_revision: 'rev-1', edits: [{ old_text: sentinelBody, new_text: 'x' }] },
+        isError: true,
+        revisionConflict: true,
+        resultTokens: 18,
+        errorText: sentinelErr,
+      },
+      {
+        tool: 'append_page',
+        args: { slug: sentinelSlug, text: sentinelBody },
+        isError: true,
+        revisionConflict: true,
+        resultTokens: 19,
+        errorText: sentinelErr,
+      },
+      {
+        tool: 'recall',
+        args: { entity: sentinelSlug, source_id: 'work' },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 40,
+      },
+      {
+        tool: 'recall',
+        args: { entity: sentinelSlug, source_ids: ['work', 'personal'] },
+        isError: false,
+        revisionConflict: false,
+        resultTokens: 41,
+      },
+    ];
+
+    const sanitized = sanitizeBusCallLog(rawLog, { salt: 'run-alpha-1' });
+    expect(sanitized).toHaveLength(rawLog.length);
+
+    // Zero raw text, query strings, bodies, error text, raw slug, or malformed keys in serialized output
+    const serialized = JSON.stringify(sanitized);
+    for (const forbidden of [
+      sentinelBody,
+      sentinelQuery,
+      sentinelFact,
+      sentinelDetail,
+      sentinelErr,
+      sentinelSlug,
+      'secret-service-slug',
+      sentinelBadKey,
+      'errorText',
+      'oncall-audit',
+      'private-prov',
+    ]) {
+      expect(serialized).not.toContain(forbidden);
+    }
+
+    // Strict allowlisted keys only on every SanitizedToolCallRecord
+    const allowedKeys = ['argKeys', 'isError', 'resultTokens', 'revisionConflict', 'scopeKind', 'seq', 'targetPageKey', 'tool'];
+    for (let i = 0; i < sanitized.length; i++) {
+      const rec = sanitized[i]!;
+      expect(rec.seq).toBe(i);
+      expect(Object.keys(rec).sort()).toEqual(allowedKeys);
+    }
+
+    const expectedDefaultKey = deriveTargetPageKey('default', sentinelSlug, 'run-alpha-1');
+    const expectedWorkKey = deriveTargetPageKey('work', sentinelSlug, 'run-alpha-1');
+    const expectedOtherRunKey = deriveTargetPageKey('default', sentinelSlug, 'run-beta-2');
+    expect(expectedDefaultKey).toMatch(/^pg_[0-9a-f]{16}$/);
+    expect(expectedWorkKey).not.toBe(expectedDefaultKey);
+    expect(expectedOtherRunKey).not.toBe(expectedDefaultKey);
+
+    // Canonical equality across put_page / get_page / scoped recall / get_timeline / single-entity context_pack / delta / remember / add_timeline_entry / edit_page / append_page
+    expect(sanitized[0]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[0]!.scopeKind).toBe('write_page');
+    expect(sanitized[0]!.argKeys).toEqual(['content', 'expected_revision', 'slug']);
+
+    expect(sanitized[1]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[1]!.scopeKind).toBe('exact_page');
+    expect(sanitized[2]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[2]!.scopeKind).toBe('exact_page');
+    expect(sanitized[3]!.targetPageKey).toBeNull();
+    expect(sanitized[3]!.scopeKind).toBe('global_query');
+
+    expect(sanitized[4]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[4]!.scopeKind).toBe('exact_page');
+    expect(sanitized[5]!.targetPageKey).toBeNull();
+    expect(sanitized[5]!.scopeKind).toBe('global_query');
+
+    expect(sanitized[6]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[6]!.scopeKind).toBe('exact_page');
+    expect(sanitized[7]!.targetPageKey).toBeNull();
+    expect(sanitized[7]!.scopeKind).toBe('global_query');
+
+    expect(sanitized[8]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[8]!.scopeKind).toBe('exact_page');
+
+    expect(sanitized[9]!.targetPageKey).toBeNull();
+    expect(sanitized[9]!.scopeKind).toBe('list_or_meta');
+
+    expect(sanitized[10]!.targetPageKey).toBeNull();
+    expect(sanitized[10]!.scopeKind).toBe('global_query');
+    expect(sanitized[10]!.argKeys).toEqual(['<non_standard_key>', 'query']);
+
+    expect(sanitized[11]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[11]!.scopeKind).toBe('write_fact_or_event');
+    expect(sanitized[12]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[12]!.scopeKind).toBe('write_fact_or_event');
+
+    expect(sanitized[13]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[13]!.scopeKind).toBe('write_page');
+    expect(sanitized[13]!.revisionConflict).toBe(true);
+    expect(sanitized[14]!.targetPageKey).toBe(expectedDefaultKey);
+    expect(sanitized[14]!.scopeKind).toBe('write_page');
+    expect(sanitized[14]!.revisionConflict).toBe(true);
+
+    // Distinct source_id yields distinct targetPageKey; multi-source source_ids drops to global_query + null
+    expect(sanitized[15]!.targetPageKey).toBe(expectedWorkKey);
+    expect(sanitized[15]!.scopeKind).toBe('exact_page');
+    expect(sanitized[16]!.targetPageKey).toBeNull();
+    expect(sanitized[16]!.scopeKind).toBe('global_query');
+
+    // Single-element source_ids matches single source_id identically
+    const singleSourceIds = classifyBusToolCall('recall', { entity: sentinelSlug, source_ids: ['WORK'] }, 'run-alpha-1');
+    expect(singleSourceIds).toEqual({ targetPageKey: expectedWorkKey, scopeKind: 'exact_page' });
+  });
+
+  test('summarizeToolCallMetrics separates role tallies, exact same-page coupling vs global reads, and writer/OCC splits', () => {
+    const salt = 'metrics-run-1';
+    const mk = (calls: Array<{ tool: string; args: Record<string, unknown>; isError?: boolean; revisionConflict?: boolean; resultTokens?: number }>): SanitizedToolCallRecord[] =>
+      sanitizeBusCallLog(
+        calls.map(c => ({
+          tool: c.tool,
+          args: c.args,
+          isError: c.isError ?? false,
+          revisionConflict: c.revisionConflict ?? false,
+          resultTokens: c.resultTokens ?? 50,
+        })),
+        { salt },
+      );
+
+    const trace = (stageId: string, toolCalls?: SanitizedToolCallRecord[]) => ({
+      stageId,
+      agentLabel: stageId,
+      model: 'anthropic:claude-opus-5-5',
+      turns: 2,
+      writeCalls: 0,
+      readCalls: 0,
+      revisionConflicts: 0,
+      handoffInputTokens: 0,
+      inputTokens: 100,
+      outputTokens: 50,
+      costUsd: 0,
+      stopReason: 'submitted',
+      ...(toolCalls !== undefined ? { toolCalls } : {}),
+    });
+
+    const records: Array<Pick<Stage0JobRecord, 'arm' | 'taskId' | 'stageTraces'>> = [
+      // Trial 1: coupled final-cold (get_page + recall + get_timeline on exact same slug) + coupled stage-2 + writers with OCC splits
+      {
+        arm: 'gbrain_bus',
+        taskId: 'seq-07',
+        stageTraces: [
+          trace('stage-1', mk([
+            { tool: 'put_page', args: { slug: 'handoff/seq-07/cutover', content: 'v1' } },
+            { tool: 'remember', args: { entity: 'handoff/seq-07/cutover', fact: 'f1' } },
+            { tool: 'add_timeline_entry', args: { slug: 'handoff/seq-07/cutover', summary: 's1' } },
+          ])),
+          trace('stage-2', mk([
+            { tool: 'get_page', args: { slug: 'handoff/seq-07/cutover' } },
+            { tool: 'recall', args: { entity: 'handoff/seq-07/cutover', query: 'check' } },
+            { tool: 'edit_page', args: { slug: 'handoff/seq-07/cutover', edits: [] }, isError: true, revisionConflict: true },
+            { tool: 'edit_page', args: { slug: 'handoff/seq-07/cutover', edits: [] } },
+          ])),
+          trace('final-cold', mk([
+            { tool: 'list_pages', args: {} },
+            { tool: 'get_page', args: { slug: 'handoff/seq-07/cutover' } },
+            { tool: 'recall', args: { entity: 'handoff/seq-07/cutover', query: 'constraints' } },
+            { tool: 'get_timeline', args: { slug: 'handoff/seq-07/cutover' } },
+            { tool: 'search', args: { query: 'global check' } },
+          ])),
+        ],
+      },
+      // Trial 2: uncoupled final-cold (different page + different source + global recall + errored get_page) + parallel writers with put_page/append_page OCC
+      {
+        arm: 'gbrain_bus',
+        taskId: 'par-04',
+        stageTraces: [
+          trace('parallel-a', mk([
+            { tool: 'put_page', args: { slug: 'handoff/par-04/log-retention', content: 'a' }, isError: true, revisionConflict: true },
+            { tool: 'put_page', args: { slug: 'handoff/par-04/log-retention', content: 'a2' } },
+          ])),
+          trace('parallel-b', mk([
+            { tool: 'append_page', args: { slug: 'handoff/par-04/log-retention', text: 'b' }, isError: true, revisionConflict: true },
+            { tool: 'append_page', args: { slug: 'handoff/par-04/log-retention', text: 'b2' } },
+          ])),
+          trace('final-cold', mk([
+            { tool: 'get_page', args: { slug: 'handoff/par-04/log-retention', source_id: 'default' } },
+            { tool: 'recall', args: { entity: 'handoff/par-04/other-page', source_id: 'default' } },
+            { tool: 'recall', args: { entity: 'handoff/par-04/log-retention', source_id: 'work' } },
+            { tool: 'recall', args: { query: 'unscoped global query' } },
+            { tool: 'get_page', args: { slug: 'handoff/par-04/missing' }, isError: true },
+            { tool: 'recall', args: { entity: 'handoff/par-04/missing' } },
+          ])),
+        ],
+      },
+      // Non-bus arm must be excluded from gbrain_bus coupling denominator
+      {
+        arm: 'cold_no_memory',
+        taskId: 'seq-07',
+        stageTraces: [trace('final-cold', [])],
+      },
+    ];
+
+    const summary = summarizeToolCallMetrics(records);
+    expect(summary.gbrainBusTrialsTotal).toBe(2);
+    expect(summary.stagesTotal).toBe(6);
+    expect(summary.stagesWithToolCalls).toBe(6);
+    expect(summary.stagesMissingToolCalls).toBe(0);
+    expect(summary.coverageComplete).toBe(true);
+
+    // Exact per-role tool partition
+    expect(summary.toolCallsByRole['final-cold']).toEqual({
+      get_page: 3,
+      get_timeline: 1,
+      list_pages: 1,
+      recall: 5,
+      search: 1,
+    });
+    expect(summary.toolCallsByRole['stage-2']).toEqual({
+      edit_page: 2,
+      get_page: 1,
+      recall: 1,
+    });
+    expect(summary.toolCallsByRole.writers).toEqual({
+      add_timeline_entry: 1,
+      append_page: 2,
+      put_page: 3,
+      remember: 1,
+    });
+    const roleSum = Object.values(summary.toolCallsByRole).reduce(
+      (acc, m) => acc + Object.values(m).reduce((s, n) => s + n, 0),
+      0,
+    );
+    expect(roleSum).toBe(summary.totalToolCalls);
+
+    // Decision-B exact same-page coupling
+    expect(summary.coldReaderCoupling.finalCold.stagesWithToolCalls).toBe(2);
+    expect(summary.coldReaderCoupling.finalCold.samePageCoupledStages).toBe(1);
+    expect(summary.coldReaderCoupling.finalCold.samePageCouplingRate).toBe(0.5);
+    expect(summary.coldReaderCoupling.finalCold.defensibleAvoidableCalls).toBe(2);
+    expect(summary.coldReaderCoupling.finalCold.avoidableRecallCalls).toBe(1);
+    expect(summary.coldReaderCoupling.finalCold.avoidableTimelineCalls).toBe(1);
+    expect(summary.coldReaderCoupling.finalCold.globalQueryReadCalls).toBe(2);
+    expect(summary.coldReaderCoupling.finalCold.listOrMetaReadCalls).toBe(1);
+
+    expect(summary.coldReaderCoupling.stage2.stagesWithToolCalls).toBe(1);
+    expect(summary.coldReaderCoupling.stage2.samePageCoupledStages).toBe(1);
+    expect(summary.coldReaderCoupling.stage2.defensibleAvoidableCalls).toBe(1);
+
+    expect(summary.coldReaderCoupling.allColdReaders.samePageCoupledStages).toBe(2);
+    expect(summary.coldReaderCoupling.allColdReaders.stagesWithToolCalls).toBe(3);
+    expect(summary.coldReaderCoupling.allColdReaders.defensibleAvoidableCalls).toBe(3);
+
+    // Writer split + OCC conflict counts by exact write tool
+    expect(summary.writerSplit.pageWriteCalls).toBe(7);
+    expect(summary.writerSplit.successfulPageWriteCalls).toBe(4);
+    expect(summary.writerSplit.standaloneWriteCalls).toBe(2);
+    expect(summary.writerSplit.successfulStandaloneWriteCalls).toBe(2);
+    expect(summary.writerSplit.pageWritesByTool).toEqual({
+      append_page: 2,
+      edit_page: 2,
+      put_page: 3,
+    });
+    expect(summary.writerSplit.standaloneWritesByTool).toEqual({
+      add_timeline_entry: 1,
+      remember: 1,
+    });
+    expect(summary.writerSplit.totalRevisionConflicts).toBe(3);
+    expect(summary.writerSplit.revisionConflictsByTool).toEqual({
+      append_page: 1,
+      edit_page: 1,
+      put_page: 1,
+    });
+  });
+
+  test('separates storage busRegressiveClobbers/omittedPeerKeys from end-to-end silentClobber across summaries and audit output', () => {
+    const par1 = selectTasks(['par-01'])[0]!;
+    const par4 = selectTasks(['par-04'])[0]!;
+    const baseScoreFields = {
+      arm: 'gbrain_bus' as const,
+      passed: false,
+      constraintsSatisfied: 0,
+      constraintsTotal: 4,
+      missingInvariants: ['missing'],
+      forbiddenViolations: [],
+      conflictExpected: true,
+      conflictDetected: false,
+      conflictPreserved: false,
+      silentClobber: true,
+      conflictDiagnostics: ['silent clobber detected'],
+      gbrainWriteCalls: 3,
+      gbrainReadCalls: 5,
+      gbrainReaderReadCalls: 2,
+      gbrainActivated: true,
+      revisionConflictsSeen: 2,
+      handoffInputTokens: 400,
+      totalInputTokens: 1000,
+      totalOutputTokens: 200,
+      costUsd: 0.01,
+      stageModels: ['parallel-a:particle:particle-1', 'final-cold:particle:particle-1'],
+    };
+
+    // Case 1 (par-01 class): clean 4/4 storage checkpoint, downstream final-cold turn_cap -> end-to-end silentClobber with clean storage
+    const recCleanStorage: Stage0JobRecord = {
+      writerModel: 'particle:particle-1',
+      readerModel: 'particle:particle-1',
+      modelPair: 'particle:particle-1',
+      arm: 'gbrain_bus',
+      taskId: par1.id,
+      submission: null,
+      stageTraces: [],
+      score: {
+        ...baseScoreFields,
+        taskId: par1.id,
+        taskKind: 'parallel_conflict',
+        busRegressiveClobbers: 0,
+        conflictCheckpoints: [{
+          stageId: 'parallel-post-merge',
+          agentLabel: 'gbrain-bus-audit',
+          targetSlug: par1.conflictSpec!.sharedSlug,
+          keysExpectedBefore: ['k1', 'k2'],
+          keysPresentAfter: ['k1', 'k2'],
+          droppedPeerKeys: [],
+          overwrittenPeerKeys: [],
+          omittedPeerKeys: [],
+          regressiveClobberDetected: false,
+        }],
+      },
+    };
+
+    // Case 2 (par-04 class): 3 omittedPeerKeys, 0 dropped/overwritten -> storage omission (not post-commit overwrite)
+    const recOmittedOnly: Stage0JobRecord = {
+      writerModel: 'particle:particle-1',
+      readerModel: 'particle:particle-1',
+      modelPair: 'particle:particle-1',
+      arm: 'gbrain_bus',
+      taskId: par4.id,
+      submission: null,
+      stageTraces: [],
+      score: {
+        ...baseScoreFields,
+        taskId: par4.id,
+        taskKind: 'parallel_conflict',
+        busRegressiveClobbers: 1,
+        conflictCheckpoints: [{
+          stageId: 'parallel-post-merge',
+          agentLabel: 'gbrain-bus-audit',
+          targetSlug: par4.conflictSpec!.sharedSlug,
+          keysExpectedBefore: ['k1', 'k2', 'k3', 'k4'],
+          keysPresentAfter: ['k1'],
+          droppedPeerKeys: [],
+          overwrittenPeerKeys: [],
+          omittedPeerKeys: ['k2', 'k3', 'k4'],
+          regressiveClobberDetected: true,
+        }],
+      },
+    };
+
+    // Case 3: upstream error before checkpoint captured -> unchecked storage (never falsely counted as clean storage)
+    const recUnchecked: Stage0JobRecord = {
+      writerModel: 'particle:particle-1',
+      readerModel: 'particle:particle-1',
+      modelPair: 'particle:particle-1',
+      arm: 'gbrain_bus',
+      taskId: 'par-02',
+      submission: null,
+      stageTraces: [],
+      score: {
+        ...baseScoreFields,
+        taskId: 'par-02',
+        taskKind: 'parallel_conflict',
+        busRegressiveClobbers: 0,
+        error: 'upstream writer failed',
+      },
+    };
+
+    const sep = summarizeClobberSeparation([recCleanStorage, recOmittedOnly, recUnchecked]);
+    expect(sep.parallelTrialsTotal).toBe(3);
+    expect(sep.endToEndSilentClobberTrials).toBe(3);
+    expect(sep.endToEndSilentClobberWithCleanStorageTrials).toBe(1);
+    expect(sep.endToEndSilentClobberWithStorageLossTrials).toBe(1);
+    expect(sep.endToEndSilentClobberWithUncheckedStorageTrials).toBe(1);
+    expect(sep.busRegressiveClobberCheckpoints).toBe(1);
+    expect(sep.trialsWithBusRegressiveClobber).toBe(1);
+    expect(sep.droppedPeerKeysTotal).toBe(0);
+    expect(sep.overwrittenPeerKeysTotal).toBe(0);
+    expect(sep.omittedPeerKeysTotal).toBe(3);
+    expect(sep.checkpointsWithDroppedOrOverwrittenKeys).toBe(0);
+    expect(sep.checkpointsWithOmittedKeysOnly).toBe(1);
+
+    const armSum = summarizeArm('gbrain_bus', [recCleanStorage.score, recOmittedOnly.score, recUnchecked.score]);
+    expect(armSum.endToEndSilentClobberCount).toBe(3);
+    expect(armSum.endToEndSilentClobberWithCleanStorageCount).toBe(1);
+    expect(armSum.busRegressiveClobberCount).toBe(1);
+    expect(armSum.storageDroppedPeerKeyCount).toBe(0);
+    expect(armSum.storageOmittedPeerKeyCount).toBe(3);
+
+    const { reward, grading } = buildHandoffRewardAndGrading([recCleanStorage, recOmittedOnly, recUnchecked], {
+      mode: 'regrade',
+      scale: 'default',
+      networkAttempts: 0,
+    });
+    expect(reward.clobber_separation).toEqual(sep);
+    expect(grading.trials[0]!.end_to_end_silent_clobber_with_clean_storage).toBe(true);
+    expect(grading.trials[1]!.storage_omitted_peer_keys).toBe(3);
+    expect(grading.trials[1]!.end_to_end_silent_clobber_with_clean_storage).toBe(false);
+    expect(grading.trials[2]!.end_to_end_silent_clobber_with_clean_storage).toBe(false);
+
+    const auditMd = generateHandoffTranscriptAudit([recCleanStorage, recOmittedOnly], { scale: 'default', runId: 'clobber-sep' });
+    expect(auditMd).toContain('## Clobber Separation (Storage vs End-to-End');
+    expect(auditMd).toContain('clean storage: 1, storage loss: 1');
+    expect(auditMd).toContain('omittedPeerKeys=3');
+    expect(auditMd).toContain('omitted=[k2, k3, k4]');
+    expect(auditMd).toContain('end-to-end silentClobber occurred with clean storage checkpoints');
+  });
+
+  test('live parallel_conflict isolates per-stage toolCalls with zero raw leakage and offline regrade stays 100% backward compatible', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'hb-gst6574-'));
+    const savedGem = process.env.GEMINI_API_KEY;
+    process.env.GEMINI_API_KEY = fakeKey('gem-6574');
+    const ledgerPath = join(tmp, 'ledger.db');
+    const grant = openStage0WindowGrant({
+      ledgerPath,
+      paidWindow: 'stage0-gst6574-test',
+      windowCapUsd: 10,
+      budgetUsd: 5,
+    });
+
+    try {
+      const par4 = selectTasks(['par-04'])[0]!;
+      const stageA = par4.upstreamStages.find(s => s.stageId === 'parallel-a')!;
+      const stageB = par4.upstreamStages.find(s => s.stageId === 'parallel-b')!;
+      const sharedSlug = par4.conflictSpec!.sharedSlug;
+      const secretBodyMarker = 'SECRET_DOSSIER_CONTENT_MARKER_6574';
+      const secretQueryMarker = 'SECRET_READER_QUERY_MARKER_6574';
+
+      let reqSeq = 0;
+      const mockFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        reqSeq += 1;
+        const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role?: string; content?: unknown }>; tools?: unknown[] };
+        if (!Array.isArray(body.tools) || body.tools.length === 0) {
+          return Response.json({
+            id: 'pf_' + reqSeq,
+            choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+            usage: { prompt_tokens: 5, completion_tokens: 2 },
+          });
+        }
+        const msgs = body.messages ?? [];
+        const userText = msgs.map(m => String(m.content ?? '')).join('\n');
+        const toolResults = msgs.filter(m => m.role === 'tool').length;
+
+        // Cold final reader: list_pages -> get_page -> recall(same entity) -> submit_answer
+        if (userText.includes(par4.finalPrompt.slice(0, 30))) {
+          if (toolResults === 0) {
+            return Response.json({
+              id: 'r_' + reqSeq,
+              choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc1', type: 'function', function: { name: 'list_pages', arguments: '{}' } }] } }],
+              usage: { prompt_tokens: 40, completion_tokens: 15 },
+            });
+          }
+          if (toolResults === 1) {
+            return Response.json({
+              id: 'r_' + reqSeq,
+              choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc2', type: 'function', function: { name: 'get_page', arguments: JSON.stringify({ slug: sharedSlug, include_content: true }) } }] } }],
+              usage: { prompt_tokens: 40, completion_tokens: 15 },
+            });
+          }
+          if (toolResults === 2) {
+            return Response.json({
+              id: 'r_' + reqSeq,
+              choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc3', type: 'function', function: { name: 'recall', arguments: JSON.stringify({ entity: sharedSlug, query: secretQueryMarker }) } }] } }],
+              usage: { prompt_tokens: 40, completion_tokens: 15 },
+            });
+          }
+          return Response.json({
+            id: 'r_' + reqSeq,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'rc4', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ decisions: {}, conflict_detected: false, rationale: 'done' }) } }] } }],
+            usage: { prompt_tokens: 40, completion_tokens: 15 },
+          });
+        }
+
+        // Parallel writers: parallel-a calls remember, parallel-b calls put_page
+        if (toolResults === 0 && userText.includes(stageA.prompt.slice(0, 40))) {
+          return Response.json({
+            id: 'wa_' + reqSeq,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'wac1', type: 'function', function: { name: 'remember', arguments: JSON.stringify({ entity: sharedSlug, fact: secretBodyMarker }) } }] } }],
+            usage: { prompt_tokens: 40, completion_tokens: 15 },
+          });
+        }
+        if (toolResults === 0 && userText.includes(stageB.prompt.slice(0, 40))) {
+          return Response.json({
+            id: 'wb_' + reqSeq,
+            choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'wbc1', type: 'function', function: { name: 'put_page', arguments: JSON.stringify({ slug: sharedSlug, content: '---\ntype: note\ntitle: t\n---\n' + secretBodyMarker }) } }] } }],
+            usage: { prompt_tokens: 40, completion_tokens: 15 },
+          });
+        }
+        return Response.json({
+          id: 'done_' + reqSeq,
+          choices: [{ finish_reason: 'tool_calls', message: { role: 'assistant', content: null, tool_calls: [{ id: 'dc_' + reqSeq, type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify({ answer: 'done' }) } }] } }],
+          usage: { prompt_tokens: 30, completion_tokens: 10 },
+        });
+      }) as unknown as typeof fetch;
+
+      const { result: liveRes } = await withBudgetGuard(
+        {
+          ledgerPath,
+          paidWindow: grant.paidWindow,
+          paidWindowToken: grant.paidWindowToken,
+          windowCapUsd: 10,
+          budgetUsd: 5,
+          fetchImpl: mockFetch,
+        },
+        () => runTaskArmLive(par4, 'gbrain_bus', {
+          writerModel: 'gemini:gemini-4-neon',
+          readerModel: 'gemini:gemini-4-neon',
+          pool: sharedPool,
+          runId: 'gst6574-live-run',
+          env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY },
+        }),
+      );
+
+      // Verify exact stage isolation across concurrent parallel writers + reader (no cross-stage bleed or audit-checkpoint leak)
+      const parATrace = liveRes.stageTraces.find(t => t.stageId === 'parallel-a')!;
+      const parBTrace = liveRes.stageTraces.find(t => t.stageId === 'parallel-b')!;
+      const readerTrace = liveRes.stageTraces.find(t => t.stageId === 'final-cold')!;
+      expect(parATrace.toolCalls?.map(c => c.tool)).toEqual(['remember']);
+      expect(parBTrace.toolCalls?.map(c => c.tool)).toEqual(['put_page']);
+      expect(readerTrace.toolCalls?.map(c => c.tool)).toEqual(['list_pages', 'get_page', 'recall']);
+
+      // Same-page equality key matches across writer + reader stages, and ZERO raw content/query/slug appears
+      const expectedKey = deriveTargetPageKey('default', sharedSlug, 'gst6574-live-run');
+      expect(parATrace.toolCalls![0]!.targetPageKey).toBe(expectedKey);
+      expect(parBTrace.toolCalls![0]!.targetPageKey).toBe(expectedKey);
+      expect(readerTrace.toolCalls![1]!.targetPageKey).toBe(expectedKey);
+      expect(readerTrace.toolCalls![2]!.targetPageKey).toBe(expectedKey);
+
+      const persistedToolCallsJson = JSON.stringify(liveRes.stageTraces.map(t => t.toolCalls));
+      expect(persistedToolCallsJson).not.toContain(secretBodyMarker);
+      expect(persistedToolCallsJson).not.toContain(secretQueryMarker);
+      expect(persistedToolCallsJson).not.toContain(sharedSlug);
+
+      // 1. Offline regrade of new record with toolCalls computes exact Decision-B coupling
+      const newRunDir = join(tmp, 'new-run');
+      mkdirSync(newRunDir, { recursive: true });
+      const newRecord: Stage0JobRecord = {
+        writerModel: 'gemini:gemini-4-neon',
+        readerModel: 'gemini:gemini-4-neon',
+        modelPair: 'gemini:gemini-4-neon',
+        arm: 'gbrain_bus',
+        taskId: par4.id,
+        score: liveRes.score,
+        submission: liveRes.submission,
+        stageTraces: liveRes.stageTraces,
+      };
+      writeFileSync(join(newRunDir, 'stage0-new1.json'), JSON.stringify({ runId: 'new1', scale: 'default', records: [newRecord] }));
+      const regradedNew = await regradeHandoffBusRunDir(newRunDir, { outputDir: join(tmp, 'new-regrade') });
+      expect(regradedNew.ok).toBe(true);
+      expect(regradedNew.network_attempts).toBe(0);
+      expect(regradedNew.toolCallSummary.coverageComplete).toBe(true);
+      expect(regradedNew.toolCallSummary.coldReaderCoupling.finalCold.samePageCoupledStages).toBe(1);
+      expect(regradedNew.toolCallSummary.coldReaderCoupling.finalCold.defensibleAvoidableCalls).toBe(1);
+      expect(regradedNew.toolCallSummary.writerSplit.standaloneWriteCalls).toBe(1);
+      expect(regradedNew.toolCallSummary.writerSplit.pageWriteCalls).toBe(1);
+
+      // 2. Backward-compatible offline regrade of legacy record WITHOUT toolCalls
+      const legacyRunDir = join(tmp, 'legacy-run');
+      mkdirSync(legacyRunDir, { recursive: true });
+      const legacyTraces = liveRes.stageTraces.map(({ toolCalls: _omit, ...rest }) => rest);
+      const legacyRecord: Stage0JobRecord = {
+        ...newRecord,
+        stageTraces: legacyTraces,
+      };
+      writeFileSync(join(legacyRunDir, 'stage0-leg1.json'), JSON.stringify({ runId: 'leg1', scale: 'default', records: [legacyRecord] }));
+      const regradedLegacy = await regradeHandoffBusRunDir(legacyRunDir, { outputDir: join(tmp, 'legacy-regrade') });
+      expect(regradedLegacy.ok).toBe(true);
+      expect(regradedLegacy.network_attempts).toBe(0);
+      expect(regradedLegacy.regradeChangedTrials).toBe(0);
+      expect(regradedLegacy.toolCallSummary.coverageComplete).toBe(false);
+      expect(regradedLegacy.toolCallSummary.stagesWithToolCalls).toBe(0);
+      expect(regradedLegacy.toolCallSummary.stagesMissingToolCalls).toBe(legacyTraces.length);
+      expect(regradedLegacy.toolCallSummary.coldReaderCoupling.allColdReaders.samePageCouplingRate).toBeNull();
+      const legacyAudit = readFileSync(regradedLegacy.auditPath, 'utf8');
+      expect(legacyAudit).toContain('same-page coupling is UNKNOWN, not zero');
+      expect(legacyAudit).toContain('## Clobber Separation (Storage vs End-to-End');
+
+      // 3. runStage0Paid persists toolCallSummary, clobberSeparation, and sanitized toolCalls to stage0-<runId>.json & .jsonl
+      const stage0OutDir = join(tmp, 'stage0-out');
+      const stage0Res = await runStage0Paid(
+        parseCliArgs([
+          '--stage0',
+          '--paid',
+          '--paid-window', grant.paidWindow,
+          '--paid-window-token', grant.paidWindowToken,
+          '--window-cap-usd', '10',
+          '--budget-usd', '5',
+          '--ledger', ledgerPath,
+          '--models', 'gemini:gemini-4-neon',
+          '--arms', 'gbrain_bus',
+          '--tasks', 'par-04',
+          '--run-id', 'gst6574-stage0',
+          '--out', stage0OutDir,
+        ]),
+        {
+          env: { GEMINI_API_KEY: process.env.GEMINI_API_KEY },
+          fetchImpl: mockFetch,
+          pool: sharedPool,
+        },
+      );
+      expect(stage0Res.toolCallSummary.coverageComplete).toBe(true);
+      expect(stage0Res.toolCallSummary.coldReaderCoupling.finalCold.samePageCoupledStages).toBe(1);
+      expect(stage0Res.byModelToolCallSummary['gemini:gemini-4-neon']!.writerSplit.standaloneWriteCalls).toBe(1);
+      expect(stage0Res.byModelClobberSeparation['gemini:gemini-4-neon']!.parallelTrialsTotal).toBe(1);
+      const persistedJson = readFileSync(join(stage0OutDir, 'stage0-gst6574-stage0.json'), 'utf8');
+      const persistedJsonl = readFileSync(join(stage0OutDir, 'stage0-gst6574-stage0.jsonl'), 'utf8');
+      expect(persistedJson).not.toContain(secretBodyMarker);
+      expect(persistedJson).not.toContain(secretQueryMarker);
+      expect(persistedJsonl).not.toContain(secretBodyMarker);
+      expect(persistedJsonl).not.toContain(secretQueryMarker);
+      const persistedReward = JSON.parse(readFileSync(join(stage0OutDir, 'reward-gst6574-stage0.json'), 'utf8')) as {
+        tool_call_summary: { coverageComplete: boolean; coldReaderCoupling: { finalCold: { defensibleAvoidableCalls: number } } };
+        clobber_separation: { parallelTrialsTotal: number };
+      };
+      expect(persistedReward.tool_call_summary.coverageComplete).toBe(true);
+      expect(persistedReward.tool_call_summary.coldReaderCoupling.finalCold.defensibleAvoidableCalls).toBe(1);
+      expect(persistedReward.clobber_separation.parallelTrialsTotal).toBe(1);
+    } finally {
+      closeStage0WindowGrant(ledgerPath, grant.paidWindowToken);
+      rmSync(tmp, { recursive: true, force: true });
+      if (savedGem === undefined) delete process.env.GEMINI_API_KEY;
+      else process.env.GEMINI_API_KEY = savedGem;
+    }
+  }, 45_000);
+});
+

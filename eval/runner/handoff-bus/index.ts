@@ -1,4 +1,5 @@
 export * from './types.ts';
+export * from './call-log.ts';
 export * from './corpus.ts';
 export * from './scorer.ts';
 export * from './gbrain-bus.ts';

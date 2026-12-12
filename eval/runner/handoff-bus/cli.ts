@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, existsSync, mkdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
+import { summarizeClobberSeparation, summarizeToolCallMetrics } from './call-log.ts';
 import { parseHandoffScale, selectTasks } from './corpus.ts';
 import { runKeylessSelftest, runTaskArmLive } from './drivers.ts';
 import {
@@ -54,7 +55,9 @@ import {
   MIN_REASONING_TIMEOUT_MS,
   type AllowedStage0Model,
   type ArmSummary,
+  type ClobberSeparationSummary,
   type HandoffArm,
+  type HandoffToolCallSummary,
   type InfraEnvelope,
   type ScaleProfile,
   type Stage0GateEvaluation,
@@ -235,6 +238,10 @@ export interface Stage0RunOutput {
   byModelArmSummaries: Record<string, Partial<Record<HandoffArm, ArmSummary>>>;
   byModelGates: Record<string, Stage0GateEvaluation>;
   stage0Gates: Stage0GateEvaluation;
+  toolCallSummary: HandoffToolCallSummary;
+  clobberSeparation: ClobberSeparationSummary;
+  byModelToolCallSummary: Record<string, HandoffToolCallSummary>;
+  byModelClobberSeparation: Record<string, ClobberSeparationSummary>;
   ledgerSpentUsd: number;
 }
 
@@ -407,6 +414,7 @@ export async function runStage0Paid(
             writerModel: job.writerModel,
             readerModel: job.readerModel,
             pool,
+            runId,
             acquireSlot,
             env,
             activeGrant,
@@ -509,6 +517,8 @@ export async function runStage0Paid(
     // Per-model-pair arm summaries and gates so multi-model runs are never silently pooled (adversarial-native#1).
     const byModelArmSummaries: Record<string, Partial<Record<HandoffArm, ArmSummary>>> = {};
     const byModelGates: Record<string, Stage0GateEvaluation> = {};
+    const byModelToolCallSummary: Record<string, HandoffToolCallSummary> = {};
+    const byModelClobberSeparation: Record<string, ClobberSeparationSummary> = {};
     const pairMap = new Map<string, { writerModel: AllowedStage0Model; readerModel: AllowedStage0Model; pair: string }>();
     for (const w of parsed.models) {
       const r = parsed.readerModel ?? w;
@@ -529,6 +539,8 @@ export async function runStage0Paid(
       }
       byModelArmSummaries[pair] = pairArms;
       byModelGates[pair] = evaluateStage0Gates(pairArms);
+      byModelToolCallSummary[pair] = summarizeToolCallMetrics(pairRecords);
+      byModelClobberSeparation[pair] = summarizeClobberSeparation(pairRecords);
     }
 
     const pooledGates = evaluateStage0Gates(armSummaries);
@@ -541,6 +553,9 @@ export async function runStage0Paid(
         ...failedPairs.map(([pair, g]) => 'model pair ' + pair + ' failed Stage-0 gate: ' + g.notes.join('; ')),
       ],
     };
+
+    const toolCallSummary = summarizeToolCallMetrics(records);
+    const clobberSeparation = summarizeClobberSeparation(records);
 
     const output: Stage0RunOutput = {
       schema: HANDOFF_BUS_SCHEMA,
@@ -564,6 +579,10 @@ export async function runStage0Paid(
       byModelArmSummaries,
       byModelGates,
       stage0Gates,
+      toolCallSummary,
+      clobberSeparation,
+      byModelToolCallSummary,
+      byModelClobberSeparation,
       ledgerSpentUsd: spentUsd,
     };
 
@@ -612,11 +631,18 @@ export async function runCli(argv: readonly string[]): Promise<number> {
     if (parsed.json) {
       console.log(JSON.stringify(res, null, 2));
     } else {
+      const tc = res.toolCallSummary;
+      const cr = tc.coldReaderCoupling.allColdReaders;
+      const cs = res.clobberSeparation;
       console.log(
         'handoff-bus offline regrade (scale=' + res.scale + ', network_attempts=' + res.network_attempts + '): PASS'
         + ' overall=' + res.reward.overall_score.toFixed(4)
         + ' pass@1=' + res.reward.pass_at_1.toFixed(4)
         + ' pass^3=' + (res.reward.pass_pow_3 !== null ? res.reward.pass_pow_3.toFixed(4) : 'n/a')
+        + ' toolCalls=' + tc.stagesWithToolCalls + '/' + tc.stagesTotal
+        + ' samePageCoupled=' + (cr.stagesWithToolCalls > 0 ? cr.samePageCoupledStages + '/' + cr.stagesWithToolCalls : 'unknown')
+        + ' storageRegressive=' + cs.busRegressiveClobberCheckpoints
+        + ' endToEndSilent=' + cs.endToEndSilentClobberTrials
         + ' out=' + res.outputDir,
       );
     }
@@ -690,6 +716,27 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       }
       console.log('Token reduction (gbrain_bus vs raw_transcript_handoff): ' + (report.handoffTokenReductionRatio * 100).toFixed(1) + '%');
       console.log('R139 Stage-0 gates: ready=' + report.stage0Gates.readyForPaidOrPrereg + ' (' + report.stage0Gates.notes.join('; ') + ')');
+      if (report.toolCallSummary) {
+        const cr = report.toolCallSummary.coldReaderCoupling;
+        const ws = report.toolCallSummary.writerSplit;
+        console.log(
+          'Decision-B coupling: final-cold=' + cr.finalCold.samePageCoupledStages + '/' + cr.finalCold.stagesWithToolCalls
+          + ' avoidable=' + cr.allColdReaders.defensibleAvoidableCalls
+          + ' global=' + cr.allColdReaders.globalQueryReadCalls
+          + ' list_meta=' + cr.allColdReaders.listOrMetaReadCalls
+          + ' | writerSplit: page=' + ws.pageWriteCalls + ' standalone=' + ws.standaloneWriteCalls
+          + ' occ=' + ws.totalRevisionConflicts,
+        );
+      }
+      if (report.clobberSeparation) {
+        const cs = report.clobberSeparation;
+        console.log(
+          'Clobber separation (gbrain_bus parallel): endToEndSilent=' + cs.endToEndSilentClobberTrials + '/' + cs.parallelTrialsTotal
+          + ' (cleanStorage=' + cs.endToEndSilentClobberWithCleanStorageTrials + ')'
+          + ' storageRegressive=' + cs.busRegressiveClobberCheckpoints
+          + ' (dropped=' + cs.droppedPeerKeysTotal + ', overwritten=' + cs.overwrittenPeerKeysTotal + ', omitted=' + cs.omittedPeerKeysTotal + ')',
+        );
+      }
       console.log('Planted-bug mutants:');
       for (const m of report.mutants) {
         console.log('  [' + (m.caught ? 'CAUGHT' : 'MISSED') + '] ' + m.id + ' (' + m.targetTaskId + '): ' + m.detail);

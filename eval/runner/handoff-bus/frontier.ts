@@ -10,6 +10,7 @@
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { arch, cpus, freemem, platform, totalmem } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
+import { summarizeClobberSeparation, summarizeToolCallMetrics } from './call-log.ts';
 import { getTasksForScale } from './corpus.ts';
 import {
   classifyHandoffError,
@@ -24,10 +25,12 @@ import {
   MIN_REASONING_TIMEOUT_MS,
   type AllowedStage0Model,
   type ArmSummary,
+  type ClobberSeparationSummary,
   type ErrorCategory,
   type FourAxisScores,
   type HandoffArm,
   type HandoffTask,
+  type HandoffToolCallSummary,
   type InfraEnvelope,
   type ScaleProfile,
   type Stage0JobRecord,
@@ -154,6 +157,8 @@ export interface HandoffRewardJson {
   model_failure_rate: number;
   bus_regressive_clobbers: number;
   format_strictness_only_misses: number;
+  tool_call_summary: HandoffToolCallSummary;
+  clobber_separation: ClobberSeparationSummary;
   axes: FourAxisScores;
   by_arm: Record<
     string,
@@ -164,6 +169,11 @@ export interface HandoffRewardJson {
       conflict_preservation_rate: number | null;
       non_clobber_rate: number | null;
       bus_regressive_clobbers: number;
+      end_to_end_silent_clobbers: number;
+      end_to_end_silent_clobbers_with_clean_storage: number;
+      storage_dropped_peer_keys: number;
+      storage_overwritten_peer_keys: number;
+      storage_omitted_peer_keys: number;
       mean_handoff_input_tokens: number;
       axes: FourAxisScores;
       infra_errors: number;
@@ -176,6 +186,8 @@ export interface HandoffRewardJson {
       pass_at_1: number;
       pass_pow_3: number | null;
       axes: FourAxisScores;
+      tool_call_summary: HandoffToolCallSummary;
+      clobber_separation: ClobberSeparationSummary;
     }
   >;
 }
@@ -198,6 +210,10 @@ export interface HandoffTrialGrade {
   silent_clobber: boolean | null;
   format_strictness_only: boolean;
   bus_regressive_clobbers: number;
+  storage_dropped_peer_keys: number;
+  storage_overwritten_peer_keys: number;
+  storage_omitted_peer_keys: number;
+  end_to_end_silent_clobber_with_clean_storage: boolean;
   revision_conflicts_seen: number;
   gbrain_activated: boolean;
   handoff_input_tokens: number;
@@ -246,6 +262,7 @@ export function buildHandoffRewardAndGrading(
     const sc = r.score;
     const errCat = sc.errorCategory ?? classifyHandoffError(sc);
     const axes = computeTaskFourAxes(sc, rawMeanTokens);
+    const trialClobber = summarizeClobberSeparation([r], { arm: 'all' });
     return {
       trial_id: r.modelPair + '::' + r.arm + '::' + r.taskId,
       model_pair: r.modelPair,
@@ -264,6 +281,10 @@ export function buildHandoffRewardAndGrading(
       silent_clobber: sc.silentClobber,
       format_strictness_only: Boolean(sc.formatStrictnessOnly),
       bus_regressive_clobbers: sc.busRegressiveClobbers ?? 0,
+      storage_dropped_peer_keys: trialClobber.droppedPeerKeysTotal,
+      storage_overwritten_peer_keys: trialClobber.overwrittenPeerKeysTotal,
+      storage_omitted_peer_keys: trialClobber.omittedPeerKeysTotal,
+      end_to_end_silent_clobber_with_clean_storage: trialClobber.endToEndSilentClobberWithCleanStorageTrials > 0,
       revision_conflicts_seen: sc.revisionConflictsSeen,
       gbrain_activated: sc.gbrainActivated,
       handoff_input_tokens: sc.handoffInputTokens,
@@ -291,11 +312,15 @@ export function buildHandoffRewardAndGrading(
     overall_score: avgAxis(a => a.overall_score),
   };
 
+  const toolCallSummary = summarizeToolCallMetrics(records);
+  const clobberSeparation = summarizeClobberSeparation(records);
+
   const byArm: HandoffRewardJson['by_arm'] = {};
   for (const arm of HANDOFF_ARMS) {
     const armTrials = trials.filter(t => t.arm === arm);
     if (armTrials.length === 0) continue;
     const armSummary = summarizeArm(arm, records.map(r => r.score));
+    const armClobber = summarizeClobberSeparation(records, { arm });
     const armScored = armTrials.filter(t => t.error_category !== 'infra_error');
     const apm = computeGroupedHandoffPassMetrics(
       armScored.map(t => ({ taskId: t.model_pair + '::' + t.task_id, passed: t.pass })),
@@ -307,6 +332,11 @@ export function buildHandoffRewardAndGrading(
       conflict_preservation_rate: armSummary.conflictPreservationRate !== null ? round4(armSummary.conflictPreservationRate) : null,
       non_clobber_rate: armSummary.nonClobberRate !== null ? round4(armSummary.nonClobberRate) : null,
       bus_regressive_clobbers: armTrials.reduce((s, t) => s + t.bus_regressive_clobbers, 0),
+      end_to_end_silent_clobbers: armClobber.endToEndSilentClobberTrials,
+      end_to_end_silent_clobbers_with_clean_storage: armClobber.endToEndSilentClobberWithCleanStorageTrials,
+      storage_dropped_peer_keys: armClobber.droppedPeerKeysTotal,
+      storage_overwritten_peer_keys: armClobber.overwrittenPeerKeysTotal,
+      storage_omitted_peer_keys: armClobber.omittedPeerKeysTotal,
       mean_handoff_input_tokens: armSummary.meanHandoffInputTokens,
       axes: {
         outcome: round4(armTrials.reduce((s, t) => s + t.axes.outcome, 0) / armTrials.length),
@@ -351,6 +381,7 @@ export function buildHandoffRewardAndGrading(
     const mpm = computeGroupedHandoffPassMetrics(
       pairScored.map(r => ({ taskId: r.arm + '::' + r.task_id, passed: r.pass })),
     );
+    const pairRecords = records.filter(r => r.modelPair === pair);
     byModelPair[pair] = {
       pass_at_1: mpm.pass_at_1,
       pass_pow_3: mpm.pass_pow_3,
@@ -361,6 +392,8 @@ export function buildHandoffRewardAndGrading(
         efficiency: round4(rows.reduce((s, r) => s + r.axes.efficiency, 0) / rows.length),
         overall_score: round4(rows.reduce((s, r) => s + r.axes.overall_score, 0) / rows.length),
       },
+      tool_call_summary: summarizeToolCallMetrics(pairRecords),
+      clobber_separation: summarizeClobberSeparation(pairRecords),
     };
   }
 
@@ -431,6 +464,8 @@ export function buildHandoffRewardAndGrading(
     model_failure_rate: total > 0 ? round4(modelFailures / total) : 0,
     bus_regressive_clobbers: trials.reduce((s, t) => s + t.bus_regressive_clobbers, 0),
     format_strictness_only_misses: trials.filter(t => t.format_strictness_only).length,
+    tool_call_summary: toolCallSummary,
+    clobber_separation: clobberSeparation,
     axes,
     by_arm: byArm,
     by_model_pair: byModelPair,
@@ -512,6 +547,15 @@ export function generateHandoffTranscriptAudit(
   ranked.sort((a, b) => b.priority - a.priority || a.rec.taskId.localeCompare(b.rec.taskId));
   const selected = ranked.slice(0, Math.min(maxEntries, ranked.length));
 
+  const toolSummary = summarizeToolCallMetrics(records);
+  const clobberSep = summarizeClobberSeparation(records);
+  const formatToolMap = (m: Record<string, number>): string => {
+    const entries = Object.entries(m).filter(([, count]) => count > 0);
+    return entries.length > 0 ? entries.map(([k, v]) => k + '=' + v).join(', ') : 'none';
+  };
+  const coupling = toolSummary.coldReaderCoupling;
+  const couplingRateStr = (r: number | null): string => (r === null ? 'unknown' : (r * 100).toFixed(1) + '%');
+
   const lines: string[] = [
     '# Stage-0 Transcript Audit: handoff-bus',
     '',
@@ -519,20 +563,89 @@ export function generateHandoffTranscriptAudit(
     '- Scale profile: `' + opts.scale + '`',
     '- Total trials inspected: ' + records.length + ' | Spotlighted: ' + selected.length + ' (target 5-10 failed/surprising trials)',
     '',
-    '## Spotlighted Trials',
+    '## Clobber Separation (Storage vs End-to-End, gbrain_bus parallel trials)',
+    '',
+    '- End-to-end silentClobber trials: ' + clobberSep.endToEndSilentClobberTrials + '/' + clobberSep.parallelTrialsTotal
+      + ' (clean storage: ' + clobberSep.endToEndSilentClobberWithCleanStorageTrials
+      + ', storage loss: ' + clobberSep.endToEndSilentClobberWithStorageLossTrials
+      + ', unchecked storage: ' + clobberSep.endToEndSilentClobberWithUncheckedStorageTrials + ')',
+    '- Storage busRegressiveClobber checkpoints: ' + clobberSep.busRegressiveClobberCheckpoints + '/' + clobberSep.storageCheckpointsTotal
+      + ' across ' + clobberSep.trialsWithBusRegressiveClobber + ' trial(s)'
+      + ' (droppedPeerKeys=' + clobberSep.droppedPeerKeysTotal
+      + ', overwrittenPeerKeys=' + clobberSep.overwrittenPeerKeysTotal
+      + ', omittedPeerKeys=' + clobberSep.omittedPeerKeysTotal + ')',
+    '',
+    '## Decision-B Tool-Call & Same-Page Coupling Summary (gbrain_bus)',
     '',
   ];
+
+  if (toolSummary.stagesTotal === 0) {
+    lines.push('- Tool-call telemetry: no gbrain_bus stages recorded.');
+  } else if (toolSummary.stagesWithToolCalls === 0) {
+    lines.push(
+      '- Tool-call telemetry: unavailable (0/' + toolSummary.stagesTotal
+        + ' stages carry sanitized toolCalls; legacy artifact -- same-page coupling is UNKNOWN, not zero).',
+    );
+  } else {
+    if (toolSummary.stagesMissingToolCalls > 0) {
+      lines.push(
+        '- Tool-call telemetry coverage: partial (' + toolSummary.stagesWithToolCalls + '/' + toolSummary.stagesTotal
+          + ' stages carry toolCalls; ' + toolSummary.stagesMissingToolCalls + ' legacy stages missing toolCalls).',
+      );
+    } else {
+      lines.push(
+        '- Tool-call telemetry coverage: complete (' + toolSummary.stagesWithToolCalls + '/' + toolSummary.stagesTotal
+          + ' stages, ' + toolSummary.totalToolCalls + ' sanitized calls).',
+      );
+    }
+    lines.push(
+      '- Exact same-page coupling (all cold readers): ' + coupling.allColdReaders.samePageCoupledStages + '/' + coupling.allColdReaders.stagesWithToolCalls
+        + ' (' + couplingRateStr(coupling.allColdReaders.samePageCouplingRate) + ')'
+        + ' | final-cold: ' + coupling.finalCold.samePageCoupledStages + '/' + coupling.finalCold.stagesWithToolCalls
+        + ' (' + couplingRateStr(coupling.finalCold.samePageCouplingRate) + ')'
+        + ' | stage-2: ' + coupling.stage2.samePageCoupledStages + '/' + coupling.stage2.stagesWithToolCalls
+        + ' (' + couplingRateStr(coupling.stage2.samePageCouplingRate) + ')',
+      '- Cold-reader read scope split: defensibleAvoidableCalls=' + coupling.allColdReaders.defensibleAvoidableCalls
+        + ' (recall=' + coupling.allColdReaders.avoidableRecallCalls
+        + ', timeline=' + coupling.allColdReaders.avoidableTimelineCalls
+        + ', otherExactPage=' + coupling.allColdReaders.avoidableOtherExactPageCalls + ')'
+        + ' vs exactPageReads=' + coupling.allColdReaders.exactPageReadCalls
+        + ', globalQueryReads=' + coupling.allColdReaders.globalQueryReadCalls
+        + ', listOrMetaReads=' + coupling.allColdReaders.listOrMetaReadCalls,
+      '- Per-role tool tallies: final-cold [' + formatToolMap(toolSummary.toolCallsByRole['final-cold'])
+        + '] | stage-2 [' + formatToolMap(toolSummary.toolCallsByRole['stage-2'])
+        + '] | writers [' + formatToolMap(toolSummary.toolCallsByRole.writers) + ']',
+      '- Writer split: pageWrites=' + toolSummary.writerSplit.pageWriteCalls
+        + ' (' + formatToolMap(toolSummary.writerSplit.pageWritesByTool) + ')'
+        + ' vs standaloneWrites=' + toolSummary.writerSplit.standaloneWriteCalls
+        + ' (' + formatToolMap(toolSummary.writerSplit.standaloneWritesByTool) + ')'
+        + ' | OCC conflicts=' + toolSummary.writerSplit.totalRevisionConflicts
+        + ' (' + formatToolMap(toolSummary.writerSplit.revisionConflictsByTool) + ')',
+    );
+  }
+
+  lines.push('', '## Spotlighted Trials', '');
 
   for (let i = 0; i < selected.length; i++) {
     const { rec, tags, totalTurns } = selected[i]!;
     const sc = rec.score;
+    const trialClobber = summarizeClobberSeparation([rec], { arm: 'all' });
     lines.push(
       '### ' + (i + 1) + '. `' + rec.modelPair + '` | `' + rec.arm + '` | `' + rec.taskId + '` [' + tags.join(', ') + ']',
       '',
       '- Error category: `' + (sc.errorCategory ?? classifyHandoffError(sc)) + '`' + (sc.error ? ' (' + sc.error + ')' : ''),
-      '- Invariants: ' + sc.constraintsSatisfied + '/' + sc.constraintsTotal + ' | Passed: ' + sc.passed + ' | Silent clobber: ' + String(sc.silentClobber) + ' | Format-strictness only: ' + String(Boolean(sc.formatStrictnessOnly)),
+      '- Invariants: ' + sc.constraintsSatisfied + '/' + sc.constraintsTotal + ' | Passed: ' + sc.passed
+        + ' | End-to-end silentClobber: ' + String(sc.silentClobber)
+        + ' | Storage busRegressiveClobbers: ' + (sc.busRegressiveClobbers ?? 0)
+        + ' (dropped=' + trialClobber.droppedPeerKeysTotal
+        + ', overwritten=' + trialClobber.overwrittenPeerKeysTotal
+        + ', omitted=' + trialClobber.omittedPeerKeysTotal + ')'
+        + ' | Format-strictness only: ' + String(Boolean(sc.formatStrictnessOnly)),
       '- Bus stats: writes=' + sc.gbrainWriteCalls + ', readerReads=' + sc.gbrainReaderReadCalls + ', occConflicts=' + sc.revisionConflictsSeen + ', handoffTok=' + sc.handoffInputTokens + ', totalTurns=' + totalTurns,
     );
+    if (trialClobber.endToEndSilentClobberWithCleanStorageTrials > 0) {
+      lines.push('- Clobber diagnosis: end-to-end silentClobber occurred with clean storage checkpoints (downstream reader miss or turn_cap, not a bus storage overwrite).');
+    }
     if (sc.missingInvariants.length > 0) {
       lines.push('- Missing invariants: ' + sc.missingInvariants.slice(0, 3).join('; '));
     }
@@ -543,9 +656,22 @@ export function generateHandoffTranscriptAudit(
       lines.push('- Conflict diagnostics: ' + sc.conflictDiagnostics.slice(0, 3).join('; '));
     }
     if (sc.conflictCheckpoints && sc.conflictCheckpoints.length > 0) {
-      const bad = sc.conflictCheckpoints.filter(c => c.regressiveClobberDetected);
+      const bad = sc.conflictCheckpoints.filter(
+        c => c.regressiveClobberDetected || c.droppedPeerKeys.length > 0 || (c.overwrittenPeerKeys?.length ?? 0) > 0 || (c.omittedPeerKeys?.length ?? 0) > 0,
+      );
       if (bad.length > 0) {
-        lines.push('- Bus storage clobber checkpoints: ' + bad.map(b => b.stageId + ' dropped [' + b.droppedPeerKeys.join(', ') + ']').join('; '));
+        lines.push(
+          '- Storage checkpoint details: '
+            + bad
+              .map(
+                b =>
+                  b.stageId
+                  + ' dropped=[' + b.droppedPeerKeys.join(', ') + ']'
+                  + ' overwritten=[' + (b.overwrittenPeerKeys ?? []).join(', ') + ']'
+                  + ' omitted=[' + (b.omittedPeerKeys ?? []).join(', ') + ']',
+              )
+              .join('; '),
+        );
       }
     }
     lines.push('');
@@ -654,6 +780,8 @@ export interface HandoffOfflineRegradeResult {
   reward: HandoffRewardJson;
   grading: HandoffGradingJson;
   armSummaries: Partial<Record<HandoffArm, ArmSummary>>;
+  toolCallSummary: HandoffToolCallSummary;
+  clobberSeparation: ClobberSeparationSummary;
 }
 
 /**
@@ -911,6 +1039,8 @@ export async function regradeHandoffBusRunDir(
       reward,
       grading,
       armSummaries,
+      toolCallSummary: reward.tool_call_summary,
+      clobberSeparation: reward.clobber_separation,
     };
   } finally {
     globalThis.fetch = savedFetch;
