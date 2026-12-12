@@ -682,6 +682,8 @@ export async function main(argv = process.argv.slice(2)) {
   const keyless = argv.includes('--keyless-slots');
   let gbrainCommit: string | null = null, slotCommit: string | null = null, slotDir: string | null = null;
   if (hasGbrainArm) {
+    if (scripted && !keyless) throw new Error('the gbrain arm needs real embeddings; run it without --scripted, or add --keyless-slots for a $0 plumbing smoke on keyword-only slots');
+    if (keyless && !scripted) throw new Error('--keyless-slots builds keyword-only slots with no provider keys for the $0 scripted smoke; a model run needs embedded slots');
     const rev = (ref: string) => execFileSync('git', ['-C', repo, 'rev-parse', `${ref}^{commit}`], { encoding: 'utf8' }).trim();
     gbrainCommit = rev(gbrainRef);
     // --slot-ref reuses brains built by another commit (read-path changes only; the commits must share a schema).
@@ -689,8 +691,6 @@ export async function main(argv = process.argv.slice(2)) {
     slotCommit = flag(argv, '--slot-ref') ? rev(flag(argv, '--slot-ref')!) : gbrainCommit;
   }
   if (needsGbrain) {
-    if (scripted && !keyless) throw new Error('the gbrain arm needs real embeddings; run it without --scripted, or add --keyless-slots for a $0 plumbing smoke on keyword-only slots');
-    if (keyless && !scripted) throw new Error('--keyless-slots builds keyword-only slots with no provider keys for the $0 scripted smoke; a model run needs embedded slots');
     slotDir = slotRoot(root, slotCommit!, world, analyze, { buildConfig, keyless });
     const familyFlags = `${buildConfig.length ? ` --gbrain-build-config ${buildConfig.map(([k, v]) => `${k}=${v}`).join(',')}` : ''}${keyless ? ' --keyless-slots --scripted' : ''}`;
     const missing = missingSlotSnapshots(slotDir, nSlots);
