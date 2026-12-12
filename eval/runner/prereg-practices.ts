@@ -704,8 +704,26 @@ export function checkStage0TranscriptAuditReady(
       evidenceValid = false;
     } else if (item.signals.includes('passing_sample')) {
       passingSampleItemCount += 1;
-      if (item.signals.length !== 1 || item.binary_pass !== true || item.infra_error === true) {
+      const hasFlip = typeof item.regressive_flip_count === 'number' && item.regressive_flip_count > 0;
+      if (item.signals.length !== 1 || item.binary_pass !== true || item.infra_error === true || item.unexpected_pass === true || hasFlip) {
         problems.push(itemLabel + ' with passing_sample signal must be a clean passing trial');
+        evidenceValid = false;
+      }
+    } else {
+      if (item.signals.includes('failed_trial') && item.binary_pass !== false) {
+        problems.push(itemLabel + ' with failed_trial signal must have binary_pass === false');
+        evidenceValid = false;
+      }
+      if (item.signals.includes('infra_error') && item.infra_error !== true) {
+        problems.push(itemLabel + ' with infra_error signal must have infra_error === true');
+        evidenceValid = false;
+      }
+      if (item.signals.includes('regressive_flip') && !(isNonNegInt(item.regressive_flip_count) && item.regressive_flip_count > 0)) {
+        problems.push(itemLabel + ' with regressive_flip signal must have regressive_flip_count > 0');
+        evidenceValid = false;
+      }
+      if (item.signals.includes('unexpected_pass') && item.unexpected_pass !== true) {
+        problems.push(itemLabel + ' with unexpected_pass signal must have unexpected_pass === true');
         evidenceValid = false;
       }
     }

@@ -978,13 +978,18 @@ export function buildStage0TranscriptAudit(
     if (cand.primary === 'passing_sample') selectedPassingCount += 1;
   };
 
-  // Step A: optional passing-trial spot-check reservation (round-robin across arms, capped so high-signal floor stays intact)
+  // Step A: optional passing-trial spot-check reservation (prioritizing arms with signal deficit under reserve_per_arm)
   if (reservePassing > 0 && passingCandidates.length > 0 && maxPassingSlots > 0) {
+    const signalCountByArm = new Map<string, number>();
+    for (const c of candidates) signalCountByArm.set(c.trial.arm, (signalCountByArm.get(c.trial.arm) ?? 0) + 1);
+    const armDeficit = (arm: string) => Math.max(0, reservePerArm - (signalCountByArm.get(arm) ?? 0));
+    const passingArmOrder =
+      reservePerArm > 0 ? [...sortedArms].sort((a, b) => armDeficit(b) - armDeficit(a) || (a < b ? -1 : a > b ? 1 : 0)) : sortedArms;
     const passingCap = Math.min(reservePassing, maxPassingSlots);
     let madeProgress = true;
     while (selectedPassingCount < passingCap && selected.length < maxSamples && madeProgress) {
       madeProgress = false;
-      for (const arm of sortedArms) {
+      for (const arm of passingArmOrder) {
         if (selectedPassingCount >= passingCap || selected.length >= maxSamples) break;
         const match = passingCandidates.find(c => !selectedIds.has(c.trial.trial_id) && c.trial.arm === arm);
         if (match) {

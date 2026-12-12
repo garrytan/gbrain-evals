@@ -1638,6 +1638,44 @@ describe('buildStage0TranscriptAudit & checkStage0TranscriptAuditReady', () => {
     badPassItem.items[passIdx]!.binary_pass = false;
     expect(checkStage0TranscriptAuditReady(badPassItem).problems.some(p => p.includes('clean passing trial'))).toBe(true);
 
+    // passing_sample rejects unexpected_pass or regressive_flip_count > 0, and high-signal labels must match recorded evidence
+    const badPassFlip = structuredClone(reviewedWithPassing);
+    badPassFlip.items[passIdx]!.regressive_flip_count = 1;
+    expect(checkStage0TranscriptAuditReady(badPassFlip).problems.some(p => p.includes('clean passing trial'))).toBe(true);
+
+    const badPassUnexp = structuredClone(reviewedWithPassing);
+    badPassUnexp.items[passIdx]!.unexpected_pass = true;
+    expect(checkStage0TranscriptAuditReady(badPassUnexp).problems.some(p => p.includes('clean passing trial'))).toBe(true);
+
+    const forgedFailLabel = structuredClone(reviewedWithPassing);
+    forgedFailLabel.items[passIdx]!.signals = ['failed_trial'];
+    forgedFailLabel.signal_counts.passing_sample = 1;
+    const forgedFailRes = checkStage0TranscriptAuditReady(forgedFailLabel);
+    expect(forgedFailRes.ready).toBe(false);
+    expect(forgedFailRes.problems.some(p => p.includes('failed_trial signal must have binary_pass === false'))).toBe(true);
+
+    // Feasible joint reservation: arm B (only passing trial) gets the sole passing slot ahead of arm A (5 failures + 1 pass)
+    const feasibleJoint = buildStage0TranscriptAudit({
+      run_id: 'feasible-joint-s0',
+      created_at: '2026-12-12T00:00:00.000Z',
+      max_samples: 6,
+      reserve_per_arm: 1,
+      reserve_passing_samples: 1,
+      trials: [
+        ...Array.from({ length: 5 }, (_, i): Stage0TrialRecord => ({
+          trial_id: 'a-fail-' + i,
+          task_id: 'ta-' + i,
+          arm: 'arm-a',
+          binary_pass: false,
+        })),
+        { trial_id: 'a-pass-1', task_id: 'ta-p1', arm: 'arm-a', binary_pass: true, partial_score: 1 },
+        { trial_id: 'b-pass-1', task_id: 'tb-p1', arm: 'arm-b', binary_pass: true, partial_score: 1 },
+      ],
+    });
+    expect(feasibleJoint.json.selected_count).toBe(6);
+    expect(feasibleJoint.json.items.some(i => i.arm === 'arm-b' && i.trial_id === 'b-pass-1')).toBe(true);
+    expect(feasibleJoint.json.items.filter(i => i.arm === 'arm-a').length).toBe(5);
+
     // All-passing Stage-0 run with reserve_passing_samples > 0 selects passing spot-checks and passes readiness when reviewed
     const allPassing = buildStage0TranscriptAudit({
       run_id: 'all-passing-s0',
