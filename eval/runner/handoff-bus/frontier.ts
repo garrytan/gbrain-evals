@@ -663,6 +663,7 @@ export async function regradeHandoffBusRunDir(
     const jsonlCandidates = dirEntries.filter(f => f.startsWith('stage0-') && f.endsWith('.jsonl'));
 
     let expectedTrials: number | null = null;
+    let manifestUnreadable = false;
     let manifestCandidate: string | null = null;
     if (opts.runId) {
       const exactManifest = join(resolvedInput, 'stage0-' + opts.runId + '.manifest.json');
@@ -694,6 +695,7 @@ export async function regradeHandoffBusRunDir(
         if (mp.infraEnvelope) savedEnvelope = mp.infraEnvelope;
       } catch (err) {
         if (err instanceof Error && err.message.includes('scale mismatch')) throw err;
+        manifestUnreadable = true;
       }
     }
 
@@ -842,6 +844,7 @@ export async function regradeHandoffBusRunDir(
       scale: inferredScale,
       networkAttempts,
       expectedTrials,
+      ...(manifestUnreadable && expectedTrials === null ? { complete: false } : {}),
       regradeChangedTrials,
       ...(truncatedTrailingLines > 0 ? { truncatedTrailingLines } : {}),
       ...(corruptJsonFallback ? { corruptJsonFallback: true } : {}),

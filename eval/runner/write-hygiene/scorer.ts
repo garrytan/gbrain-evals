@@ -496,11 +496,37 @@ export function computeScorecardFourAxes(
  * activation denominators so missing stores cannot artificially shrink bloat, suppresses
  * `costPerCorrectAnswer` (null), and still preserves total incurred `costUsd` and token counts.
  */
+export function resolveRawArchiveBaselines(
+  workstreams: WorkstreamArmResult[],
+  fallbackTokens = 2000,
+): { byModel: Map<string, number>; pooled: number } {
+  const rawTokensByModel = new Map<string, number[]>();
+  for (const row of workstreams) {
+    if (row.arm !== 'raw_archive_only' || row.error !== null || row.itemScores.length === 0) continue;
+    const list = rawTokensByModel.get(row.model) ?? [];
+    for (const item of row.itemScores) list.push(item.retrievedTokens);
+    rawTokensByModel.set(row.model, list);
+  }
+  const byModel = new Map<string, number>();
+  for (const [model, vals] of rawTokensByModel.entries()) {
+    if (vals.length > 0) {
+      byModel.set(model, vals.reduce((a, b) => a + b, 0) / vals.length);
+    }
+  }
+  const allBaselines = [...byModel.values()];
+  const pooled =
+    allBaselines.length > 0
+      ? allBaselines.reduce((a, b) => a + b, 0) / allBaselines.length
+      : fallbackTokens;
+  return { byModel, pooled };
+}
+
 export function aggregateArmScore(
   arm: WritePolicyArm,
   model: string,
   mutant: MutantKind,
   workstreams: WorkstreamArmResult[],
+  baselineMeanTokens?: number,
 ): ArmScorecard {
   const succeeded = workstreams.filter(w => w.error === null);
   const workstreamsFailed = workstreams.length - succeeded.length;
@@ -557,7 +583,7 @@ export function aggregateArmScore(
     : 0;
   const totalRegressiveFlips = trajectories.reduce((acc, t) => acc + t.regressiveFlips, 0);
   const totalSameTargetRegressiveFlips = trajectories.reduce((acc, t) => acc + t.sameTargetRegressiveFlips, 0);
-  const fourAxes = computeScorecardFourAxes({ workstreams });
+  const fourAxes = computeScorecardFourAxes({ workstreams }, baselineMeanTokens);
   const inferredScale = workstreams.find(w => w.scale)?.scale;
 
   return {

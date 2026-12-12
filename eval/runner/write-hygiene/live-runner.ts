@@ -48,7 +48,13 @@ import {
 } from './frontier.ts';
 import { GBRAIN_VERSION, type WriteHygieneBrain } from './gbrain-store.ts';
 import { formatTurnSliceTranscript, runWorkstreamArm, type LiveQuizReader, type LiveSessionWriter } from './policies.ts';
-import { aggregateArmScore, classifyWriteHygieneError, summarizeModelProvenance } from './scorer.ts';
+import {
+  aggregateArmScore,
+  classifyWriteHygieneError,
+  computeWorkstreamFourAxes,
+  resolveRawArchiveBaselines,
+  summarizeModelProvenance,
+} from './scorer.ts';
 import {
   MAX_NEON_PARTICLE_CONCURRENCY,
   MIN_REASONING_TIMEOUT_MS,
@@ -1369,11 +1375,19 @@ export async function runStage0Paid(options: Stage0RunOptions): Promise<Stage0Re
       grouped.set(key, list);
     });
 
+    const allRows = [...grouped.values()].flat();
+    const { byModel: rawBaselineByModel, pooled: pooledRawBaseline } = resolveRawArchiveBaselines(allRows);
+    for (const row of allRows) {
+      const baseline = rawBaselineByModel.get(row.model) ?? pooledRawBaseline;
+      row.fourAxes = computeWorkstreamFourAxes(row, baseline);
+    }
+
     const scorecards: ArmScorecard[] = [];
     for (const model of models) {
+      const baseline = rawBaselineByModel.get(model) ?? pooledRawBaseline;
       for (const arm of arms) {
         const rows = grouped.get(`${model}::${arm}`) ?? [];
-        scorecards.push(aggregateArmScore(arm, model, 'none', rows));
+        scorecards.push(aggregateArmScore(arm, model, 'none', rows, baseline));
       }
     }
 

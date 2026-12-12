@@ -1743,6 +1743,15 @@ describe('handoff-bus 2026 frontier eval-loop upgrades and --scale harder profil
       expect(regraded.reward.missing_trials).toBe(2);
       expect(regraded.reward.complete).toBe(false);
       expect(regraded.reward.pass).toBe(false);
+
+      // 6. Present-but-unreadable manifest alongside clean JSONL prefix must fail closed as incomplete
+      const badManDir = join(tmp, 'corrupt-manifest-run');
+      mkdirSync(badManDir, { recursive: true });
+      writeFileSync(join(badManDir, 'stage0-badman.manifest.json'), '{unreadable');
+      writeFileSync(join(badManDir, 'stage0-badman.jsonl'), JSON.stringify(rec) + '\n');
+      const badManRegraded = await regradeHandoffBusRunDir(badManDir, { outputDir: join(tmp, 'badman-out') });
+      expect(badManRegraded.reward.complete).toBe(false);
+      expect(badManRegraded.reward.pass).toBe(false);
     } finally {
       closeLedgers();
       rmSync(tmp, { recursive: true, force: true });

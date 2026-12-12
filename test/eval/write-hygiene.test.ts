@@ -1596,8 +1596,22 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
         regrade.scorecards.find(s => s.arm === 'compile_on_close')!.workstreams[0]!,
         rawMeasured,
       );
+      const compileCard = regrade.scorecards.find(s => s.arm === 'compile_on_close')!;
       const compileGrade = regrade.grading.trials.find(t => t.arm === 'compile_on_close')!;
       expect(compileGrade.axes.efficiency).toBe(expectedCompileAxes.efficiency);
+      expect(compileCard.fourAxes?.efficiency).toBe(compileGrade.axes.efficiency);
+
+      // Present-but-corrupt manifest.json without stage0-receipt.json must mark recovery incomplete
+      const corruptManDir = join(tmpDir, 'corrupt-manifest-run');
+      mkdirSync(join(corruptManDir, 'deliverables'), { recursive: true });
+      writeFileSync(join(corruptManDir, 'manifest.json'), '{not-valid-json');
+      writeFileSync(
+        join(corruptManDir, 'deliverables', 'compile.json'),
+        JSON.stringify({ runId: 'corrupt-man', scale: 'default', result: compileRow }),
+      );
+      const corruptRegrade = await regradeWriteHygieneRunDir(corruptManDir, { outputDir: join(tmpDir, 'out-corrupt') });
+      expect(corruptRegrade.reward.complete).toBe(false);
+      expect(corruptRegrade.reward.pass).toBe(false);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

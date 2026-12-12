@@ -655,17 +655,35 @@ describe('Cat 41 planted-bug --selftest', () => {
       mkdirSync(deadDir1, { recursive: true });
       writeFileSync(join(passDir, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
       writeSeparateDeliverables(okDir, makeResult('keyless_recall'), [claudeSession([], 'done')]);
-      // Every attempt for r2 died without verifier-manifest.json (quarantined/docker crash)
+      // Every attempt for r2 died without verifier-manifest.json (quarantined with manifest-error.log + result.rejected.json)
       writeFileSync(join(deadDir0, 'docker-stderr.log'), 'container OOM attempt 0\n');
-      writeFileSync(join(deadDir1, 'docker-stderr.log'), 'container OOM attempt 1\n');
+      writeFileSync(join(deadDir1, 'manifest-error.log'), 'manifest digest mismatch on attempt 1\n');
+      const rejectedRes = makeResult('keyless_recall');
+      rejectedRes.repeat = 2;
+      rejectedRes.sessions[0]!.cost_usd = 0.42;
+      writeFileSync(join(deadDir1, 'result.rejected.json'), JSON.stringify(rejectedRes));
 
       const scored = scoreDir(passDir);
       expect(scored.scores.length).toBe(2);
       const deadRow = scored.scores.find(s => s.repeat === 2)!;
       expect(deadRow.status).toBe('harness_crash');
       expect(deadRow.failure_kind).toBe('infra_error');
+      expect(deadRow.cost_usd).toBeCloseTo(0.42, 6);
       expect(scored.reward.runs_total).toBe(2);
       expect(scored.reward.infra_error_count).toBe(1);
+
+      // Baseline whose every attempt died (0 scored runs, only synthetic harness_crash rows) must fail preflight-drift
+      const allDeadBase = join(root, 'all-dead-base');
+      const deadOnlyDir = join(allDeadBase, 'runs', 'keyless_recall--claude--r1-a0');
+      mkdirSync(deadOnlyDir, { recursive: true });
+      writeFileSync(join(allDeadBase, 'meta.json'), JSON.stringify({ models: DEFAULT_MODELS, container_resources: DEFAULT_CONTAINER_RESOURCES }));
+      writeFileSync(join(deadOnlyDir, 'manifest-error.log'), 'quarantined attempt\n');
+      const allDeadProc = Bun.spawnSync(
+        ['bun', 'eval/runner/cat41-agent-operator.ts', 'preflight-drift', '--before', allDeadBase, '--allow-setup-drift'],
+        { env: { PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '' } },
+      );
+      expect(allDeadProc.exitCode).toBe(1);
+      expect(allDeadProc.stderr.toString()).toContain('contains 0 scored results');
 
       // Meta-only baseline without scoreable runs/ fails preflight-drift even with --allow-setup-drift
       const noRunsBase = join(root, 'no-runs-base');

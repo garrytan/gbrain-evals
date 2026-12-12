@@ -222,13 +222,12 @@ export function safeLoadContainerResult(
 }
 
 /** Extract actual session spend/tokens from a parseable result.json for ledger settlement only (never scoring). */
-export function extractFallbackSettlement(
-  dir: string,
+function extractSettlementFromFile(
+  filePath: string,
 ): { usd: number; input_tokens: number; output_tokens: number } | null {
-  const f = join(dir, 'result.json');
-  if (!existsSync(f)) return null;
+  if (!existsSync(filePath)) return null;
   try {
-    const parsed = fillCosts(JSON.parse(readFileSync(f, 'utf8')) as ContainerResult);
+    const parsed = fillCosts(JSON.parse(readFileSync(filePath, 'utf8')) as ContainerResult);
     if (!Array.isArray(parsed.sessions) || parsed.sessions.length === 0) return null;
     if (!parsed.sessions.every(x => x.cost_usd != null)) return null;
     return {
@@ -239,6 +238,18 @@ export function extractFallbackSettlement(
   } catch {
     return null;
   }
+}
+
+export function extractFallbackSettlement(
+  dir: string,
+): { usd: number; input_tokens: number; output_tokens: number } | null {
+  return extractSettlementFromFile(join(dir, 'result.json'));
+}
+
+function extractQuarantinedSettlement(
+  dir: string,
+): { usd: number; input_tokens: number; output_tokens: number } | null {
+  return extractSettlementFromFile(join(dir, 'result.rejected.json')) ?? extractSettlementFromFile(join(dir, 'result.json'));
 }
 
 /** Quarantine a rejected attempt's manifest/result in place so scoreDir skips it while preserving forensic logs. */
@@ -348,14 +359,17 @@ export function scoreDir(
     } catch {
       continue;
     }
+    const manifestErrorLog = join(dead.dir, 'manifest-error.log');
     const rejectLog = join(dead.dir, 'verifier-rejected.log');
     const stderrLog = join(dead.dir, 'docker-stderr.log');
-    const reason = existsSync(rejectLog)
-      ? readFileSync(rejectLog, 'utf8').trim()
-      : existsSync(stderrLog)
-        ? `all attempts failed without ${VERIFIER_MANIFEST_FILENAME}: ${readFileSync(stderrLog, 'utf8').trim().slice(-240)}`
-        : `all attempts missing ${VERIFIER_MANIFEST_FILENAME}`;
-    const fallback = extractFallbackSettlement(dead.dir);
+    const reason = existsSync(manifestErrorLog)
+      ? readFileSync(manifestErrorLog, 'utf8').trim()
+      : existsSync(rejectLog)
+        ? readFileSync(rejectLog, 'utf8').trim()
+        : existsSync(stderrLog)
+          ? `all attempts failed without ${VERIFIER_MANIFEST_FILENAME}: ${readFileSync(stderrLog, 'utf8').trim().slice(-240)}`
+          : `all attempts missing ${VERIFIER_MANIFEST_FILENAME}`;
+    const fallback = extractQuarantinedSettlement(dead.dir);
     const deadModel = metaModels[dead.harness] ?? DEFAULT_MODELS[dead.harness];
     const synthetic: ContainerResult = {
       version: 'cat41-driver-v1',
@@ -674,8 +688,9 @@ export function classifyPlannedSetupDrift(
     } else {
       try {
         const scored = scoreDir(beforeDir);
-        if (scored.scores.length === 0) {
-          missingBaseline.push(`baseline ${beforeDir}/runs contains 0 scoreable results`);
+        const scoredCount = scored.scores.filter(s => s.status === 'scored').length;
+        if (scoredCount === 0) {
+          missingBaseline.push(`baseline ${beforeDir}/runs contains 0 scored results (${scored.scores.length} total attempts)`);
         }
       } catch (err) {
         missingBaseline.push(`unreadable baseline runs in ${beforeDir}: ${err instanceof Error ? err.message : String(err)}`);

@@ -19,6 +19,7 @@ import {
   computeScorecardFourAxes,
   computeTrajectoryMetrics,
   computeWorkstreamFourAxes,
+  resolveRawArchiveBaselines,
   scoreQuizItem,
 } from './scorer.ts';
 import {
@@ -662,6 +663,7 @@ export async function regradeWriteHygieneRunDir(
     let savedEnvelope: InfraEnvelope | undefined;
     let receiptComplete: boolean | undefined;
     let expectedTrials: number | null = null;
+    let manifestUnreadable = false;
 
     const receiptPath = join(resolvedInput, 'stage0-receipt.json');
     const manifestPath = join(resolvedInput, 'manifest.json');
@@ -703,6 +705,7 @@ export async function regradeWriteHygieneRunDir(
         if (manifest.infraEnvelope) savedEnvelope = manifest.infraEnvelope;
       } catch (err) {
         if (err instanceof Error && err.message.includes('scale mismatch')) throw err;
+        manifestUnreadable = true;
       }
     }
 
@@ -847,25 +850,7 @@ export async function regradeWriteHygieneRunDir(
       return updated;
     });
 
-    // Compute per-model and pooled measured raw_archive_only retrieval baselines before fourAxes scoring.
-    const rawTokensByModel = new Map<string, number[]>();
-    for (const row of regradedRows) {
-      if (row.arm !== 'raw_archive_only' || row.error !== null || row.itemScores.length === 0) continue;
-      const list = rawTokensByModel.get(row.model) ?? [];
-      for (const item of row.itemScores) list.push(item.retrievedTokens);
-      rawTokensByModel.set(row.model, list);
-    }
-    const rawBaselineByModel = new Map<string, number>();
-    for (const [model, vals] of rawTokensByModel.entries()) {
-      if (vals.length > 0) {
-        rawBaselineByModel.set(model, vals.reduce((a, b) => a + b, 0) / vals.length);
-      }
-    }
-    const allRawBaselines = [...rawBaselineByModel.values()];
-    const pooledRawBaseline =
-      allRawBaselines.length > 0
-        ? allRawBaselines.reduce((a, b) => a + b, 0) / allRawBaselines.length
-        : 2000;
+    const { byModel: rawBaselineByModel, pooled: pooledRawBaseline } = resolveRawArchiveBaselines(regradedRows);
     for (const row of regradedRows) {
       row.fourAxes = computeWorkstreamFourAxes(row, rawBaselineByModel.get(row.model) ?? pooledRawBaseline);
     }
@@ -880,8 +865,13 @@ export async function regradeWriteHygieneRunDir(
 
     const scorecards: ArmScorecard[] = [];
     for (const { model, arm, rows } of grouped.values()) {
-      const card = aggregateArmScore(arm, model, 'none', rows);
+      const baseline = rawBaselineByModel.get(model) ?? pooledRawBaseline;
+      const card = aggregateArmScore(arm, model, 'none', rows, baseline);
       scorecards.push({ ...card, scale: inferredScale });
+    }
+
+    if (manifestUnreadable && expectedTrials === null) {
+      receiptComplete = false;
     }
 
     const { reward, grading } = buildWriteHygieneRewardAndGrading(scorecards, {
