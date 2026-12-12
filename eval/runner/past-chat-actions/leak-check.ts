@@ -623,12 +623,51 @@ export function checkWorld(world: World, options: CheckWorldOptions = {}): World
         problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rules must contain at least one field rule');
       }
       for (const rule of req.rules ?? []) {
+        if (!rule || typeof rule !== 'object' || typeof rule.field !== 'string' || rule.field.trim() === '') {
+          problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule must specify a non-empty string field');
+          continue;
+        }
+        let predicates = 0;
+        if (rule.exact !== undefined) {
+          predicates += 1;
+          if (!['string', 'number', 'boolean'].includes(typeof rule.exact)) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule.exact must be string, number, or boolean');
+          }
+        }
+        if (rule.date !== undefined) {
+          predicates += 1;
+          if (typeof rule.date !== 'string' || !/^\d{4}-\d{2}-\d{2}(?:$|T|\s)/.test(rule.date.trim())) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule.date must be YYYY-MM-DD');
+          }
+        }
+        if (rule.oneOf !== undefined) {
+          predicates += 1;
+          if (!Array.isArray(rule.oneOf) || rule.oneOf.length === 0 || !rule.oneOf.every(v => ['string', 'number', 'boolean'].includes(typeof v))) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule.oneOf must be a non-empty array of primitives');
+          }
+        }
         if (rule.containsFact !== undefined) {
-          if (!known.has(rule.containsFact)) {
-            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule containsFact names unknown fact ' + rule.containsFact);
+          predicates += 1;
+          if (typeof rule.containsFact !== 'string' || !known.has(rule.containsFact)) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule containsFact names unknown fact ' + String(rule.containsFact));
           } else if (!taskFactSet.has(rule.containsFact)) {
             problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule containsFact "' + rule.containsFact + '" is not listed in task.facts');
           }
+        }
+        if (rule.containsAny !== undefined) {
+          predicates += 1;
+          if (!Array.isArray(rule.containsAny) || rule.containsAny.length === 0 || !rule.containsAny.every(v => typeof v === 'string' && v.trim() !== '')) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule.containsAny must be a non-empty array of non-empty strings');
+          }
+        }
+        if (rule.notContainsAny !== undefined) {
+          predicates += 1;
+          if (!Array.isArray(rule.notContainsAny) || rule.notContainsAny.length === 0 || !rule.notContainsAny.every(v => typeof v === 'string' && v.trim() !== '')) {
+            problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule.notContainsAny must be a non-empty array of non-empty strings');
+          }
+        }
+        if (predicates === 0) {
+          problems.push('task ' + task.id + ' requiredChange ' + req.id + ': rule for field "' + rule.field + '" must specify at least one predicate');
         }
       }
       if (req.operation !== undefined && req.operation !== 'add' && req.operation !== 'modify') {

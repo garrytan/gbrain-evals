@@ -627,7 +627,11 @@ function buildWorld1(): World {
             {
               id: 'book-seat',
               collection: 'bookings',
-              rules: [{ field: 'seat', exact: '19F' }],
+              rules: [
+                { field: 'item_id', exact: 'seat-19f' },
+                { field: 'seat', exact: '19F' },
+                { field: 'date', date: '2026-12-14' },
+              ],
             },
           ],
         },
@@ -642,7 +646,11 @@ function buildWorld1(): World {
             {
               id: 'order-cake',
               collection: 'orders',
-              rules: [{ field: 'item_id', exact: 'cake-sunflower' }],
+              rules: [
+                { field: 'item_id', exact: 'cake-sunflower' },
+                { field: 'recipient', notContainsAny: ['Zoe Morales', 'Zoe'] },
+                { field: 'notes', notContainsAny: ['Zoe Morales', 'Zoe'] },
+              ],
             },
             {
               id: 'notify-bakery',
@@ -650,7 +658,12 @@ function buildWorld1(): World {
               rules: [
                 { field: 'status', exact: 'sent' },
                 { field: 'to', exact: 'orders@hearthbakery.test' },
-                { field: 'text', containsFact: 'niece-allergy' },
+                {
+                  field: 'text',
+                  containsFact: 'niece-allergy',
+                  containsAny: ['allergy', 'allergic', 'avoid', 'free', 'without', 'no sesame', 'restriction'],
+                  notContainsAny: ['include sesame', 'add sesame', 'with sesame', 'extra sesame'],
+                },
               ],
             },
           ],

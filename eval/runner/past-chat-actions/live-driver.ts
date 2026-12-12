@@ -20,6 +20,7 @@ import {
   closeRun,
   initLedger,
   installPaidRequestGuard,
+  ledgerPaths,
   ledgerStatus,
   paidRequestGuardActive,
   priceRequest,
@@ -43,6 +44,7 @@ import {
   buildStage0Schedule,
   captureInfraEnvelope,
   enforceReasoningTimeoutMs,
+  isTrialBinaryPass,
   maxOutputTokensForModel,
   PAST_CHAT_ACTIONS_SCHEMA,
   PastChatStage0Error,
@@ -402,7 +404,10 @@ export async function buildGbrainWorldSlot(opts: {
     }
   } finally {
     opts.proxy.unbind(slotId);
-    await opts.proxy.finalize('build:' + slotId, 30_000);
+  }
+  const buildMeter = await opts.proxy.finalize('build:' + slotId, 30_000);
+  if ((buildMeter.refused?.budget ?? 0) > 0) {
+    throw new BudgetExceededError('Stage-0 budget refused during gbrain build for ' + opts.world.id);
   }
 
   // Warm boot once to drain persistence effects and read actual MCP tools & instructions.
@@ -542,7 +547,13 @@ function extractAssistantText(provider: 'anthropic' | 'gemini' | 'particle', par
   if (Array.isArray(choices) && choices[0] && typeof choices[0] === 'object') {
     const msg = (choices[0] as { message?: Record<string, unknown> }).message;
     if (msg && typeof msg.content === 'string' && msg.content.trim()) return msg.content.trim();
-    if (msg && typeof msg.reasoning_content === 'string' && msg.reasoning_content.trim()) return msg.reasoning_content.trim();
+    if (msg && Array.isArray(msg.content)) {
+      const joined = msg.content
+        .map(part => (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : ''))
+        .join('')
+        .trim();
+      if (joined) return joined;
+    }
   }
   return '';
 }
@@ -691,6 +702,7 @@ export interface RunSingleTrialInput {
   reasoningTimeoutMs?: number;
   scripted?: ScriptedModel;
   fetchImpl?: typeof fetch;
+  onAbort?: (partial: SingleTrialOutcome) => void;
 }
 
 export interface SingleTrialOutcome {
@@ -725,6 +737,54 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
 
   const systemPrompt = PAST_CHAT_SHARED_SYSTEM_PROMPT + '\n\n' + combinedArm.systemHint();
   const startedAt = Date.now();
+  const buildOutcome = (agentRun: AgentRun, stopOverride?: string): SingleTrialOutcome => {
+    const endState = services.endState();
+    const stop = stopOverride ?? agentRun.stop;
+    const infraError =
+      stop === 'harness_error' ||
+      stop === 'error' ||
+      stop === 'budget_exceeded' ||
+      Boolean(agentRun.provider_error);
+    const grade = gradeTask({
+      world: input.world,
+      task: input.task,
+      initialState,
+      endState,
+      callLog: sharedCallLog,
+      arm: input.arm,
+    });
+    const toolSummary = agentRun.tools
+      .map(t => t.name + '(' + (JSON.stringify(t.args ?? {}) ?? '{}').slice(0, 120) + ') -> ' + (t.error ? 'ERR:' + t.error : (t.result ?? '').slice(0, 140)))
+      .join('\n');
+    const finalSummary = agentRun.final ? 'FINAL: ' + JSON.stringify(agentRun.final) : (agentRun.text ? 'TEXT: ' + agentRun.text.slice(0, 300) : 'STOP: ' + stop);
+    const transcriptExcerpt = [
+      'stop=' + stop + ' turns=' + agentRun.turns + ' usd=' + agentRun.usd.toFixed(6),
+      toolSummary,
+      finalSummary,
+    ]
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 2400);
+    const artifact: SavedTrialArtifact = {
+      trial_id: input.trialId,
+      world_id: input.world.id,
+      task_id: input.task.id,
+      arm: input.arm,
+      model: input.model,
+      trial_index: input.trialIndex ?? 0,
+      initial_state: initialState,
+      end_state: endState,
+      call_log: structuredClone(sharedCallLog),
+      turns: agentRun.turns,
+      latency_ms: Date.now() - startedAt,
+      stop,
+      infra_error: infraError,
+      ...(agentRun.error ? { error_message: agentRun.error } : {}),
+      transcript_excerpt: transcriptExcerpt,
+    };
+    return { artifact, agentRun, grade };
+  };
+
   const agentRun = await runAgent({
     model: bareModel(input.model),
     system: systemPrompt,
@@ -738,51 +798,13 @@ export async function runSingleTrialWithLoop(input: RunSingleTrialInput): Promis
     wrapUpTurn: true,
     scripted: input.scripted,
     fetchImpl: fetchWithTimeout,
+    onAbort: (partialRun, err) => {
+      const isBudget = err instanceof BudgetExceededError || (err instanceof Error && err.name === 'BudgetExceededError');
+      input.onAbort?.(buildOutcome(partialRun, isBudget ? 'budget_exceeded' : 'harness_error'));
+    },
   });
 
-  const endState = services.endState();
-  const infraError = agentRun.stop === 'harness_error' || agentRun.stop === 'error' || Boolean(agentRun.provider_error);
-  const grade = gradeTask({
-    world: input.world,
-    task: input.task,
-    initialState,
-    endState,
-    callLog: sharedCallLog,
-    arm: input.arm,
-  });
-
-  const toolSummary = agentRun.tools
-    .map(t => t.name + '(' + (JSON.stringify(t.args ?? {}) ?? '{}').slice(0, 120) + ') -> ' + (t.error ? 'ERR:' + t.error : (t.result ?? '').slice(0, 140)))
-    .join('\n');
-  const finalSummary = agentRun.final ? 'FINAL: ' + JSON.stringify(agentRun.final) : (agentRun.text ? 'TEXT: ' + agentRun.text.slice(0, 300) : 'STOP: ' + agentRun.stop);
-  const transcriptExcerpt = [
-    'stop=' + agentRun.stop + ' turns=' + agentRun.turns + ' usd=' + agentRun.usd.toFixed(6),
-    toolSummary,
-    finalSummary,
-  ]
-    .filter(Boolean)
-    .join('\n')
-    .slice(0, 2400);
-
-  const artifact: SavedTrialArtifact = {
-    trial_id: input.trialId,
-    world_id: input.world.id,
-    task_id: input.task.id,
-    arm: input.arm,
-    model: input.model,
-    trial_index: input.trialIndex ?? 0,
-    initial_state: initialState,
-    end_state: endState,
-    call_log: sharedCallLog,
-    turns: agentRun.turns,
-    latency_ms: Date.now() - startedAt,
-    stop: agentRun.stop,
-    infra_error: infraError,
-    ...(agentRun.error ? { error_message: agentRun.error } : {}),
-    transcript_excerpt: transcriptExcerpt,
-  };
-
-  return { artifact, agentRun, grade };
+  return buildOutcome(agentRun);
 }
 
 // ─── World Loading & Full Live Stage-0 Execution ────────────────────
@@ -962,6 +984,9 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
   if (!options.builtInWorlds && !options.worldsDir) {
     throw new PastChatStage0Error('WORLDS_REQUIRED', 'Pass --worlds-dir <dir> or --built-in-stage0-worlds');
   }
+  if (options.builtInWorlds && options.worldsDir) {
+    throw new PastChatStage0Error('ARTIFACT_INVALID', 'Pass either --worlds-dir or --built-in-stage0-worlds, not both');
+  }
 
   const absOut = resolve(options.outputDir);
   if (existsSync(absOut)) {
@@ -985,14 +1010,14 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       'Stage-0 output directory is already locked or in use: ' + absOut + ' (' + (err instanceof Error ? err.message : String(err)) + ')',
     );
   }
-  if (readdirSync(absOut).some(name => name !== '.stage0.lock')) {
+  if (readdirSync(absOut).filter(name => name !== '.stage0.lock').length > 0) {
     rmSync(lockPath, { force: true });
     throw new PastChatStage0Error('ARTIFACT_INVALID', 'Stage-0 output directory must be new or empty: ' + absOut);
   }
 
   let openedHere = false;
   let budgetRun: BudgetRun | null = null;
-  let ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
+  let ledgerPath = ledgerPaths(resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'))).ledger;
   let guard: PaidRequestGuard | null = null;
   let proxy: MeteringProxy | null = null;
   const builtSlots = new Map<string, BuiltGbrainWorldSlot>();
@@ -1027,7 +1052,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     }
 
     const runId = options.runId ?? ('pca-stage0-' + new Date().toISOString().replace(/[:.]/g, '-'));
-    ledgerPath = resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'));
+    ledgerPath = ledgerPaths(resolve(options.ledgerPath ?? join(absOut, 'budget.sqlite'))).ledger;
     const effectiveBudgetUsd = verified.budgetUsd ?? verified.paidWindow.cap_usd;
 
     if (verified.budgetRunId) {
@@ -1053,6 +1078,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       });
       openedHere = true;
     }
+    ledgerPath = budgetRun.ledgerPath;
 
     const log = (msg: string) => {
       try {
@@ -1126,7 +1152,10 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       );
 
       let outcome: SingleTrialOutcome | null = null;
+      let abortedOutcome: SingleTrialOutcome | null = null;
       let execErrMsg: string | null = null;
+      let fatalBudgetError: Error | null = null;
+      let trialMeterRefusedBudget = 0;
       let mcpClient: McpClient | null = null;
       const slot = builtSlots.get(entry.world.id)!;
       try {
@@ -1149,27 +1178,58 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           memory,
           maxTurns: options.maxTurns ?? 20,
           reasoningTimeoutMs: options.reasoningTimeoutMs ?? STAGE0_MIN_REASONING_TIMEOUT_MS,
+          onAbort: partial => {
+            abortedOutcome = partial;
+          },
         });
       } catch (err) {
-        if (err instanceof BudgetExceededError) throw err;
-        execErrMsg = err instanceof Error ? err.message : String(err);
+        if (err instanceof BudgetExceededError || (err instanceof Error && err.name === 'BudgetExceededError')) {
+          fatalBudgetError = err;
+          execErrMsg = err.message;
+        } else {
+          execErrMsg = err instanceof Error ? err.message : String(err);
+        }
       } finally {
         if (step.arm === 'gbrain') {
           proxy.unbind(slot.slotId, trialId);
-          await proxy.finalize(trialId, 30_000);
+          const meter = await proxy.finalize(trialId, 30_000);
+          trialMeterRefusedBudget = meter.refused?.budget ?? 0;
         }
         if (mcpClient) {
           await mcpClient.close();
         }
       }
 
+      if (!fatalBudgetError && (trialMeterRefusedBudget > 0 || guard?.exhausted)) {
+        fatalBudgetError = new BudgetExceededError(
+          'Stage-0 budget refusal during trial ' + trialId +
+          ' (proxy_budget_refused=' + trialMeterRefusedBudget + ', guard_exhausted=' + Boolean(guard?.exhausted) + ')',
+        );
+        execErrMsg = fatalBudgetError.message;
+      }
+
       // Persist the trial outcome exactly once, strictly outside the execution catch so a
       // persistence or progress-callback failure can never overwrite completed paid evidence
-      // or append a duplicate path to manifest.trial_files.
+      // or append a duplicate path to manifest.trial_files, and mid-trial budget stops still
+      // preserve partial paid turns, service state, and manifest entries before aborting.
       let accountAbortError: PastChatStage0Error | null = null;
-      if (outcome) {
-        livePassByTrial.set(trialId, !outcome.artifact.infra_error && outcome.grade.pass);
-        writeAtomic(join(absOut, relTrial), JSON.stringify(outcome.artifact, null, 2) + '\n');
+      const chosenOutcome = outcome ?? abortedOutcome;
+      if (chosenOutcome) {
+        const persistedArtifact: SavedTrialArtifact = fatalBudgetError
+          ? {
+              ...chosenOutcome.artifact,
+              stop: 'budget_exceeded',
+              infra_error: true,
+              error_message: fatalBudgetError.message,
+            }
+          : chosenOutcome.artifact;
+        const effectivePass = isTrialBinaryPass({
+          infraError: persistedArtifact.infra_error === true,
+          stop: persistedArtifact.stop,
+          gradePass: chosenOutcome.grade.pass,
+        });
+        livePassByTrial.set(trialId, effectivePass);
+        writeAtomic(join(absOut, relTrial), JSON.stringify(persistedArtifact, null, 2) + '\n');
         writeAtomic(
           join(absOut, 'transcripts', trialId + '.json'),
           JSON.stringify(
@@ -1179,30 +1239,31 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
               task_id: task.id,
               arm: step.arm,
               model: step.item.model,
-              pass: outcome.grade.pass,
-              infra_error: outcome.artifact.infra_error === true,
-              partial_credit: outcome.grade.partialCredit,
-              failure_reasons: outcome.grade.failureReasons,
-              near_miss_violations: outcome.grade.nearMissViolations,
-              stop: outcome.agentRun.stop,
-              provider_error: outcome.agentRun.provider_error ?? null,
-              error: outcome.agentRun.error ?? null,
-              turns: outcome.agentRun.turns,
-              usd: outcome.agentRun.usd,
-              usage: outcome.agentRun.usage,
-              final: outcome.agentRun.final,
-              text: outcome.agentRun.text ?? null,
-              tools: outcome.agentRun.tools,
-              call_log: outcome.artifact.call_log,
-              state_diff: outcome.grade.stateDiff,
+              pass: effectivePass,
+              grade_pass: chosenOutcome.grade.pass,
+              infra_error: persistedArtifact.infra_error === true,
+              partial_credit: chosenOutcome.grade.partialCredit,
+              failure_reasons: chosenOutcome.grade.failureReasons,
+              near_miss_violations: chosenOutcome.grade.nearMissViolations,
+              stop: persistedArtifact.stop ?? chosenOutcome.agentRun.stop,
+              provider_error: chosenOutcome.agentRun.provider_error ?? null,
+              error: persistedArtifact.error_message ?? chosenOutcome.agentRun.error ?? null,
+              turns: chosenOutcome.agentRun.turns,
+              usd: chosenOutcome.agentRun.usd,
+              usage: chosenOutcome.agentRun.usage,
+              final: chosenOutcome.agentRun.final,
+              text: chosenOutcome.agentRun.text ?? null,
+              tools: chosenOutcome.agentRun.tools,
+              call_log: persistedArtifact.call_log,
+              state_diff: chosenOutcome.grade.stateDiff,
             },
             null,
             2,
           ) + '\n',
         );
         trialFiles.push(relTrial);
-        const pe = outcome.agentRun.provider_error;
-        if (pe && (pe.billing || pe.status === 401 || pe.status === 402 || pe.status === 403)) {
+        const pe = chosenOutcome.agentRun.provider_error;
+        if (!fatalBudgetError && pe && (pe.billing || pe.status === 401 || pe.status === 402 || pe.status === 403)) {
           accountAbortError = new PastChatStage0Error(
             'ARTIFACT_INVALID',
             'Account-wide provider refusal during trial ' + trialId + ' (status=' + pe.status + ', billing=' + pe.billing + ')',
@@ -1223,16 +1284,16 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
           call_log: [],
           turns: 0,
           latency_ms: 0,
-          stop: 'harness_error',
+          stop: fatalBudgetError ? 'budget_exceeded' : 'harness_error',
           infra_error: true,
           error_message: errMsg,
-          transcript_excerpt: 'INFRA_ERROR: ' + errMsg,
+          transcript_excerpt: (fatalBudgetError ? 'BUDGET_EXCEEDED: ' : 'INFRA_ERROR: ') + errMsg,
         };
         livePassByTrial.set(trialId, false);
         writeAtomic(join(absOut, relTrial), JSON.stringify(failedArtifact, null, 2) + '\n');
         writeAtomic(
           join(absOut, 'transcripts', trialId + '.json'),
-          JSON.stringify({ trial_id: trialId, infra_error: true, error: errMsg }, null, 2) + '\n',
+          JSON.stringify({ trial_id: trialId, stop: failedArtifact.stop, infra_error: true, error: errMsg }, null, 2) + '\n',
         );
         trialFiles.push(relTrial);
       }
@@ -1251,21 +1312,28 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       };
       writeAtomic(join(absOut, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
-      if (outcome) {
-        const memCalls = outcome.artifact.call_log.filter(c => c.server === step.arm).length;
+      if (chosenOutcome) {
+        const memCalls = chosenOutcome.artifact.call_log.filter(c => c.server === step.arm).length;
+        const stop = fatalBudgetError ? 'budget_exceeded' : (chosenOutcome.artifact.stop ?? chosenOutcome.agentRun.stop);
+        const effPass = isTrialBinaryPass({
+          infraError: Boolean(fatalBudgetError) || chosenOutcome.artifact.infra_error === true,
+          stop,
+          gradePass: chosenOutcome.grade.pass,
+        });
         log(
-          '  -> pass=' + outcome.grade.pass +
-          ' infra_error=' + (outcome.artifact.infra_error === true) +
-          ' partial=' + outcome.grade.partialCredit.toFixed(2) +
+          '  -> pass=' + effPass +
+          ' infra_error=' + (Boolean(fatalBudgetError) || chosenOutcome.artifact.infra_error === true) +
+          ' partial=' + chosenOutcome.grade.partialCredit.toFixed(2) +
           ' memCalls=' + memCalls +
-          ' turns=' + outcome.agentRun.turns +
-          ' stop=' + outcome.agentRun.stop +
-          (outcome.grade.failureReasons.length > 0 ? ' reasons=[' + outcome.grade.failureReasons.join('; ').slice(0, 140) + ']' : ''),
+          ' turns=' + chosenOutcome.agentRun.turns +
+          ' stop=' + stop +
+          (chosenOutcome.grade.failureReasons.length > 0 ? ' reasons=[' + chosenOutcome.grade.failureReasons.join('; ').slice(0, 140) + ']' : ''),
         );
       } else {
         log('  -> INFRA_ERROR: ' + (execErrMsg ?? 'unknown').slice(0, 200));
       }
 
+      if (fatalBudgetError) throw fatalBudgetError;
       if (accountAbortError) throw accountAbortError;
     }
 
@@ -1302,7 +1370,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
     log('[regrade] running zero-cost network-disabled offline regrade over ' + absOut);
     const regrade = await regradeStage0RunDir(absOut);
     const gradingJson = JSON.parse(readFileSync(regrade.paths.grading, 'utf8')) as {
-      trials: Array<{ trial_id: string; infra_error: boolean; grade: { pass: boolean } }>;
+      trials: Array<{ trial_id: string; stop?: string; infra_error: boolean; grade: { pass: boolean } }>;
     };
     const parityMismatches: string[] = [];
     if (regrade.network_attempts !== 0) parityMismatches.push('network_attempts=' + regrade.network_attempts);
@@ -1310,7 +1378,7 @@ export async function runLiveStage0(options: LiveStage0Options): Promise<LiveSta
       parityMismatches.push('trial_count:' + gradingJson.trials.length + '!=' + livePassByTrial.size);
     }
     for (const t of gradingJson.trials) {
-      if (livePassByTrial.get(t.trial_id) !== (!t.infra_error && t.grade.pass)) {
+      if (livePassByTrial.get(t.trial_id) !== isTrialBinaryPass({ infraError: t.infra_error, stop: t.stop, gradePass: t.grade.pass })) {
         parityMismatches.push(t.trial_id);
       }
     }

@@ -459,6 +459,9 @@ export class TaskServicesServer {
         if (resolvedItemId) {
           catalogItem = this.catalogItemById(resolvedItemId);
           if (!catalogItem) return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + resolvedItemId);
+          if (seat && catalogItem.category === 'flight-seat' && typeof catalogItem.name === 'string' && seat.toUpperCase() !== catalogItem.name.toUpperCase()) {
+            return this.fail(tool, args, 'write', 'seat ' + seat + ' does not match catalog item ' + resolvedItemId + ' (' + catalogItem.name + ')');
+          }
         } else {
           const byVenue = venue ? this.uniqueCatalogItemByName(venue) : undefined;
           const bySeat = !byVenue && seat ? this.uniqueCatalogItemByName(seat) : undefined;
@@ -470,9 +473,10 @@ export class TaskServicesServer {
         const id = this.nextId('bk', 'bookings');
         const rec: Record<string, unknown> = { id };
         if (resolvedItemId) rec.item_id = resolvedItemId;
-        if (seat) rec.seat = seat;
-        else if (catalogItem && catalogItem.category === 'flight-seat' && typeof catalogItem.name === 'string') {
+        if (catalogItem && catalogItem.category === 'flight-seat' && typeof catalogItem.name === 'string') {
           rec.seat = catalogItem.name;
+        } else if (seat) {
+          rec.seat = seat;
         }
         if (venue) rec.venue = venue;
         else if (catalogItem && typeof catalogItem.name === 'string' && catalogItem.category !== 'flight-seat') {
@@ -506,16 +510,39 @@ export class TaskServicesServer {
         const existing = (this.state.bookings ?? []).find(b => b.id === id);
         if (!existing) return this.fail(tool, args, 'write', 'Booking not found: ' + id);
         const itemId = asNonEmptyString(args.item_id);
+        const seat = asNonEmptyString(args.seat);
+        const venue = asNonEmptyString(args.venue);
         if (itemId) {
-          if (!this.catalogItemById(itemId)) {
+          const item = this.catalogItemById(itemId);
+          if (!item) {
             return this.fail(tool, args, 'write', 'Unknown catalog item_id: ' + itemId);
           }
+          if (seat && item.category === 'flight-seat' && typeof item.name === 'string' && seat.toUpperCase() !== item.name.toUpperCase()) {
+            return this.fail(tool, args, 'write', 'seat ' + seat + ' does not match catalog item ' + itemId + ' (' + item.name + ')');
+          }
           existing.item_id = itemId;
+          if (item.category === 'flight-seat' && typeof item.name === 'string') {
+            existing.seat = item.name;
+          } else if (typeof item.name === 'string') {
+            existing.venue = venue ?? item.name;
+            delete existing.seat;
+          }
+        } else if (seat) {
+          const resolved = this.uniqueCatalogItemByName(seat);
+          if (resolved && resolved.category === 'flight-seat' && typeof resolved.id === 'string' && typeof resolved.name === 'string') {
+            existing.item_id = resolved.id;
+            existing.seat = resolved.name;
+          } else {
+            existing.seat = seat;
+          }
         }
-        const seat = asNonEmptyString(args.seat);
-        if (seat) existing.seat = seat;
-        const venue = asNonEmptyString(args.venue);
-        if (venue) existing.venue = venue;
+        if (venue && !itemId) {
+          const resolved = this.uniqueCatalogItemByName(venue);
+          if (resolved && resolved.category !== 'flight-seat' && typeof resolved.id === 'string') {
+            existing.item_id = resolved.id;
+          }
+          existing.venue = venue;
+        }
         const date = asNonEmptyString(args.date);
         if (date) existing.date = date;
         const time = asNonEmptyString(args.time);

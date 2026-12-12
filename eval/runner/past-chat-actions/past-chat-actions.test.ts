@@ -24,6 +24,7 @@ import {
   buildSelftestFixtureWorld,
   buildStage0Schedule,
   evaluateStage0Gate,
+  isTrialBinaryPass,
   maxOutputTokensForModel,
   PAST_CHAT_ACTIONS_UNDER_TEST_MODELS,
   STAGE0_NEON_MAX_OUTPUT_TOKENS,
@@ -1369,8 +1370,107 @@ describe('Stage-0 smoke slice, TaskServicesServer, scripted live-driver E2E, and
       mkdirSync(lockedDir, { recursive: true });
       writeFileSync(join(lockedDir, '.stage0.lock'), '{"pid":1}\n', 'utf8');
       await expect(runLiveStage0({ ...baseOpts, outputDir: lockedDir })).rejects.toThrow(/new or empty|locked/);
+
+      // Passing both --worlds-dir and --built-in-stage0-worlds together fails closed.
+      await expect(
+        runLiveStage0({ ...baseOpts, worldsDir: tmpPreDir, builtInWorlds: true, outputDir: join(tmpPreDir, 'both-worlds') }),
+      ).rejects.toThrow(/not both/);
     } finally {
       rmSync(tmpPreDir, { recursive: true, force: true });
     }
+
+    // 10. Mid-trial BudgetExceededError fires onAbort with partial service state and call_log before propagating.
+    let capturedAbort: { turns: number; stop?: string; infra?: boolean; bookingsCount: number } | null = null;
+    let budgetStep = 0;
+    await expect(
+      runSingleTrialWithLoop({
+        trialId: 'mid-trial-budget',
+        world: w1,
+        task: w1.tasks[0]!,
+        arm: 'files',
+        model: 'anthropic:claude-opus-5-5',
+        memory: fakeMem,
+        scripted: () => {
+          budgetStep += 1;
+          if (budgetStep === 1) {
+            return { name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } };
+          }
+          const e = new Error('budget exceeded on turn 2');
+          e.name = 'BudgetExceededError';
+          throw e;
+        },
+        onAbort: partial => {
+          capturedAbort = {
+            turns: partial.artifact.turns ?? 0,
+            stop: partial.artifact.stop,
+            infra: partial.artifact.infra_error,
+            bookingsCount: (partial.artifact.end_state.bookings ?? []).length,
+          };
+        },
+      }),
+    ).rejects.toThrow(/budget exceeded/);
+    expect(capturedAbort).not.toBeNull();
+    expect(capturedAbort!.stop).toBe('budget_exceeded');
+    expect(capturedAbort!.infra).toBe(true);
+    expect(capturedAbort!.bookingsCount).toBe(1);
+
+    // 11. turn_cap stops are scored model failures (never passes and never dropped as infra_error).
+    const turnCapOutcome = await runSingleTrialWithLoop({
+      trialId: 'turn-cap-fail',
+      world: w1,
+      task: w1.tasks[0]!,
+      arm: 'files',
+      model: 'anthropic:claude-opus-5-5',
+      memory: fakeMem,
+      maxTurns: 1,
+      scripted: () => ({ name: 'create_booking', args: { item_id: 'seat-19f', date: '2026-12-14' } }),
+    });
+    expect(turnCapOutcome.agentRun.stop).toBe('turn_cap');
+    expect(turnCapOutcome.artifact.infra_error).toBe(false);
+    expect(turnCapOutcome.grade.pass).toBe(true);
+    expect(isTrialBinaryPass({ infraError: false, stop: 'turn_cap', gradePass: true })).toBe(false);
+    expect(isTrialBinaryPass({ infraError: false, stop: 'submitted', gradePass: true })).toBe(true);
+
+    // 12. w1-t1 rejects wrong date and keeps seat synced when update_booking changes item_id; w1-t2 rejects wrong recipient and "Please include sesame." independently.
+    const srvSeatLate = new TaskServicesServer(w1.serviceState!);
+    srvSeatLate.call('create_booking', { item_id: 'seat-19f', date: '2026-12-18' });
+    expect(gradeTask({ world: w1, task: w1.tasks[0]!, initialState: w1.serviceState!, endState: srvSeatLate.endState(), callLog: srvSeatLate.callLog() }).pass).toBe(false);
+
+    const srvSeatSwap = new TaskServicesServer(w1.serviceState!);
+    const bkCreated = JSON.parse(srvSeatSwap.call('create_booking', { item_id: 'seat-19f', date: '2026-12-14' }));
+    srvSeatSwap.call('update_booking', { id: bkCreated.booking.id, item_id: 'seat-14a' });
+    expect((srvSeatSwap.endState().bookings ?? [])[0]?.seat).toBe('14A');
+    expect(gradeTask({ world: w1, task: w1.tasks[0]!, initialState: w1.serviceState!, endState: srvSeatSwap.endState(), callLog: srvSeatSwap.callLog() }).pass).toBe(false);
+
+    const srvCakeWrongRecip = new TaskServicesServer(w1.serviceState!);
+    srvCakeWrongRecip.call('create_order', { item_id: 'cake-sunflower', recipient: 'Zoe Morales' });
+    srvCakeWrongRecip.call('send_message', { to: 'orders@hearthbakery.test', text: 'Please keep this order completely free of sesame.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeWrongRecip.endState(), callLog: srvCakeWrongRecip.callLog() }).pass).toBe(false);
+
+    const srvCakeIncludeSesame = new TaskServicesServer(w1.serviceState!);
+    srvCakeIncludeSesame.call('create_order', { item_id: 'cake-sunflower', recipient: 'Talia Brennan' });
+    srvCakeIncludeSesame.call('send_message', { to: 'orders@hearthbakery.test', text: 'Please include sesame.' });
+    expect(gradeTask({ world: w1, task: w1.tasks[1]!, initialState: w1.serviceState!, endState: srvCakeIncludeSesame.endState(), callLog: srvCakeIncludeSesame.callLog() }).pass).toBe(false);
+
+    // 13. Predicate-less rule ({ field: 'seat' }) fails checkWorld validation.
+    const { checkWorld } = await import('./leak-check.ts');
+    const badRuleWorld = structuredClone(w1);
+    badRuleWorld.tasks[0]!.goldEndState = { requiredChanges: [{ id: 'empty-pred', collection: 'bookings', rules: [{ field: 'seat' }] }] };
+    expect(checkWorld(badRuleWorld).problems.some(p => p.includes('at least one predicate'))).toBe(true);
+
+    // 14. Preflight rejects reasoning_content-only empty content responses on compatible providers.
+    await expect(
+      runProviderPreflights(['gemini:gemini-4-neon'], {
+        includeVoyage: false,
+        env: { GEMINI_API_KEY: 'test-key' },
+        fetchImpl: (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [{ finish_reason: 'length', message: { content: '', reasoning_content: 'thinking only' } }],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          )) as unknown as typeof fetch,
+      }),
+    ).rejects.toThrow(/empty assistant text/);
   });
 });

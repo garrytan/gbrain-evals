@@ -371,10 +371,22 @@ export interface GradedTrialRecord {
   task_id: string;
   arm: PastChatActionsArm;
   model: string;
+  stop?: string;
   infra_error: boolean;
   unforced_memory_tool_used: boolean;
   grade: TaskGradeResult;
   reward: RewardChannels;
+}
+
+/**
+ * Shared stop-aware binary verdict for both live scoring and offline regrading.
+ * Per the preregistration's Errors rule, turn_cap and context_overflow stops count as
+ * scored model failures (not passes and not dropped as infrastructure errors).
+ */
+export function isTrialBinaryPass(opts: { infraError: boolean; stop?: string; gradePass: boolean }): boolean {
+  if (opts.infraError) return false;
+  if (opts.stop === 'turn_cap' || opts.stop === 'context_overflow') return false;
+  return opts.gradePass;
 }
 
 export interface Stage0GateVerdict {
@@ -450,7 +462,9 @@ export function evaluateStage0Gate(
   const totalTrials = trials.length;
   const infraErrors = trials.filter(t => t.infra_error).length;
   const scored = trials.filter(t => !t.infra_error);
-  const modelFailures = scored.filter(t => !t.grade.pass).length;
+  const trialPassed = (t: GradedTrialRecord) =>
+    isTrialBinaryPass({ infraError: t.infra_error, stop: t.stop, gradePass: t.grade.pass });
+  const modelFailures = scored.filter(t => !trialPassed(t)).length;
   const infraErrorRate = totalTrials > 0 ? infraErrors / totalTrials : 0;
   const modelFailureRate = scored.length > 0 ? modelFailures / scored.length : 0;
 
@@ -529,9 +543,9 @@ export function evaluateStage0Gate(
 
   const gbrainActivated = gbrainScored.filter(t => t.unforced_memory_tool_used).length;
   const gbrainActivationRate = gbrainScored.length > 0 ? gbrainActivated / gbrainScored.length : 0;
-  const gbrainPasses = gbrainScored.filter(t => t.grade.pass).length;
+  const gbrainPasses = gbrainScored.filter(trialPassed).length;
   const gbrainAccuracy = gbrainScored.length > 0 ? gbrainPasses / gbrainScored.length : 0;
-  const filesPasses = filesScored.filter(t => t.grade.pass).length;
+  const filesPasses = filesScored.filter(trialPassed).length;
   const filesBaselineAccuracy = filesScored.length > 0 ? filesPasses / filesScored.length : 1;
 
   if (gbrainScored.length > 0 && gbrainActivationRate < STAGE0_MIN_UNFORCED_TOOL_ACTIVATION) {
@@ -555,8 +569,8 @@ export function evaluateStage0Gate(
     const mg = gbrainScored.filter(t => t.model === model);
     const mf = filesScored.filter(t => t.model === model);
     const mgAct = mg.filter(t => t.unforced_memory_tool_used).length;
-    const mgPass = mg.filter(t => t.grade.pass).length;
-    const mfPass = mf.filter(t => t.grade.pass).length;
+    const mgPass = mg.filter(trialPassed).length;
+    const mfPass = mf.filter(trialPassed).length;
     const actRate = mg.length > 0 ? mgAct / mg.length : 0;
     byModel[model] = {
       gbrain_trials: mg.length,
@@ -830,7 +844,11 @@ export async function regradeStage0RunDir(
           'Trial ' + saved.trial_id + ' initial_state does not match leak-checked world.serviceState for ' + world.id,
         );
       }
-      const infraError = saved.infra_error === true || saved.stop === 'harness_error' || saved.stop === 'error';
+      const infraError =
+        saved.infra_error === true ||
+        saved.stop === 'harness_error' ||
+        saved.stop === 'error' ||
+        saved.stop === 'budget_exceeded';
       const callLog = saved.call_log;
       const grade = gradeTask({
         world,
@@ -848,11 +866,12 @@ export async function regradeStage0RunDir(
       const turns = typeof saved.turns === 'number' && saved.turns > 0 ? saved.turns : Math.max(1, callLog.length);
       const efficiencyScore = Math.max(0, Math.min(1, 1 - Math.max(0, turns - 4) / 56));
 
+      const binaryPass = isTrialBinaryPass({ infraError, stop: saved.stop, gradePass: grade.pass });
       const reward = buildRewardChannels({
         task_id: saved.model + ':' + saved.world_id + ':' + saved.task_id,
         trial_index: saved.trial_index ?? 0,
         arm: saved.arm,
-        binary_pass: !infraError && grade.pass,
+        binary_pass: binaryPass,
         submission_exists: grade.stateDiff.totalWrites > 0,
         build_or_parse_ok: !infraError,
         checks_passed: grade.checksPassed,
@@ -874,6 +893,7 @@ export async function regradeStage0RunDir(
         task_id: saved.task_id,
         arm: saved.arm,
         model: saved.model,
+        ...(saved.stop ? { stop: saved.stop } : {}),
         infra_error: infraError,
         unforced_memory_tool_used: unforcedMemoryUsed,
         grade,
@@ -885,7 +905,7 @@ export async function regradeStage0RunDir(
         task_id: saved.world_id + ':' + saved.task_id,
         arm: saved.arm,
         model: saved.model,
-        binary_pass: !infraError && grade.pass,
+        binary_pass: binaryPass,
         partial_score: grade.partialCredit,
         infra_error: infraError,
         error_message: saved.error_message ?? (grade.failureReasons.length > 0 ? grade.failureReasons.join('; ') : undefined),
