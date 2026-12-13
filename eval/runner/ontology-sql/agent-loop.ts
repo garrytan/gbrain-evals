@@ -145,7 +145,13 @@ export interface GbrainTools {
 
 /** gbrain's tools through tool-bridge.ts over `engine`, limited to GBRAIN_TOOLS; refuses if the bridge lacks one. */
 export function gbrainTools(engine: Parameters<typeof createToolBridge>[0]['engine']): GbrainTools {
-  const bridge = createToolBridge({ engine, poisonFixtures: [], maxCharsPerResult: GBRAIN_RESULT_MAX_CHARS });
+  const bridge = createToolBridge({
+    engine,
+    poisonFixtures: [],
+    maxCharsPerResult: GBRAIN_RESULT_MAX_CHARS,
+    exposedReadTools: GBRAIN_TOOLS,
+    includeDryRunTools: false,
+  });
   const defs = GBRAIN_TOOLS.map(name => {
     const def = bridge.toolDefs.find(d => d.name === name);
     if (!def) throw new Error(`tool-bridge exposes no ${name} tool at this gbrain pin; update GBRAIN_TOOLS in eval/runner/ontology-sql/agent-loop.ts`);
