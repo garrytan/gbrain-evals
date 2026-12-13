@@ -42,7 +42,7 @@ if (import.meta.main) Bun.serve({ port, hostname: '127.0.0.1', fetch: async req 
   const body = await req.json().catch(() => ({})) as { system?: unknown; messages?: Array<{ role?: string; content?: unknown }>; input?: Array<{ content?: unknown }> };
   if (path === '/__proxy/bind' || path === '/__proxy/unbind') return Response.json({ ok: true });
   if (path === '/__proxy/finalize') return Response.json({ usd: 0, requests: 0, unpriced: 0, byModel: {} });
-  if (path === '/__proxy/status') return Response.json({ ok: true, calls, extractions });
+  if (path === '/__proxy/status') return Response.json({ ok: true, calls, extractions, keyless: true, paid: false });
   const system = textOf(body.system) || textOf(body.messages?.find(m => m.role === 'system')?.content);
   const prompt = textOf(body.messages?.find(m => m.role !== 'system')?.content ?? body.input?.[0]?.content);
   const turn = /<turn>\n?([\s\S]*?)\n?<\/turn>/.exec(prompt)?.[1];

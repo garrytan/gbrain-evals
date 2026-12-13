@@ -363,7 +363,7 @@ def make_handler(log_path: str | None) -> type[BaseHTTPRequestHandler]:
                 with LOCK:
                     return self._send(200, dict(STATS))
             if path == "/__proxy/status":
-                return self._send(200, {"ok": True, "run_id": "fake-provider", "fake_provider": True})
+                return self._send(200, {"ok": True, "run_id": "fake-provider", "fake_provider": True, "keyless": True, "paid": False})
             if "/particle/v1/" in path and path.rstrip("/").endswith("/models"):
                 return self._send(200, PARTICLE_MODELS)
             if re.search(r"/models(/[^/]+)?/?$", path):

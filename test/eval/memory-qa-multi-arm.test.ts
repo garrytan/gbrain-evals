@@ -41,6 +41,7 @@ function fakeProxy(meterFor: (key: string) => Record<string, unknown> = () => ({
   const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: async req => {
     const path = new URL(req.url).pathname;
     const body = await req.json().catch(() => ({})) as any;
+    if (path === '/__proxy/status') return Response.json({ mode: 'lease', keyless: true, paid: false, upstream_sha256: null });
     if (path === '/__proxy/bind' || path === '/__proxy/unbind') return Response.json({ ok: true });
     if (path === '/__proxy/finalize') { finalized.push(body.key); return Response.json({ usd: 0.001, requests: 1, unpriced: 0, byModel: {}, ...meterFor(body.key) }); }
     if (path.endsWith('/chat/completions')) {

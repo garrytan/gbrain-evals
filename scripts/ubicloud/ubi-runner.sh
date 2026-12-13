@@ -23,9 +23,10 @@
 # from dev boxes, containers, and cloud sandboxes.
 #
 # Ownership: VMs are named ubirun-<owner>-<epoch>-<suffix>-t<hours>. <owner> is UBI_OWNER (lowercased, letters and
-# digits only, at most 12 characters, starting with a letter); up, run, reap and room refuse without it, and `owner`
-# and `list --mine` fall back to a random per-machine id kept in $STATE_ROOT/owner-id. Ubicloud names allow 63
-# characters of [a-z0-9-], so a generated name stays under 45. A -n name must have the same shape, with this owner.
+# digits only, at most 31 characters, starting with a letter; longer refuses with UBI_OWNER_TOO_LONG); up, run, reap
+# and room refuse without it, and `owner` and `list --mine` fall back to a random per-machine id kept in
+# $STATE_ROOT/owner-id. Ubicloud names allow 63 characters of [a-z0-9-], so a generated name fits within 63. A -n name
+# must have the same shape, with this owner.
 #
 # Lifetime: the -t<hours> tail is the VM's TTL, UBI_TTL_HOURS (rounded up to a whole hour, 1-999, default 12), the
 # encoding gstack's runner writes and reads. Unkept -t<hours> TTLs cap at 24h under the shared zombie sweeper unless
@@ -207,7 +208,8 @@ owner_id() {
   raw=$(printf %s "$raw" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
   [ -n "$raw" ] || die "UBI_OWNER must contain letters or digits"
   [[ "$raw" =~ ^[a-z] ]] || raw="u$raw"
-  echo "${raw:0:12}"
+  [ ${#raw} -le 31 ] || die "UBI_OWNER is ${#raw} characters once lowercased to letters and digits ($raw), and a VM name has room for 31; use a shorter owner such as your thread code (UBI_OWNER_TOO_LONG)"
+  echo "$raw"
 }
 OWNER=$(owner_id)
 
@@ -303,7 +305,7 @@ vm_rows() {
   while read -r loc name; do
     [ -n "$name" ] || continue
     owner=. created="" expires=-
-    if [[ "$name" =~ ^${PREFIX}-([a-z][a-z0-9]{0,11})-([0-9]{10})- ]]; then
+    if [[ "$name" =~ ^${PREFIX}-([a-z][a-z0-9]{0,30})-([0-9]{10})- ]]; then
       owner=${BASH_REMATCH[1]} created=${BASH_REMATCH[2]}
     elif [[ "$name" =~ ^${PREFIX}-([0-9]{10})- ]]; then
       owner=- created=${BASH_REMATCH[1]}
@@ -313,6 +315,12 @@ vm_rows() {
     fi
     echo "$loc $name $owner $expires ${created:--}"
   done <<<"$list"
+}
+
+# SOTA paid-window VMs (owner gbev78, -sota- suffix) may hold a window's only budget ledger; reap and gc never destroy
+# them automatically (use eval/runner/sota/ubicloud/run.sh pull <window>, or explicit down <name>).
+is_sota_window_vm() {
+  [[ "$1" =~ ^${PREFIX}-gbev78-[0-9]{10}-sota- ]]
 }
 
 # reap: destroy this owner's VMs whose TTL ended more than REAP_GRACE seconds ago, and its TTL-less ubirun-<owner>-*
@@ -332,9 +340,17 @@ cmd_reap() {
     fi
     if [ "$expires" != - ]; then
       [ "$now" -ge $(( expires + REAP_GRACE )) ] || continue
+      if is_sota_window_vm "$name"; then
+        log "reap: skipping SOTA window VM $loc/$name (may hold a window's only ledger; pull with eval/runner/sota/ubicloud/run.sh pull <window> or destroy by hand with $0 down $name)"
+        continue
+      fi
       log "reaping expired $loc/$name (owner $owner; its TTL ended $(( (now - expires) / 60 )) min ago)"
     else
       [ $(( now - 10#$created )) -ge $(( LEGACY_HOURS * 3600 )) ] || continue
+      if is_sota_window_vm "$name"; then
+        log "reap: skipping SOTA window VM $loc/$name (may hold a window's only ledger; pull with eval/runner/sota/ubicloud/run.sh pull <window> or destroy by hand with $0 down $name)"
+        continue
+      fi
       log "reaping TTL-less $loc/$name (owner $owner; $(( (now - 10#$created) / 3600 ))h old, legacy sweep at ${LEGACY_HOURS}h)"
     fi
     n=$(( n + 1 ))
@@ -354,6 +370,10 @@ cmd_gc() {
     [ "$owner" = "$OWNER" ] || continue
     [[ "$name" =~ -([0-9]{10})- ]] || continue
     if [ $(( (now - BASH_REMATCH[1]) / 3600 )) -ge "$hours" ]; then
+      if is_sota_window_vm "$name"; then
+        log "gc: skipping SOTA window VM $loc/$name (may hold a window's only ledger; pull with eval/runner/sota/ubicloud/run.sh pull <window> or destroy by hand with $0 down $name)"
+        continue
+      fi
       log "destroying stale $loc/$name (owner $OWNER, older than ${hours}h)"
       cmd_down "$name" -l "$loc" || { failed=$(( failed + 1 )); log "failed to destroy $loc/$name"; }
     fi
@@ -486,19 +506,21 @@ create_unlock() {
 }
 
 # quota_preflight NAME SIZE: refuse, before any create request, a VM that would take the project past UBI_QUOTA_VCPUS
-# or this crew past UBI_CREW_VCPUS, and refuse when usage cannot be read (fail closed). UBI_QUOTA_WAIT=<seconds> reads
-# usage again every 30 s for up to that long instead of refusing at once.
+# or this crew past UBI_CREW_VCPUS, and refuse when usage cannot be read (fail closed). Takes create_lock around each
+# check and returns holding it when room is found, releasing it while sleeping during UBI_QUOTA_WAIT so other creates
+# on this machine are not starved.
 quota_preflight() {
   local name=$1 size=$2 line why remaining=$QUOTA_WAIT step
   while :; do
+    create_lock
     if line=$(room_line "$size" 2>/dev/null); then
       [[ "$line" =~ room=([0-9]+) ]] && [ "${BASH_REMATCH[1]}" -ge 1 ] && return 0
       why="no room: ${line#UBICLOUD_ROOM: }"
     else
       why="could not read the project's vCPU usage"
     fi
+    create_unlock
     if [ "$remaining" -le 0 ]; then
-      create_unlock
       log "quota preflight refused $name ($size): $why"
       cmd_usage >&2 || true
       die "create refused before any request: a $size VM would take the project past $QUOTA_VCPUS vCPUs or crew $(crew_of "$OWNER") past $CREW_VCPUS, or usage is unreadable; wait for VMs to finish (UBI_QUOTA_WAIT=<seconds> waits here), use a smaller size, or size the fan-out with: $0 room -s $size"
@@ -541,7 +563,6 @@ cmd_up() {
   if [ "$GC_HOURS" -gt 0 ]; then
     cmd_gc "$GC_HOURS" || log "stale-VM cleanup failed; continuing"
   fi
-  create_lock
   quota_preflight "$location/$name" "$size"
 
   local dir create_at
@@ -630,14 +651,20 @@ cmd_down() {
     fi
   fi
 
-  local deadline=$(( $(date +%s) + DOWN_TIMEOUT )) seen=0 asked=0 out code now
+  local deadline=$(( $(date +%s) + DOWN_TIMEOUT )) seen=0 asked=0 out code now rows unlisted=0
   out=$(mktemp)
   while :; do
     now=$(date +%s)
     if [ -z "$loc" ]; then
-      loc=$(vm_rows 2>/dev/null | awk -v n="$name" '$2==n {print $1}') || loc=""
-      code=404
-      [ -z "$loc" ] || code=$(api "$out" vm "$loc/$name" show)
+      if rows=$(vm_rows 2>/dev/null); then
+        loc=$(awk -v n="$name" '$2==n {print $1}' <<<"$rows")
+        code=404
+        [ -z "$loc" ] || code=$(api "$out" vm "$loc/$name" show)
+      else
+        code=unlisted
+        [ "$unlisted" = 1 ] || log "could not read the project's VM list; $name is not counted as gone"
+        unlisted=1
+      fi
     else
       code=$(api "$out" vm "$loc/$name" show)
     fi
@@ -915,7 +942,7 @@ final_pulls() {
 run_exit() {
   trap "" INT TERM HUP QUIT
   create_unlock
-  if [ "${RUN_STARTED:-0}" = 1 ] && [ "${RUN_PULLED:-0}" = 0 ] && [ "${RUN_LOST:-0}" = 0 ]; then
+  if [ "${RUN_STARTED:-0}" = 1 ] && [ "${RUN_PULLED:-0}" = 0 ] && [ "${RUN_LOST:-0}" = 0 ] && [ "${RUN_SKIP_PULL:-0}" = 0 ]; then
     log "stopping the command on $RUN_VM and pulling its output before teardown"
     stop_detached "$RUN_VM" || true
     final_pulls || true
@@ -957,7 +984,7 @@ cmd_run() {
     esac
   done
   [ $# -gt 0 ] || die "run: missing command after --"
-  RUN_PULLS=(${pulls[@]+"${pulls[@]}"}) RUN_KEEP=$keep RUN_STARTED=0 RUN_PULLED=0 RUN_LOST=0
+  RUN_PULLS=(${pulls[@]+"${pulls[@]}"}) RUN_KEEP=$keep RUN_STARTED=0 RUN_PULLED=0 RUN_LOST=0 RUN_SKIP_PULL=0
   [ -z "$setup" ] || [ -f "$setup" ] || die "setup script not found: $setup"
   src=$(cd "$src" && pwd)
   [ -n "$dest" ] || dest="work/$(basename "$src")"
@@ -1002,7 +1029,17 @@ cmd_run() {
   # Counted as started before the detach answers: a detach whose answer was lost may have started the command, so the
   # exit handler stops it and pulls before any teardown.
   RUN_STARTED=1
-  cmd_detach "$name" "$dest" "$*" || die "could not start the command on $name"
+  if ! cmd_detach "$name" "$dest" "$*"; then
+    log "could not confirm the command started on $name; stopping it and pulling before teardown"
+    stop_detached "$name" || true
+    if ! remote "$name" 'test ! -e ~/.ubirun-cmd.pid || (test -f ~/.ubirun-cmd.rc && s=$(cat ~/.ubirun-cmd.pid 2>/dev/null) && [ -n "$s" ] && { pgrep -s "$s" >/dev/null; [ $? -eq 1 ]; })' 2>/dev/null; then
+      RUN_KEEP=1 RUN_SKIP_PULL=1
+      log "could not confirm the command on $name stopped; keeping $name without pulling live state (stop it and pull manually before destroying)"
+      return 253
+    fi
+    final_pulls || return 253
+    return 1
+  fi
   cmd_follow "$name" || rc=$?
   if [ "$rc" = 255 ]; then
     RUN_LOST=1 RUN_KEEP=1
