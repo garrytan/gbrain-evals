@@ -68,7 +68,7 @@ describe('fake meter: an exhausted lease refuses readers, resume finishes withou
         const prompt = String(body.messages?.[0]?.content ?? '');
         const judge = prompt.includes('Is the model response correct') || prompt.includes('Answer yes or no') || prompt.includes('I will give you a question') || prompt.includes('unanswerable question');
         if (!judge && allow-- <= 0) return Response.json({ error: { type: 'budget', message: 'lease exhausted: refused before forwarding' } }, { status: 402 });
-        return Response.json({ choices: [{ message: { content: judge ? 'yes' : `answer ${Math.random()}` } }], usage: { prompt_tokens: 10, completion_tokens: 3 } });
+        return Response.json({ model: body.model, choices: [{ message: { content: judge ? 'yes' : `answer ${Math.random()}` } }], usage: { prompt_tokens: 10, completion_tokens: 3 } });
       }
       return Response.json({ error: 'no route' }, { status: 404 });
     } });

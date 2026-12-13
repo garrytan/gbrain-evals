@@ -116,7 +116,8 @@ describe('a paid run the budget ledger stopped (#216)', () => {
       expect(String(r.summary.stop_reason)).toContain(c.reason);
     }
     // The host is reachable now (a loopback stand-in for a registered one): the rerun reads the stopped question and exits 0.
-    const server = Bun.serve({ port: 0, fetch: () => Response.json(OPENAI_YES) });
+    // Each reply names the model it was asked for, as a provider does; the judge's served-model check reads it.
+    const server = Bun.serve({ port: 0, fetch: async req => Response.json({ ...OPENAI_YES, model: ((await req.json()) as { model: string }).model }) });
     try {
       const c = runs[0];
       const rerun = await cli(c.argv, { GBRAIN_EVALS_QA_CACHE: c.cache, OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1`, GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1beta/openai`, GEMINI_API_KEY: 'keyless-test' });

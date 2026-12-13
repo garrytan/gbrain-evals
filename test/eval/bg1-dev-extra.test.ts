@@ -42,7 +42,7 @@ afterAll(() => {
 function scripted(correct: number) {
   const calls = { reader: 0, judge: 0 };
   const reader: ChatLike = { async chat(_m, prompt): Promise<ChatResult> { calls.reader++; return { text: /Question: (.*)\n/.exec(prompt)?.[1] ?? 'unknown', input_tokens: Math.ceil(prompt.length / 4), output_tokens: 8, cached: false, ...NO_META }; } };
-  const judge: ChatLike = { async chat(): Promise<ChatResult> { calls.judge++; return { text: '{"correct": ' + correct + '}', input_tokens: 100, output_tokens: 4, cached: false, ...NO_META }; } };
+  const judge: ChatLike = { async chat(model): Promise<ChatResult> { calls.judge++; return { text: '{"correct": ' + correct + '}', input_tokens: 100, output_tokens: 4, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } };
   return { calls, reader, judge };
 }
 

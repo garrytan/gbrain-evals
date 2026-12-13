@@ -40,7 +40,7 @@ const responseOf = (prompt: string) => /\nResponse: ([\s\S]*?)\n\nThe response i
 const flipped = (response: string) => sha256(response)[1] === '0';
 
 const devReader: ChatLike = { async chat(_m, prompt): Promise<ChatResult> { return { text: /Question: (.*)\n/.exec(prompt)?.[1] ?? 'unknown', input_tokens: 10, output_tokens: 8, cached: false, ...NO_META }; } };
-const devJudge: ChatLike = { async chat(): Promise<ChatResult> { return { text: '{"correct": 1}', input_tokens: 100, output_tokens: 4, cached: false, ...NO_META }; } };
+const devJudge: ChatLike = { async chat(model): Promise<ChatResult> { return { text: '{"correct": 1}', input_tokens: 100, output_tokens: 4, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } };
 
 beforeAll(async () => {
   for (const k of KEYS) process.env[k] = '';
@@ -170,7 +170,7 @@ describe('the estimate', () => {
 describe('re-reading a dev arm with an explicit gating judge', () => {
   function recording(text: (prompt: string) => string): ChatLike & { calls: Array<{ model: string; opts: ChatOptions }> } {
     const calls: Array<{ model: string; opts: ChatOptions }> = [];
-    return { calls, async chat(model, prompt, opts): Promise<ChatResult> { calls.push({ model, opts }); return { text: text(prompt), input_tokens: 100, output_tokens: 5, cached: false, ...NO_META }; } };
+    return { calls, async chat(model, prompt, opts): Promise<ChatResult> { calls.push({ model, opts }); return { text: text(prompt), input_tokens: 100, output_tokens: 5, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } };
   }
 
   // Value: protects=gpt-6.2-sol's re-reads are graded as a counted BG1-C row of that reader: by its named gating judge alone, in the gating view at the pinned settings; fails_when=a re-read of a dev arm refuses gpt-6.2-sol for want of a judge map entry, grades with the canonical Gemini view too, takes a judge of the reader's family, or resumes under another judge; why_new=BG1-C harness item 4; seam=one dev world's comparator source, scripted reader and judge, no proxy; no_claim=the judges' grades
@@ -228,7 +228,7 @@ describe('Gemini\'s grading', () => {
     const out = join(tmp, 'gemini');
     mkdirSync(out, { recursive: true });
     const calls: Array<{ model: string; opts: ChatOptions }> = [];
-    const gemini: ChatLike = { async chat(model, _p, opts): Promise<ChatResult> { calls.push({ model, opts }); return { text: '{"correct": 1}', input_tokens: 100, output_tokens: 5, cached: false, ...NO_META }; } };
+    const gemini: ChatLike = { async chat(model, _p, opts): Promise<ChatResult> { calls.push({ model, opts }); return { text: '{"correct": 1}', input_tokens: 100, output_tokens: 5, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } };
     const instrument = instrumentFor('bg1-dev');
     const meter = metering(null, { meter: () => {} }, {});
     const first = await gradeWithGemini(pool, qs, gemini, meter, instrument, out, 7);

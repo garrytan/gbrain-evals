@@ -138,7 +138,7 @@ function fakeJudges(): ChatLike & { calls: Array<{ model: string; prompt: string
     async chat(model: string, prompt: string, opts: ChatOptions): Promise<ChatResultV2> {
       calls.push({ model, prompt, opts });
       const cut = model === OPUS_JUDGE && prompt.includes('please cut');
-      return { text: cut ? '{"correct": ' : prompt.includes('Response: Porto') ? '{"correct": 1}' : '{"correct": 0}', input_tokens: 1, output_tokens: 1, cached: false, finish: cut ? 'max_tokens' : 'stop', usage: null, response_model: model.split(':')[1] + '-snap', attempt_errors: [] } as ChatResultV2;
+      return { text: cut ? '{"correct": ' : prompt.includes('Response: Porto') ? '{"correct": 1}' : '{"correct": 0}', input_tokens: 1, output_tokens: 1, cached: false, finish: cut ? 'max_tokens' : 'stop', usage: null, response_model: model.split(':')[1] + '-2026-10-01', attempt_errors: [] } as ChatResultV2;
     },
   };
 }

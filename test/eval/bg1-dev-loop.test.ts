@@ -36,7 +36,7 @@ function scripted(): { reader: ChatLike; judge: ChatLike; calls: { reader: numbe
   return {
     calls,
     reader: { async chat(_m, prompt): Promise<ChatResult> { calls.reader++; return { text: /Question: (.*)\n/.exec(prompt)?.[1] ?? 'unknown', input_tokens: Math.ceil(prompt.length / 4), output_tokens: 8, cached: false, ...NO_META }; } },
-    judge: { async chat(): Promise<ChatResult> { calls.judge++; return { text: '{"correct": 0}', input_tokens: 100, output_tokens: 4, cached: false, ...NO_META }; } },
+    judge: { async chat(model): Promise<ChatResult> { calls.judge++; return { text: '{"correct": 0}', input_tokens: 100, output_tokens: 4, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } },
   };
 }
 

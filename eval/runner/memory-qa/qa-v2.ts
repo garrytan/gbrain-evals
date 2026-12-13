@@ -83,6 +83,7 @@ import { COMPAT_PROVIDERS, compatMayHaveBilled, compatModelRow, compatProviderRo
 import { compatDeadlineMs } from '../metering-proxy.ts';
 import { chatPrice, paidProvider } from '../budget-ledger.ts';
 import { suspendedCallProblem } from '../suspended-models.ts';
+import { assertServedModel } from '../providers/served-model.ts';
 import { ChatClient as BaseChatClient, sendsTemperature as baseSendsTemperature, chatReceipts, judgePromptsFor, judgeYes, type ChatResult } from './qa.ts';
 
 type ProviderReply = Omit<ChatResultV2, 'cached' | 'attempt_errors' | 'compat_attempts'>;
@@ -397,10 +398,22 @@ export async function judgeResponse(client: ChatLike, benchmark: string, judgeMo
     const verdict = judgeVerdict(out);
     if (receipts) receipts[receipts.length - 1]!.verdict_path = verdict.path;
     paths?.push(verdict.path);
+    checkServedJudge(judgeModel, out);
     if (verdict.path === 'none') throw new UnansweredJudgment(out.finish);
     if (verdict.yes) yes++;
   }
   return yes / prompts.length;
+}
+
+/**
+ * Throws ServedModelMismatch when a judge reply's `response_model` is not the requested judge, a dated snapshot of it
+ * or a listed alias (providers/served-model.ts). The receipt already holds the reply, so the mismatch stays on record. A reply
+ * replayed from a cache written before `response_model` was kept has none and is accepted; a live reply with none
+ * is not.
+ */
+export function checkServedJudge(judgeModel: string, reply: Pick<ChatResultV2, 'response_model' | 'cached'>): void {
+  if (reply.cached && reply.response_model == null) return;
+  assertServedModel('judge', judgeModel, reply.response_model);
 }
 
 /** A judge call whose output stayed malformed through every attempt. */
@@ -495,6 +508,7 @@ export async function judgeAnswer(client: ChatLike, instrument: Instrument, q: M
       calls++;
       if (res.cached) hits++;
       if (res.response_model) versions.add(res.response_model);
+      checkServedJudge(judge, res);
       tries.push(res.text);
       if (pinned && (TRUNCATED_FINISHES as readonly string[]).includes(String(res.finish))) { raw.push(...tries); throw new TruncatedJudgment(tries, String(res.finish), pinned.max_tokens); }
       const parsed = call.parse(res.text);

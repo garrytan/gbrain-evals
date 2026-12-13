@@ -75,7 +75,7 @@ const verdictOf = (prompt: string) => JSON.stringify({ correct: responseOf(promp
 const scripted = () => {
   const judged: string[] = [];
   const reader: ChatLike = { async chat(_m, prompt): Promise<ChatResult> { return { text: answerOf(prompt), input_tokens: 10, output_tokens: 8, cached: false, ...NO_META }; } };
-  const judge: ChatLike = { async chat(model, prompt): Promise<ChatResult> { judged.push(model); return { text: verdictOf(prompt), input_tokens: 100, output_tokens: 4, cached: false, ...NO_META }; } };
+  const judge: ChatLike = { async chat(model, prompt): Promise<ChatResult> { judged.push(model); return { text: verdictOf(prompt), input_tokens: 100, output_tokens: 4, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') }; } };
   return { reader, judge, judged };
 };
 

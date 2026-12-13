@@ -54,7 +54,7 @@ function scriptedJudge(): ChatLike & { judges: string[] } {
       const response = /Model Response: ([\s\S]*?)\n\n/.exec(prompt)?.[1] ?? '';
       const reference = /Correct Answer: ([\s\S]*?)\n\n/.exec(prompt)?.[1];
       const yes = reference !== undefined ? response.toLowerCase().includes(reference.toLowerCase()) : /does not say/.test(response);
-      return { text: yes ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, ...NO_META };
+      return { text: yes ? 'yes' : 'no', input_tokens: 100, output_tokens: 1, cached: false, ...NO_META, response_model: model.replace(/^[a-z]+:/, '') };
     },
   };
 }

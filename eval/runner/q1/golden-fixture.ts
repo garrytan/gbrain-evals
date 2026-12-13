@@ -57,7 +57,7 @@ export async function goldenDigest(root: string): Promise<string> {
   out.keys = keys;
   out.reader = qa.readerPrompt ? [typeof qa.readerPrompt] : [];
   const calls: unknown[] = [];
-  const stub = { async chat(model: string, prompt: string, opts: unknown) { calls.push({ model, prompt, opts }); return { text: '{"score":1.0,"reason":"ok"}', input_tokens: 1, output_tokens: 1, cached: false, finish: 'stop', usage: null, response_model: null, attempt_errors: [] }; } };
+  const stub = { async chat(model: string, prompt: string, opts: unknown) { calls.push({ model, prompt, opts }); return { text: '{"score":1.0,"reason":"ok"}', input_tokens: 1, output_tokens: 1, cached: false, finish: 'stop', usage: null, response_model: model.replace(/^[a-z]+:/, ''), attempt_errors: [] }; } };
   const bq = { id: 'b1', conversation: 'c', question: 'Q?', category: 'information_extraction', gold: [], abstention: false, answer: 'A', rubric: ['r1', 'r2'] };
   const j = await qa.judgeAnswer(stub, instruments.instrumentFor('beam-10m'), bq, 'my response', { judge: 'openai:gpt-4.1-mini', judgeReplicate: 0 });
   out.judge = { j: { ...j }, calls };
