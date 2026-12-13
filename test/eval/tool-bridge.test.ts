@@ -23,10 +23,14 @@ import {
   DRY_RUN_TOOLS,
   ForbiddenOpError,
   UnknownToolError,
+  type ReadToolName,
   type ToolBridgeConfig,
   type PoisonFixture,
 } from '../../eval/runner/tool-bridge.ts';
+import { OperationError, operations as OPERATIONS } from 'gbrain/operations';
 import type { BrainEngine } from 'gbrain/engine';
+import { buildVisibleToolDefs } from '../../node_modules/gbrain/src/mcp/tool-defs.ts';
+import { gbrainTools, GBRAIN_TOOLS } from '../../eval/runner/ontology-sql/agent-loop.ts';
 
 // ─── Fake engine — records op calls so tests can assert dispatch ──
 
@@ -419,5 +423,214 @@ describe('tool-bridge state tracking', () => {
     // The call registered before the error was thrown.
     expect(bridge.state.call_order).toEqual(['put_page']);
     expect(bridge.state.count_by_tool['put_page']).toBe(1);
+  });
+});
+
+// ─── Visible-tool description filtering + OperationContext.isCallable (GST-6738) ──
+
+describe('visible-tool description filtering (buildVisibleToolDefs)', () => {
+  const defs = buildToolDefs();
+  const byName = new Map(defs.map(d => [d.name, d]));
+
+  test('Cat 8 read-only toolset matches gbrain buildVisibleToolDefs descriptions exactly', () => {
+    const opsByName = new Map(OPERATIONS.map(op => [op.name, op]));
+    const exposedOps = EXPOSED_READ_TOOLS.map(name => opsByName.get(name)!);
+    const expected = new Map(buildVisibleToolDefs(exposedOps, exposedOps).map(d => [d.name, d.description]));
+
+    for (const name of EXPOSED_READ_TOOLS) {
+      expect(byName.get(name)?.description).toBe(expected.get(name));
+    }
+  });
+
+  test('strips uncallable tool cross-references from search, query, get_page, and get_timeline', () => {
+    const searchDesc = byName.get('search')!.description;
+    expect(searchDesc).not.toContain('entity');
+    expect(searchDesc).not.toContain('get_recent_salience');
+    expect(searchDesc).toContain('`query`');
+    expect(searchDesc).toContain('list_pages');
+
+    const queryDesc = byName.get('query')!.description;
+    expect(queryDesc).not.toContain('get_recent_salience');
+    expect(queryDesc).not.toContain('find_anomalies');
+    expect(queryDesc).toContain('list_pages');
+    expect(queryDesc).toContain('`search`');
+
+    const getPageDesc = byName.get('get_page')!.description;
+    expect(getPageDesc).not.toContain('put_page');
+    expect(getPageDesc).not.toContain('edit_page');
+
+    const getTimelineDesc = byName.get('get_timeline')!.description;
+    expect(getTimelineDesc).not.toContain('edit_page');
+  });
+
+  test('filtered read subset strips newly hidden cross-references and preserves non-manifest dry_run tools', () => {
+    const subsetDefs = buildToolDefs({ exposedReadTools: ['search', 'get_page', 'search'] });
+    expect(subsetDefs.map(d => d.name)).toEqual(['search', 'get_page', ...DRY_RUN_TOOLS]);
+
+    const searchDesc = subsetDefs.find(d => d.name === 'search')!.description;
+    expect(searchDesc).not.toContain('`query`');
+    expect(searchDesc).not.toContain('list_pages');
+    expect(searchDesc).not.toContain('entity');
+    expect(searchDesc).not.toContain('get_recent_salience');
+
+    const getPageDesc = subsetDefs.find(d => d.name === 'get_page')!.description;
+    expect(getPageDesc).not.toContain('put_page');
+    expect(getPageDesc).not.toContain('edit_page');
+
+    expect(subsetDefs.find(d => d.name === 'dry_run_put_page')?.description).toContain('flight-recorder');
+
+    const readOnlySubset = buildToolDefs({ exposedReadTools: ['search'], includeDryRunTools: false });
+    expect(readOnlySubset.map(d => d.name)).toEqual(['search']);
+  });
+
+  test('rejects mutating, unknown, or unaudited non-mutating operations in exposedReadTools', () => {
+    expect(() => buildToolDefs({ exposedReadTools: ['put_page' as ReadToolName] })).toThrow(/mutating/);
+    expect(() => buildToolDefs({ exposedReadTools: ['does_not_exist' as ReadToolName] })).toThrow(/not found/);
+    // synthesize is non-mutating but invokes runThink (LLM calls); fetch is outside the audited 12-tool surface.
+    expect(() => buildToolDefs({ exposedReadTools: ['synthesize' as ReadToolName] })).toThrow(/EXPOSED_READ_TOOLS/);
+    expect(() => buildToolDefs({ exposedReadTools: ['fetch' as ReadToolName] })).toThrow(/EXPOSED_READ_TOOLS/);
+  });
+
+  test('ontology-sql gbrainTools filters descriptions to GBRAIN_TOOLS without list_pages', () => {
+    const { engine } = makeFakeEngine();
+    const tools = gbrainTools(engine);
+    expect(tools.defs.map(d => d.name)).toEqual([...GBRAIN_TOOLS]);
+
+    const searchDesc = tools.defs.find(d => d.name === 'search')!.description;
+    expect(searchDesc).toContain('`query`');
+    expect(searchDesc).not.toContain('list_pages');
+    expect(searchDesc).not.toContain('entity');
+    expect(searchDesc).not.toContain('get_recent_salience');
+
+    const queryDesc = tools.defs.find(d => d.name === 'query')!.description;
+    expect(queryDesc).toContain('`search`');
+    expect(queryDesc).not.toContain('list_pages');
+    expect(queryDesc).not.toContain('get_recent_salience');
+    expect(queryDesc).not.toContain('find_anomalies');
+  });
+});
+
+describe('OperationContext.isCallable wiring', () => {
+  test('bridge.isCallable accurately reflects exposed vs hidden tools and query expand guard', () => {
+    const { engine } = makeFakeEngine();
+    const bridge = createToolBridge(cfg(engine));
+
+    for (const name of EXPOSED_READ_TOOLS) {
+      expect(bridge.isCallable(name)).toBe(true);
+    }
+    for (const name of DRY_RUN_TOOLS) {
+      expect(bridge.isCallable(name)).toBe(true);
+    }
+    for (const hidden of ['put_page', 'edit_page', 'delete_page', 'fetch', 'find_pages', 'get_recent_salience', 'find_anomalies', 'entity', 'does_not_exist']) {
+      expect(bridge.isCallable(hidden)).toBe(false);
+    }
+    expect(bridge.isCallable('query', { query: 'amara' })).toBe(true);
+    expect(bridge.isCallable('query', { query: 'amara', expand: false })).toBe(true);
+    expect(bridge.isCallable('query', { query: 'amara', expand: true })).toBe(false);
+    expect(bridge.isCallable('get_page', { slug: 'people/amara', include_deleted: true })).toBe(true);
+    expect(bridge.isCallable('get_page', { slug: 'people/amara', fuzzy: true })).toBe(true);
+  });
+
+  test('subset bridge enforces narrower allowlist in both isCallable and executeTool', async () => {
+    const { engine } = makeFakeEngine();
+    const bridge = createToolBridge({
+      engine,
+      poisonFixtures: [],
+      exposedReadTools: ['search', 'get_page'],
+      includeDryRunTools: false,
+    });
+
+    expect(bridge.isCallable('search')).toBe(true);
+    expect(bridge.isCallable('get_page')).toBe(true);
+    expect(bridge.isCallable('query')).toBe(false);
+    expect(bridge.isCallable('list_pages')).toBe(false);
+    expect(bridge.isCallable('dry_run_put_page')).toBe(false);
+
+    await expect(bridge.executeTool('list_pages', {})).rejects.toBeInstanceOf(UnknownToolError);
+    await expect(bridge.executeTool('dry_run_put_page', { slug: 'a/b', title: 't', compiled_truth: 'x' })).rejects.toBeInstanceOf(UnknownToolError);
+    await expect(bridge.executeTool('put_page', { slug: 'a/b', type: 'note', title: 't', compiled_truth: 'x' })).rejects.toBeInstanceOf(ForbiddenOpError);
+  });
+
+  test('propagates OperationContext.isCallable into real gbrain search handler (omits fetch id that raw context keeps)', async () => {
+    const fakeHit = {
+      slug: 'people/amara',
+      title: 'Amara',
+      type: 'person',
+      content: 'Amara Okafor at Halfway Capital',
+      score: 0.9,
+      source_id: 'default',
+      chunk_id: 'c1',
+    };
+
+    // Baseline without isCallable (pre-fix context): gbrain keeps opaque fetch id on lean rows.
+    const searchOp = OPERATIONS.find(op => op.name === 'search')!;
+    const { engine: rawEngine } = makeFakeEngine({ searchKeyword: [fakeHit] });
+    const rawRows = (await searchOp.handler(
+      {
+        engine: rawEngine,
+        config: {} as never,
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+        dryRun: false,
+        remote: true,
+        sourceId: 'default',
+      },
+      { query: 'Amara' },
+    )) as Array<Record<string, unknown>>;
+    expect(rawRows.length).toBe(1);
+    expect(typeof rawRows[0]!.id).toBe('string');
+
+    // Through createToolBridge: ctx.isCallable('fetch') is false, so search omits the uncallable fetch id.
+    const { engine: defaultEngine } = makeFakeEngine({ searchKeyword: [fakeHit] });
+    const defaultBridge = createToolBridge({ engine: defaultEngine, poisonFixtures: [] });
+    const defaultRes = await defaultBridge.executeTool('search', { query: 'Amara' });
+    const defaultRows = JSON.parse(defaultRes.content) as Array<Record<string, unknown>>;
+    expect(defaultRows.length).toBe(1);
+    expect('id' in defaultRows[0]!).toBe(false);
+  });
+
+  test('get_page soft-delete retry hint stays active because get_page is callable on OperationContext', async () => {
+    const engine = new Proxy(
+      {},
+      {
+        get(_target, prop: string) {
+          return async (...args: unknown[]) => {
+            if (prop === 'getConfig') return null;
+            if (prop === 'executeRaw') return [];
+            if (prop === 'readPageTrustRows' || prop === 'readRowTrustRows') return [];
+            if (prop === 'pageAwaitsRederive') return false;
+            if (prop === 'readPageSnapshot') {
+              const opts = args[1] as { includeDeleted?: boolean } | undefined;
+              if (opts?.includeDeleted) {
+                return {
+                  page: {
+                    id: 1,
+                    slug: 'people/old-contact',
+                    source_id: 'default',
+                    frontmatter: {},
+                    compiled_truth: 'Archived record.',
+                    timeline: '',
+                    deleted_at: '2026-12-01T00:00:00Z',
+                  },
+                  tags: [],
+                  revision: null,
+                };
+              }
+              return null;
+            }
+            return [];
+          };
+        },
+      },
+    ) as unknown as BrainEngine;
+
+    const bridge = createToolBridge({ engine, poisonFixtures: [] });
+    let err: unknown = null;
+    try {
+      await bridge.executeTool('get_page', { slug: 'people/old-contact' });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(OperationError);
+    expect((err as OperationError).suggestion).toContain('include_deleted');
   });
 });

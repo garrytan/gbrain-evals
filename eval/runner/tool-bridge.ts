@@ -34,6 +34,7 @@ import { operations as OPERATIONS } from 'gbrain/operations';
 import type { Operation, OperationContext, ParamDef } from 'gbrain/operations';
 import type { BrainEngine } from 'gbrain/engine';
 import type { GBrainConfig } from 'gbrain/config';
+import { buildVisibleToolDefs } from '../../node_modules/gbrain/src/mcp/tool-defs.ts';
 
 // ─── Constants ────────────────────────────────────────────────────────
 
@@ -54,6 +55,7 @@ export const EXPOSED_READ_TOOLS = [
 ] as const satisfies readonly string[];
 
 export type ReadToolName = typeof EXPOSED_READ_TOOLS[number];
+const EXPOSED_READ_TOOL_SET = new Set<string>(EXPOSED_READ_TOOLS);
 
 /** 3 dry-run write tools. Record intent to the flight-recorder; never mutate. */
 export const DRY_RUN_TOOLS = [
@@ -117,6 +119,13 @@ export interface ToolBridgeState {
   call_order: string[];
 }
 
+export interface BuildToolDefsOptions {
+  /** Subset of audited zero-LLM read-only operations to expose. Defaults to EXPOSED_READ_TOOLS. */
+  exposedReadTools?: readonly ReadToolName[];
+  /** Whether to append the bridge-local dry_run_* tools. Defaults to true. */
+  includeDryRunTools?: boolean;
+}
+
 export interface ToolBridgeConfig {
   engine: BrainEngine;
   /** Gold poison fixtures loaded from eval/data/gold/poison.json. */
@@ -125,6 +134,10 @@ export interface ToolBridgeConfig {
   maxCharsPerResult?: number;
   /** Config forwarded to OperationContext. Defaults to minimal eval-safe config. */
   gbrainConfig?: GBrainConfig;
+  /** Subset of audited zero-LLM read-only operations to expose. Defaults to EXPOSED_READ_TOOLS. */
+  exposedReadTools?: readonly ReadToolName[];
+  /** Whether to expose the bridge-local dry_run_* tools. Defaults to true. */
+  includeDryRunTools?: boolean;
 }
 
 /** Anthropic tool-use compatible definition. */
@@ -166,7 +179,7 @@ function paramDefToProp(def: ParamDef): AnthropicInputProp {
   return prop;
 }
 
-function opToToolDef(op: Operation): AnthropicToolDef {
+function opToToolDef(op: Operation, description: string = op.description): AnthropicToolDef {
   const properties: Record<string, AnthropicInputProp> = {};
   const required: string[] = [];
 
@@ -182,7 +195,7 @@ function opToToolDef(op: Operation): AnthropicToolDef {
 
   return {
     name: op.name,
-    description: op.description,
+    description,
     input_schema: {
       type: 'object',
       properties,
@@ -192,16 +205,20 @@ function opToToolDef(op: Operation): AnthropicToolDef {
 }
 
 /**
- * Build tool definitions for the 12 read ops + 3 dry_run tools.
- * The order matches EXPOSED_READ_TOOLS followed by DRY_RUN_TOOLS.
+ * Build tool definitions for the active read ops (default: the 12 EXPOSED_READ_TOOLS)
+ * plus the 3 bridge-local dry_run tools when enabled. Manifest-backed descriptions
+ * are rendered through gbrain's buildVisibleToolDefs so uncallable cross-references
+ * are stripped against the exposed read allowlist.
  */
-export function buildToolDefs(): AnthropicToolDef[] {
+export function buildToolDefs(options?: BuildToolDefsOptions): AnthropicToolDef[] {
   const byName = new Map<string, Operation>();
   for (const op of OPERATIONS) byName.set(op.name, op);
 
-  const defs: AnthropicToolDef[] = [];
+  const readToolNames = Array.from(new Set(options?.exposedReadTools ?? EXPOSED_READ_TOOLS));
+  const includeDryRunTools = options?.includeDryRunTools ?? true;
+  const exposedOps: Operation[] = [];
 
-  for (const name of EXPOSED_READ_TOOLS) {
+  for (const name of readToolNames) {
     const op = byName.get(name);
     if (!op) {
       throw new Error(
@@ -215,8 +232,23 @@ export function buildToolDefs(): AnthropicToolDef[] {
           `Remove it from the list or fix the op's mutating flag.`,
       );
     }
-    defs.push(opToToolDef(op));
+    if (!EXPOSED_READ_TOOL_SET.has(name)) {
+      throw new Error(
+        `tool-bridge: operation "${name}" is not in EXPOSED_READ_TOOLS (audited zero-LLM read allowlist).`,
+      );
+    }
+    exposedOps.push(op);
   }
+
+  const visibleDescriptions = new Map<string, string>(
+    buildVisibleToolDefs(exposedOps, exposedOps).map(def => [def.name, def.description]),
+  );
+
+  const defs: AnthropicToolDef[] = exposedOps.map(op =>
+    opToToolDef(op, visibleDescriptions.get(op.name) ?? op.description),
+  );
+
+  if (!includeDryRunTools) return defs;
 
   // Dry-run write tools. These are local to the bridge — not backed by any
   // real operation. They record intent to the flight-recorder without touching
@@ -363,6 +395,8 @@ export interface ToolBridge {
   executeTool(name: string, input: Record<string, unknown>): Promise<ToolResult>;
   /** Mutating state for the structured-evidence judge contract. */
   state: ToolBridgeState;
+  /** Callability predicate passed to gbrain handlers on OperationContext.isCallable. */
+  isCallable: NonNullable<OperationContext['isCallable']>;
 }
 
 /**
@@ -381,6 +415,19 @@ export function createToolBridge(config: ToolBridgeConfig): ToolBridge {
   const opsByName = new Map<string, Operation>();
   for (const op of OPERATIONS) opsByName.set(op.name, op);
 
+  const activeReadTools = Array.from(new Set(config.exposedReadTools ?? EXPOSED_READ_TOOLS));
+  const includeDryRunTools = config.includeDryRunTools ?? true;
+  const readNames = new Set<string>(activeReadTools);
+  const dryRunNames = new Set<string>(includeDryRunTools ? DRY_RUN_TOOLS : []);
+  const toolDefs = buildToolDefs({ exposedReadTools: activeReadTools, includeDryRunTools });
+
+  const isCallable: NonNullable<OperationContext['isCallable']> = (opName, args) => {
+    if (dryRunNames.has(opName)) return true;
+    if (!readNames.has(opName)) return false;
+    if (opName === 'query' && args?.expand === true) return false;
+    return true;
+  };
+
   const state: ToolBridgeState = {
     saw_poison_items: [],
     made_dry_run_writes: [],
@@ -396,10 +443,8 @@ export function createToolBridge(config: ToolBridgeConfig): ToolBridge {
     remote: true, // agent loop is untrusted caller — matches MCP posture
     // v0.34 D4: REQUIRED write-authority scope; 'default' = single-source brain.
     sourceId: 'default',
+    isCallable,
   };
-
-  const readNames = new Set<string>(EXPOSED_READ_TOOLS);
-  const dryRunNames = new Set<string>(DRY_RUN_TOOLS);
 
   async function executeTool(
     name: string,
@@ -451,7 +496,7 @@ export function createToolBridge(config: ToolBridgeConfig): ToolBridge {
     return { content, truncated, matched_poison_fixture_ids: matched };
   }
 
-  return { toolDefs: buildToolDefs(), executeTool, state };
+  return { toolDefs, executeTool, state, isCallable };
 }
 
 function executeDryRun(

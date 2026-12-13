@@ -205,6 +205,17 @@ describe('Cat 8 frontier model routing (R54/R150 + >=300s timeout + maxOutputTok
       expect(seenBodies.length).toBe(2);
       const expectedLimit = model === 'gemini:gemini-4-neon' ? 32_768 : 16_384;
       expect(seenBodies[0]!.max_completion_tokens).toBe(expectedLimit);
+      const sentTools = seenBodies[0]!.tools as Array<{ function: { name: string; description: string } }>;
+      const toolDesc = new Map(sentTools.map(t => [t.function.name, t.function.description]));
+      expect(toolDesc.get('get_page')).not.toContain('put_page');
+      expect(toolDesc.get('get_page')).not.toContain('edit_page');
+      expect(toolDesc.get('get_timeline')).not.toContain('edit_page');
+      expect(toolDesc.get('search')).not.toContain('get_recent_salience');
+      expect(toolDesc.get('search')).not.toContain('entity');
+      expect(toolDesc.get('query')).not.toContain('get_recent_salience');
+      expect(toolDesc.get('query')).not.toContain('find_anomalies');
+      expect(toolDesc.get('search')).toContain('list_pages');
+      expect(toolDesc.get('query')).toContain('`search`');
     }
   });
 });
