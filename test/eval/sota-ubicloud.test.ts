@@ -21,11 +21,11 @@ const DUMMIES = { ANTHROPIC_API_KEY: 'dummy-anthropic', OPENAI_API_KEY: 'dummy-o
  * sshExit (or, with 'exec', runs its command here with <root>/vmhome as the VM's home), and down removes the VM from
  * <root>/vms.
  */
-function fakeRunner(name: string, list = 'cat "$(dirname "$0")/vms" 2>/dev/null || true', runExit = 0, keep = false, sshExit: number | 'exec' = 0) {
+function fakeRunner(name: string, list = 'cat "$(dirname "$0")/vms" 2>/dev/null || true', runExit = 0, keep = false, sshExit: number | 'exec' = 0, pullExit = 0) {
   const root = join(dir, name);
   mkdirSync(root, { recursive: true });
   const fake = join(root, 'fake-ubi.sh');
-  writeFileSync(fake, `#!/usr/bin/env bash\necho "$1" >> "$(dirname "$0")/calls"\ncase "$1" in\n  list) ${list} ;;\n  run) shift; echo "$*" >> "$(dirname "$0")/launches"; echo "UBI_REAP=\${UBI_REAP:-unset}" >> "$(dirname "$0")/run-env"; ${keep ? 'echo "$2 running" >> "$(dirname "$0")/vms"; ' : ''}exit ${runExit} ;;\n  pull) shift; echo "$*" >> "$(dirname "$0")/pulls"; echo "\${UBI_FINAL_PULL:-unset}" >> "$(dirname "$0")/pull-env" ;;\n  ssh) ${sshExit === 'exec' ? 'HOME="$(dirname "$0")/vmhome" bash -c "$3"' : `exit ${sshExit}`} ;;\n  down) sed -i "/^$2 /d" "$(dirname "$0")/vms" ;;\nesac\n`, { mode: 0o755 });
+  writeFileSync(fake, `#!/usr/bin/env bash\necho "$1" >> "$(dirname "$0")/calls"\ncase "$1" in\n  list) ${list} ;;\n  run) shift; echo "$*" >> "$(dirname "$0")/launches"; echo "UBI_REAP=\${UBI_REAP:-unset}" >> "$(dirname "$0")/run-env"; ${keep ? 'echo "$2 running" >> "$(dirname "$0")/vms"; ' : ''}exit ${runExit} ;;\n  pull) shift; echo "$*" >> "$(dirname "$0")/pulls"; echo "\${UBI_FINAL_PULL:-unset}" >> "$(dirname "$0")/pull-env"; exit ${pullExit} ;;\n  ssh) ${sshExit === 'exec' ? 'HOME="$(dirname "$0")/vmhome" bash -c "$3"' : `exit ${sshExit}`} ;;\n  down) sed -i "/^$2 /d" "$(dirname "$0")/vms" ;;\nesac\n`, { mode: 0o755 });
   const home = join(root, 'home');
   const launch = (args: string[], env: Record<string, string> = DUMMIES) => spawnSync('bash', ['eval/runner/sota/ubicloud/run.sh', ...args], { cwd: REPO, env: { PATH: process.env.PATH!, HOME: home, UBI_RUNNER: fake, ...env }, encoding: 'utf8' });
   const launches = () => (existsSync(join(root, 'launches')) ? readFileSync(join(root, 'launches'), 'utf8').trim().split('\n') : []);
@@ -186,6 +186,71 @@ describe('run.sh, with a fake runner', () => {
     writeFileSync(join(seed, 'oracle', 'beam-1m.ndjson'), 'second\n');
     expect(f.launch(['leader-cache', '5', '--cache-seed', seed]).status).toBe(0);
     expect(readFileSync(cached, 'utf8')).toBe('first\n');
+  });
+
+  test('an expired local in-flight VM auto-recovers (stop, session check, final pull, clear marker, destroy) on check and before the next launch', () => {
+    const expiredVm = `ubirun-gbev78-${Math.floor(Date.now() / 1000) - 20 * 3600}-sota-abc123-t12`;
+    const seedExpired = (f: ReturnType<typeof fakeRunner>, win = 'oracle-dev') => {
+      const windows = join(f.home, '.capy/work/sota-windows');
+      mkdirSync(join(windows, win), { recursive: true });
+      writeFileSync(join(windows, `${win}.in-flight`), `vm=${expiredVm}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+      writeFileSync(join(f.root, 'vms'), `${expiredVm} running\n`);
+      return join(windows, `${win}.in-flight`);
+    };
+
+    // 1) check auto-recovers an expired in-flight VM and exits 0.
+    const onCheck = fakeRunner('expired-recover-check');
+    const m1 = seedExpired(onCheck);
+    const check = onCheck.launch(['check']);
+    expect(check.status).toBe(0);
+    expect(check.stderr).toContain('past its 12h TTL; stopping, pulling state, and destroying it');
+    expect(onCheck.calls()).toEqual(['list', 'stop', 'ssh', 'pull', 'down', 'list']);
+    expect(readFileSync(join(onCheck.root, 'pulls'), 'utf8').trim()).toBe(`${expiredVm} work/oracle-dev ${onCheck.home}/.capy/work/sota-windows`);
+    expect(readFileSync(join(onCheck.root, 'pull-env'), 'utf8').trim()).toBe('1');
+    expect(existsSync(m1)).toBe(false);
+    expect(readFileSync(join(onCheck.root, 'vms'), 'utf8').trim()).toBe('');
+
+    // 2) Next launch (even of the same window holding its state lock) auto-recovers first, then launches cleanly.
+    const onLaunch = fakeRunner('expired-recover-launch');
+    const m2 = seedExpired(onLaunch, 'oracle-dev');
+    const launch = onLaunch.launch(['oracle-dev', '5']);
+    expect(launch.status).toBe(0);
+    expect(launch.stderr).toContain('past its 12h TTL; stopping, pulling state, and destroying it');
+    expect(onLaunch.launches()).toHaveLength(1);
+    expect(existsSync(m2)).toBe(false);
+    expect(onLaunch.calls().slice(0, 5)).toEqual(['list', 'stop', 'ssh', 'pull', 'down']);
+  });
+
+  test('an expired local in-flight VM whose pull fails or whose VM already vanished keeps its marker and still fails closed with the pull hint', () => {
+    const expiredVm = `ubirun-gbev78-${Math.floor(Date.now() / 1000) - 20 * 3600}-sota-dead01-t12`;
+
+    // Pull fails -> marker stays, VM is NOT destroyed, launch refuses (exit 2) and check fails (exit 1).
+    const pullFails = fakeRunner('expired-pull-fails', undefined, 0, false, 0, 1);
+    const w1 = join(pullFails.home, '.capy/work/sota-windows');
+    mkdirSync(join(w1, 'oracle-dev'), { recursive: true });
+    const m1 = join(w1, 'oracle-dev.in-flight');
+    writeFileSync(m1, `vm=${expiredVm}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+    writeFileSync(join(pullFails.root, 'vms'), `${expiredVm} running\n`);
+    const r1 = pullFails.launch(['dev-agent', '5']);
+    expect(r1.status).toBe(2);
+    expect(r1.stderr).toContain('automatic recovery of expired window oracle-dev failed');
+    expect(r1.stderr).toContain('run.sh pull oracle-dev');
+    expect(existsSync(m1)).toBe(true);
+    expect(pullFails.calls()).not.toContain('down');
+    expect(pullFails.launches()).toEqual([]);
+
+    // VM already gone -> ledger lost, marker stays, check fails (exit 1) and launch refuses (exit 2).
+    const vanished = fakeRunner('expired-vm-vanished');
+    const w2 = join(vanished.home, '.capy/work/sota-windows');
+    mkdirSync(join(w2, 'oracle-dev'), { recursive: true });
+    const m2 = join(w2, 'oracle-dev.in-flight');
+    writeFileSync(m2, `vm=${expiredVm}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+    writeFileSync(join(vanished.root, 'vms'), '');
+    const c2 = vanished.launch(['check']);
+    expect(c2.status).toBe(1);
+    expect(c2.stderr).toContain('run.sh pull oracle-dev');
+    expect(existsSync(m2)).toBe(true);
+    expect(vanished.calls()).toEqual(['list', 'list']);
   });
 });
 

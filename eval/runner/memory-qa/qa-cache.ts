@@ -28,3 +28,60 @@ export const qaCacheRoot = (env: Record<string, string | undefined>, upstream: s
 
 /** The cache folder for a runner that reads its upstream from its environment when it builds its chat client. */
 export const runnerQaCacheRoot = (env: Record<string, string | undefined> = process.env): string => qaCacheRoot(env, chatUpstream(env));
+
+/** Every variable that redirects a memory-qa provider call (chat, embeddings, rerank or facts) away from its real host. */
+export const RUNNER_UPSTREAM_ENV: readonly string[] = [...new Set([
+  ...CHAT_UPSTREAM_ENV,
+  'VOYAGE_BASE_URL',
+  'GOOGLE_GENERATIVE_AI_BASE_URL',
+  'GEMINI_BASE_URL',
+  'OPENROUTER_BASE_URL',
+])].sort();
+
+/**
+ * Direct (non-proxied) upstream identity bound into memory-qa resume config hashes:
+ * - 'paid' when no provider base URL is overridden and SHOOTOUT_KEYLESS_UPSTREAM is unset;
+ * - 'keyless-env-only' when SHOOTOUT_KEYLESS_UPSTREAM is set without any base URL override;
+ * - 'keyless-upstream-<hash>' or 'upstream-<hash>' when any provider base URL is overridden.
+ */
+export function directUpstreamIdentity(env: Record<string, string | undefined> = process.env): string {
+  const overridden = RUNNER_UPSTREAM_ENV
+    .filter(k => env[k]?.trim())
+    .map(k => [k, env[k]!.trim().replace(/\/+$/, '')]);
+  const keylessEnv = Boolean(env.SHOOTOUT_KEYLESS_UPSTREAM?.trim());
+  if (!overridden.length) return keylessEnv ? 'keyless-env-only' : 'paid';
+  const digest = createHash('sha256').update(JSON.stringify(overridden)).digest('hex').slice(0, 16);
+  return keylessEnv ? `keyless-upstream-${digest}` : `upstream-${digest}`;
+}
+
+/**
+ * Verified upstream identity for a memory-qa runner: probes GET <proxy>/__proxy/status when --provider-proxy is used
+ * (distinguishing verified 'proxy:paid' and 'proxy:keyless' from unverified/custom proxies even on the same port), and
+ * falls back to directUpstreamIdentity(env) when no proxy is configured.
+ */
+export async function resolveRunnerUpstream(
+  providerProxy: string | null,
+  env: Record<string, string | undefined> = process.env,
+  fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response> = fetch,
+): Promise<string> {
+  if (!providerProxy) return directUpstreamIdentity(env);
+  const base = providerProxy.trim().replace(/\/+$/, '');
+  let status: { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown } | null = null;
+  try {
+    const res = await fetchImpl(`${base}/__proxy/status`, { signal: AbortSignal.timeout(5000) });
+    if (res.ok) {
+      const parsed = await res.json();
+      if (parsed && typeof parsed === 'object') status = parsed as { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown };
+    }
+  } catch {
+    status = null;
+  }
+  if (status?.keyless === true && status?.paid === true) {
+    throw new Error(`metering proxy ${base} reported contradictory upstream status (both keyless and paid)`);
+  }
+  if (status?.paid === true && status?.keyless === false) return 'proxy:paid';
+  if (status?.keyless === true && status?.paid === false) return 'proxy:keyless';
+  const upstreamDigest = typeof status?.upstream_sha256 === 'string' && status.upstream_sha256 ? status.upstream_sha256 : null;
+  const digest = createHash('sha256').update(JSON.stringify({ proxy: base, upstream_sha256: upstreamDigest })).digest('hex').slice(0, 16);
+  return `proxy:unverified-${digest}`;
+}

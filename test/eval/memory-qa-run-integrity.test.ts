@@ -115,13 +115,35 @@ describe('a paid run the budget ledger stopped (#216)', () => {
       expect(r.summary.stopped).toBe('budget');
       expect(String(r.summary.stop_reason)).toContain(c.reason);
     }
-    // The host is reachable now (a loopback stand-in for a registered one): the rerun reads the stopped question and exits 0.
-    const server = Bun.serve({ port: 0, fetch: () => Response.json(OPENAI_YES) });
+    // Resuming runs[0] on a different upstream (loopback instead of unpriced.invalid) fails closed (GST-4290).
+    let failCredit = true;
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith('/particle/') && failCredit) return new Response(JSON.stringify({ error: { message: 'insufficient credit' } }), { status: 402, headers: { 'content-type': 'application/json' } });
+        return Response.json(path.startsWith('/particle/') ? PARTICLE_OK : OPENAI_YES);
+      },
+    });
     try {
       const c = runs[0];
-      const rerun = await cli(c.argv, { GBRAIN_EVALS_QA_CACHE: c.cache, OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1`, GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1beta/openai`, GEMINI_API_KEY: 'keyless-test' });
+      const wrongUpstream = await cli(c.argv, { GBRAIN_EVALS_QA_CACHE: c.cache, OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1`, GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/v1beta/openai`, GEMINI_API_KEY: 'keyless-test' });
+      expect(wrongUpstream.code).not.toBe(0);
+      expect(wrongUpstream.err).toContain('upstream mismatch');
+      // On the same upstream, a budget stop (Particle 402) exits 3 and resumes to completion once credit returns.
+      const sameOut = join(tmp(), 'same-upstream-out');
+      const sameCache = join(tmp(), 'same-upstream-cache');
+      const sameArgv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--limit', '1', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon', ...paidArgs(1), '--output', sameOut];
+      const sameEnv = { GBRAIN_EVALS_QA_CACHE: sameCache, PARTICLE_BASE_URL: `http://127.0.0.1:${server.port}/particle/v1`, GEMINI_OPENAI_BASE_URL: `http://127.0.0.1:${server.port}/gemini/v1beta/openai`, GEMINI_API_KEY: 'keyless-test' };
+      const stopped = await cli(sameArgv, sameEnv);
+      expect(stopped.code).toBe(3);
+      expect(stopped.err).toContain('[BUDGET_CAP]');
+      expect(receipt(sameOut).summary.stopped).toBe('budget');
+      failCredit = false;
+      const rerun = await cli(sameArgv, sameEnv);
       expect(rerun.code).toBe(0);
-      const r = receipt(c.out);
+      const r = receipt(sameOut);
       expect([r.run_status, 'stopped' in r.summary, r.summary.qa_rows]).toEqual(['complete', false, 1]);
     } finally { server.stop(true); }
   }, 120_000);

@@ -307,4 +307,104 @@ describe('ubi-runner.sh TTL and reaper', () => {
     expect(destroyed()).toEqual([]);
     expect(api.vms.has(spared)).toBe(true);
   }, 30_000);
+
+  test('owner ids up to 31 characters stay intact in VM names and vm_rows, while >31 characters refuse with UBI_OWNER_TOO_LONG', async () => {
+    project([]);
+    const owner31 = 'gbev123456789012345678901234567';
+    expect(owner31).toHaveLength(31);
+    const o = await runner(['owner'], { UBI_OWNER: owner31 });
+    expect([o.exit, o.stdout.trim()]).toEqual([0, owner31]);
+    const up = await runner(['up'], { UBI_OWNER: owner31, UBI_TTL_HOURS: '6' });
+    expect(up.exit).toBe(0);
+    const vmName = up.stdout.trim();
+    expect(vmName).toMatch(new RegExp(`^ubirun-${owner31}-\\d{10}-[0-9a-f]{8}-t6$`));
+    const mine = await runner(['list', '--mine'], { UBI_OWNER: owner31 });
+    expect([mine.exit, mine.stdout]).toEqual([0, expect.stringContaining(vmName)]);
+
+    const tooLong = await runner(['owner'], { UBI_OWNER: `${owner31}8` });
+    expect(tooLong.exit).toBe(1);
+    expect(tooLong.stderr).toContain('UBI_OWNER_TOO_LONG');
+  }, 30_000);
+
+  test('reap and gc never destroy gbev78 SOTA window VMs, while explicit down still destroys them', async () => {
+    project([]);
+    const sotaVm = `ubirun-gbev78-${NOW - 20 * 3600}-sota-abc123-t12`;
+    const otherVm = `ubirun-gbev78-${NOW - 20 * 3600}-deadbeef-t12`;
+    api.vms.set(sotaVm, { size: 'standard-4' });
+    api.vms.set(otherVm, { size: 'standard-4' });
+
+    const r = await runner(['reap'], { UBI_OWNER: 'gbev78' });
+    expect(r.exit).toBe(0);
+    expect(r.stderr).toContain(`reap: skipping SOTA window VM ${LOC}/${sotaVm}`);
+    expect(api.vms.has(sotaVm)).toBe(true);
+    expect(api.vms.has(otherVm)).toBe(false);
+
+    const g = await runner(['gc', '4'], { UBI_OWNER: 'gbev78' });
+    expect(g.exit).toBe(0);
+    expect(g.stderr).toContain(`gc: skipping SOTA window VM ${LOC}/${sotaVm}`);
+    expect(api.vms.has(sotaVm)).toBe(true);
+
+    const d = await runner(['down', sotaVm], { UBI_OWNER: 'gbev78' });
+    expect(d.exit).toBe(0);
+    expect(api.vms.has(sotaVm)).toBe(false);
+  }, 30_000);
+
+  test('down without -l fails closed when vm list fails instead of reporting the VM gone', async () => {
+    const add = project([]);
+    const vm = add('gbev95', { ageHours: 1, ttl: 12, size: 'standard-4' });
+    api.listFails = true;
+    const d = await runner(['down', vm], { UBI_DOWN_TIMEOUT: '1', UBI_POLL_SECONDS: '1' });
+    expect(d.exit).toBe(1);
+    expect(d.stderr).toContain(`could not read the project's VM list; ${vm} is not counted as gone`);
+    expect(api.vms.has(vm)).toBe(true);
+  }, 30_000);
+
+  test('UBI_QUOTA_WAIT releases create.lock while sleeping so a smaller VM can create immediately', async () => {
+    // 200 of 208 crew vCPUs used -> room for standard-4 (4 vCPUs), not standard-16 (16 vCPUs).
+    project([['gbev95', 12, 'standard-16'], ['gbev3', 2, 'standard-4']]);
+    const state = join(tmp, 'wait-unlock-state');
+    const order: string[] = [];
+    const big = runner(['up', '-s', 'standard-16'], { UBI_QUOTA_WAIT: '6' }, state).then(res => { order.push('big'); return res; });
+    // gstack-timing-ok: wait for big to finish its first quota check and enter UBI_QUOTA_WAIT sleep before launching small concurrently; assertion checks completion order, not elapsed time
+    await Bun.sleep(400);
+    const small = await runner(['up', '-s', 'standard-4'], {}, state).then(res => { order.push('small'); return res; });
+    expect(small.exit).toBe(0);
+    const bigRes = await big;
+    expect(bigRes.exit).toBe(1);
+    expect(order).toEqual(['small', 'big']);
+    expect(creates()).toHaveLength(1);
+  }, 30_000);
+
+  test('a failed detach whose final pull also fails keeps the VM and exits 253', async () => {
+    project([]);
+    const failBin = join(tmp, 'detach-fail-bin');
+    const srcDir = join(tmp, 'tiny-src');
+    mkdirSync(failBin, { recursive: true });
+    mkdirSync(srcDir, { recursive: true });
+    writeFileSync(join(srcDir, 'hello.txt'), 'hi\n');
+    // Succeed on readiness/env/unpack (draining stdin so tar never sees SIGPIPE), fail on detach and pull.
+    writeFileSync(join(failBin, 'ssh'), [
+      '#!/usr/bin/env bash',
+      'cmd="${*: -1}"',
+      'case "$cmd" in',
+      '  *"setsid nohup"*) exit 255 ;;',
+      '  *"tar -czf -"*) exit 255 ;;',
+      '  *) cat >/dev/null; exit 0 ;;',
+      'esac',
+    ].join('\n') + '\n');
+    chmodSync(join(failBin, 'ssh'), 0o755);
+    const r = await runner(
+      ['run', '--src', srcDir, '--pull', `work/out:${join(tmp, 'never-pulled')}`, '--', 'echo hi'],
+      {
+        PATH: `${failBin}:${process.env.PATH ?? ''}`,
+        UBI_PULL_TRIES: '1',
+        UBI_STOP_WAIT_SECONDS: '1',
+        UBI_FOLLOW_SECONDS: '1',
+        UBI_PULL_TIMEOUT_SECONDS: '5',
+      },
+    );
+    expect(r.exit).toBe(253);
+    expect(r.stderr).toContain('keeping ubirun-gbev95-');
+    expect(api.vms.size).toBe(1);
+  }, 30_000);
 });

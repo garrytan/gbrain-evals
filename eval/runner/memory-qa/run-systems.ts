@@ -111,7 +111,7 @@ import { loadConnectorModules, readerBytes } from '../systems/gbrain-query/conne
 import { HttpMemorySystem } from '../systems/http.ts';
 import { blocksToItems, packContext, packRecipe, renderItem, datedItems, pseudoSessions, RENDERER_VERSION, sessionDay, strictSources, TOKENIZER, validateSources, type ContextMode } from '../systems/render-v2.ts';
 import { renderHistory } from './qa.ts';
-import { runnerQaCacheRoot } from './qa-cache.ts';
+import { directUpstreamIdentity, resolveRunnerUpstream, runnerQaCacheRoot } from './qa-cache.ts';
 import { noQaDefault } from '../suspended-models.ts';
 import { Sanitizer, SanitizerLeakError } from '../systems/sanitize.ts';
 import { policyKnobs, SystemError, type CapabilityRecord, type Item, type MemorySystem, type RetrievalPolicy, type RetrieveResult, type SessionInput } from '../systems/types.ts';
@@ -396,7 +396,7 @@ export async function systemIdentity(a: RunArgs): Promise<SystemIdentity | null>
   return { system: cap.system, config: typeof h.config === 'string' ? h.config : null, versions: cap.versions ?? null, health: h };
 }
 
-export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, identity: SystemIdentity | null = null): string {
+export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, identity: SystemIdentity | null = null, upstream: string = directUpstreamIdentity(process.env)): string {
   const { judgeExplicit: _je, ...qaForHash } = a.qa;
   const singleJudgeSettings = !a.arms && a.qa.mode !== 'none' ? CALIBRATED_JUDGE_SETTINGS[normalizeChatModel(a.qa.judge)] : undefined;
   const pre = { benchmark: a.benchmark, split: a.split, config: a.config, pins: a.pins, embed: a.embed, model: a.embeddingModel, dims: a.embeddingDims, qa: qaForHash,
@@ -407,7 +407,8 @@ export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, 
     ...(a.ingestReplicate !== 1 ? { ingest_replicate: a.ingestReplicate } : {}),
     ...(Object.keys(a.policySettings).length ? { policy_settings: a.policySettings } : {}),
     ...(a.frozenFrom ? { frozen_from_sha256: createHash('sha256').update(readFileSync(a.frozenFrom)).digest('hex') } : {}),
-    ...(a.qa.mode === 'think' ? { think_reference_date: 'question date, else latest session date' } : {}), ...(a.ids ? { ids: a.ids } : {}) };
+    ...(a.qa.mode === 'think' ? { think_reference_date: 'question date, else latest session date' } : {}), ...(a.ids ? { ids: a.ids } : {}),
+    upstream };
   return createHash('sha256').update(JSON.stringify(pre)).digest('hex');
 }
 
@@ -595,15 +596,25 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   const myConvs = convIds.filter((_, i) => i % a.shard.count === a.shard.index);
   const byConv = new Map(corpus.conversations.map(c => [c.id, c]));
 
+  if (a.providerProxy && !/^https?:\/\/[^/]+$/.test(a.providerProxy)) throw new Error('--provider-proxy must look like http://host:port');
+  const upstream = await resolveRunnerUpstream(a.providerProxy, process.env);
+  if (a.providerProxy && upstream === 'proxy:paid' && process.env.SHOOTOUT_KEYLESS_UPSTREAM?.trim()) {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set while --provider-proxy reports paid upstreams; unset SHOOTOUT_KEYLESS_UPSTREAM before running a paid cell');
+  }
   const prior = a.replay ? replaySource(a) : null;
   const sysIdentity = prior ? prior.identity : await systemIdentity(a);
-  const hash = runConfigHash(a, gut, corpus, sysIdentity);
+  const hash = runConfigHash(a, gut, corpus, sysIdentity, upstream);
   const headerPath = join(a.output, 'run-config.json');
   if (existsSync(headerPath)) {
-    const prior = JSON.parse(readFileSync(headerPath, 'utf8')) as { run_config_hash: string };
-    if (prior.run_config_hash !== hash) throw new Error(`${a.output} holds rows from a different run configuration; use a fresh --output`);
+    const priorCfg = JSON.parse(readFileSync(headerPath, 'utf8')) as { run_config_hash: string; upstream?: string };
+    if (priorCfg.run_config_hash !== hash) {
+      const detail = priorCfg.upstream !== upstream
+        ? ` (upstream mismatch: recorded ${priorCfg.upstream ?? 'unverified (legacy run-config.json)'}, current ${upstream})`
+        : '';
+      throw new Error(`${a.output} holds rows from a different run configuration${detail}; use a fresh --output`);
+    }
   }
-  writeFileSync(headerPath, JSON.stringify({ run_config_hash: hash, benchmark: a.benchmark, shard: a.shard }, null, 2));
+  writeFileSync(headerPath, JSON.stringify({ run_config_hash: hash, benchmark: a.benchmark, shard: a.shard, upstream }, null, 2));
   const manifest = freezeManifest(a.output, hash, questions.filter(q => myConvs.includes(q.conversation)).map(q => q.id));
   const pending = canonicalize(manifest, readAttempts(a.output), a.maxAttempts).pending;
 
@@ -611,18 +622,23 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   let cache: EmbeddingCache | null = null;
   const provider = a.embeddingModel.split(':')[0];
   // The shootout recipe runs gbrain's own search defaults, which call paid providers (the reranker) even with hash vectors.
+  const proxyEnvKeys = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'GEMINI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_BASE_URL', 'GEMINI_OPENAI_BASE_URL'] as const;
+  const savedProxyEnv = a.providerProxy ? Object.fromEntries(proxyEnvKeys.map(k => [k, process.env[k]])) : null;
   if (a.providerProxy) {
-    if (!/^https?:\/\/[^/]+$/.test(a.providerProxy)) throw new Error('--provider-proxy must look like http://host:port');
     for (const k of ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'GEMINI_API_KEY']) process.env[k] = process.env.SHOOTOUT_CELL_TOKEN || 'dummy-key-the-proxy-replaces';
     process.env.OPENAI_BASE_URL = `${a.providerProxy}/harness/openai/v1`;
     process.env.ANTHROPIC_BASE_URL = `${a.providerProxy}/harness/anthropic`;
     process.env.GEMINI_OPENAI_BASE_URL = `${a.providerProxy}/harness/gemini/v1beta/openai`;
   }
+  try {
   const needsPaid = !a.providerProxy && (((inProcessGbrain || a.system === 'plain-hybrid') && a.embed === 'real') || a.system === 'gbrain-shootout' || a.qa.mode !== 'none' || a.facts !== 'none');
   if (!['none', 'reader', 'think'].includes(a.qa.mode)) throw new Error('--qa must be none, reader or think');
   if (!['none', 'conversation'].includes(a.facts)) throw new Error('--facts must be none or conversation');
   if (!['sessions', 'facts'].includes(a.qa.context)) throw new Error('--qa-context must be sessions or facts');
   if (a.qa.context === 'facts' && (a.facts === 'none' || a.qa.mode !== 'reader')) throw new Error('--qa-context facts needs --facts conversation and --qa reader');
+  if (needsPaid && upstream === 'keyless-env-only') {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
+  }
   if (needsPaid) {
     const perQuestion: Record<string, number> = { 'lme-s': 0.012, custody: 0.002, locomo: 0.002, 'beam-100k': 0.01, 'beam-500k': 0.02, 'beam-1m': 0.03, fixture: 0 };
     const perQa: Record<string, number> = { none: 0, reader: (a.benchmark === 'lme-s' ? 0.05 : 0.01) * Math.max(1, (a.arms?.readers.length ?? 1) * (a.arms?.contexts.length ?? 1) * Object.keys(a.arms?.policies ?? { x: 1 }).length), think: 0.08 };
@@ -1096,7 +1112,7 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   };
   const status = (canon: Canonical, extra: string[] = []) => invalidReasons.length || extra.length ? 'invalid' : canon.missing.length ? 'partial' : 'complete';
   const shared = {
-    schema_version: 1, benchmark: a.benchmark, split: a.split,
+    schema_version: 1, benchmark: a.benchmark, split: a.split, upstream_identity: upstream,
     started_at: started, finished_at: new Date().toISOString(),
     product: productIdentityFor(gut), overlay: overlaySummary(gut), arm_config: a.config, search_pins: a.pins,
     embedding: { mode: a.embed, model: a.embeddingModel, dims: a.embeddingDims, cache_stats: cache ? { ...cache.stats } : null },
@@ -1166,6 +1182,14 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   };
   writeFileSync(join(a.output, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');
   return { receipt, rows: sum.rows };
+  } finally {
+    if (savedProxyEnv) {
+      for (const [k, v] of Object.entries(savedProxyEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  }
 }
 
 if (import.meta.main) {

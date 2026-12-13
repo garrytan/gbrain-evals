@@ -113,7 +113,7 @@ import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '
 import { loadCorpus, occurrenceId, renderSessionPage, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
 import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
 import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
-import { runnerQaCacheRoot } from './qa-cache.ts';
+import { directUpstreamIdentity, runnerQaCacheRoot } from './qa-cache.ts';
 import { noQaDefault } from '../suspended-models.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
 import { normalizeUsage, receipt, sumUsage, thinkFinish, USAGE_RECEIPT_SCHEMA, type UsageReceipt } from '../usage-receipt.ts';
@@ -417,16 +417,16 @@ function readingIdentity(qa: RunArgs['qa']): Record<string, string | number> {
   };
 }
 
-/** What the run config hash covers. Only reading-lane runs carry `reading`, so a retrieval-only run keeps its hash. */
-export function runConfigPreimage(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, frozenFiles: Array<{ sha256: string }> | null = null): Record<string, unknown> {
+/** What the run config hash covers. Only reading-lane runs carry `reading`, so a retrieval-only run keeps its hash; `upstream` binds the verified provider upstream so a paid run never resumes a rehearsal output. */
+export function runConfigPreimage(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, frozenFiles: Array<{ sha256: string }> | null = null, upstream: string = directUpstreamIdentity(process.env)): Record<string, unknown> {
   return { benchmark: a.benchmark, split: a.split, config: a.config, pins: a.pins, embed: a.embed, model: a.embeddingModel, dims: a.embeddingDims, qa: a.qa,
     categories: a.categories, limit: a.limit, seed: a.seed, topK: a.topK, gbrain: gut.overlay?.build.commit ?? gut.version, data: corpus.source.files, ...(a.facts !== 'none' ? { facts: a.facts } : {}),
     ...(frozenFiles ? { retrieved_from: frozenFiles.map(f => f.sha256) } : {}), ...(a.search.limit || a.search.poolDepth || a.search.maxPerSession ? { search: a.search } : {}),
-    ...(a.qa.mode !== 'none' ? { reading: readingIdentity(a.qa) } : {}), ...(a.ids ? { ids: a.ids } : {}) };
+    ...(a.qa.mode !== 'none' ? { reading: readingIdentity(a.qa) } : {}), ...(a.ids ? { ids: a.ids } : {}), upstream };
 }
 
-export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, frozenFiles: Array<{ sha256: string }> | null = null): string {
-  return createHash('sha256').update(JSON.stringify(runConfigPreimage(a, gut, corpus, frozenFiles))).digest('hex');
+export function runConfigHash(a: RunArgs, gut: GbrainUnderTest, corpus: Corpus, frozenFiles: Array<{ sha256: string }> | null = null, upstream: string = directUpstreamIdentity(process.env)): string {
+  return createHash('sha256').update(JSON.stringify(runConfigPreimage(a, gut, corpus, frozenFiles, upstream))).digest('hex');
 }
 
 /** cl100k counter from the gbrain build under test, or null when that build has no cl100k encoder (delivered tokens are then left out). */
@@ -569,15 +569,21 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   const frozen = a.retrievedFrom ? loadFrozenRetrieval(a.retrievedFrom) : null;
   // No brain is built when the evidence is replayed, empty or the gold sessions themselves.
   const brainless = !!frozen || a.qa.context === 'none' || a.qa.context === 'oracle';
-  const hash = runConfigHash(a, gut, corpus, frozen?.files ?? null);
+  const upstream = directUpstreamIdentity(process.env);
+  const hash = runConfigHash(a, gut, corpus, frozen?.files ?? null, upstream);
   const rowsPath = join(a.output, 'rows.ndjson');
   const headerPath = join(a.output, 'run-config.json');
   const done = new Set<string>();
   type Attempt = { run_status: string; finished_at: string; rows_added: number; reranked_queries: number; rerank_provider_requests: Record<string, number> | null; embedding_deferred_pages: number; usd: number | null };
   let priorAttempts: Attempt[] = [];
   if (existsSync(headerPath)) {
-    const prior = JSON.parse(readFileSync(headerPath, 'utf8')) as { run_config_hash: string };
-    if (prior.run_config_hash !== hash) throw new Error(`${a.output} holds rows from a different run configuration; use a fresh --output`);
+    const prior = JSON.parse(readFileSync(headerPath, 'utf8')) as { run_config_hash: string; upstream?: string };
+    if (prior.run_config_hash !== hash) {
+      const detail = prior.upstream !== upstream
+        ? ` (upstream mismatch: recorded ${prior.upstream ?? 'unverified (legacy run-config.json)'}, current ${upstream})`
+        : '';
+      throw new Error(`${a.output} holds rows from a different run configuration${detail}; use a fresh --output`);
+    }
     if (existsSync(rowsPath)) for (const line of readFileSync(rowsPath, 'utf8').split('\n')) if (line.trim()) {
       const r = JSON.parse(line) as MemoryQaRow;
       if (!r.error) done.add(r.id);
@@ -590,7 +596,7 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
     }
   }
   const rowsBefore = existsSync(rowsPath) ? readFileSync(rowsPath, 'utf8').split('\n').filter(l => l.trim()).length : 0;
-  writeFileSync(headerPath, JSON.stringify({ run_config_hash: hash, benchmark: a.benchmark, shard: a.shard }, null, 2));
+  writeFileSync(headerPath, JSON.stringify({ run_config_hash: hash, benchmark: a.benchmark, shard: a.shard, upstream }, null, 2));
 
   // Gateway: hash vectors (keyless) or the real provider through the budget ledger and the content-addressed cache.
   const gateway = await importGbrain<{ configureGateway: (c: Record<string, unknown>) => void; __setEmbedTransportForTests: (fn: unknown) => void }>(gut, 'src/core/ai/gateway.ts');
@@ -604,6 +610,9 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   if (rerankOn) {
     const keyEnv = PROVIDER_KEY[(rerankModel ?? 'voyage:').split(':')[0]];
     if (keyEnv && !process.env[keyEnv]) throw rerankerInactive(`the reranker is on but ${keyEnv} is not set, so every search would fall back to unreranked order (nothing was searched)`, rerankModel ?? 'the default reranker');
+  }
+  if (needsPaid && upstream === 'keyless-env-only') {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
   }
   if (needsPaid) {
     const perQuestion: Record<string, number> = { 'lme-s': 0.012, custody: 0.002, locomo: 0.002, 'beam-100k': 0.01, 'beam-500k': 0.02, 'beam-1m': 0.03, fixture: 0 };
@@ -813,7 +822,7 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
     rerank_provider_requests: attemptFidelity.rerank_provider_requests, embedding_deferred_pages: attemptFidelity.embedding_deferred_pages, usd: (cost?.usd as number | undefined) ?? null }];
   const receipt = {
     kind: 'memory-qa-arm', schema_version: 1, benchmark: a.benchmark, split: a.split, run_status: runStatus, invalid_reasons: invalidReasons, ...(refusal ? { refusal: refusal.op } : {}),
-    started_at: started, finished_at: finishedAt, run_config_hash: hash,
+    started_at: started, finished_at: finishedAt, run_config_hash: hash, upstream_identity: upstream,
     product: productIdentityFor(gut), overlay: overlaySummary(gut), arm_config: a.config, search_pins: a.pins,
     retrieval_path: frozen ? `frozen ranked lists replayed from ${repoRelative(a.retrievedFrom!)}` : a.qa.context === 'none' ? 'none (no-memory reader)' : a.qa.context === 'oracle' ? 'none (oracle: every gold session)'
       : 'hybridSearch (expansion off), chunks reduced to distinct sessions',

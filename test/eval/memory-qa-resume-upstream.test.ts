@@ -1,0 +1,280 @@
+/**
+ * Verified upstream binding in memory-qa resume identity (GST-4290):
+ * both eval/runner/memory-qa/run.ts and eval/runner/memory-qa/run-systems.ts bind the verified
+ * provider upstream into runConfigHash and run-config.json, so resuming an existing --output with
+ * a different upstream (for example a paid run reusing a rehearsal output) fails closed visibly,
+ * while same-upstream resumes succeed (including across verified proxy port restarts).
+ * Keyless: all provider calls hit local loopback servers or mocked fetch; no real API call is sent.
+ */
+import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
+import { loadCorpus } from '../../eval/runner/memory-qa/corpus.ts';
+import { directUpstreamIdentity, resolveRunnerUpstream } from '../../eval/runner/memory-qa/qa-cache.ts';
+import * as memoryQa from '../../eval/runner/memory-qa/run.ts';
+import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
+import { keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
+import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
+
+allowSuspendedExceptions('memory-qa fixture reader and judge');
+
+const dirs: string[] = [];
+const tmp = () => {
+  const d = mkdtempSync(join(tmpdir(), 'mqa-resume-upstream-'));
+  dirs.push(d);
+  return d;
+};
+
+const ENV_KEYS = [
+  'OPENAI_API_KEY', 'OPENAI_BASE_URL',
+  'ANTHROPIC_API_KEY', 'ANTHROPIC_BASE_URL',
+  'PARTICLE_API_KEY', 'PARTICLE_BASE_URL',
+  'GEMINI_API_KEY', 'GEMINI_OPENAI_BASE_URL', 'GEMINI_BASE_URL', 'GOOGLE_GENERATIVE_AI_BASE_URL',
+  'VOYAGE_API_KEY', 'VOYAGE_BASE_URL', 'OPENROUTER_BASE_URL',
+  'SHOOTOUT_KEYLESS_UPSTREAM', 'SHOOTOUT_PROXY', 'SHOOTOUT_CELL_TOKEN', 'SHOOTOUT_PROXY_CONTROL_TOKEN',
+  'GBRAIN_EVALS_QA_CACHE',
+] as const;
+
+const saved = Object.fromEntries(ENV_KEYS.map(k => [k, process.env[k]]));
+const realFetch = globalThis.fetch;
+
+beforeEach(() => {
+  for (const k of ENV_KEYS) delete process.env[k];
+  Object.assign(process.env, {
+    OPENAI_API_KEY: 'test-key',
+    ANTHROPIC_API_KEY: 'test-key',
+    PARTICLE_API_KEY: 'test-key',
+    GEMINI_API_KEY: 'test-key',
+    GBRAIN_EVALS_QA_CACHE: join(tmp(), 'qa-cache'),
+  });
+});
+
+afterEach(() => {
+  globalThis.fetch = realFetch;
+  closeLedgers();
+  for (const k of ENV_KEYS) {
+    if (saved[k] === undefined) delete process.env[k];
+    else process.env[k] = saved[k];
+  }
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function paidArgs(budgetUsd = 2) {
+  const ledger = join(tmp(), 'ledger.sqlite');
+  initLedger({ ledgerPath: ledger });
+  const run = BudgetRun.open({ runner: 'test', budgetUsd, estimateUsd: 0.05, ledgerPath: ledger });
+  closeLedgers();
+  return ['--paid', '--budget-run-id', run.runId, '--budget-ledger', ledger];
+}
+
+const CHAT_OK = {
+  id: 'chatcmpl-1',
+  object: 'chat.completion',
+  model: 'particle-ai/particle-1',
+  choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'yes' } }],
+  usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+};
+
+describe('verified upstream identity resolution', () => {
+  test('distinguishes paid, keyless-env-only, base-URL overrides, and verified vs unverified proxies', async () => {
+    expect(directUpstreamIdentity({})).toBe('paid');
+    expect(directUpstreamIdentity({ OPENAI_BASE_URL: '' })).toBe('paid');
+    expect(directUpstreamIdentity({ SHOOTOUT_KEYLESS_UPSTREAM: 'http://127.0.0.1:9' })).toBe('keyless-env-only');
+    const loop = (port: number, suffix = '') => `http://127.0.0.1:${port}${suffix}`;
+    const stub = directUpstreamIdentity({ OPENAI_BASE_URL: loop(9001, '/v1') });
+    expect(stub).toMatch(/^upstream-[0-9a-f]{16}$/);
+    expect(directUpstreamIdentity({ OPENAI_BASE_URL: loop(9001, '/v1/') })).toBe(stub);
+    expect(directUpstreamIdentity({ OPENAI_BASE_URL: loop(9002, '/v1') })).not.toBe(stub);
+    const keylessStub = directUpstreamIdentity({ SHOOTOUT_KEYLESS_UPSTREAM: loop(9), OPENAI_BASE_URL: loop(9001, '/v1') });
+    expect(keylessStub).toMatch(/^keyless-upstream-[0-9a-f]{16}$/);
+    expect(keylessStub).not.toBe(stub);
+
+    const paidStatus = async () => Response.json({ mode: 'lease', keyless: false, paid: true, upstream_sha256: null });
+    const keylessStatus = async () => Response.json({ mode: 'lease', keyless: true, paid: false, upstream_sha256: 'aaaa1111bbbb2222' });
+    const customA = async () => Response.json({ mode: 'lease', keyless: false, paid: false, upstream_sha256: '1111111111111111' });
+    const customB = async () => Response.json({ mode: 'lease', keyless: false, paid: false, upstream_sha256: '2222222222222222' });
+    const notFound = async () => new Response('not found', { status: 404 });
+    const contradictory = async () => Response.json({ mode: 'lease', keyless: true, paid: true });
+
+    expect(await resolveRunnerUpstream('http://127.0.0.1:4001', {}, paidStatus)).toBe('proxy:paid');
+    expect(await resolveRunnerUpstream('http://127.0.0.1:4002', {}, paidStatus)).toBe('proxy:paid');
+    expect(await resolveRunnerUpstream('http://127.0.0.1:4001', {}, keylessStatus)).toBe('proxy:keyless');
+    expect(await resolveRunnerUpstream('http://127.0.0.1:4002', {}, keylessStatus)).toBe('proxy:keyless');
+
+    const uA = await resolveRunnerUpstream('http://127.0.0.1:4001', {}, customA);
+    const uB = await resolveRunnerUpstream('http://127.0.0.1:4001', {}, customB);
+    const u404 = await resolveRunnerUpstream('http://127.0.0.1:4001', {}, notFound);
+    expect(uA).toMatch(/^proxy:unverified-[0-9a-f]{16}$/);
+    expect(uB).toMatch(/^proxy:unverified-[0-9a-f]{16}$/);
+    expect(uA).not.toBe(uB);
+    expect(u404).toMatch(/^proxy:unverified-[0-9a-f]{16}$/);
+    expect(u404).not.toBe('proxy:paid');
+    expect(u404).not.toBe('proxy:keyless');
+    await expect(resolveRunnerUpstream('http://127.0.0.1:4001', {}, contradictory)).rejects.toThrow(/contradictory upstream status/);
+  });
+});
+
+describe('memory-qa/run.ts resume upstream binding', () => {
+  test('runConfigHash and runConfigPreimage bind upstream so rehearsal and paid hashes differ', () => {
+    const gut = resolveGbrainUnderTest(null);
+    const corpus = loadCorpus('fixture');
+    const a = memoryQa.parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon', '--output', join(tmp(), 'out')]);
+    const hPaid = memoryQa.runConfigHash(a, gut, corpus, null, 'paid');
+    const hStub = memoryQa.runConfigHash(a, gut, corpus, null, 'upstream-0123456789abcdef');
+    expect(hPaid).not.toBe(hStub);
+    expect(memoryQa.runConfigPreimage(a, gut, corpus, null, 'paid').upstream).toBe('paid');
+    expect(memoryQa.runConfigPreimage(a, gut, corpus, null, 'upstream-0123456789abcdef').upstream).toBe('upstream-0123456789abcdef');
+  });
+
+  test('same-upstream resume succeeds, while reusing a rehearsal output on a different or paid upstream fails closed visibly', async () => {
+    let failSecond = true;
+    let particleCalls = 0;
+    const server = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path.startsWith('/particle/')) {
+          particleCalls++;
+          if (particleCalls === 2 && failSecond) {
+            return new Response(JSON.stringify({ error: { message: 'credit exhausted' } }), { status: 402, headers: { 'content-type': 'application/json' } });
+          }
+        }
+        return Response.json(CHAT_OK);
+      },
+    });
+    const out = join(tmp(), 'run-out');
+    const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon', '--limit', '2', ...paidArgs(), '--output', out];
+    try {
+      process.env.PARTICLE_BASE_URL = `http://127.0.0.1:${server.port}/particle/v1`;
+      process.env.GEMINI_OPENAI_BASE_URL = `http://127.0.0.1:${server.port}/gemini/v1beta/openai`;
+      const first = await memoryQa.runArm(memoryQa.parseRunArgs(argv));
+      expect(first.receipt.run_status).toBe('partial');
+      expect(first.receipt.summary).toMatchObject({ stopped: 'budget', qa_rows: 1 });
+      const recordedConfig = JSON.parse(readFileSync(join(out, 'run-config.json'), 'utf8')) as { upstream: string };
+      expect(recordedConfig.upstream).toMatch(/^upstream-[0-9a-f]{16}$/);
+      const rowsBefore = readFileSync(join(out, 'rows.ndjson'), 'utf8');
+
+      // Mismatched upstream (paid: base URL overrides cleared) must fail closed before touching rows.ndjson or making any request.
+      delete process.env.PARTICLE_BASE_URL;
+      delete process.env.GEMINI_OPENAI_BASE_URL;
+      await expect(memoryQa.runArm(memoryQa.parseRunArgs(argv))).rejects.toThrow(
+        new RegExp(`holds rows from a different run configuration \\(upstream mismatch: recorded ${recordedConfig.upstream}, current paid\\)`),
+      );
+      expect(readFileSync(join(out, 'rows.ndjson'), 'utf8')).toBe(rowsBefore);
+
+      // Same upstream resumes cleanly and finishes the stopped second question.
+      process.env.PARTICLE_BASE_URL = `http://127.0.0.1:${server.port}/particle/v1`;
+      process.env.GEMINI_OPENAI_BASE_URL = `http://127.0.0.1:${server.port}/gemini/v1beta/openai`;
+      failSecond = false;
+      const resumed = await memoryQa.runArm(memoryQa.parseRunArgs(argv));
+      expect(resumed.receipt.run_status).toBe('complete');
+      expect(resumed.receipt.summary).toMatchObject({ qa_rows: 2 });
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test('fails closed on a legacy run-config.json lacking upstream and refuses stale SHOOTOUT_KEYLESS_UPSTREAM without base URL overrides', async () => {
+    const out = join(tmp(), 'legacy-out');
+    const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon', '--limit', '1', ...paidArgs(), '--output', out];
+    const gut = resolveGbrainUnderTest(null);
+    const corpus = loadCorpus('fixture');
+    const parsed = memoryQa.parseRunArgs(argv);
+    const fakeLegacyHash = memoryQa.runConfigHash(parsed, gut, corpus, null, 'upstream-legacy');
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, 'run-config.json'), JSON.stringify({ run_config_hash: fakeLegacyHash, benchmark: 'fixture', shard: { index: 0, count: 1 } }));
+    await expect(memoryQa.runArm(parsed)).rejects.toThrow(/upstream mismatch: recorded unverified \(legacy run-config\.json\), current paid/);
+
+    // Fresh output with stale SHOOTOUT_KEYLESS_UPSTREAM and no base URL overrides refuses before any paid run opens.
+    process.env.SHOOTOUT_KEYLESS_UPSTREAM = 'http://127.0.0.1:9';
+    const staleOut = join(tmp(), 'stale-env-out');
+    await expect(memoryQa.runArm(memoryQa.parseRunArgs([
+      '--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon', '--limit', '1', ...paidArgs(), '--output', staleOut,
+    ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override/);
+  });
+});
+
+describe('memory-qa/run-systems.ts resume upstream binding', () => {
+  test('keyless MeteringProxy resumes across a new proxy port, while a paid MeteringProxy reusing that output fails closed visibly', async () => {
+    const stub = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch() {
+        return Response.json(CHAT_OK);
+      },
+    });
+    const stubUrl = `http://127.0.0.1:${stub.port}`;
+    const mkProxy = (paidMode: boolean) => {
+      const ledger = join(tmp(), `proxy-${paidMode ? 'paid' : 'keyless'}.sqlite`);
+      const lease = BudgetRun.openLease({ runId: `lease-${paidMode ? 'paid' : 'keyless'}-${Math.random().toString(16).slice(2, 8)}`, leaseUsd: 2, ledgerPath: ledger, runner: 'test' });
+      return new MeteringProxy({
+        hostname: '127.0.0.1',
+        port: 0,
+        upstream: paidMode ? {} : keylessUpstream(stubUrl),
+        policy: { lease, env: paidMode ? { OPENAI_API_KEY: 'paid-placeholder', ANTHROPIC_API_KEY: 'paid-placeholder', GEMINI_API_KEY: 'paid-placeholder' } : keylessKeys(), usageLog: join(tmp(), 'usage.ndjson') },
+        fetchImpl: (paidMode ? () => { throw new Error('paid proxy must never send during refused resume'); } : fetch) as unknown as typeof fetch,
+      });
+    };
+
+    const keylessProxy1 = mkProxy(false);
+    const keylessProxy2 = mkProxy(false);
+    const paidProxy = mkProxy(true);
+    keylessProxy1.start();
+    keylessProxy2.start();
+    paidProxy.start();
+    const out = join(tmp(), 'sys-out');
+    try {
+      expect(keylessProxy1.status()).toMatchObject({ keyless: true, paid: false });
+      expect(paidProxy.status()).toMatchObject({ keyless: false, paid: true });
+
+      // 1) Initial rehearsal run behind keylessProxy1.
+      const first = await systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${keylessProxy1.port}`, '--output', out,
+      ]));
+      expect(first.receipt.run_status).toBe('complete');
+      expect(first.receipt.upstream_identity).toBe('proxy:keyless');
+      expect(JSON.parse(readFileSync(join(out, 'run-config.json'), 'utf8')).upstream).toBe('proxy:keyless');
+      const rowsBefore = readFileSync(join(out, 'rows.ndjson'), 'utf8');
+
+      // 2) Same verified upstream on a DIFFERENT ephemeral port (keylessProxy2) resumes cleanly.
+      const resumed = await systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${keylessProxy2.port}`, '--output', out,
+      ]));
+      expect(resumed.receipt.run_status).toBe('complete');
+      expect((resumed.receipt as { attempts_this_run?: number }).attempts_this_run).toBe(0);
+
+      // 3) Paid proxy reusing the rehearsal --output fails closed visibly before sending any request or altering rows.
+      await expect(systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${paidProxy.port}`, '--output', out,
+      ]))).rejects.toThrow(/holds rows from a different run configuration \(upstream mismatch: recorded proxy:keyless, current proxy:paid\)/);
+      expect(readFileSync(join(out, 'rows.ndjson'), 'utf8')).toBe(rowsBefore);
+
+      // 4) Direct paid run reusing the keyless proxy --output also fails closed visibly.
+      await expect(systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', ...paidArgs(), '--output', out,
+      ]))).rejects.toThrow(/holds rows from a different run configuration \(upstream mismatch: recorded proxy:keyless, current paid\)/);
+
+      // 5) Stale SHOOTOUT_KEYLESS_UPSTREAM alongside a verified paid proxy fails closed before creating any output.
+      process.env.SHOOTOUT_KEYLESS_UPSTREAM = stubUrl;
+      const freshPaidOut = join(tmp(), 'paid-with-stale-keyless-env');
+      await expect(systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${paidProxy.port}`, '--output', freshPaidOut,
+      ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set while --provider-proxy reports paid upstreams/);
+      expect(existsSync(join(freshPaidOut, 'run-config.json'))).toBe(false);
+    } finally {
+      keylessProxy1.stop();
+      keylessProxy2.stop();
+      paidProxy.stop();
+      stub.stop(true);
+    }
+  });
+});
