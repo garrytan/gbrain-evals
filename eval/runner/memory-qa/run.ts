@@ -569,7 +569,12 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   const frozen = a.retrievedFrom ? loadFrozenRetrieval(a.retrievedFrom) : null;
   // No brain is built when the evidence is replayed, empty or the gold sessions themselves.
   const brainless = !!frozen || a.qa.context === 'none' || a.qa.context === 'oracle';
+  const rerankOn = !brainless && a.reranker.enabled;
+  const needsPaid = (!brainless && a.embed === 'real') || rerankOn || a.qa.mode !== 'none' || a.facts !== 'none';
   const upstream = directUpstreamIdentity(process.env);
+  if (needsPaid && upstream === 'keyless-env-only') {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
+  }
   const hash = runConfigHash(a, gut, corpus, frozen?.files ?? null, upstream);
   const rowsPath = join(a.output, 'rows.ndjson');
   const headerPath = join(a.output, 'run-config.json');
@@ -603,16 +608,11 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   let paid: { run: BudgetRun; guard: PaidRequestGuard } | null = null;
   let cache: EmbeddingCache | null = null;
   const provider = a.embeddingModel.split(':')[0];
-  const rerankOn = !brainless && a.reranker.enabled;
-  const needsPaid = (!brainless && a.embed === 'real') || rerankOn || a.qa.mode !== 'none' || a.facts !== 'none';
   const rerankModel = a.config['search.reranker.model'] ?? a.pins['search.reranker.model']
     ?? (rerankOn ? (await importGbrain<{ DEFAULT_RERANKER_MODEL?: string }>(gut, 'src/core/ai/defaults.ts').catch(() => ({} as { DEFAULT_RERANKER_MODEL?: string }))).DEFAULT_RERANKER_MODEL ?? null : null);
   if (rerankOn) {
     const keyEnv = PROVIDER_KEY[(rerankModel ?? 'voyage:').split(':')[0]];
     if (keyEnv && !process.env[keyEnv]) throw rerankerInactive(`the reranker is on but ${keyEnv} is not set, so every search would fall back to unreranked order (nothing was searched)`, rerankModel ?? 'the default reranker');
-  }
-  if (needsPaid && upstream === 'keyless-env-only') {
-    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
   }
   if (needsPaid) {
     const perQuestion: Record<string, number> = { 'lme-s': 0.012, custody: 0.002, locomo: 0.002, 'beam-100k': 0.01, 'beam-500k': 0.02, 'beam-1m': 0.03, fixture: 0 };

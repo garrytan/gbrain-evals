@@ -437,12 +437,13 @@ export const mintLeaseId = (cell: string, attempt: number, entry: string) => `${
 /** What one raise adds to a lease's host reservation, as eval/runner/q1/raise-lease.ts computes it: the raise rounded to whole cents. */
 const raiseDelta = (fromUsd: number, toUsd: number) => Math.round((toUsd - fromUsd) * 100) / 100;
 
-/** The ubi-runner owner tag (UBI_OWNER, lowercased letters and digits, at most 12, starting with a letter), as the runner computes it. */
+/** The ubi-runner owner tag (UBI_OWNER, lowercased letters and digits, 1-31 chars, starting with a letter), as the runner computes it. */
 export function ownerTag(raw: string | undefined): string | null {
   let t = (raw ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
   if (!t) return null;
   if (!/^[a-z]/.test(t)) t = `u${t}`;
-  return t.slice(0, 12);
+  if (t.length > 31) throw new Error(`UBI_OWNER_TOO_LONG: owner tag '${t}' is ${t.length} characters (maximum 31)`);
+  return t;
 }
 
 /** A custody push: the listed files under `source` go to `dest` (relative to the VM user's home) before setup, and `env` points the loader there; `also` names further directories pushed the same way (a weekly unit's cells.json). */

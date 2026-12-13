@@ -77,8 +77,9 @@ export function vmName(owner: string, ttlHours: number, epochSeconds: number, he
   let o = owner.toLowerCase().replace(/[^a-z0-9]/g, '');
   if (!o) throw new Error('--owner must contain letters or digits (use your thread code)');
   if (!/^[a-z]/.test(o)) o = 'u' + o;
+  if (o.length > 31) throw new Error(`UBI_OWNER_TOO_LONG: owner tag '${o}' is ${o.length} characters (maximum 31)`);
   if (!/^[0-9a-f]{8}$/.test(hex)) throw new Error('vm name suffix must be 8 hex characters');
-  return `ubirun-${o.slice(0, 12)}-${epochSeconds}-${hex}-t${ttlHours}`;
+  return `ubirun-${o}-${epochSeconds}-${hex}-t${ttlHours}`;
 }
 
 export interface Pin { tag: string; ref: string }

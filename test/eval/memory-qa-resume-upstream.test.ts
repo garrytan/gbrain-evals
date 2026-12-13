@@ -189,12 +189,13 @@ describe('memory-qa/run.ts resume upstream binding', () => {
     writeFileSync(join(out, 'run-config.json'), JSON.stringify({ run_config_hash: fakeLegacyHash, benchmark: 'fixture', shard: { index: 0, count: 1 } }));
     await expect(memoryQa.runArm(parsed)).rejects.toThrow(/upstream mismatch: recorded unverified \(legacy run-config\.json\), current paid/);
 
-    // Fresh output with stale SHOOTOUT_KEYLESS_UPSTREAM and no base URL overrides refuses before any paid run opens.
+    // Fresh output with stale SHOOTOUT_KEYLESS_UPSTREAM and no base URL overrides refuses before writing run-config.json.
     process.env.SHOOTOUT_KEYLESS_UPSTREAM = 'http://127.0.0.1:9';
     const staleOut = join(tmp(), 'stale-env-out');
     await expect(memoryQa.runArm(memoryQa.parseRunArgs([
       '--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon', '--limit', '1', ...paidArgs(), '--output', staleOut,
     ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override/);
+    expect(existsSync(join(staleOut, 'run-config.json'))).toBe(false);
   });
 });
 
@@ -270,6 +271,15 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${paidProxy.port}`, '--output', freshPaidOut,
       ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set while --provider-proxy reports paid upstreams/);
       expect(existsSync(join(freshPaidOut, 'run-config.json'))).toBe(false);
+
+      // 6) Stale SHOOTOUT_KEYLESS_UPSTREAM on a direct paid run-systems call also refuses before writing run-config.json or manifest.json.
+      const directStaleOut = join(tmp(), 'direct-paid-with-stale-keyless-env');
+      await expect(systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', ...paidArgs(), '--output', directStaleOut,
+      ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override/);
+      expect(existsSync(join(directStaleOut, 'run-config.json'))).toBe(false);
+      expect(existsSync(join(directStaleOut, 'manifest.json'))).toBe(false);
     } finally {
       keylessProxy1.stop();
       keylessProxy2.stop();

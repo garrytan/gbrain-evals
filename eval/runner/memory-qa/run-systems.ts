@@ -597,9 +597,13 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   const byConv = new Map(corpus.conversations.map(c => [c.id, c]));
 
   if (a.providerProxy && !/^https?:\/\/[^/]+$/.test(a.providerProxy)) throw new Error('--provider-proxy must look like http://host:port');
+  const needsPaid = !a.providerProxy && (((inProcessGbrain || a.system === 'plain-hybrid') && a.embed === 'real') || a.system === 'gbrain-shootout' || a.qa.mode !== 'none' || a.facts !== 'none');
   const upstream = await resolveRunnerUpstream(a.providerProxy, process.env);
   if (a.providerProxy && upstream === 'proxy:paid' && process.env.SHOOTOUT_KEYLESS_UPSTREAM?.trim()) {
     throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set while --provider-proxy reports paid upstreams; unset SHOOTOUT_KEYLESS_UPSTREAM before running a paid cell');
+  }
+  if (needsPaid && upstream === 'keyless-env-only') {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
   }
   const prior = a.replay ? replaySource(a) : null;
   const sysIdentity = prior ? prior.identity : await systemIdentity(a);
@@ -631,14 +635,10 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     process.env.GEMINI_OPENAI_BASE_URL = `${a.providerProxy}/harness/gemini/v1beta/openai`;
   }
   try {
-  const needsPaid = !a.providerProxy && (((inProcessGbrain || a.system === 'plain-hybrid') && a.embed === 'real') || a.system === 'gbrain-shootout' || a.qa.mode !== 'none' || a.facts !== 'none');
   if (!['none', 'reader', 'think'].includes(a.qa.mode)) throw new Error('--qa must be none, reader or think');
   if (!['none', 'conversation'].includes(a.facts)) throw new Error('--facts must be none or conversation');
   if (!['sessions', 'facts'].includes(a.qa.context)) throw new Error('--qa-context must be sessions or facts');
   if (a.qa.context === 'facts' && (a.facts === 'none' || a.qa.mode !== 'reader')) throw new Error('--qa-context facts needs --facts conversation and --qa reader');
-  if (needsPaid && upstream === 'keyless-env-only') {
-    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
-  }
   if (needsPaid) {
     const perQuestion: Record<string, number> = { 'lme-s': 0.012, custody: 0.002, locomo: 0.002, 'beam-100k': 0.01, 'beam-500k': 0.02, 'beam-1m': 0.03, fixture: 0 };
     const perQa: Record<string, number> = { none: 0, reader: (a.benchmark === 'lme-s' ? 0.05 : 0.01) * Math.max(1, (a.arms?.readers.length ?? 1) * (a.arms?.contexts.length ?? 1) * Object.keys(a.arms?.policies ?? { x: 1 }).length), think: 0.08 };

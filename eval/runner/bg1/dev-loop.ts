@@ -384,11 +384,15 @@ export const DEV_VM_HOURS = 7;
 export type UbiRunner = (args: string[]) => string;
 
 /** A dev-loop VM name under the runner's ownership scheme, with its TTL: ubirun-<owner>-<epoch>-devloop-<world>-<4 hex>-t<DEV_VM_HOURS>. */
-export const devVmName = (owner: string, world: string, nowMs: number) => `ubirun-${owner}-${Math.floor(nowMs / 1000)}-devloop-${world}-${randomBytes(2).toString('hex')}-t${DEV_VM_HOURS}`;
+export function devVmName(owner: string, world: string, nowMs: number): string {
+  const name = `ubirun-${owner}-${Math.floor(nowMs / 1000)}-devloop-${world}-${randomBytes(2).toString('hex')}-t${DEV_VM_HOURS}`;
+  if (name.length > 63) throw new Error(`UBI_OWNER_TOO_LONG: dev-loop VM name '${name}' is ${name.length} characters (maximum 63; use a shorter UBI_OWNER)`);
+  return name;
+}
 
 /** The owner and creation second of a dev-loop VM name, or null for any other name. */
 export function devVm(name: string): { owner: string; epoch: number } | null {
-  const m = /^ubirun-([a-z][a-z0-9]{0,11})-(\d{10})-devloop-/.exec(name);
+  const m = /^ubirun-([a-z][a-z0-9]{0,30})-(\d{10})-devloop-/.exec(name);
   return m ? { owner: m[1], epoch: Number(m[2]) } : null;
 }
 

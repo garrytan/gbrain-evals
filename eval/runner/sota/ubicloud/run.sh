@@ -107,7 +107,7 @@ recover_expired_in_flight() {
     [ $(( now - born )) -gt $(( ttl * 3600 )) ] || continue
     grep -qx -- "$vm" <<<"$left" || continue
     echo "run.sh: window $window's VM $vm is $(( (now - born) / 3600 ))h old, past its ${ttl}h TTL; stopping, pulling state, and destroying it" >&2
-    pull_window "$window" "$locked" >&2 || echo "run.sh: automatic recovery of expired window $window failed; $WINDOWS/$window.in-flight stays" >&2
+    pull_window "$window" "$locked" </dev/null >&2 || echo "run.sh: automatic recovery of expired window $window failed; $WINDOWS/$window.in-flight stays" >&2
   done <<<"$markers"
 }
 check() {

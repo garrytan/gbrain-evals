@@ -7,6 +7,9 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { devVm, devVmName } from '../../eval/runner/bg1/dev-loop.ts';
+import { vmName as scaleLatencyVmName } from '../../eval/runner/predictive/scale-latency/ubicloud.ts';
+import { ownerTag } from '../../eval/runner/shootout-cell.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -324,6 +327,18 @@ describe('ubi-runner.sh TTL and reaper', () => {
     const tooLong = await runner(['owner'], { UBI_OWNER: `${owner31}8` });
     expect(tooLong.exit).toBe(1);
     expect(tooLong.stderr).toContain('UBI_OWNER_TOO_LONG');
+
+    // TypeScript owner builders agree with ubi-runner.sh owner for >12-char owners and reject >31-char owners.
+    const owner20Raw = 'GBRA-evals-followups';
+    const cliOwner20 = await runner(['owner'], { UBI_OWNER: owner20Raw });
+    expect([cliOwner20.exit, cliOwner20.stdout.trim()]).toEqual([0, 'gbraevalsfollowups']);
+    expect(ownerTag(owner20Raw)).toBe('gbraevalsfollowups');
+    expect(scaleLatencyVmName(owner20Raw, 6, NOW, '1234abcd')).toBe(`ubirun-gbraevalsfollowups-${NOW}-1234abcd-t6`);
+    const devName = devVmName('gbraevalsfollowups', 'bg1-dev-01', NOW * 1000);
+    expect(devVm(devName)).toEqual({ owner: 'gbraevalsfollowups', epoch: NOW });
+    expect(() => ownerTag(`${owner31}8`)).toThrow(/UBI_OWNER_TOO_LONG/);
+    expect(() => scaleLatencyVmName(`${owner31}8`, 6, NOW, '1234abcd')).toThrow(/UBI_OWNER_TOO_LONG/);
+    expect(() => devVmName(owner31, 'bg1-dev-long-01', NOW * 1000)).toThrow(/UBI_OWNER_TOO_LONG/);
   }, 30_000);
 
   test('reap and gc never destroy gbev78 SOTA window VMs, while explicit down still destroys them', async () => {

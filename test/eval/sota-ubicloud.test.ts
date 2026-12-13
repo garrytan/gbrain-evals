@@ -219,6 +219,25 @@ describe('run.sh, with a fake runner', () => {
     expect(onLaunch.launches()).toHaveLength(1);
     expect(existsSync(m2)).toBe(false);
     expect(onLaunch.calls().slice(0, 5)).toEqual(['list', 'stop', 'ssh', 'pull', 'down']);
+
+    // 3) Multiple expired in-flight windows both recover even when ssh drains stdin (regression guard against here-string consumption).
+    const two = fakeRunner('expired-recover-two');
+    const drainFake = join(two.root, 'fake-ubi.sh');
+    writeFileSync(drainFake, readFileSync(drainFake, 'utf8').replace('ssh) exit 0 ;;', 'ssh) cat >/dev/null; exit 0 ;;'), { mode: 0o755 });
+    const expiredVm2 = `ubirun-gbev78-${Math.floor(Date.now() / 1000) - 21 * 3600}-sota-def456-t12`;
+    const windows2 = join(two.home, '.capy/work/sota-windows');
+    mkdirSync(join(windows2, 'dev-agent'), { recursive: true });
+    mkdirSync(join(windows2, 'oracle-dev'), { recursive: true });
+    const ma = join(windows2, 'dev-agent.in-flight');
+    const mb = join(windows2, 'oracle-dev.in-flight');
+    writeFileSync(ma, `vm=${expiredVm}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+    writeFileSync(mb, `vm=${expiredVm2}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+    writeFileSync(join(two.root, 'vms'), `${expiredVm} running\n${expiredVm2} running\n`);
+    const checkTwo = two.launch(['check']);
+    expect(checkTwo.status).toBe(0);
+    expect(existsSync(ma)).toBe(false);
+    expect(existsSync(mb)).toBe(false);
+    expect(readFileSync(join(two.root, 'vms'), 'utf8').trim()).toBe('');
   });
 
   test('an expired local in-flight VM whose pull fails or whose VM already vanished keeps its marker and still fails closed with the pull hint', () => {
