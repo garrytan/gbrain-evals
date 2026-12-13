@@ -65,8 +65,14 @@ export async function resolveRunnerUpstream(
   env: Record<string, string | undefined> = process.env,
   fetchImpl: (input: string | URL, init?: RequestInit) => Promise<Response> = fetch,
 ): Promise<string> {
-  if (!providerProxy) return directUpstreamIdentity(env);
-  const base = providerProxy.trim().replace(/\/+$/, '');
+  const explicit = providerProxy?.trim().replace(/\/+$/, '') || null;
+  const envProxy = env.SHOOTOUT_PROXY?.trim().replace(/\/+$/, '') || null;
+  const routedViaEnvProxy = !explicit && !!envProxy && RUNNER_UPSTREAM_ENV.some(k => {
+    const v = env[k]?.trim();
+    return !!v && (v === envProxy || v.startsWith(`${envProxy}/`));
+  });
+  const base = explicit ?? (routedViaEnvProxy ? envProxy : null);
+  if (!base) return directUpstreamIdentity(env);
   let status: { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown } | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {

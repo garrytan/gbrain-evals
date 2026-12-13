@@ -72,7 +72,7 @@
  * the run `invalid` — it measured a different pipeline than the one named.
  */
 import '../budget-ledger.ts';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -599,8 +599,8 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   if (a.providerProxy && !/^https?:\/\/[^/]+$/.test(a.providerProxy)) throw new Error('--provider-proxy must look like http://host:port');
   const needsPaid = !a.providerProxy && (((inProcessGbrain || a.system === 'plain-hybrid') && a.embed === 'real') || a.system === 'gbrain-shootout' || a.qa.mode !== 'none' || a.facts !== 'none');
   const upstream = await resolveRunnerUpstream(a.providerProxy, process.env);
-  if (a.providerProxy && upstream === 'proxy:paid' && process.env.SHOOTOUT_KEYLESS_UPSTREAM?.trim()) {
-    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set while --provider-proxy reports paid upstreams; unset SHOOTOUT_KEYLESS_UPSTREAM before running a paid cell');
+  if (upstream === 'proxy:paid' && process.env.SHOOTOUT_KEYLESS_UPSTREAM?.trim()) {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set while the metering proxy reports paid upstreams; unset SHOOTOUT_KEYLESS_UPSTREAM before running a paid cell');
   }
   if (needsPaid && upstream === 'keyless-env-only') {
     throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
@@ -625,6 +625,23 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
       const p = join(a.output, f);
       return existsSync(p) && statSync(p).size > 0;
     });
+    for (const sub of ['retrievals', 'arms'] as const) {
+      const dir = join(a.output, sub);
+      if (!existsSync(dir)) continue;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isFile() && /\.(?:ndjson|json)$/.test(entry.name) && statSync(full).size > 0) {
+          orphans.push(`${sub}/${entry.name}`);
+        } else if (entry.isDirectory() && sub === 'arms') {
+          for (const child of readdirSync(full, { withFileTypes: true })) {
+            const cfull = join(full, child.name);
+            if (child.isFile() && /\.(?:ndjson|json)$/.test(child.name) && statSync(cfull).size > 0) {
+              orphans.push(`arms/${entry.name}/${child.name}`);
+            }
+          }
+        }
+      }
+    }
     if (orphans.length) {
       throw new Error(`${a.output} holds existing result file(s) (${orphans.join(', ')}) without run-config.json; refusing to adopt rows without verified upstream provenance; use a fresh --output`);
     }
@@ -699,9 +716,13 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     : null;
   const factStats = { conversations: 0, pages_processed: 0, pages_failed: 0, facts: 0, unresolved: 0, errors: 0 };
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: (e: unknown, o: Record<string, unknown>) => Promise<{ answer: string; synthesis_status?: string; temporal?: { reference_date: string } }> }>(gut, 'src/core/think/index.ts')).runThink : null;
-  const qaCacheDir = sealed
-    ? (a.providerProxy && upstream !== 'proxy:paid' ? join(sealed.qaCache, upstream.replace(/[^a-z0-9._-]/gi, '_')) : sealed.qaCache)
-    : a.providerProxy ? qaCacheRoot(process.env, upstream.replace(/[^a-z0-9._-]/gi, '_')) : runnerQaCacheRoot();
+  const unverifiedQaCache = upstream === 'proxy:unverified'
+    ? (sealed ? join(sealed.qaCache, `unverified-${createHash('sha256').update(resolve(a.output)).digest('hex').slice(0, 12)}`) : join(a.output, '.unverified-qa-cache'))
+    : null;
+  const qaCacheDir = unverifiedQaCache
+    ?? (sealed
+      ? (upstream.startsWith('proxy:') && upstream !== 'proxy:paid' ? join(sealed.qaCache, upstream.replace(/[^a-z0-9._-]/gi, '_')) : sealed.qaCache)
+      : upstream.startsWith('proxy:') ? qaCacheRoot(process.env, upstream.replace(/[^a-z0-9._-]/gi, '_')) : runnerQaCacheRoot());
   const chat = a.qa.mode === 'none' ? null : new ChatClient(qaCacheDir);
   const lastDate = (sessions: Session[]) => sessions.map(x => x.date ?? '').sort().pop() || undefined;
 

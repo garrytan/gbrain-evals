@@ -271,7 +271,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       await expect(systems.runArm(systems.parseRunArgs([
         '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${paidProxy.port}`, '--output', freshPaidOut,
-      ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set while --provider-proxy reports paid upstreams/);
+      ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set while the metering proxy reports paid upstreams/);
       expect(existsSync(join(freshPaidOut, 'run-config.json'))).toBe(false);
 
       // 6) Stale SHOOTOUT_KEYLESS_UPSTREAM on a direct paid run-systems call also refuses before writing run-config.json or manifest.json.
@@ -353,6 +353,9 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
       ]));
       expect(first.receipt.upstream_identity).toBe('proxy:unverified');
+      // Unverified proxies keep their QA cache isolated to --output, never a shared proxy_unverified directory.
+      expect(existsSync(join(sharedCache, 'proxy_unverified'))).toBe(false);
+      expect(existsSync(join(unvOut, '.unverified-qa-cache'))).toBe(true);
       await expect(systems.runArm(systems.parseRunArgs([
         '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
@@ -361,7 +364,33 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       unverifiedServer.stop(true);
     }
 
-    // 3) Orphan rows.ndjson / attempts.ndjson without run-config.json fail closed in both run.ts and run-systems.ts.
+    // 3) Lease-cell runs (SHOOTOUT_PROXY + base URLs, no --provider-proxy) resolve port-independent verified identity across lease ports.
+    const leaseStub = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => Response.json(CHAT_OK) });
+    const lLease1 = BudgetRun.openLease({ runId: 'lease-port-1', leaseUsd: 2, ledgerPath: join(tmp(), 'lp1.sqlite'), runner: 'test' });
+    const lLease2 = BudgetRun.openLease({ runId: 'lease-port-2', leaseUsd: 2, ledgerPath: join(tmp(), 'lp2.sqlite'), runner: 'test' });
+    const mp1 = new MeteringProxy({
+      hostname: '127.0.0.1', port: 0, upstream: { openai: `http://127.0.0.1:${leaseStub.port}`, gemini: `http://127.0.0.1:${leaseStub.port}` },
+      policy: { lease: lLease1, env: {}, usageLog: join(tmp(), 'ulp1.ndjson') },
+    });
+    const mp2 = new MeteringProxy({
+      hostname: '127.0.0.1', port: 0, upstream: { openai: `http://127.0.0.1:${leaseStub.port}`, gemini: `http://127.0.0.1:${leaseStub.port}` },
+      policy: { lease: lLease2, env: {}, usageLog: join(tmp(), 'ulp2.ndjson') },
+    });
+    mp1.start();
+    mp2.start();
+    try {
+      expect(mp1.port).not.toBe(mp2.port);
+      const id1 = await resolveRunnerUpstream(null, { SHOOTOUT_PROXY: `http://127.0.0.1:${mp1.port}`, OPENAI_BASE_URL: `http://127.0.0.1:${mp1.port}/cell/openai/v1` });
+      const id2 = await resolveRunnerUpstream(null, { SHOOTOUT_PROXY: `http://127.0.0.1:${mp2.port}`, OPENAI_BASE_URL: `http://127.0.0.1:${mp2.port}/cell/openai/v1` });
+      expect(id1).toMatch(/^proxy:custom-[0-9a-f]{16}$/);
+      expect(id2).toBe(id1);
+    } finally {
+      mp1.stop();
+      mp2.stop();
+      leaseStub.stop(true);
+    }
+
+    // 4) Orphan rows.ndjson / attempts.ndjson (top-level, retrievals/, and arms/<id>/) without run-config.json fail closed.
     const orphanRunOut = join(tmp(), 'orphan-run-out');
     mkdirSync(orphanRunOut, { recursive: true });
     writeFileSync(join(orphanRunOut, 'rows.ndjson'), JSON.stringify({ id: 'q1', qa_score: 1 }) + '\n');
@@ -379,5 +408,43 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       '--limit', '1', ...paidArgs(), '--output', orphanSysOut,
     ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
     expect(existsSync(join(orphanSysOut, 'run-config.json'))).toBe(false);
+
+    const orphanArmOut = join(tmp(), 'orphan-arm-out');
+    mkdirSync(join(orphanArmOut, 'arms', 'arm-1'), { recursive: true });
+    writeFileSync(join(orphanArmOut, 'arms', 'arm-1', 'attempts.ndjson'), JSON.stringify({ id: 'q1', attempt: 1, outcome: 'scored' }) + '\n');
+    await expect(systems.runArm(systems.parseRunArgs([
+      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+      '--limit', '1', ...paidArgs(), '--output', orphanArmOut,
+    ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
+    expect(existsSync(join(orphanArmOut, 'run-config.json'))).toBe(false);
+
+    const orphanRetOut = join(tmp(), 'orphan-ret-out');
+    mkdirSync(join(orphanRetOut, 'retrievals'), { recursive: true });
+    writeFileSync(join(orphanRetOut, 'retrievals', 'rows.ndjson'), JSON.stringify({ id: 'q1' }) + '\n');
+    await expect(systems.runArm(systems.parseRunArgs([
+      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+      '--limit', '1', ...paidArgs(), '--output', orphanRetOut,
+    ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
+    expect(existsSync(join(orphanRetOut, 'run-config.json'))).toBe(false);
+
+    // 5) stub-proxy.ts answers /__proxy/status with verified keyless metadata so e2-keyless-gate / keyless-gate replays verify cleanly.
+    const stubPort = 18000 + (process.pid % 10000);
+    const stubProc = Bun.spawn(['bun', 'eval/runner/budgeted-delivery/stub-proxy.ts', '--port', String(stubPort)], {
+      stdout: 'ignore', stderr: 'ignore',
+    });
+    try {
+      let stubStatus: string | null = null;
+      for (let i = 0; i < 40; i++) {
+        try {
+          const r = await fetch(`http://127.0.0.1:${stubPort}/__proxy/status`, { signal: AbortSignal.timeout(500) });
+          if (r.ok) { stubStatus = await resolveRunnerUpstream(`http://127.0.0.1:${stubPort}`, {}); break; }
+        } catch { /* wait for startup */ }
+        await Bun.sleep(50);
+      }
+      expect(stubStatus).toBe('proxy:keyless');
+    } finally {
+      stubProc.kill('SIGTERM');
+      await stubProc.exited;
+    }
   });
 });

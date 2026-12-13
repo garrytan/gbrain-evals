@@ -71,11 +71,12 @@ pull_window() {
   [ -f "$marker" ] || { echo "run.sh: no in-flight marker for $window ($marker)" >&2; return 2; }
   vm=$(sed -n 's/^vm=//p' "$marker")
   [ -n "$vm" ] || { echo "run.sh: $marker names no VM" >&2; return 2; }
-  mkdir -p "$WINDOWS/$window" || return 1
+  mkdir -p "$WINDOWS" || return 1
   (
     if [ "$window" != "$locked" ]; then
       exec 6>"$WINDOWS/$window.lock" || exit 1
       flock -n 6 || { echo "run.sh: refusing to pull: a launch of $window still holds $WINDOWS/$window; $marker stays" >&2; exit 2; }
+      mkdir -p "$WINDOWS/$window" || exit 1
       exec 8<"$WINDOWS/$window" || exit 1
       flock -n 8 || { echo "run.sh: refusing to pull: a launch of $window still holds $WINDOWS/$window; $marker stays" >&2; exit 2; }
     fi
@@ -85,9 +86,9 @@ pull_window() {
     "$UBI" ssh "$vm" 'test -f ~/.ubirun-cmd.rc && s=$(cat ~/.ubirun-cmd.pid) && [ -n "$s" ] && { pgrep -s "$s" >/dev/null; [ $? -eq 1 ]; }' 6<&- 7<&- 8<&- 9<&- \
       || { echo "run.sh: the command on $vm, or a step it started, has not exited (or the VM cannot be reached), so its ledger may still change; $marker stays" >&2; exit 1; }
     UBI_FINAL_PULL=1 "$UBI" pull "$vm" "work/$window" "$WINDOWS" 6<&- 7<&- 8<&- 9<&- || { echo "run.sh: the pull from $vm failed; $marker stays" >&2; exit 1; }
-    rm -f "$marker"
     echo "run.sh: $window's state is back in $WINDOWS/$window; destroying $vm"
-    "$UBI" down "$vm" 6<&- 7<&- 8<&- 9<&- || { echo "run.sh: could not destroy $vm; run: UBI_OWNER=$UBI_OWNER $UBI down $vm" >&2; exit 1; }
+    "$UBI" down "$vm" 6<&- 7<&- 8<&- 9<&- || { echo "run.sh: could not destroy $vm; $marker stays; run: $0 pull $window or UBI_OWNER=$UBI_OWNER $UBI down $vm" >&2; exit 1; }
+    rm -f "$marker"
   )
 }
 # recover_expired_in_flight [LOCKED_WINDOW]: for each local in-flight marker whose VM is past its -t<hours> TTL and
@@ -150,10 +151,11 @@ seed=
 while [ $# -gt 0 ]; do case $1 in --cache-seed) seed=${2:?--cache-seed <dir>}; shift 2 ;; *) echo "run.sh: unknown option $1" >&2; exit 2 ;; esac; done
 case $window in rehearse|oracle-dev|dev-agent|particle|leader-cache) ;; *) echo "run.sh: window must be rehearse, oracle-dev, dev-agent, particle or leader-cache" >&2; exit 2 ;; esac
 STATE=$WINDOWS/$window
-mkdir -p "$STATE"
-# Hold both a stable sibling lock file (survives cmd_pull replacing the $STATE directory inode) and $STATE itself.
+mkdir -p "$WINDOWS"
+# Hold a stable sibling lock file first (survives cmd_pull replacing the $STATE directory inode), then create and lock $STATE.
 exec 7>"$WINDOWS/$window.lock"
 if ! flock -n 7; then echo "run.sh: refusing to launch: another launch of $window holds $STATE, and a second would be a second ledger writer" >&2; exit 2; fi
+mkdir -p "$STATE"
 exec 9<"$STATE"
 if ! flock -n 9; then echo "run.sh: refusing to launch: another launch of $window holds $STATE, and a second would be a second ledger writer" >&2; exit 2; fi
 recover_expired_in_flight "$window"

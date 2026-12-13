@@ -942,7 +942,7 @@ final_pulls() {
 run_exit() {
   trap "" INT TERM HUP QUIT
   create_unlock
-  if [ "${RUN_STARTED:-0}" = 1 ] && [ "${RUN_PULLED:-0}" = 0 ] && [ "${RUN_LOST:-0}" = 0 ]; then
+  if [ "${RUN_STARTED:-0}" = 1 ] && [ "${RUN_PULLED:-0}" = 0 ] && [ "${RUN_LOST:-0}" = 0 ] && [ "${RUN_SKIP_PULL:-0}" = 0 ]; then
     log "stopping the command on $RUN_VM and pulling its output before teardown"
     stop_detached "$RUN_VM" || true
     final_pulls || true
@@ -984,7 +984,7 @@ cmd_run() {
     esac
   done
   [ $# -gt 0 ] || die "run: missing command after --"
-  RUN_PULLS=(${pulls[@]+"${pulls[@]}"}) RUN_KEEP=$keep RUN_STARTED=0 RUN_PULLED=0 RUN_LOST=0
+  RUN_PULLS=(${pulls[@]+"${pulls[@]}"}) RUN_KEEP=$keep RUN_STARTED=0 RUN_PULLED=0 RUN_LOST=0 RUN_SKIP_PULL=0
   [ -z "$setup" ] || [ -f "$setup" ] || die "setup script not found: $setup"
   src=$(cd "$src" && pwd)
   [ -n "$dest" ] || dest="work/$(basename "$src")"
@@ -1033,9 +1033,8 @@ cmd_run() {
     log "could not confirm the command started on $name; stopping it and pulling before teardown"
     stop_detached "$name" || true
     if ! remote "$name" 'test ! -e ~/.ubirun-cmd.pid || (test -f ~/.ubirun-cmd.rc && s=$(cat ~/.ubirun-cmd.pid 2>/dev/null) && [ -n "$s" ] && { pgrep -s "$s" >/dev/null; [ $? -eq 1 ]; })' 2>/dev/null; then
-      RUN_KEEP=1
-      log "could not confirm the command on $name stopped; keeping $name"
-      final_pulls || true
+      RUN_KEEP=1 RUN_SKIP_PULL=1
+      log "could not confirm the command on $name stopped; keeping $name without pulling live state (stop it and pull manually before destroying)"
       return 253
     fi
     final_pulls || return 253

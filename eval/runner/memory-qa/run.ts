@@ -113,7 +113,7 @@ import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '
 import { loadCorpus, occurrenceId, renderSessionPage, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
 import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
 import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
-import { directUpstreamIdentity, runnerQaCacheRoot } from './qa-cache.ts';
+import { directUpstreamIdentity, qaCacheRoot, resolveRunnerUpstream, runnerQaCacheRoot } from './qa-cache.ts';
 import { noQaDefault } from '../suspended-models.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
 import { normalizeUsage, receipt, sumUsage, thinkFinish, USAGE_RECEIPT_SCHEMA, type UsageReceipt } from '../usage-receipt.ts';
@@ -571,7 +571,10 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   const brainless = !!frozen || a.qa.context === 'none' || a.qa.context === 'oracle';
   const rerankOn = !brainless && a.reranker.enabled;
   const needsPaid = (!brainless && a.embed === 'real') || rerankOn || a.qa.mode !== 'none' || a.facts !== 'none';
-  const upstream = directUpstreamIdentity(process.env);
+  const upstream = await resolveRunnerUpstream(null, process.env);
+  if (upstream === 'proxy:paid' && process.env.SHOOTOUT_KEYLESS_UPSTREAM?.trim()) {
+    throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set while the metering proxy reports paid upstreams; unset SHOOTOUT_KEYLESS_UPSTREAM before running a paid cell');
+  }
   if (needsPaid && upstream === 'keyless-env-only') {
     throw new Error('SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override; unset SHOOTOUT_KEYLESS_UPSTREAM for a paid run or point the provider base URLs at your keyless stub');
   }
@@ -583,6 +586,9 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   let priorAttempts: Attempt[] = [];
   if (existsSync(headerPath)) {
     const prior = JSON.parse(readFileSync(headerPath, 'utf8')) as { run_config_hash: string; upstream?: string };
+    if (prior.upstream === 'proxy:unverified' || upstream === 'proxy:unverified') {
+      throw new Error(`${a.output} cannot resume with an unverified metering proxy (recorded ${prior.upstream ?? 'unverified (legacy run-config.json)'}, current ${upstream}); start a MeteringProxy exposing GET /__proxy/status or use a fresh --output`);
+    }
     if (prior.run_config_hash !== hash) {
       const detail = prior.upstream !== upstream
         ? ` (upstream mismatch: recorded ${prior.upstream ?? 'unverified (legacy run-config.json)'}, current ${upstream})`
@@ -667,7 +673,10 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   const factStats = { conversations: 0, pages_processed: 0, pages_failed: 0, facts: 0, unresolved: 0, errors: 0 };
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: ThinkFn }>(gut, 'src/core/think/index.ts')).runThink : null;
   const countTokens = a.qa.mode === 'reader' ? await cl100kCounter(gut) : null;
-  const chat = a.qa.mode === 'none' ? null : new ChatClient(runnerQaCacheRoot());
+  const qaCacheDir = upstream === 'proxy:unverified'
+    ? join(a.output, '.unverified-qa-cache')
+    : upstream.startsWith('proxy:') ? qaCacheRoot(process.env, upstream.replace(/[^a-z0-9._-]/gi, '_')) : runnerQaCacheRoot();
+  const chat = a.qa.mode === 'none' ? null : new ChatClient(qaCacheDir);
   const openEngine = async () => {
     const e = new PGLiteEngine();
     await e.connect({});

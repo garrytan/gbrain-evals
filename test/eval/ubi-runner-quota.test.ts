@@ -6,7 +6,7 @@
  * (UBICLOUD_API_URL) and a fake ssh, so no test reaches the network or makes a VM.
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { devVm, devVmName } from '../../eval/runner/bg1/dev-loop.ts';
 import { vmName as scaleLatencyVmName } from '../../eval/runner/predictive/scale-latency/ubicloud.ts';
 import { ownerTag } from '../../eval/runner/shootout-cell.ts';
@@ -422,9 +422,10 @@ describe('ubi-runner.sh TTL and reaper', () => {
     expect(r.stderr).toContain('keeping ubirun-gbev95-');
     expect(api.vms.size).toBe(1);
 
-    // Even if pull succeeds, a failed detach whose remote session cannot be confirmed stopped must keep the VM and exit 253.
+    // Even if SSH/pull would succeed, a failed detach whose remote session cannot be confirmed stopped must keep the VM, NOT pull live state (neither directly nor in EXIT), and exit 253.
     api.vms.clear();
     const unquietBin = join(tmp, 'detach-unquiet-bin');
+    const pullMarker = join(tmp, 'unquiet-pull-called');
     mkdirSync(unquietBin, { recursive: true });
     writeFileSync(join(unquietBin, 'ssh'), [
       '#!/usr/bin/env bash',
@@ -432,7 +433,7 @@ describe('ubi-runner.sh TTL and reaper', () => {
       'case "$cmd" in',
       '  *"setsid nohup"*) exit 255 ;;',
       '  *"pgrep -s"*) exit 1 ;;',
-      '  *"tar -czf -"*) tar -czf - -T /dev/null ;;',
+      `  *"tar -czf -"*) echo called > "${pullMarker}"; tar -czf - -T /dev/null ;;`,
       '  *) cat >/dev/null; exit 0 ;;',
       'esac',
     ].join('\n') + '\n');
@@ -448,7 +449,8 @@ describe('ubi-runner.sh TTL and reaper', () => {
       },
     );
     expect(r2.exit).toBe(253);
-    expect(r2.stderr).toContain('could not confirm the command on ubirun-gbev95-');
+    expect(r2.stderr).toContain('without pulling live state');
     expect(api.vms.size).toBe(1);
+    expect(existsSync(pullMarker)).toBe(false);
   }, 30_000);
 });

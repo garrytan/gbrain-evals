@@ -5,7 +5,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BASE_URL_VARS, DEAD_UPSTREAM } from '../../eval/runner/nightly/keyless.ts';
@@ -293,6 +293,44 @@ describe('run.sh, with a fake runner', () => {
     expect(c2.stderr).toContain('run.sh pull oracle-dev');
     expect(existsSync(m2)).toBe(true);
     expect(vanished.calls()).toEqual(['list', 'list']);
+
+    // Transient down failure -> marker stays so a later check/pull retries teardown and clears the marker once down succeeds.
+    const downFails = fakeRunner('expired-down-fails');
+    const downFlag = join(downFails.root, 'fail-down');
+    writeFileSync(downFlag, '1');
+    const dfBin = join(downFails.root, 'fake-ubi.sh');
+    writeFileSync(dfBin, readFileSync(dfBin, 'utf8').replace(
+      'down) sed -i "/^$2 /d" "$(dirname "$0")/vms" ;;',
+      `down) if [ -f "${downFlag}" ]; then exit 1; fi; sed -i "/^$2 /d" "$(dirname "$0")/vms" ;;`,
+    ), { mode: 0o755 });
+    const w3 = join(downFails.home, '.capy/work/sota-windows');
+    mkdirSync(join(w3, 'oracle-dev'), { recursive: true });
+    const m3 = join(w3, 'oracle-dev.in-flight');
+    writeFileSync(m3, `vm=${expiredVm}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+    writeFileSync(join(downFails.root, 'vms'), `${expiredVm} running\n`);
+    const firstDown = downFails.launch(['check']);
+    expect(firstDown.status).toBe(1);
+    expect(firstDown.stderr).toContain('could not destroy');
+    expect(existsSync(m3)).toBe(true);
+    rmSync(downFlag);
+    const retryDown = downFails.launch(['check']);
+    expect(retryDown.status).toBe(0);
+    expect(existsSync(m3)).toBe(false);
+    expect(readFileSync(join(downFails.root, 'vms'), 'utf8').trim()).toBe('');
+
+    // Competing launch blocked on the sibling .lock never pre-creates the absent window state directory (protecting cmd_pull's rename swap).
+    const preCreate = fakeRunner('lock-before-mkdir');
+    const w4 = join(preCreate.home, '.capy/work/sota-windows');
+    mkdirSync(w4, { recursive: true });
+    const lockFile = join(w4, 'oracle-dev.lock');
+    writeFileSync(lockFile, '');
+    const blocked = spawnSync('flock', [lockFile, 'bash', 'eval/runner/sota/ubicloud/run.sh', 'oracle-dev', '5'], {
+      cwd: REPO,
+      env: { PATH: process.env.PATH!, HOME: preCreate.home, UBI_RUNNER: join(preCreate.root, 'fake-ubi.sh') },
+      encoding: 'utf8',
+    });
+    expect(blocked.status).toBe(2);
+    expect(existsSync(join(w4, 'oracle-dev'))).toBe(false);
   });
 });
 
