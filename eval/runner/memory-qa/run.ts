@@ -674,7 +674,7 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: ThinkFn }>(gut, 'src/core/think/index.ts')).runThink : null;
   const countTokens = a.qa.mode === 'reader' ? await cl100kCounter(gut) : null;
   const qaCacheDir = upstream === 'proxy:unverified'
-    ? join(a.output, '.unverified-qa-cache')
+    ? qaCacheRoot(process.env, `unverified-${createHash('sha256').update(resolve(a.output)).digest('hex').slice(0, 12)}`)
     : upstream.startsWith('proxy:') ? qaCacheRoot(process.env, upstream.replace(/[^a-z0-9._-]/gi, '_')) : runnerQaCacheRoot();
   const chat = a.qa.mode === 'none' ? null : new ChatClient(qaCacheDir);
   const openEngine = async () => {

@@ -8,12 +8,13 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { BudgetRun, closeLedgers, initLedger } from '../../eval/runner/budget-ledger.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { loadCorpus } from '../../eval/runner/memory-qa/corpus.ts';
-import { directUpstreamIdentity, resolveRunnerUpstream } from '../../eval/runner/memory-qa/qa-cache.ts';
+import { chatUpstream, directUpstreamIdentity, resolveRunnerUpstream } from '../../eval/runner/memory-qa/qa-cache.ts';
 import * as memoryQa from '../../eval/runner/memory-qa/run.ts';
 import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
 import { keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
@@ -353,9 +354,11 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
       ]));
       expect(first.receipt.upstream_identity).toBe('proxy:unverified');
-      // Unverified proxies keep their QA cache isolated to --output, never a shared proxy_unverified directory.
+      // Unverified proxies isolate QA cache per output hash under the cache root (never shared proxy_unverified and never inside --output).
       expect(existsSync(join(sharedCache, 'proxy_unverified'))).toBe(false);
-      expect(existsSync(join(unvOut, '.unverified-qa-cache'))).toBe(true);
+      expect(existsSync(join(unvOut, '.unverified-qa-cache'))).toBe(false);
+      const unvHash = createHash('sha256').update(resolve(unvOut)).digest('hex').slice(0, 12);
+      expect(existsSync(join(sharedCache, `unverified-${unvHash}`))).toBe(true);
       await expect(systems.runArm(systems.parseRunArgs([
         '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
@@ -384,6 +387,16 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       const id2 = await resolveRunnerUpstream(null, { SHOOTOUT_PROXY: `http://127.0.0.1:${mp2.port}`, OPENAI_BASE_URL: `http://127.0.0.1:${mp2.port}/cell/openai/v1` });
       expect(id1).toMatch(/^proxy:custom-[0-9a-f]{16}$/);
       expect(id2).toBe(id1);
+      // Mixed routing (OPENAI_BASE_URL on proxy + another provider pointed elsewhere) binds the extra override so it never aliases pure proxy:paid.
+      const mixed = await resolveRunnerUpstream(null, {
+        SHOOTOUT_PROXY: `http://127.0.0.1:${mp1.port}`,
+        OPENAI_BASE_URL: `http://127.0.0.1:${mp1.port}/cell/openai/v1`,
+        PARTICLE_BASE_URL: 'http://127.0.0.1:9999/v1',
+      });
+      expect(mixed).not.toBe(id1);
+      expect(mixed).toMatch(/^proxy:custom-[0-9a-f]{16}\+ext-[0-9a-f]{16}$/);
+      // Whitespace-only SHOOTOUT_KEYLESS_UPSTREAM never selects the keyless cache folder.
+      expect(chatUpstream({ SHOOTOUT_KEYLESS_UPSTREAM: '   ' })).toBe('paid');
     } finally {
       mp1.stop();
       mp2.stop();

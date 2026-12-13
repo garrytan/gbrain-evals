@@ -66,11 +66,8 @@ in_flight_hint() {
   done <<<"$(in_flight)"
 }
 pull_window() {
-  local window=$1 locked=${2:-} marker vm
+  local window=$1 locked=${2:-} expect_vm=${3:-} marker vm
   marker=$WINDOWS/$window.in-flight
-  [ -f "$marker" ] || { echo "run.sh: no in-flight marker for $window ($marker)" >&2; return 2; }
-  vm=$(sed -n 's/^vm=//p' "$marker")
-  [ -n "$vm" ] || { echo "run.sh: $marker names no VM" >&2; return 2; }
   mkdir -p "$WINDOWS" || return 1
   (
     if [ "$window" != "$locked" ]; then
@@ -79,6 +76,13 @@ pull_window() {
       mkdir -p "$WINDOWS/$window" || exit 1
       exec 8<"$WINDOWS/$window" || exit 1
       flock -n 8 || { echo "run.sh: refusing to pull: a launch of $window still holds $WINDOWS/$window; $marker stays" >&2; exit 2; }
+    fi
+    [ -f "$marker" ] || { echo "run.sh: no in-flight marker for $window ($marker)" >&2; exit 2; }
+    vm=$(sed -n 's/^vm=//p' "$marker")
+    [ -n "$vm" ] || { echo "run.sh: $marker names no VM" >&2; exit 2; }
+    if [ -n "$expect_vm" ] && [ "$vm" != "$expect_vm" ]; then
+      echo "run.sh: $marker moved from $expect_vm to $vm; skipping stale automatic recovery" >&2
+      exit 0
     fi
     "$UBI" stop "$vm" 6<&- 7<&- 8<&- 9<&- || true
     # The exit status proves only that the wrapper's command exited; a paid step it started can outlive it in the same
@@ -110,7 +114,7 @@ recover_expired_in_flight() {
     [ $(( now - born )) -gt $(( ttl * 3600 )) ] || continue
     grep -qx -- "$vm" <<<"$left" || continue
     echo "run.sh: window $window's VM $vm is $(( (now - born) / 3600 ))h old, past its ${ttl}h TTL; stopping, pulling state, and destroying it" >&2
-    pull_window "$window" "$locked" </dev/null >&2 || echo "run.sh: automatic recovery of expired window $window failed; $WINDOWS/$window.in-flight stays" >&2
+    pull_window "$window" "$locked" "$vm" </dev/null >&2 || echo "run.sh: automatic recovery of expired window $window failed; $WINDOWS/$window.in-flight stays" >&2
   done <<<"$markers"
 }
 check() {

@@ -331,6 +331,25 @@ describe('run.sh, with a fake runner', () => {
     });
     expect(blocked.status).toBe(2);
     expect(existsSync(join(w4, 'oracle-dev'))).toBe(false);
+
+    // If the marker moves to a newer unexpired VM between list --mine and locking in pull_window, auto-recovery skips without touching the new VM.
+    const moved = fakeRunner('expired-marker-moved');
+    const freshVm = `ubirun-gbev78-${Math.floor(Date.now() / 1000) - 60}-sota-feed02-t12`;
+    const w5 = join(moved.home, '.capy/work/sota-windows');
+    mkdirSync(join(w5, 'oracle-dev'), { recursive: true });
+    const m5 = join(w5, 'oracle-dev.in-flight');
+    writeFileSync(m5, `vm=${expiredVm}\nlaunched_at=2026-01-01T00:00:00Z\n`);
+    writeFileSync(join(moved.root, 'vms'), `${expiredVm} running\n${freshVm} running\n`);
+    const mvBin = join(moved.root, 'fake-ubi.sh');
+    writeFileSync(mvBin, readFileSync(mvBin, 'utf8').replace(
+      'list) cat "$(dirname "$0")/vms" 2>/dev/null || true ;;',
+      `list) cat "$(dirname "$0")/vms" 2>/dev/null || true; printf 'vm=${freshVm}\\nlaunched_at=2026-12-13T00:00:00Z\\n' > "${m5}" ;;`,
+    ), { mode: 0o755 });
+    const c5 = moved.launch(['check']);
+    expect(c5.status).toBe(1);
+    expect(c5.stderr).toContain(`moved from ${expiredVm} to ${freshVm}; skipping stale automatic recovery`);
+    expect(moved.calls().filter(c => c === 'stop' || c === 'pull' || c === 'down')).toEqual([]);
+    expect(readFileSync(m5, 'utf8')).toContain(`vm=${freshVm}`);
   });
 });
 

@@ -16,7 +16,7 @@ export const CHAT_UPSTREAM_ENV: readonly string[] = [...new Set(['OPENAI_BASE_UR
 
 /** The upstream folder name: keyless when SHOOTOUT_KEYLESS_UPSTREAM is set, paid when no chat base URL is overridden, else upstream-<hash>. */
 export function chatUpstream(env: Record<string, string | undefined>): string {
-  if (env.SHOOTOUT_KEYLESS_UPSTREAM) return 'keyless';
+  if (env.SHOOTOUT_KEYLESS_UPSTREAM?.trim()) return 'keyless';
   const overridden = CHAT_UPSTREAM_ENV.filter(k => env[k]).map(k => [k, env[k]!.replace(/\/+$/, '')]);
   if (!overridden.length) return 'paid';
   return `upstream-${createHash('sha256').update(JSON.stringify(overridden)).digest('hex').slice(0, 16)}`;
@@ -73,6 +73,14 @@ export async function resolveRunnerUpstream(
   });
   const base = explicit ?? (routedViaEnvProxy ? envProxy : null);
   if (!base) return directUpstreamIdentity(env);
+  const extraOverrides = !explicit && routedViaEnvProxy
+    ? RUNNER_UPSTREAM_ENV
+        .filter(k => { const v = env[k]?.trim(); return !!v && v !== envProxy && !v.startsWith(`${envProxy}/`); })
+        .map(k => [k, env[k]!.trim().replace(/\/+$/, '')])
+    : [];
+  const extraSuffix = extraOverrides.length
+    ? `+ext-${createHash('sha256').update(JSON.stringify(extraOverrides)).digest('hex').slice(0, 16)}`
+    : '';
   let status: { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown } | null = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
@@ -92,10 +100,10 @@ export async function resolveRunnerUpstream(
   if (status?.keyless === true && status?.paid === true) {
     throw new Error(`metering proxy ${base} reported contradictory upstream status (both keyless and paid)`);
   }
-  if (status?.paid === true && status?.keyless === false) return 'proxy:paid';
-  if (status?.keyless === true && status?.paid === false) return 'proxy:keyless';
+  if (status?.paid === true && status?.keyless === false) return `proxy:paid${extraSuffix}`;
+  if (status?.keyless === true && status?.paid === false) return `proxy:keyless${extraSuffix}`;
   if (typeof status?.upstream_sha256 === 'string' && /^[0-9a-f]{16}$/.test(status.upstream_sha256)) {
-    return `proxy:custom-${status.upstream_sha256}`;
+    return `proxy:custom-${status.upstream_sha256}${extraSuffix}`;
   }
   return 'proxy:unverified';
 }

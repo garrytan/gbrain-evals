@@ -628,12 +628,12 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     for (const sub of ['retrievals', 'arms'] as const) {
       const dir = join(a.output, sub);
       if (!existsSync(dir)) continue;
-      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))) {
         const full = join(dir, entry.name);
         if (entry.isFile() && /\.(?:ndjson|json)$/.test(entry.name) && statSync(full).size > 0) {
           orphans.push(`${sub}/${entry.name}`);
         } else if (entry.isDirectory() && sub === 'arms') {
-          for (const child of readdirSync(full, { withFileTypes: true })) {
+          for (const child of readdirSync(full, { withFileTypes: true }).sort((x, y) => x.name.localeCompare(y.name))) {
             const cfull = join(full, child.name);
             if (child.isFile() && /\.(?:ndjson|json)$/.test(child.name) && statSync(cfull).size > 0) {
               orphans.push(`arms/${entry.name}/${child.name}`);
@@ -716,12 +716,13 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     : null;
   const factStats = { conversations: 0, pages_processed: 0, pages_failed: 0, facts: 0, unresolved: 0, errors: 0 };
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: (e: unknown, o: Record<string, unknown>) => Promise<{ answer: string; synthesis_status?: string; temporal?: { reference_date: string } }> }>(gut, 'src/core/think/index.ts')).runThink : null;
+  const unverifiedBucket = `unverified-${createHash('sha256').update(resolve(a.output)).digest('hex').slice(0, 12)}`;
   const unverifiedQaCache = upstream === 'proxy:unverified'
-    ? (sealed ? join(sealed.qaCache, `unverified-${createHash('sha256').update(resolve(a.output)).digest('hex').slice(0, 12)}`) : join(a.output, '.unverified-qa-cache'))
+    ? (sealed ? join(sealed.qaCache, unverifiedBucket) : qaCacheRoot(process.env, unverifiedBucket))
     : null;
   const qaCacheDir = unverifiedQaCache
     ?? (sealed
-      ? (upstream.startsWith('proxy:') && upstream !== 'proxy:paid' ? join(sealed.qaCache, upstream.replace(/[^a-z0-9._-]/gi, '_')) : sealed.qaCache)
+      ? (upstream !== 'paid' && upstream !== 'proxy:paid' ? join(sealed.qaCache, upstream.replace(/[^a-z0-9._-]/gi, '_')) : sealed.qaCache)
       : upstream.startsWith('proxy:') ? qaCacheRoot(process.env, upstream.replace(/[^a-z0-9._-]/gi, '_')) : runnerQaCacheRoot());
   const chat = a.qa.mode === 'none' ? null : new ChatClient(qaCacheDir);
   const lastDate = (sessions: Session[]) => sessions.map(x => x.date ?? '').sort().pop() || undefined;
