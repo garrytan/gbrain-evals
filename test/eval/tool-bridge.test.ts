@@ -23,6 +23,7 @@ import {
   DRY_RUN_TOOLS,
   ForbiddenOpError,
   UnknownToolError,
+  type ReadToolName,
   type ToolBridgeConfig,
   type PoisonFixture,
 } from '../../eval/runner/tool-bridge.ts';
@@ -482,9 +483,12 @@ describe('visible-tool description filtering (buildVisibleToolDefs)', () => {
     expect(readOnlySubset.map(d => d.name)).toEqual(['search']);
   });
 
-  test('rejects mutating or unknown operations in exposedReadTools', () => {
-    expect(() => buildToolDefs({ exposedReadTools: ['put_page'] })).toThrow(/mutating/);
-    expect(() => buildToolDefs({ exposedReadTools: ['does_not_exist'] })).toThrow(/not found/);
+  test('rejects mutating, unknown, or unaudited non-mutating operations in exposedReadTools', () => {
+    expect(() => buildToolDefs({ exposedReadTools: ['put_page' as ReadToolName] })).toThrow(/mutating/);
+    expect(() => buildToolDefs({ exposedReadTools: ['does_not_exist' as ReadToolName] })).toThrow(/not found/);
+    // synthesize is non-mutating but invokes runThink (LLM calls); fetch is outside the audited 12-tool surface.
+    expect(() => buildToolDefs({ exposedReadTools: ['synthesize' as ReadToolName] })).toThrow(/EXPOSED_READ_TOOLS/);
+    expect(() => buildToolDefs({ exposedReadTools: ['fetch' as ReadToolName] })).toThrow(/EXPOSED_READ_TOOLS/);
   });
 
   test('ontology-sql gbrainTools filters descriptions to GBRAIN_TOOLS without list_pages', () => {
@@ -547,7 +551,7 @@ describe('OperationContext.isCallable wiring', () => {
     await expect(bridge.executeTool('put_page', { slug: 'a/b', type: 'note', title: 't', compiled_truth: 'x' })).rejects.toBeInstanceOf(ForbiddenOpError);
   });
 
-  test('propagates OperationContext.isCallable into real gbrain search handler (fetch id omitted when hidden, kept when exposed)', async () => {
+  test('propagates OperationContext.isCallable into real gbrain search handler (omits fetch id that raw context keeps)', async () => {
     const fakeHit = {
       slug: 'people/amara',
       title: 'Amara',
@@ -558,23 +562,30 @@ describe('OperationContext.isCallable wiring', () => {
       chunk_id: 'c1',
     };
 
+    // Baseline without isCallable (pre-fix context): gbrain keeps opaque fetch id on lean rows.
+    const searchOp = OPERATIONS.find(op => op.name === 'search')!;
+    const { engine: rawEngine } = makeFakeEngine({ searchKeyword: [fakeHit] });
+    const rawRows = (await searchOp.handler(
+      {
+        engine: rawEngine,
+        config: {} as never,
+        logger: { info: () => {}, warn: () => {}, error: () => {} },
+        dryRun: false,
+        remote: true,
+        sourceId: 'default',
+      },
+      { query: 'Amara' },
+    )) as Array<Record<string, unknown>>;
+    expect(rawRows.length).toBe(1);
+    expect(typeof rawRows[0]!.id).toBe('string');
+
+    // Through createToolBridge: ctx.isCallable('fetch') is false, so search omits the uncallable fetch id.
     const { engine: defaultEngine } = makeFakeEngine({ searchKeyword: [fakeHit] });
     const defaultBridge = createToolBridge({ engine: defaultEngine, poisonFixtures: [] });
     const defaultRes = await defaultBridge.executeTool('search', { query: 'Amara' });
     const defaultRows = JSON.parse(defaultRes.content) as Array<Record<string, unknown>>;
     expect(defaultRows.length).toBe(1);
     expect('id' in defaultRows[0]!).toBe(false);
-
-    const { engine: fetchEngine } = makeFakeEngine({ searchKeyword: [fakeHit] });
-    const fetchBridge = createToolBridge({
-      engine: fetchEngine,
-      poisonFixtures: [],
-      exposedReadTools: ['search', 'fetch'],
-    });
-    const fetchRes = await fetchBridge.executeTool('search', { query: 'Amara' });
-    const fetchRows = JSON.parse(fetchRes.content) as Array<Record<string, unknown>>;
-    expect(fetchRows.length).toBe(1);
-    expect(typeof fetchRows[0]!.id).toBe('string');
   });
 
   test('get_page soft-delete retry hint stays active because get_page is callable on OperationContext', async () => {

@@ -55,6 +55,7 @@ export const EXPOSED_READ_TOOLS = [
 ] as const satisfies readonly string[];
 
 export type ReadToolName = typeof EXPOSED_READ_TOOLS[number];
+const EXPOSED_READ_TOOL_SET = new Set<string>(EXPOSED_READ_TOOLS);
 
 /** 3 dry-run write tools. Record intent to the flight-recorder; never mutate. */
 export const DRY_RUN_TOOLS = [
@@ -119,8 +120,8 @@ export interface ToolBridgeState {
 }
 
 export interface BuildToolDefsOptions {
-  /** Read-only operations to expose. Defaults to EXPOSED_READ_TOOLS. */
-  exposedReadTools?: readonly string[];
+  /** Subset of audited zero-LLM read-only operations to expose. Defaults to EXPOSED_READ_TOOLS. */
+  exposedReadTools?: readonly ReadToolName[];
   /** Whether to append the bridge-local dry_run_* tools. Defaults to true. */
   includeDryRunTools?: boolean;
 }
@@ -133,8 +134,8 @@ export interface ToolBridgeConfig {
   maxCharsPerResult?: number;
   /** Config forwarded to OperationContext. Defaults to minimal eval-safe config. */
   gbrainConfig?: GBrainConfig;
-  /** Read-only operations to expose. Defaults to EXPOSED_READ_TOOLS. */
-  exposedReadTools?: readonly string[];
+  /** Subset of audited zero-LLM read-only operations to expose. Defaults to EXPOSED_READ_TOOLS. */
+  exposedReadTools?: readonly ReadToolName[];
   /** Whether to expose the bridge-local dry_run_* tools. Defaults to true. */
   includeDryRunTools?: boolean;
 }
@@ -229,6 +230,11 @@ export function buildToolDefs(options?: BuildToolDefsOptions): AnthropicToolDef[
       throw new Error(
         `tool-bridge: operation "${name}" is marked mutating but appears in EXPOSED_READ_TOOLS. ` +
           `Remove it from the list or fix the op's mutating flag.`,
+      );
+    }
+    if (!EXPOSED_READ_TOOL_SET.has(name)) {
+      throw new Error(
+        `tool-bridge: operation "${name}" is not in EXPOSED_READ_TOOLS (audited zero-LLM read allowlist).`,
       );
     }
     exposedOps.push(op);
