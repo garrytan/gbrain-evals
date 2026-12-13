@@ -421,5 +421,34 @@ describe('ubi-runner.sh TTL and reaper', () => {
     expect(r.exit).toBe(253);
     expect(r.stderr).toContain('keeping ubirun-gbev95-');
     expect(api.vms.size).toBe(1);
+
+    // Even if pull succeeds, a failed detach whose remote session cannot be confirmed stopped must keep the VM and exit 253.
+    api.vms.clear();
+    const unquietBin = join(tmp, 'detach-unquiet-bin');
+    mkdirSync(unquietBin, { recursive: true });
+    writeFileSync(join(unquietBin, 'ssh'), [
+      '#!/usr/bin/env bash',
+      'cmd="${*: -1}"',
+      'case "$cmd" in',
+      '  *"setsid nohup"*) exit 255 ;;',
+      '  *"pgrep -s"*) exit 1 ;;',
+      '  *"tar -czf -"*) tar -czf - -T /dev/null ;;',
+      '  *) cat >/dev/null; exit 0 ;;',
+      'esac',
+    ].join('\n') + '\n');
+    chmodSync(join(unquietBin, 'ssh'), 0o755);
+    const r2 = await runner(
+      ['run', '--src', srcDir, '--pull', `work/out:${join(tmp, 'pulled-unquiet')}`, '--', 'echo hi'],
+      {
+        PATH: `${unquietBin}:${process.env.PATH ?? ''}`,
+        UBI_PULL_TRIES: '1',
+        UBI_STOP_WAIT_SECONDS: '1',
+        UBI_FOLLOW_SECONDS: '1',
+        UBI_PULL_TIMEOUT_SECONDS: '5',
+      },
+    );
+    expect(r2.exit).toBe(253);
+    expect(r2.stderr).toContain('could not confirm the command on ubirun-gbev95-');
+    expect(api.vms.size).toBe(1);
   }, 30_000);
 });

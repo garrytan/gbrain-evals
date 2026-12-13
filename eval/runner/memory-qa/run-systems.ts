@@ -72,7 +72,7 @@
  * the run `invalid` — it measured a different pipeline than the one named.
  */
 import '../budget-ledger.ts';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -111,7 +111,7 @@ import { loadConnectorModules, readerBytes } from '../systems/gbrain-query/conne
 import { HttpMemorySystem } from '../systems/http.ts';
 import { blocksToItems, packContext, packRecipe, renderItem, datedItems, pseudoSessions, RENDERER_VERSION, sessionDay, strictSources, TOKENIZER, validateSources, type ContextMode } from '../systems/render-v2.ts';
 import { renderHistory } from './qa.ts';
-import { directUpstreamIdentity, resolveRunnerUpstream, runnerQaCacheRoot } from './qa-cache.ts';
+import { directUpstreamIdentity, qaCacheRoot, resolveRunnerUpstream, runnerQaCacheRoot } from './qa-cache.ts';
 import { noQaDefault } from '../suspended-models.ts';
 import { Sanitizer, SanitizerLeakError } from '../systems/sanitize.ts';
 import { policyKnobs, SystemError, type CapabilityRecord, type Item, type MemorySystem, type RetrievalPolicy, type RetrieveResult, type SessionInput } from '../systems/types.ts';
@@ -611,11 +611,22 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
   const headerPath = join(a.output, 'run-config.json');
   if (existsSync(headerPath)) {
     const priorCfg = JSON.parse(readFileSync(headerPath, 'utf8')) as { run_config_hash: string; upstream?: string };
+    if (priorCfg.upstream === 'proxy:unverified' || upstream === 'proxy:unverified') {
+      throw new Error(`${a.output} cannot resume with an unverified --provider-proxy (recorded ${priorCfg.upstream ?? 'unverified (legacy run-config.json)'}, current ${upstream}); start a MeteringProxy exposing GET /__proxy/status or use a fresh --output`);
+    }
     if (priorCfg.run_config_hash !== hash) {
       const detail = priorCfg.upstream !== upstream
         ? ` (upstream mismatch: recorded ${priorCfg.upstream ?? 'unverified (legacy run-config.json)'}, current ${upstream})`
         : '';
       throw new Error(`${a.output} holds rows from a different run configuration${detail}; use a fresh --output`);
+    }
+  } else {
+    const orphans = ['rows.ndjson', 'attempts.ndjson', 'outcomes.ndjson', 'manifest.json', 'receipt.json', 'contexts.ndjson'].filter(f => {
+      const p = join(a.output, f);
+      return existsSync(p) && statSync(p).size > 0;
+    });
+    if (orphans.length) {
+      throw new Error(`${a.output} holds existing result file(s) (${orphans.join(', ')}) without run-config.json; refusing to adopt rows without verified upstream provenance; use a fresh --output`);
     }
   }
   writeFileSync(headerPath, JSON.stringify({ run_config_hash: hash, benchmark: a.benchmark, shard: a.shard, upstream }, null, 2));
@@ -688,7 +699,10 @@ export async function runArm(a: RunArgs): Promise<{ receipt: Record<string, unkn
     : null;
   const factStats = { conversations: 0, pages_processed: 0, pages_failed: 0, facts: 0, unresolved: 0, errors: 0 };
   const think = a.qa.mode === 'think' ? (await importGbrain<{ runThink: (e: unknown, o: Record<string, unknown>) => Promise<{ answer: string; synthesis_status?: string; temporal?: { reference_date: string } }> }>(gut, 'src/core/think/index.ts')).runThink : null;
-  const chat = a.qa.mode === 'none' ? null : new ChatClient(sealed?.qaCache ?? runnerQaCacheRoot());
+  const qaCacheDir = sealed
+    ? (a.providerProxy && upstream !== 'proxy:paid' ? join(sealed.qaCache, upstream.replace(/[^a-z0-9._-]/gi, '_')) : sealed.qaCache)
+    : a.providerProxy ? qaCacheRoot(process.env, upstream.replace(/[^a-z0-9._-]/gi, '_')) : runnerQaCacheRoot();
+  const chat = a.qa.mode === 'none' ? null : new ChatClient(qaCacheDir);
   const lastDate = (sessions: Session[]) => sessions.map(x => x.date ?? '').sort().pop() || undefined;
 
   const rerankPinned = (a.config['search.reranker.enabled'] ?? a.pins['search.reranker.enabled']) === 'true';

@@ -238,6 +238,29 @@ describe('run.sh, with a fake runner', () => {
     expect(existsSync(ma)).toBe(false);
     expect(existsSync(mb)).toBe(false);
     expect(readFileSync(join(two.root, 'vms'), 'utf8').trim()).toBe('');
+
+    // 4) When auto-recovery's pull replaces the state directory inode (as ubi-runner cmd_pull does), the sibling .lock still blocks a concurrent launch.
+    const swap = fakeRunner('expired-recover-inode-swap');
+    const swapFake = join(swap.root, 'fake-ubi.sh');
+    const concurrentOut = join(swap.root, 'concurrent-rc');
+    writeFileSync(swapFake, [
+      '#!/usr/bin/env bash',
+      'echo "$1" >> "$(dirname "$0")/calls"',
+      'case "$1" in',
+      '  list) cat "$(dirname "$0")/vms" 2>/dev/null || true ;;',
+      '  pull) shift; dst="$3/oracle-dev"; rm -rf "$3/.old-oracle-dev"; mv "$dst" "$3/.old-oracle-dev"; mkdir -p "$dst"; rm -rf "$3/.old-oracle-dev" ;;',
+      '  ssh) exit 0 ;;',
+      '  down) sed -i "/^$2 /d" "$(dirname "$0")/vms" ;;',
+      '  run) shift; echo "$*" >> "$(dirname "$0")/launches"; bash eval/runner/sota/ubicloud/run.sh oracle-dev 5 >/dev/null 2>"$(dirname "$0")/concurrent-err"; echo $? > "' + concurrentOut + '"; exit 0 ;;',
+      'esac',
+    ].join('\n') + '\n', { mode: 0o755 });
+    const mSwap = seedExpired(swap, 'oracle-dev');
+    const rSwap = swap.launch(['oracle-dev', '5']);
+    expect(rSwap.status).toBe(0);
+    expect(existsSync(mSwap)).toBe(false);
+    expect(readFileSync(concurrentOut, 'utf8').trim()).toBe('2');
+    expect(readFileSync(join(swap.root, 'concurrent-err'), 'utf8')).toContain('another launch of oracle-dev holds');
+    expect(swap.launches()).toHaveLength(1);
   });
 
   test('an expired local in-flight VM whose pull fails or whose VM already vanished keeps its marker and still fails closed with the pull hint', () => {

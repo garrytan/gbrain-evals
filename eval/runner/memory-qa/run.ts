@@ -99,7 +99,7 @@
  * and the receipt's counts, summary and usage read each question's latest row.
  */
 import '../budget-ledger.ts';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { Database } from 'bun:sqlite';
 import { join, resolve } from 'node:path';
@@ -598,6 +598,14 @@ export async function runArm(a: RunArgs, opts: { checkNativeJudgeKey?: boolean }
       const prev = JSON.parse(readFileSync(receiptPath, 'utf8')) as { run_status: string; finished_at: string; counts?: { rows: number }; attempts?: Attempt[]; fidelity?: Partial<Attempt>; cost?: { usd?: number } | null };
       priorAttempts = prev.attempts ?? [{ run_status: prev.run_status, finished_at: prev.finished_at, rows_added: prev.counts?.rows ?? 0, reranked_queries: prev.fidelity?.reranked_queries ?? 0,
         rerank_provider_requests: prev.fidelity?.rerank_provider_requests ?? null, embedding_deferred_pages: prev.fidelity?.embedding_deferred_pages ?? 0, usd: prev.cost?.usd ?? null }];
+    }
+  } else {
+    const orphans = ['rows.ndjson', 'receipt.json'].filter(f => {
+      const p = join(a.output, f);
+      return existsSync(p) && statSync(p).size > 0;
+    });
+    if (orphans.length) {
+      throw new Error(`${a.output} holds existing result file(s) (${orphans.join(', ')}) without run-config.json; refusing to adopt rows without verified upstream provenance; use a fresh --output`);
     }
   }
   const rowsBefore = existsSync(rowsPath) ? readFileSync(rowsPath, 'utf8').split('\n').filter(l => l.trim()).length : 0;

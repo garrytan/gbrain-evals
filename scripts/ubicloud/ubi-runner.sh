@@ -1032,6 +1032,12 @@ cmd_run() {
   if ! cmd_detach "$name" "$dest" "$*"; then
     log "could not confirm the command started on $name; stopping it and pulling before teardown"
     stop_detached "$name" || true
+    if ! remote "$name" 'test ! -e ~/.ubirun-cmd.pid || (test -f ~/.ubirun-cmd.rc && s=$(cat ~/.ubirun-cmd.pid 2>/dev/null) && [ -n "$s" ] && { pgrep -s "$s" >/dev/null; [ $? -eq 1 ]; })' 2>/dev/null; then
+      RUN_KEEP=1
+      log "could not confirm the command on $name stopped; keeping $name"
+      final_pulls || true
+      return 253
+    fi
     final_pulls || return 253
     return 1
   fi

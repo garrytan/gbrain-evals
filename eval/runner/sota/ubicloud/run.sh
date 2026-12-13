@@ -74,18 +74,20 @@ pull_window() {
   mkdir -p "$WINDOWS/$window" || return 1
   (
     if [ "$window" != "$locked" ]; then
+      exec 6>"$WINDOWS/$window.lock" || exit 1
+      flock -n 6 || { echo "run.sh: refusing to pull: a launch of $window still holds $WINDOWS/$window; $marker stays" >&2; exit 2; }
       exec 8<"$WINDOWS/$window" || exit 1
       flock -n 8 || { echo "run.sh: refusing to pull: a launch of $window still holds $WINDOWS/$window; $marker stays" >&2; exit 2; }
     fi
-    "$UBI" stop "$vm" 8<&- 9<&- || true
+    "$UBI" stop "$vm" 6<&- 7<&- 8<&- 9<&- || true
     # The exit status proves only that the wrapper's command exited; a paid step it started can outlive it in the same
     # session (setsid makes the wrapper's pid the session id), so every process in that session must be gone too.
-    "$UBI" ssh "$vm" 'test -f ~/.ubirun-cmd.rc && s=$(cat ~/.ubirun-cmd.pid) && [ -n "$s" ] && { pgrep -s "$s" >/dev/null; [ $? -eq 1 ]; }' 8<&- 9<&- \
+    "$UBI" ssh "$vm" 'test -f ~/.ubirun-cmd.rc && s=$(cat ~/.ubirun-cmd.pid) && [ -n "$s" ] && { pgrep -s "$s" >/dev/null; [ $? -eq 1 ]; }' 6<&- 7<&- 8<&- 9<&- \
       || { echo "run.sh: the command on $vm, or a step it started, has not exited (or the VM cannot be reached), so its ledger may still change; $marker stays" >&2; exit 1; }
-    UBI_FINAL_PULL=1 "$UBI" pull "$vm" "work/$window" "$WINDOWS" 8<&- 9<&- || { echo "run.sh: the pull from $vm failed; $marker stays" >&2; exit 1; }
+    UBI_FINAL_PULL=1 "$UBI" pull "$vm" "work/$window" "$WINDOWS" 6<&- 7<&- 8<&- 9<&- || { echo "run.sh: the pull from $vm failed; $marker stays" >&2; exit 1; }
     rm -f "$marker"
     echo "run.sh: $window's state is back in $WINDOWS/$window; destroying $vm"
-    "$UBI" down "$vm" 8<&- 9<&- || { echo "run.sh: could not destroy $vm; run: UBI_OWNER=$UBI_OWNER $UBI down $vm" >&2; exit 1; }
+    "$UBI" down "$vm" 6<&- 7<&- 8<&- 9<&- || { echo "run.sh: could not destroy $vm; run: UBI_OWNER=$UBI_OWNER $UBI down $vm" >&2; exit 1; }
   )
 }
 # recover_expired_in_flight [LOCKED_WINDOW]: for each local in-flight marker whose VM is past its -t<hours> TTL and
@@ -96,7 +98,7 @@ recover_expired_in_flight() {
   local locked=${1:-} markers out left now window vm at born ttl
   markers=$(in_flight)
   [ -n "$markers" ] || return 0
-  out=$("$UBI" list --mine 8<&- 9<&-) || return 0
+  out=$("$UBI" list --mine 6<&- 7<&- 8<&- 9<&-) || return 0
   left=$(printf '%s\n' "$out" | grep -o "ubirun-$UBI_OWNER-[a-z0-9-]*" | sort -u || true)
   [ -n "$left" ] || return 0
   now=$(date +%s)
@@ -118,7 +120,7 @@ check() {
     in_flight_hint
     rc=1
   fi
-  out=$("$UBI" list --mine 8<&- 9<&-) || { echo "teardown check FAILED: could not list the VMs of owner $UBI_OWNER" >&2; return 1; }
+  out=$("$UBI" list --mine 6<&- 7<&- 8<&- 9<&-) || { echo "teardown check FAILED: could not list the VMs of owner $UBI_OWNER" >&2; return 1; }
   left=$(printf '%s\n' "$out" | grep -o "ubirun-$UBI_OWNER-[a-z0-9-]*" | sort -u || true)
   if [ -n "$left" ]; then
     echo "teardown check FAILED: VMs of owner $UBI_OWNER still exist:" >&2
@@ -149,9 +151,15 @@ while [ $# -gt 0 ]; do case $1 in --cache-seed) seed=${2:?--cache-seed <dir>}; s
 case $window in rehearse|oracle-dev|dev-agent|particle|leader-cache) ;; *) echo "run.sh: window must be rehearse, oracle-dev, dev-agent, particle or leader-cache" >&2; exit 2 ;; esac
 STATE=$WINDOWS/$window
 mkdir -p "$STATE"
+# Hold both a stable sibling lock file (survives cmd_pull replacing the $STATE directory inode) and $STATE itself.
+exec 7>"$WINDOWS/$window.lock"
+if ! flock -n 7; then echo "run.sh: refusing to launch: another launch of $window holds $STATE, and a second would be a second ledger writer" >&2; exit 2; fi
 exec 9<"$STATE"
 if ! flock -n 9; then echo "run.sh: refusing to launch: another launch of $window holds $STATE, and a second would be a second ledger writer" >&2; exit 2; fi
 recover_expired_in_flight "$window"
+mkdir -p "$STATE"
+exec 9<"$STATE"
+if ! flock -n 9; then echo "run.sh: refusing to launch: another launch of $window holds $STATE, and a second would be a second ledger writer" >&2; exit 2; fi
 if [ -n "$(in_flight)" ]; then
   echo "run.sh: refusing to launch: a window's final pull never landed, so its ledger and cache here are stale" >&2
   in_flight_hint
@@ -178,9 +186,9 @@ vm=ubirun-$UBI_OWNER-$(date +%s)-sota-$(head -c3 /dev/urandom | od -An -tx1 | tr
 printf 'vm=%s\nlaunched_at=%s\n' "$vm" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$WINDOWS/$window.in-flight"
 rc=0
 (cd "$REPO" && "$UBI" run -n "$vm" --setup eval/runner/sota/ubicloud/setup.sh ${pass[@]+"${pass[@]}"} \
-  --push "$STATE:work/$window" --pull "work/$window:$WINDOWS" -- "$cmd") 9<&- || rc=$?
+  --push "$STATE:work/$window" --pull "work/$window:$WINDOWS" -- "$cmd") 6<&- 7<&- 8<&- 9<&- || rc=$?
 echo "run.sh: $window exited $rc; state in $STATE (ledger status: ledger-status.json)"
-if [ "$rc" != 253 ] && [ "$rc" != 255 ] && [ "$rc" -lt 128 ] && mine=$("$UBI" list --mine 9<&-) && ! grep -q -- "$vm" <<<"$mine"; then
+if [ "$rc" != 253 ] && [ "$rc" != 255 ] && [ "$rc" -lt 128 ] && mine=$("$UBI" list --mine 6<&- 7<&- 8<&- 9<&-) && ! grep -q -- "$vm" <<<"$mine"; then
   rm -f "$WINDOWS/$window.in-flight"
 fi
 if ! check "$window"; then [ "$rc" != 0 ] || rc=1; fi

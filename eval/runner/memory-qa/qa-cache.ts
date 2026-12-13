@@ -55,9 +55,10 @@ export function directUpstreamIdentity(env: Record<string, string | undefined> =
 }
 
 /**
- * Verified upstream identity for a memory-qa runner: probes GET <proxy>/__proxy/status when --provider-proxy is used
- * (distinguishing verified 'proxy:paid' and 'proxy:keyless' from unverified/custom proxies even on the same port), and
- * falls back to directUpstreamIdentity(env) when no proxy is configured.
+ * Verified upstream identity for a memory-qa runner: probes GET <proxy>/__proxy/status (with one retry on transient
+ * failure) when --provider-proxy is used, distinguishing 'proxy:paid', 'proxy:keyless', 'proxy:custom-<sha>' (verified
+ * upstream_sha256), and 'proxy:unverified' (unreachable/404/incomplete status, which never authorizes a resume).
+ * Falls back to directUpstreamIdentity(env) when no proxy is configured.
  */
 export async function resolveRunnerUpstream(
   providerProxy: string | null,
@@ -67,21 +68,28 @@ export async function resolveRunnerUpstream(
   if (!providerProxy) return directUpstreamIdentity(env);
   const base = providerProxy.trim().replace(/\/+$/, '');
   let status: { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown } | null = null;
-  try {
-    const res = await fetchImpl(`${base}/__proxy/status`, { signal: AbortSignal.timeout(5000) });
-    if (res.ok) {
-      const parsed = await res.json();
-      if (parsed && typeof parsed === 'object') status = parsed as { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetchImpl(`${base}/__proxy/status`, { signal: AbortSignal.timeout(5000) });
+      if (res.ok) {
+        const parsed = await res.json();
+        if (parsed && typeof parsed === 'object') {
+          status = parsed as { keyless?: unknown; paid?: unknown; upstream_sha256?: unknown };
+          break;
+        }
+      }
+    } catch {
+      status = null;
     }
-  } catch {
-    status = null;
+    if (attempt === 0) await new Promise(r => setTimeout(r, 150));
   }
   if (status?.keyless === true && status?.paid === true) {
     throw new Error(`metering proxy ${base} reported contradictory upstream status (both keyless and paid)`);
   }
   if (status?.paid === true && status?.keyless === false) return 'proxy:paid';
   if (status?.keyless === true && status?.paid === false) return 'proxy:keyless';
-  const upstreamDigest = typeof status?.upstream_sha256 === 'string' && status.upstream_sha256 ? status.upstream_sha256 : null;
-  const digest = createHash('sha256').update(JSON.stringify({ proxy: base, upstream_sha256: upstreamDigest })).digest('hex').slice(0, 16);
-  return `proxy:unverified-${digest}`;
+  if (typeof status?.upstream_sha256 === 'string' && /^[0-9a-f]{16}$/.test(status.upstream_sha256)) {
+    return `proxy:custom-${status.upstream_sha256}`;
+  }
+  return 'proxy:unverified';
 }

@@ -107,12 +107,14 @@ describe('verified upstream identity resolution', () => {
     const uA = await resolveRunnerUpstream('http://127.0.0.1:4001', {}, customA);
     const uB = await resolveRunnerUpstream('http://127.0.0.1:4001', {}, customB);
     const u404 = await resolveRunnerUpstream('http://127.0.0.1:4001', {}, notFound);
-    expect(uA).toMatch(/^proxy:unverified-[0-9a-f]{16}$/);
-    expect(uB).toMatch(/^proxy:unverified-[0-9a-f]{16}$/);
+    expect(uA).toBe('proxy:custom-1111111111111111');
+    expect(uB).toBe('proxy:custom-2222222222222222');
     expect(uA).not.toBe(uB);
-    expect(u404).toMatch(/^proxy:unverified-[0-9a-f]{16}$/);
-    expect(u404).not.toBe('proxy:paid');
-    expect(u404).not.toBe('proxy:keyless');
+    expect(u404).toBe('proxy:unverified');
+    let tries = 0;
+    const flakyPaid = async () => (++tries === 1 ? Promise.reject(new Error('transient')) : paidStatus());
+    expect(await resolveRunnerUpstream('http://127.0.0.1:4001', {}, flakyPaid)).toBe('proxy:paid');
+    expect(tries).toBe(2);
     await expect(resolveRunnerUpstream('http://127.0.0.1:4001', {}, contradictory)).rejects.toThrow(/contradictory upstream status/);
   });
 });
@@ -286,5 +288,96 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       paidProxy.stop();
       stub.stop(true);
     }
+  });
+
+  test('same-port keyless vs paid proxies isolate QA cache, unverified proxies refuse resume, and orphan rows without run-config.json fail closed', async () => {
+    const stub = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: () => Response.json(CHAT_OK) });
+    const stubUrl = `http://127.0.0.1:${stub.port}`;
+    const sharedCache = join(tmp(), 'shared-qa-cache');
+    process.env.GBRAIN_EVALS_QA_CACHE = sharedCache;
+
+    // 1) Keyless proxy and paid proxy reusing the EXACT same loopback port must never share QA cache entries.
+    const l1 = BudgetRun.openLease({ runId: 'same-port-keyless', leaseUsd: 2, ledgerPath: join(tmp(), 'sp1.sqlite'), runner: 'test' });
+    const kp = new MeteringProxy({ hostname: '127.0.0.1', port: 0, upstream: keylessUpstream(stubUrl), policy: { lease: l1, env: keylessKeys(), usageLog: join(tmp(), 'u1.ndjson') }, fetchImpl: fetch });
+    kp.start();
+    const reusedPort = kp.port;
+    try {
+      const rKeyless = await systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${reusedPort}`, '--output', join(tmp(), 'sp-keyless-out'),
+      ]));
+      expect(rKeyless.receipt.run_status).toBe('complete');
+      expect(existsSync(join(sharedCache, 'proxy_keyless'))).toBe(true);
+    } finally {
+      kp.stop();
+    }
+    let paidFetchCalls = 0;
+    const l2 = BudgetRun.openLease({ runId: 'same-port-paid', leaseUsd: 2, ledgerPath: join(tmp(), 'sp2.sqlite'), runner: 'test' });
+    const pp = new MeteringProxy({
+      hostname: '127.0.0.1',
+      port: reusedPort,
+      upstream: {},
+      policy: { lease: l2, env: { OPENAI_API_KEY: 'paid-placeholder', ANTHROPIC_API_KEY: 'paid-placeholder', GEMINI_API_KEY: 'paid-placeholder' }, usageLog: join(tmp(), 'u2.ndjson') },
+      fetchImpl: (async () => { paidFetchCalls++; return Response.json(CHAT_OK); }) as unknown as typeof fetch,
+    });
+    pp.start();
+    try {
+      const rPaid = await systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${reusedPort}`, '--output', join(tmp(), 'sp-paid-out'),
+      ]));
+      expect(rPaid.receipt.run_status).toBe('complete');
+      expect(paidFetchCalls).toBeGreaterThan(0);
+      expect(existsSync(join(sharedCache, 'proxy_paid'))).toBe(true);
+    } finally {
+      pp.stop();
+      stub.stop(true);
+    }
+
+    // 2) An unverified proxy (404 /__proxy/status) cannot authorize resume on the same --output.
+    const unverifiedServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === '/__proxy/bind' || path === '/__proxy/unbind') return Response.json({ ok: true });
+        if (path === '/__proxy/finalize') return Response.json({ usd: 0, requests: 1, unpriced: 0, byModel: {} });
+        if (path.endsWith('/chat/completions')) return Response.json(CHAT_OK);
+        return new Response('not found', { status: 404 });
+      },
+    });
+    const unvOut = join(tmp(), 'unverified-proxy-out');
+    try {
+      const first = await systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
+      ]));
+      expect(first.receipt.upstream_identity).toBe('proxy:unverified');
+      await expect(systems.runArm(systems.parseRunArgs([
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
+      ]))).rejects.toThrow(/cannot resume with an unverified --provider-proxy/);
+    } finally {
+      unverifiedServer.stop(true);
+    }
+
+    // 3) Orphan rows.ndjson / attempts.ndjson without run-config.json fail closed in both run.ts and run-systems.ts.
+    const orphanRunOut = join(tmp(), 'orphan-run-out');
+    mkdirSync(orphanRunOut, { recursive: true });
+    writeFileSync(join(orphanRunOut, 'rows.ndjson'), JSON.stringify({ id: 'q1', qa_score: 1 }) + '\n');
+    await expect(memoryQa.runArm(memoryQa.parseRunArgs([
+      '--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon',
+      '--limit', '1', ...paidArgs(), '--output', orphanRunOut,
+    ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
+    expect(existsSync(join(orphanRunOut, 'run-config.json'))).toBe(false);
+
+    const orphanSysOut = join(tmp(), 'orphan-sys-out');
+    mkdirSync(orphanSysOut, { recursive: true });
+    writeFileSync(join(orphanSysOut, 'attempts.ndjson'), JSON.stringify({ id: 'q1', attempt: 1, outcome: 'scored' }) + '\n');
+    await expect(systems.runArm(systems.parseRunArgs([
+      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+      '--limit', '1', ...paidArgs(), '--output', orphanSysOut,
+    ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
+    expect(existsSync(join(orphanSysOut, 'run-config.json'))).toBe(false);
   });
 });
