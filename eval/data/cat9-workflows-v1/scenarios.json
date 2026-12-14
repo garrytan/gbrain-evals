@@ -1972,7 +1972,7 @@
     {
       "id": "a1-guard-tag-01",
       "workflow": "daily_task_prep",
-      "origin": "A1 regression guard (Ember digest 2026-12-12: keyword search drops a page after a tag is added) - user path checked black-box",
+      "origin": "A1 regression guard (keyword search dropped a page after a tag was added, reported 2026-12-12) - user path checked black-box",
       "text": "Tag Carol Example's page as a climate contact, then find who works on climate.",
       "ground_truth_slugs": [
         "people/carol-example"
