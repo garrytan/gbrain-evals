@@ -30,11 +30,11 @@ async function main(): Promise<void> {
   if (args.includes('--q2-regression')) {
     const gbrainCheckoutDir = flagVal(args, '--gbrain-dir');
     const pgAdminContainer = flagVal(args, '--pg-container') ?? 'gbreal-pg16';
-    const pgBaseUrl = flagVal(args, '--pg-base-url') ?? 'postgresql://gbrain:gbrain_local_eval@127.0.0.1:54329';
+    const pgBaseUrl = flagVal(args, '--pg-base-url') ?? process.env.GBREAL_PG_BASE_URL;
     const workDir = flagVal(args, '--work-dir');
     const outPath = flagVal(args, '--out');
-    if (!gbrainCheckoutDir || !workDir) {
-      throw new Error('--q2-regression requires --gbrain-dir and --work-dir');
+    if (!gbrainCheckoutDir || !workDir || !pgBaseUrl) {
+      throw new Error('--q2-regression requires --gbrain-dir, --work-dir, and --pg-base-url (or GBREAL_PG_BASE_URL)');
     }
     const receipt = await runQ2TemporalRegression({
       gbrainCheckoutDir,

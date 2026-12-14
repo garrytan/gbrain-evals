@@ -32,7 +32,8 @@ import type { Q2TemporalRegressionReceipt } from './types.ts';
 export interface RunQ2TemporalRegressionOptions {
   gbrainCheckoutDir: string;
   pgAdminContainer: string;
-  pgBaseUrl: string; // e.g. postgresql://gbrain:gbrain_local_eval@127.0.0.1:54329
+  /** Runtime Postgres base URL without trailing database name. */
+  pgBaseUrl: string;
   workDir: string;
   dbPrefix?: string;
 }

@@ -122,7 +122,7 @@ export async function runGbrealSelftest(opts: { gbrainCheckoutDir?: string } = {
       let failNext = false;
       const proxy = new VoyageMeteringProxy({
         lease,
-        apiKey: 'mock-test-key',
+        credential: 'selftest',
         mockUpstream: async (_url, _init) => {
           upstreamCalls += 1;
           if (failNext) return new Response('upstream error', { status: 500 });
