@@ -1,0 +1,506 @@
+{
+  "schema_version": "gbrain-execution-lessons-3way-diagnostic/v1",
+  "generated_at_iso": "2026-12-14T12:18:00Z",
+  "live_api_calls": 0,
+  "candidate_pin": "garrytan/gbrain#11746@7da23de9c1c32cedbf4ab703bb055b8975416d87",
+  "candidate_tree": "31a1aedb90b93ede91770cd41220aa81c30d4703",
+  "stable_pin": "v0.60.841.0 (1798513af32df6eadbb6f4c79aff94b90d6b0f25)",
+  "wave1_source": "garrytan/g-harness-evals#83@9bf3370ce48eb3cb5c492816220c6ea366b4284d",
+  "wave1_trial_decomposition": {
+    "total_trials": 2700,
+    "gbrain_candidate": {
+      "n": 539,
+      "pass": 446,
+      "rate_pct": 82.75,
+      "calls_mean": 7.98,
+      "calls_p50": 6,
+      "calls_p95": 21,
+      "tokens_in_mean": 166461,
+      "tokens_in_p50": 80801,
+      "tokens_in_p95": 605484,
+      "tokens_in_max": 1550423,
+      "retrieval_lat_mean_ms": 4944,
+      "retrieval_lat_p50_ms": 3969,
+      "retrieval_lat_p95_ms": 13017,
+      "per_call_lat_p50_ms": 626,
+      "per_call_lat_p95_ms": 687
+    },
+    "simple_search": {
+      "n": 540,
+      "pass": 472,
+      "rate_pct": 87.41,
+      "calls_mean": 6.83,
+      "calls_p50": 5,
+      "calls_p95": 18,
+      "tokens_in_mean": 56025,
+      "tokens_in_p50": 37560,
+      "tokens_in_p95": 146568,
+      "tokens_in_max": 578173,
+      "retrieval_lat_mean_ms": 25,
+      "retrieval_lat_p50_ms": 19,
+      "retrieval_lat_p95_ms": 77,
+      "per_call_lat_p50_ms": 4
+    },
+    "lessons_file": {
+      "n": 540,
+      "pass": 496,
+      "rate_pct": 91.85,
+      "calls_mean": 0.92,
+      "calls_p50": 1,
+      "calls_p95": 1,
+      "tokens_in_mean": 21865,
+      "tokens_in_p50": 21590,
+      "tokens_in_p95": 35605,
+      "tokens_in_max": 64511,
+      "retrieval_lat_mean_ms": 0
+    },
+    "paired_win_loss": {
+      "gbrain_vs_simple_search": {
+        "both_pass": 430,
+        "both_fail": 52,
+        "gbrain_only": 16,
+        "simple_search_only": 41,
+        "net": -25
+      },
+      "gbrain_vs_lessons_file": {
+        "both_pass": 438,
+        "both_fail": 36,
+        "gbrain_only": 8,
+        "lessons_file_only": 57,
+        "net": -49
+      },
+      "lessons_file_vs_simple_search": {
+        "both_pass": 461,
+        "both_fail": 33,
+        "lessons_only": 35,
+        "simple_search_only": 11,
+        "net": 24
+      },
+      "by_model": {
+        "claude_opus_5_5": {
+          "gb_only_ss": 2,
+          "ss_only_gb": 5,
+          "gb_only_lf": 2,
+          "lf_only_gb": 6,
+          "ss_only_lf": 2,
+          "lf_only_ss": 3
+        },
+        "gemini_4_neon": {
+          "gb_only_ss": 0,
+          "ss_only_gb": 0,
+          "gb_only_lf": 0,
+          "lf_only_gb": 0,
+          "ss_only_lf": 0,
+          "lf_only_ss": 0,
+          "gb_mean_tokens_in": 175926,
+          "ss_mean_tokens_in": 71822,
+          "gb_mean_calls": 8.91,
+          "ss_mean_calls": 8.72
+        },
+        "particle_1": {
+          "gb_only_ss": 14,
+          "ss_only_gb": 36,
+          "gb_only_lf": 6,
+          "lf_only_gb": 51,
+          "ss_only_lf": 9,
+          "lf_only_ss": 32,
+          "gb_pass_calls_mean": 8.6,
+          "gb_pass_tokens_mean": 159574,
+          "gb_fail_calls_mean": 17.5,
+          "gb_fail_tokens_mean": 453782
+        }
+      }
+    }
+  },
+  "factor_a_exact_match_vs_tokenized": {
+    "code_locations": [
+      "src/core/episodes/projection.ts:33-81",
+      "src/core/ops/episodes.ts:90",
+      "src/core/ops/episodes.ts:452",
+      "src/core/episodes/projection.ts:413-417"
+    ],
+    "multiword_cli_exit": 2,
+    "multiword_cli_error": "Error [invalid_params]: term must be a non-empty indexed token without whitespace or control characters (max 256 chars).\nFix: Pass --term as a string (Filter by indexed dictionary or identifier term (",
+    "summary": {
+      "total": 18,
+      "exact_found": 3,
+      "validate_rejected": 4,
+      "tokenized_found": 18,
+      "by_class": {
+        "exact_metadata_token": {
+          "n": 3,
+          "exactFound": 3,
+          "validateRejected": 0,
+          "tokFound": 3
+        },
+        "hyphenated_subtoken": {
+          "n": 4,
+          "exactFound": 0,
+          "validateRejected": 0,
+          "tokFound": 4
+        },
+        "case_variant": {
+          "n": 2,
+          "exactFound": 0,
+          "validateRejected": 0,
+          "tokFound": 2
+        },
+        "args_result_field": {
+          "n": 5,
+          "exactFound": 0,
+          "validateRejected": 0,
+          "tokFound": 5
+        },
+        "multiword_natural": {
+          "n": 4,
+          "exactFound": 0,
+          "validateRejected": 4,
+          "tokFound": 4
+        }
+      }
+    },
+    "queries": [
+      {
+        "cls": "exact_metadata_token",
+        "q": "deploy-canary",
+        "validateRejected": false,
+        "exactHits": 65,
+        "tokHits": 65
+      },
+      {
+        "cls": "exact_metadata_token",
+        "q": "err-rate-limit",
+        "validateRejected": false,
+        "exactHits": 13,
+        "tokHits": 13
+      },
+      {
+        "cls": "exact_metadata_token",
+        "q": "retry-backoff-policy",
+        "validateRejected": false,
+        "exactHits": 13,
+        "tokHits": 13
+      },
+      {
+        "cls": "hyphenated_subtoken",
+        "q": "backoff",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 13
+      },
+      {
+        "cls": "hyphenated_subtoken",
+        "q": "gateway",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 65
+      },
+      {
+        "cls": "hyphenated_subtoken",
+        "q": "invalidation",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 12
+      },
+      {
+        "cls": "hyphenated_subtoken",
+        "q": "allowlist",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 12
+      },
+      {
+        "cls": "case_variant",
+        "q": "Deploy-Canary",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 65
+      },
+      {
+        "cls": "case_variant",
+        "q": "ERR-RATE-LIMIT",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 13
+      },
+      {
+        "cls": "args_result_field",
+        "q": "threshold_value",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 125
+      },
+      {
+        "cls": "args_result_field",
+        "q": "429",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 65
+      },
+      {
+        "cls": "args_result_field",
+        "q": "timeout_ms",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 190
+      },
+      {
+        "cls": "args_result_field",
+        "q": "4500",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 65
+      },
+      {
+        "cls": "args_result_field",
+        "q": "exit_code",
+        "validateRejected": false,
+        "exactHits": 0,
+        "tokHits": 310
+      },
+      {
+        "cls": "multiword_natural",
+        "q": "retry backoff",
+        "validateRejected": true,
+        "exactHits": 0,
+        "tokHits": 13
+      },
+      {
+        "cls": "multiword_natural",
+        "q": "auth gateway rate limit",
+        "validateRejected": true,
+        "exactHits": 0,
+        "tokHits": 13
+      },
+      {
+        "cls": "multiword_natural",
+        "q": "lock timeout migration",
+        "validateRejected": true,
+        "exactHits": 0,
+        "tokHits": 65
+      },
+      {
+        "cls": "multiword_natural",
+        "q": "stale cache ttl",
+        "validateRejected": true,
+        "exactHits": 0,
+        "tokHits": 77
+      }
+    ]
+  },
+  "factor_b_payload_and_scaling": {
+    "code_locations": [
+      "src/core/ops/episodes.ts:35",
+      "src/core/episodes/service.ts:227-244",
+      "src/core/episodes/projection-types.ts:98-125"
+    ],
+    "sample_cli_timeline_25_bytes": 54483,
+    "sample_cli_timeline_25_tokens": 15437,
+    "scaling": [
+      {
+        "rows": 20,
+        "pages_at_25": 1,
+        "project_ms": {
+          "n": 10,
+          "mean": 0.33,
+          "p50": 0.25,
+          "p95": 1.07,
+          "min": 0.21,
+          "max": 1.07
+        },
+        "raw_25_bytes": 30669,
+        "raw_25_tokens": 8205,
+        "wave1_stripped_25_bytes": 21807,
+        "wave1_stripped_25_tokens": 6061,
+        "compact_8_bytes": 2214,
+        "compact_8_tokens": 639,
+        "compact_6_bytes": 1655,
+        "compact_6_tokens": 481,
+        "single_event_tokens": 399,
+        "full_scan_tokens_if_paginated": 6061,
+        "reduction_raw25_to_compact8_x": 12.84,
+        "reduction_w1_25_to_compact8_x": 9.49
+      },
+      {
+        "rows": 150,
+        "pages_at_25": 6,
+        "project_ms": {
+          "n": 10,
+          "mean": 2.36,
+          "p50": 2.18,
+          "p95": 4.52,
+          "min": 1.68,
+          "max": 4.52
+        },
+        "raw_25_bytes": 38338,
+        "raw_25_tokens": 10251,
+        "wave1_stripped_25_bytes": 27254,
+        "wave1_stripped_25_tokens": 7569,
+        "compact_8_bytes": 2215,
+        "compact_8_tokens": 639,
+        "compact_6_bytes": 1656,
+        "compact_6_tokens": 481,
+        "single_event_tokens": 399,
+        "full_scan_tokens_if_paginated": 45458,
+        "reduction_raw25_to_compact8_x": 16.04,
+        "reduction_w1_25_to_compact8_x": 11.85
+      },
+      {
+        "rows": 310,
+        "pages_at_25": 13,
+        "project_ms": {
+          "n": 10,
+          "mean": 4.34,
+          "p50": 3.52,
+          "p95": 7.52,
+          "min": 3.32,
+          "max": 7.52
+        },
+        "raw_25_bytes": 38338,
+        "raw_25_tokens": 10251,
+        "wave1_stripped_25_bytes": 27254,
+        "wave1_stripped_25_tokens": 7569,
+        "compact_8_bytes": 2215,
+        "compact_8_tokens": 639,
+        "compact_6_bytes": 1656,
+        "compact_6_tokens": 481,
+        "single_event_tokens": 399,
+        "full_scan_tokens_if_paginated": 93924,
+        "reduction_raw25_to_compact8_x": 16.04,
+        "reduction_w1_25_to_compact8_x": 11.85
+      },
+      {
+        "rows": 600,
+        "pages_at_25": 24,
+        "project_ms": {
+          "n": 10,
+          "mean": 7.63,
+          "p50": 7.66,
+          "p95": 10.08,
+          "min": 6.23,
+          "max": 10.08
+        },
+        "raw_25_bytes": 38338,
+        "raw_25_tokens": 10251,
+        "wave1_stripped_25_bytes": 27254,
+        "wave1_stripped_25_tokens": 7569,
+        "compact_8_bytes": 2215,
+        "compact_8_tokens": 639,
+        "compact_6_bytes": 1656,
+        "compact_6_tokens": 481,
+        "single_event_tokens": 399,
+        "full_scan_tokens_if_paginated": 181808,
+        "reduction_raw25_to_compact8_x": 16.04,
+        "reduction_w1_25_to_compact8_x": 11.85
+      },
+      {
+        "rows": 1500,
+        "pages_at_25": 60,
+        "project_ms": {
+          "n": 10,
+          "mean": 20.98,
+          "p50": 19.77,
+          "p95": 34.55,
+          "min": 17.32,
+          "max": 34.55
+        },
+        "raw_25_bytes": 38339,
+        "raw_25_tokens": 10252,
+        "wave1_stripped_25_bytes": 27255,
+        "wave1_stripped_25_tokens": 7570,
+        "compact_8_bytes": 2216,
+        "compact_8_tokens": 640,
+        "compact_6_bytes": 1657,
+        "compact_6_tokens": 482,
+        "single_event_tokens": 399,
+        "full_scan_tokens_if_paginated": 457180,
+        "reduction_raw25_to_compact8_x": 16.02,
+        "reduction_w1_25_to_compact8_x": 11.83
+      }
+    ]
+  },
+  "factor_c_transport_latency": {
+    "code_locations": [
+      "src/cli/main.ts:526",
+      "src/cli/cli-socket-client.ts:27-28",
+      "src/cli/cli-socket-client.ts:246",
+      "src/core/cli-socket/protocol.ts:36",
+      "src/core/cli-socket/server.ts:99",
+      "src/core/persistence/ipc.ts:23-43"
+    ],
+    "candidate_pin": "7da23de9c1c32cedbf4ab703bb055b8975416d87",
+    "stable_pin": "v0.60.841.0 (1798513af32df6eadbb6f4c79aff94b90d6b0f25)",
+    "stable_episodes_exit": 2,
+    "stable_episodes_stderr": "Error [unknown_command]: Unknown command: episodes\nFix: Run `gbrain --help` for available commands.",
+    "candidate_pglite_open_ms": 250.06,
+    "candidate_cold_cli_timeline_ms": {
+      "n": 15,
+      "mean": 604.59,
+      "p50": 600.56,
+      "p95": 649.81,
+      "min": 559.99,
+      "max": 649.81
+    },
+    "candidate_cold_cli_term_ms": {
+      "n": 15,
+      "mean": 605.33,
+      "p50": 589.53,
+      "p95": 776.65,
+      "min": 567.85,
+      "max": 776.65
+    },
+    "candidate_warm_inproc_timeline_ms": {
+      "n": 25,
+      "mean": 11.65,
+      "p50": 11.42,
+      "p95": 14.58,
+      "min": 9.13,
+      "max": 15.3
+    },
+    "candidate_warm_inproc_term_ms": {
+      "n": 25,
+      "mean": 11.62,
+      "p50": 11.38,
+      "p95": 12.8,
+      "min": 10.15,
+      "max": 14.07
+    },
+    "candidate_speedup_timeline_p50_x": 52.6,
+    "candidate_speedup_term_p50_x": 51.8,
+    "stable_pglite_open_ms": 2564.99,
+    "stable_cold_cli_search_ms": {
+      "n": 15,
+      "mean": 874.31,
+      "p50": 843.73,
+      "p95": 1180.36,
+      "min": 804.77,
+      "max": 1180.36
+    },
+    "stable_cold_cli_get_ms": {
+      "n": 15,
+      "mean": 623.55,
+      "p50": 590.5,
+      "p95": 1072.85,
+      "min": 551.56,
+      "max": 1072.85
+    },
+    "stable_warm_inproc_search_ms": {
+      "n": 25,
+      "mean": 1,
+      "p50": 0.24,
+      "p95": 3.38,
+      "min": 0.2,
+      "max": 4.08
+    },
+    "stable_warm_inproc_get_ms": {
+      "n": 25,
+      "mean": 0.97,
+      "p50": 0.33,
+      "p95": 3.09,
+      "min": 0.3,
+      "max": 4.35
+    },
+    "stable_speedup_search_p50_x": 3515.5,
+    "stable_speedup_get_p50_x": 1789.4
+  }
+}

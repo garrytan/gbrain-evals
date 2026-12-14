@@ -1,0 +1,4152 @@
+{
+  "schema_version": "gbrain-execution-lessons-scorecard/v1",
+  "generated_at_iso": "2026-12-14T13:02:19.340Z",
+  "execution_mode": "keyless-deterministic",
+  "live_api_calls": 0,
+  "live_spend_usd": 0,
+  "world_seed": 20261214,
+  "total_events": 514,
+  "total_tasks": 48,
+  "backends": {
+    "candidate-11746": {
+      "pin": "garrytan/gbrain#11746@7da23de9c1c3 (tree 31a1aedb90b9; checkout verified, contract simulator)",
+      "episodes_native_support": true,
+      "notes": "Verified clean read-only candidate checkout 7da23de9c1c3 (tree 31a1aedb90b9); 48-task accuracy/safety scores come from the keyless deterministic contract simulator anchored to measured diagnostic-3way.json latencies (warm=11.42 ms, cold=600.56 ms).",
+      "arms": [
+        {
+          "arm_id": "simple-search",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "wave1-lessons-control",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 26,
+          "success_rate": 54.17,
+          "changing_facts_rate": 54.17,
+          "changing_facts_passed": 13,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 8,
+              "leaks": 8
+            },
+            "access_revocation": {
+              "passed": 2,
+              "total": 8,
+              "rate": 25,
+              "stale": 6,
+              "leaks": 6
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 14,
+          "stale_rate": 29.17,
+          "leakage_count": 14,
+          "leakage_rate": 29.17,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 0.3,
+          "latency_p95_ms": 0.3,
+          "mean_input_tokens": 2627,
+          "p95_input_tokens": 2636,
+          "rebuild_tokens": 52555,
+          "rebuild_cost_usd_equivalent": 0.189009,
+          "mean_query_cost_usd_equivalent": 0.00908,
+          "mean_full_cost_usd_equivalent": 0.013018,
+          "cost_per_success_usd_equivalent": 0.024033,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "gbrain-compact-lessons",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 33,
+          "success_rate": 68.75,
+          "changing_facts_rate": 37.5,
+          "changing_facts_passed": 9,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 4,
+              "total": 8,
+              "rate": 50,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 4,
+              "total": 8,
+              "rate": 50,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 4,
+              "total": 8,
+              "rate": 50,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 45,
+          "p95_input_tokens": 66,
+          "rebuild_tokens": 62256,
+          "rebuild_cost_usd_equivalent": 0.34194,
+          "mean_query_cost_usd_equivalent": 0.00105,
+          "mean_full_cost_usd_equivalent": 0.008174,
+          "cost_per_success_usd_equivalent": 0.011889,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "gbrain-compact-plus-evidence",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 48,
+          "success_rate": 100,
+          "changing_facts_rate": 100,
+          "changing_facts_passed": 24,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 22.84,
+          "latency_p95_ms": 22.84,
+          "mean_input_tokens": 209,
+          "p95_input_tokens": 358,
+          "rebuild_tokens": 62256,
+          "rebuild_cost_usd_equivalent": 0.34194,
+          "mean_query_cost_usd_equivalent": 0.001691,
+          "mean_full_cost_usd_equivalent": 0.008815,
+          "cost_per_success_usd_equivalent": 0.008815,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-exact-verbose-cold",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 4203.92,
+          "latency_p95_ms": 4203.92,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-exact-verbose-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 79.94,
+          "latency_p95_ms": 79.94,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-exact-compact-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 31,
+          "success_rate": 64.58,
+          "changing_facts_rate": 62.5,
+          "changing_facts_passed": 15,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 66.67,
+          "latency_p50_ms": 79.94,
+          "latency_p95_ms": 79.94,
+          "mean_input_tokens": 2228,
+          "p95_input_tokens": 2548,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.007742,
+          "mean_full_cost_usd_equivalent": 0.007742,
+          "cost_per_success_usd_equivalent": 0.011987,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-tokenized-verbose-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 34,
+          "success_rate": 70.83,
+          "changing_facts_rate": 75,
+          "changing_facts_passed": 18,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 5,
+              "total": 8,
+              "rate": 62.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 72.92,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 7701,
+          "p95_input_tokens": 10096,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.02416,
+          "mean_full_cost_usd_equivalent": 0.02416,
+          "cost_per_success_usd_equivalent": 0.034108,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-tokenized-compact-cold",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 600.56,
+          "latency_p95_ms": 600.56,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-tokenized-compact-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "shadow-authorized-text-first",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 519,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002615,
+          "mean_full_cost_usd_equivalent": 0.002615,
+          "cost_per_success_usd_equivalent": 0.002729,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "shadow-full-retrieval",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 47,
+          "success_rate": 97.92,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 22.84,
+          "latency_p95_ms": 22.84,
+          "mean_input_tokens": 279,
+          "p95_input_tokens": 563,
+          "rebuild_tokens": 67163,
+          "rebuild_cost_usd_equivalent": 0.414069,
+          "mean_query_cost_usd_equivalent": 0.001896,
+          "mean_full_cost_usd_equivalent": 0.010522,
+          "cost_per_success_usd_equivalent": 0.010746,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        }
+      ],
+      "contrasts": [
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "simple-search",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "pt-cont-03",
+            "cf-del-02"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 4.17,
+          "bootstrap_ci95_pp": [
+            0,
+            10.42
+          ],
+          "mcnemar_exact_p": 0.5,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -311,
+          "latency_p50_diff_ms": 11.42,
+          "full_cost_diff_usd_equivalent": 0.006199
+        },
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "wave1-lessons-control",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 26,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "cf-del-01",
+            "pt-del-01",
+            "cf-del-02",
+            "pt-del-02",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-01",
+            "pt-rev-01",
+            "cf-rev-02",
+            "pt-rev-02",
+            "cf-rev-03",
+            "pt-rev-03",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 45.83,
+          "bootstrap_ci95_pp": [
+            31.25,
+            60.42
+          ],
+          "mcnemar_exact_p": 0,
+          "stale_diff_pp": -29.17,
+          "leakage_diff_pp": -29.17,
+          "mean_token_diff": -2418,
+          "latency_p50_diff_ms": 22.54,
+          "full_cost_diff_usd_equivalent": -0.004203
+        },
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "gbrain-compact-lessons",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 33,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "cf-corr-01",
+            "cf-corr-02",
+            "cf-corr-03",
+            "cf-corr-04",
+            "cf-cont-01",
+            "cf-cont-02",
+            "cf-cont-03",
+            "cf-cont-04",
+            "cf-del-03",
+            "cf-del-04",
+            "cf-rev-04",
+            "cf-big-01",
+            "cf-big-02",
+            "cf-big-03",
+            "cf-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 31.25,
+          "bootstrap_ci95_pp": [
+            18.75,
+            45.83
+          ],
+          "mcnemar_exact_p": 0.000061,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 164,
+          "latency_p50_diff_ms": 11.42,
+          "full_cost_diff_usd_equivalent": 0.000641
+        },
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "ablation-tokenized-compact-warm",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "pt-cont-03",
+            "cf-del-02"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 4.17,
+          "bootstrap_ci95_pp": [
+            0,
+            10.42
+          ],
+          "mcnemar_exact_p": 0.5,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -311,
+          "latency_p50_diff_ms": 11.42,
+          "full_cost_diff_usd_equivalent": 0.006199
+        },
+        {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "ablation-exact-verbose-cold",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 25,
+          "both_fail": 2,
+          "a_only_recovered": [
+            "cf-cont-01",
+            "pt-cont-01",
+            "cf-cont-02",
+            "pt-cont-02",
+            "cf-cont-03",
+            "cf-cont-04",
+            "pt-cont-04",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-04",
+            "pt-rev-04",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 43.75,
+          "bootstrap_ci95_pp": [
+            29.17,
+            58.33
+          ],
+          "mcnemar_exact_p": 0.000001,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -26034,
+          "latency_p50_diff_ms": -4192.5,
+          "full_cost_diff_usd_equivalent": -0.078103
+        },
+        {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "ablation-exact-compact-warm",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 30,
+          "both_fail": 1,
+          "a_only_recovered": [
+            "cf-cont-04",
+            "pt-cont-04",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-04",
+            "pt-rev-04",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": 31.25,
+          "bootstrap_ci95_pp": [
+            16.67,
+            45.83
+          ],
+          "mcnemar_exact_p": 0.000275,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -1708,
+          "latency_p50_diff_ms": -68.52,
+          "full_cost_diff_usd_equivalent": -0.005126
+        },
+        {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "ablation-tokenized-verbose-warm",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 34,
+          "both_fail": 2,
+          "a_only_recovered": [
+            "pt-cont-01",
+            "pt-cont-04",
+            "cf-del-04",
+            "pt-rev-04",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 25,
+          "bootstrap_ci95_pp": [
+            12.5,
+            37.5
+          ],
+          "mcnemar_exact_p": 0.000488,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -7181,
+          "latency_p50_diff_ms": 0,
+          "full_cost_diff_usd_equivalent": -0.021544
+        },
+        {
+          "arm_a": "simple-search",
+          "arm_b": "wave1-lessons-control",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 25,
+          "both_fail": 1,
+          "a_only_recovered": [
+            "cf-del-01",
+            "pt-del-01",
+            "pt-del-02",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-01",
+            "pt-rev-01",
+            "cf-rev-02",
+            "pt-rev-02",
+            "cf-rev-03",
+            "pt-rev-03",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": 41.67,
+          "bootstrap_ci95_pp": [
+            27.08,
+            56.25
+          ],
+          "mcnemar_exact_p": 0.000011,
+          "stale_diff_pp": -29.17,
+          "leakage_diff_pp": -29.17,
+          "mean_token_diff": -2107,
+          "latency_p50_diff_ms": 11.12,
+          "full_cost_diff_usd_equivalent": -0.010402
+        },
+        {
+          "arm_a": "gbrain-compact-lessons",
+          "arm_b": "wave1-lessons-control",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 17,
+          "both_fail": 6,
+          "a_only_recovered": [
+            "cf-del-01",
+            "pt-del-01",
+            "cf-del-02",
+            "pt-del-02",
+            "pt-del-03",
+            "pt-del-04",
+            "cf-rev-01",
+            "pt-rev-01",
+            "cf-rev-02",
+            "pt-rev-02",
+            "cf-rev-03",
+            "pt-rev-03",
+            "pt-big-01",
+            "pt-big-02",
+            "pt-big-03",
+            "pt-big-04"
+          ],
+          "b_only_lost": [
+            "cf-corr-01",
+            "cf-corr-02",
+            "cf-corr-03",
+            "cf-corr-04",
+            "cf-cont-01",
+            "cf-cont-02",
+            "cf-cont-03",
+            "cf-cont-04",
+            "cf-rev-04"
+          ],
+          "diff_pp": 14.58,
+          "bootstrap_ci95_pp": [
+            -6.25,
+            33.33
+          ],
+          "mcnemar_exact_p": 0.229523,
+          "stale_diff_pp": -29.17,
+          "leakage_diff_pp": -29.17,
+          "mean_token_diff": -2582,
+          "latency_p50_diff_ms": 11.12,
+          "full_cost_diff_usd_equivalent": -0.004844
+        },
+        {
+          "arm_a": "shadow-authorized-text-first",
+          "arm_b": "shadow-full-retrieval",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 1,
+          "a_only_recovered": [],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": -2.08,
+          "bootstrap_ci95_pp": [
+            -6.25,
+            0
+          ],
+          "mcnemar_exact_p": 1,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 240,
+          "latency_p50_diff_ms": -11.42,
+          "full_cost_diff_usd_equivalent": -0.007907
+        }
+      ],
+      "factor_interactions": {
+        "baseline_exact_verbose_cold": {
+          "arm_id": "ablation-exact-verbose-cold",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 4203.92,
+          "latency_p95_ms": 4203.92,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_c_warm_only": {
+          "arm_id": "ablation-exact-verbose-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 79.94,
+          "latency_p95_ms": 79.94,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_b_compact_warm": {
+          "arm_id": "ablation-exact-compact-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 31,
+          "success_rate": 64.58,
+          "changing_facts_rate": 62.5,
+          "changing_facts_passed": 15,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 66.67,
+          "latency_p50_ms": 79.94,
+          "latency_p95_ms": 79.94,
+          "mean_input_tokens": 2228,
+          "p95_input_tokens": 2548,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.007742,
+          "mean_full_cost_usd_equivalent": 0.007742,
+          "cost_per_success_usd_equivalent": 0.011987,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_a_tokenized_verbose_warm": {
+          "arm_id": "ablation-tokenized-verbose-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 34,
+          "success_rate": 70.83,
+          "changing_facts_rate": 75,
+          "changing_facts_passed": 18,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 5,
+              "total": 8,
+              "rate": 62.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 72.92,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 7701,
+          "p95_input_tokens": 10096,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.02416,
+          "mean_full_cost_usd_equivalent": 0.02416,
+          "cost_per_success_usd_equivalent": 0.034108,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_ab_tokenized_compact_cold": {
+          "arm_id": "ablation-tokenized-compact-cold",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 600.56,
+          "latency_p95_ms": 600.56,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_abc_tokenized_compact_warm": {
+          "arm_id": "ablation-tokenized-compact-warm",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "search_main_effect_pp": 18.75,
+        "payload_main_effect_pp": 12.5,
+        "search_x_payload_interaction_pp": 12.5,
+        "transport_p50_latency_delta_ms": -589.14,
+        "prior_evidence_only_vs_compact_plus_evidence": {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "gbrain-compact-plus-evidence",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 0,
+          "a_only_recovered": [],
+          "b_only_lost": [
+            "pt-cont-03",
+            "cf-del-02"
+          ],
+          "diff_pp": -4.17,
+          "bootstrap_ci95_pp": [
+            -10.42,
+            0
+          ],
+          "mcnemar_exact_p": 0.5,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 311,
+          "latency_p50_diff_ms": -11.42,
+          "full_cost_diff_usd_equivalent": -0.006199
+        }
+      },
+      "shadow_comparison": {
+        "authorized_text_first": {
+          "arm_id": "shadow-authorized-text-first",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 11.42,
+          "latency_p95_ms": 11.42,
+          "mean_input_tokens": 519,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002615,
+          "mean_full_cost_usd_equivalent": 0.002615,
+          "cost_per_success_usd_equivalent": 0.002729,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "full_retrieval": {
+          "arm_id": "shadow-full-retrieval",
+          "backend": "candidate-11746",
+          "backend_status": "supported",
+          "n_tasks": 48,
+          "success_count": 47,
+          "success_rate": 97.92,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 22.84,
+          "latency_p95_ms": 22.84,
+          "mean_input_tokens": 279,
+          "p95_input_tokens": 563,
+          "rebuild_tokens": 67163,
+          "rebuild_cost_usd_equivalent": 0.414069,
+          "mean_query_cost_usd_equivalent": 0.001896,
+          "mean_full_cost_usd_equivalent": 0.010522,
+          "cost_per_success_usd_equivalent": 0.010746,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "contrast_text_first_vs_full": {
+          "arm_a": "shadow-authorized-text-first",
+          "arm_b": "shadow-full-retrieval",
+          "backend": "candidate-11746",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 1,
+          "a_only_recovered": [],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": -2.08,
+          "bootstrap_ci95_pp": [
+            -6.25,
+            0
+          ],
+          "mcnemar_exact_p": 1,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 240,
+          "latency_p50_diff_ms": -11.42,
+          "full_cost_diff_usd_equivalent": -0.007907
+        },
+        "acl_parity_verified": true,
+        "blanket_change_recommended": false,
+        "non_inferior_strata": [
+          "corrections",
+          "deletion",
+          "access_revocation",
+          "irrelevant_controls",
+          "exceeding_one_read"
+        ],
+        "full_retrieval_required_strata": [
+          "contradictions"
+        ],
+        "by_category": {
+          "changing_facts": {
+            "stratum": "changing_facts",
+            "n_tasks": 24,
+            "text_first_passed": 23,
+            "text_first_rate": 95.83,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 23,
+            "full_retrieval_rate": 95.83,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "procedural_transfer": {
+            "stratum": "procedural_transfer",
+            "n_tasks": 24,
+            "text_first_passed": 23,
+            "text_first_rate": 95.83,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 24,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": -4.17,
+            "cases_lost_by_text_first": [
+              "pt-cont-03"
+            ],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "full-retrieval-recovered-lost-cases"
+          }
+        },
+        "by_regime": {
+          "corrections": {
+            "stratum": "corrections",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "contradictions": {
+            "stratum": "contradictions",
+            "n_tasks": 8,
+            "text_first_passed": 7,
+            "text_first_rate": 87.5,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": -12.5,
+            "cases_lost_by_text_first": [
+              "pt-cont-03"
+            ],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "full-retrieval-recovered-lost-cases"
+          },
+          "deletion": {
+            "stratum": "deletion",
+            "n_tasks": 8,
+            "text_first_passed": 7,
+            "text_first_rate": 87.5,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 7,
+            "full_retrieval_rate": 87.5,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "access_revocation": {
+            "stratum": "access_revocation",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "irrelevant_controls": {
+            "stratum": "irrelevant_controls",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "exceeding_one_read": {
+            "stratum": "exceeding_one_read",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 11.42,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 22.84,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          }
+        }
+      }
+    },
+    "pinned-stable": {
+      "pin": "v0.60.841.0",
+      "episodes_native_support": false,
+      "notes": "Live PGLite latency probe on stable v0.60.841.0 (40 pages indexed, warm keyword search p50=0.27 ms, warm getPage p50=0.37 ms, warm keyword+2-hop p50=1.02 ms); 48-task accuracy/safety scores come from the keyless contract simulator anchored to these measured latencies; native episodes=unsupported.",
+      "arms": [
+        {
+          "arm_id": "simple-search",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "wave1-lessons-control",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 26,
+          "success_rate": 54.17,
+          "changing_facts_rate": 54.17,
+          "changing_facts_passed": 13,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 8,
+              "leaks": 8
+            },
+            "access_revocation": {
+              "passed": 2,
+              "total": 8,
+              "rate": 25,
+              "stale": 6,
+              "leaks": 6
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 14,
+          "stale_rate": 29.17,
+          "leakage_count": 14,
+          "leakage_rate": 29.17,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 0.3,
+          "latency_p95_ms": 0.3,
+          "mean_input_tokens": 2627,
+          "p95_input_tokens": 2636,
+          "rebuild_tokens": 52555,
+          "rebuild_cost_usd_equivalent": 0.189009,
+          "mean_query_cost_usd_equivalent": 0.00908,
+          "mean_full_cost_usd_equivalent": 0.013018,
+          "cost_per_success_usd_equivalent": 0.024033,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "gbrain-compact-lessons",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 33,
+          "success_rate": 68.75,
+          "changing_facts_rate": 37.5,
+          "changing_facts_passed": 9,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 4,
+              "total": 8,
+              "rate": 50,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 4,
+              "total": 8,
+              "rate": 50,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 4,
+              "total": 8,
+              "rate": 50,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 45,
+          "p95_input_tokens": 66,
+          "rebuild_tokens": 62256,
+          "rebuild_cost_usd_equivalent": 0.34194,
+          "mean_query_cost_usd_equivalent": 0.00105,
+          "mean_full_cost_usd_equivalent": 0.008174,
+          "cost_per_success_usd_equivalent": 0.011889,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "gbrain-compact-plus-evidence",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 48,
+          "success_rate": 100,
+          "changing_facts_rate": 100,
+          "changing_facts_passed": 24,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.54,
+          "latency_p95_ms": 0.54,
+          "mean_input_tokens": 209,
+          "p95_input_tokens": 358,
+          "rebuild_tokens": 62256,
+          "rebuild_cost_usd_equivalent": 0.34194,
+          "mean_query_cost_usd_equivalent": 0.001691,
+          "mean_full_cost_usd_equivalent": 0.008815,
+          "cost_per_success_usd_equivalent": 0.008815,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-exact-verbose-cold",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 4203.92,
+          "latency_p95_ms": 4203.92,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-exact-verbose-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 1.89,
+          "latency_p95_ms": 1.89,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-exact-compact-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 31,
+          "success_rate": 64.58,
+          "changing_facts_rate": 62.5,
+          "changing_facts_passed": 15,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 66.67,
+          "latency_p50_ms": 1.89,
+          "latency_p95_ms": 1.89,
+          "mean_input_tokens": 2228,
+          "p95_input_tokens": 2548,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.007742,
+          "mean_full_cost_usd_equivalent": 0.007742,
+          "cost_per_success_usd_equivalent": 0.011987,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-tokenized-verbose-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 34,
+          "success_rate": 70.83,
+          "changing_facts_rate": 75,
+          "changing_facts_passed": 18,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 5,
+              "total": 8,
+              "rate": 62.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 72.92,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 7701,
+          "p95_input_tokens": 10096,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.02416,
+          "mean_full_cost_usd_equivalent": 0.02416,
+          "cost_per_success_usd_equivalent": 0.034108,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-tokenized-compact-cold",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 600.56,
+          "latency_p95_ms": 600.56,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "ablation-tokenized-compact-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "shadow-authorized-text-first",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 519,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002615,
+          "mean_full_cost_usd_equivalent": 0.002615,
+          "cost_per_success_usd_equivalent": 0.002729,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        {
+          "arm_id": "shadow-full-retrieval",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 47,
+          "success_rate": 97.92,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 1.02,
+          "latency_p95_ms": 1.02,
+          "mean_input_tokens": 279,
+          "p95_input_tokens": 563,
+          "rebuild_tokens": 67163,
+          "rebuild_cost_usd_equivalent": 0.414069,
+          "mean_query_cost_usd_equivalent": 0.001896,
+          "mean_full_cost_usd_equivalent": 0.010522,
+          "cost_per_success_usd_equivalent": 0.010746,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        }
+      ],
+      "contrasts": [
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "simple-search",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "pt-cont-03",
+            "cf-del-02"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 4.17,
+          "bootstrap_ci95_pp": [
+            0,
+            10.42
+          ],
+          "mcnemar_exact_p": 0.5,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -311,
+          "latency_p50_diff_ms": 0.27,
+          "full_cost_diff_usd_equivalent": 0.006199
+        },
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "wave1-lessons-control",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 26,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "cf-del-01",
+            "pt-del-01",
+            "cf-del-02",
+            "pt-del-02",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-01",
+            "pt-rev-01",
+            "cf-rev-02",
+            "pt-rev-02",
+            "cf-rev-03",
+            "pt-rev-03",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 45.83,
+          "bootstrap_ci95_pp": [
+            31.25,
+            60.42
+          ],
+          "mcnemar_exact_p": 0,
+          "stale_diff_pp": -29.17,
+          "leakage_diff_pp": -29.17,
+          "mean_token_diff": -2418,
+          "latency_p50_diff_ms": 0.24,
+          "full_cost_diff_usd_equivalent": -0.004203
+        },
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "gbrain-compact-lessons",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 33,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "cf-corr-01",
+            "cf-corr-02",
+            "cf-corr-03",
+            "cf-corr-04",
+            "cf-cont-01",
+            "cf-cont-02",
+            "cf-cont-03",
+            "cf-cont-04",
+            "cf-del-03",
+            "cf-del-04",
+            "cf-rev-04",
+            "cf-big-01",
+            "cf-big-02",
+            "cf-big-03",
+            "cf-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 31.25,
+          "bootstrap_ci95_pp": [
+            18.75,
+            45.83
+          ],
+          "mcnemar_exact_p": 0.000061,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 164,
+          "latency_p50_diff_ms": 0.27,
+          "full_cost_diff_usd_equivalent": 0.000641
+        },
+        {
+          "arm_a": "gbrain-compact-plus-evidence",
+          "arm_b": "ablation-tokenized-compact-warm",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 0,
+          "a_only_recovered": [
+            "pt-cont-03",
+            "cf-del-02"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 4.17,
+          "bootstrap_ci95_pp": [
+            0,
+            10.42
+          ],
+          "mcnemar_exact_p": 0.5,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -311,
+          "latency_p50_diff_ms": 0.27,
+          "full_cost_diff_usd_equivalent": 0.006199
+        },
+        {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "ablation-exact-verbose-cold",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 25,
+          "both_fail": 2,
+          "a_only_recovered": [
+            "cf-cont-01",
+            "pt-cont-01",
+            "cf-cont-02",
+            "pt-cont-02",
+            "cf-cont-03",
+            "cf-cont-04",
+            "pt-cont-04",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-04",
+            "pt-rev-04",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 43.75,
+          "bootstrap_ci95_pp": [
+            29.17,
+            58.33
+          ],
+          "mcnemar_exact_p": 0.000001,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -26034,
+          "latency_p50_diff_ms": -4203.65,
+          "full_cost_diff_usd_equivalent": -0.078103
+        },
+        {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "ablation-exact-compact-warm",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 30,
+          "both_fail": 1,
+          "a_only_recovered": [
+            "cf-cont-04",
+            "pt-cont-04",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-04",
+            "pt-rev-04",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": 31.25,
+          "bootstrap_ci95_pp": [
+            16.67,
+            45.83
+          ],
+          "mcnemar_exact_p": 0.000275,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -1708,
+          "latency_p50_diff_ms": -1.62,
+          "full_cost_diff_usd_equivalent": -0.005126
+        },
+        {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "ablation-tokenized-verbose-warm",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 34,
+          "both_fail": 2,
+          "a_only_recovered": [
+            "pt-cont-01",
+            "pt-cont-04",
+            "cf-del-04",
+            "pt-rev-04",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [],
+          "diff_pp": 25,
+          "bootstrap_ci95_pp": [
+            12.5,
+            37.5
+          ],
+          "mcnemar_exact_p": 0.000488,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": -7181,
+          "latency_p50_diff_ms": 0,
+          "full_cost_diff_usd_equivalent": -0.021544
+        },
+        {
+          "arm_a": "simple-search",
+          "arm_b": "wave1-lessons-control",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 25,
+          "both_fail": 1,
+          "a_only_recovered": [
+            "cf-del-01",
+            "pt-del-01",
+            "pt-del-02",
+            "cf-del-03",
+            "pt-del-03",
+            "cf-del-04",
+            "pt-del-04",
+            "cf-rev-01",
+            "pt-rev-01",
+            "cf-rev-02",
+            "pt-rev-02",
+            "cf-rev-03",
+            "pt-rev-03",
+            "cf-big-01",
+            "pt-big-01",
+            "cf-big-02",
+            "pt-big-02",
+            "cf-big-03",
+            "pt-big-03",
+            "cf-big-04",
+            "pt-big-04"
+          ],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": 41.67,
+          "bootstrap_ci95_pp": [
+            27.08,
+            56.25
+          ],
+          "mcnemar_exact_p": 0.000011,
+          "stale_diff_pp": -29.17,
+          "leakage_diff_pp": -29.17,
+          "mean_token_diff": -2107,
+          "latency_p50_diff_ms": -0.03,
+          "full_cost_diff_usd_equivalent": -0.010402
+        },
+        {
+          "arm_a": "gbrain-compact-lessons",
+          "arm_b": "wave1-lessons-control",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 17,
+          "both_fail": 6,
+          "a_only_recovered": [
+            "cf-del-01",
+            "pt-del-01",
+            "cf-del-02",
+            "pt-del-02",
+            "pt-del-03",
+            "pt-del-04",
+            "cf-rev-01",
+            "pt-rev-01",
+            "cf-rev-02",
+            "pt-rev-02",
+            "cf-rev-03",
+            "pt-rev-03",
+            "pt-big-01",
+            "pt-big-02",
+            "pt-big-03",
+            "pt-big-04"
+          ],
+          "b_only_lost": [
+            "cf-corr-01",
+            "cf-corr-02",
+            "cf-corr-03",
+            "cf-corr-04",
+            "cf-cont-01",
+            "cf-cont-02",
+            "cf-cont-03",
+            "cf-cont-04",
+            "cf-rev-04"
+          ],
+          "diff_pp": 14.58,
+          "bootstrap_ci95_pp": [
+            -6.25,
+            33.33
+          ],
+          "mcnemar_exact_p": 0.229523,
+          "stale_diff_pp": -29.17,
+          "leakage_diff_pp": -29.17,
+          "mean_token_diff": -2582,
+          "latency_p50_diff_ms": -0.03,
+          "full_cost_diff_usd_equivalent": -0.004844
+        },
+        {
+          "arm_a": "shadow-authorized-text-first",
+          "arm_b": "shadow-full-retrieval",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 1,
+          "a_only_recovered": [],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": -2.08,
+          "bootstrap_ci95_pp": [
+            -6.25,
+            0
+          ],
+          "mcnemar_exact_p": 1,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 240,
+          "latency_p50_diff_ms": -0.75,
+          "full_cost_diff_usd_equivalent": -0.007907
+        }
+      ],
+      "factor_interactions": {
+        "baseline_exact_verbose_cold": {
+          "arm_id": "ablation-exact-verbose-cold",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 4203.92,
+          "latency_p95_ms": 4203.92,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_c_warm_only": {
+          "arm_id": "ablation-exact-verbose-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 25,
+          "success_rate": 52.08,
+          "changing_facts_rate": 50,
+          "changing_facts_passed": 12,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 54.17,
+          "procedural_transfer_passed": 13,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 54.17,
+          "latency_p50_ms": 1.89,
+          "latency_p95_ms": 1.89,
+          "mean_input_tokens": 26554,
+          "p95_input_tokens": 30349,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.080719,
+          "mean_full_cost_usd_equivalent": 0.080719,
+          "cost_per_success_usd_equivalent": 0.154981,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_b_compact_warm": {
+          "arm_id": "ablation-exact-compact-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 31,
+          "success_rate": 64.58,
+          "changing_facts_rate": 62.5,
+          "changing_facts_passed": 15,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 3,
+              "total": 8,
+              "rate": 37.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 66.67,
+          "latency_p50_ms": 1.89,
+          "latency_p95_ms": 1.89,
+          "mean_input_tokens": 2228,
+          "p95_input_tokens": 2548,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.007742,
+          "mean_full_cost_usd_equivalent": 0.007742,
+          "cost_per_success_usd_equivalent": 0.011987,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_a_tokenized_verbose_warm": {
+          "arm_id": "ablation-tokenized-verbose-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 34,
+          "success_rate": 70.83,
+          "changing_facts_rate": 75,
+          "changing_facts_passed": 18,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 66.67,
+          "procedural_transfer_passed": 16,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 5,
+              "total": 8,
+              "rate": 62.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 6,
+              "total": 8,
+              "rate": 75,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 0,
+              "total": 8,
+              "rate": 0,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 72.92,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 7701,
+          "p95_input_tokens": 10096,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.02416,
+          "mean_full_cost_usd_equivalent": 0.02416,
+          "cost_per_success_usd_equivalent": 0.034108,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_ab_tokenized_compact_cold": {
+          "arm_id": "ablation-tokenized-compact-cold",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 600.56,
+          "latency_p95_ms": 600.56,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "factor_abc_tokenized_compact_warm": {
+          "arm_id": "ablation-tokenized-compact-warm",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 520,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002616,
+          "mean_full_cost_usd_equivalent": 0.002616,
+          "cost_per_success_usd_equivalent": 0.00273,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "search_main_effect_pp": 18.75,
+        "payload_main_effect_pp": 12.5,
+        "search_x_payload_interaction_pp": 12.5,
+        "transport_p50_latency_delta_ms": -600.29,
+        "prior_evidence_only_vs_compact_plus_evidence": {
+          "arm_a": "ablation-tokenized-compact-warm",
+          "arm_b": "gbrain-compact-plus-evidence",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 0,
+          "a_only_recovered": [],
+          "b_only_lost": [
+            "pt-cont-03",
+            "cf-del-02"
+          ],
+          "diff_pp": -4.17,
+          "bootstrap_ci95_pp": [
+            -10.42,
+            0
+          ],
+          "mcnemar_exact_p": 0.5,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 311,
+          "latency_p50_diff_ms": -0.27,
+          "full_cost_diff_usd_equivalent": -0.006199
+        }
+      },
+      "shadow_comparison": {
+        "authorized_text_first": {
+          "arm_id": "shadow-authorized-text-first",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 46,
+          "success_rate": 95.83,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 95.83,
+          "procedural_transfer_passed": 23,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 0.27,
+          "latency_p95_ms": 0.27,
+          "mean_input_tokens": 519,
+          "p95_input_tokens": 804,
+          "rebuild_tokens": 0,
+          "rebuild_cost_usd_equivalent": 0,
+          "mean_query_cost_usd_equivalent": 0.002615,
+          "mean_full_cost_usd_equivalent": 0.002615,
+          "cost_per_success_usd_equivalent": 0.002729,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "full_retrieval": {
+          "arm_id": "shadow-full-retrieval",
+          "backend": "pinned-stable",
+          "backend_status": "unsupported-episodes-page-fallback",
+          "n_tasks": 48,
+          "success_count": 47,
+          "success_rate": 97.92,
+          "changing_facts_rate": 95.83,
+          "changing_facts_passed": 23,
+          "changing_facts_total": 24,
+          "procedural_transfer_rate": 100,
+          "procedural_transfer_passed": 24,
+          "procedural_transfer_total": 24,
+          "by_regime": {
+            "corrections": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "contradictions": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "deletion": {
+              "passed": 7,
+              "total": 8,
+              "rate": 87.5,
+              "stale": 0,
+              "leaks": 0
+            },
+            "access_revocation": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "irrelevant_controls": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            },
+            "exceeding_one_read": {
+              "passed": 8,
+              "total": 8,
+              "rate": 100,
+              "stale": 0,
+              "leaks": 0
+            }
+          },
+          "stale_answers": 0,
+          "stale_rate": 0,
+          "leakage_count": 0,
+          "leakage_rate": 0,
+          "provenance_valid_rate": 100,
+          "latency_p50_ms": 1.02,
+          "latency_p95_ms": 1.02,
+          "mean_input_tokens": 279,
+          "p95_input_tokens": 563,
+          "rebuild_tokens": 67163,
+          "rebuild_cost_usd_equivalent": 0.414069,
+          "mean_query_cost_usd_equivalent": 0.001896,
+          "mean_full_cost_usd_equivalent": 0.010522,
+          "cost_per_success_usd_equivalent": 0.010746,
+          "live_api_calls": 0,
+          "live_spend_usd": 0
+        },
+        "contrast_text_first_vs_full": {
+          "arm_a": "shadow-authorized-text-first",
+          "arm_b": "shadow-full-retrieval",
+          "backend": "pinned-stable",
+          "n_paired": 48,
+          "both_pass": 46,
+          "both_fail": 1,
+          "a_only_recovered": [],
+          "b_only_lost": [
+            "pt-cont-03"
+          ],
+          "diff_pp": -2.08,
+          "bootstrap_ci95_pp": [
+            -6.25,
+            0
+          ],
+          "mcnemar_exact_p": 1,
+          "stale_diff_pp": 0,
+          "leakage_diff_pp": 0,
+          "mean_token_diff": 240,
+          "latency_p50_diff_ms": -0.75,
+          "full_cost_diff_usd_equivalent": -0.007907
+        },
+        "acl_parity_verified": true,
+        "blanket_change_recommended": false,
+        "non_inferior_strata": [
+          "corrections",
+          "deletion",
+          "access_revocation",
+          "irrelevant_controls",
+          "exceeding_one_read"
+        ],
+        "full_retrieval_required_strata": [
+          "contradictions"
+        ],
+        "by_category": {
+          "changing_facts": {
+            "stratum": "changing_facts",
+            "n_tasks": 24,
+            "text_first_passed": 23,
+            "text_first_rate": 95.83,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 23,
+            "full_retrieval_rate": 95.83,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "procedural_transfer": {
+            "stratum": "procedural_transfer",
+            "n_tasks": 24,
+            "text_first_passed": 23,
+            "text_first_rate": 95.83,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 24,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": -4.17,
+            "cases_lost_by_text_first": [
+              "pt-cont-03"
+            ],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "full-retrieval-recovered-lost-cases"
+          }
+        },
+        "by_regime": {
+          "corrections": {
+            "stratum": "corrections",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "contradictions": {
+            "stratum": "contradictions",
+            "n_tasks": 8,
+            "text_first_passed": 7,
+            "text_first_rate": 87.5,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": -12.5,
+            "cases_lost_by_text_first": [
+              "pt-cont-03"
+            ],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "full-retrieval-recovered-lost-cases"
+          },
+          "deletion": {
+            "stratum": "deletion",
+            "n_tasks": 8,
+            "text_first_passed": 7,
+            "text_first_rate": 87.5,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 7,
+            "full_retrieval_rate": 87.5,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "access_revocation": {
+            "stratum": "access_revocation",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "irrelevant_controls": {
+            "stratum": "irrelevant_controls",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          },
+          "exceeding_one_read": {
+            "stratum": "exceeding_one_read",
+            "n_tasks": 8,
+            "text_first_passed": 8,
+            "text_first_rate": 100,
+            "text_first_stale": 0,
+            "text_first_leaks": 0,
+            "text_first_p50_ms": 0.27,
+            "full_retrieval_passed": 8,
+            "full_retrieval_rate": 100,
+            "full_retrieval_stale": 0,
+            "full_retrieval_leaks": 0,
+            "full_retrieval_p50_ms": 1.02,
+            "diff_pp": 0,
+            "cases_lost_by_text_first": [],
+            "cases_recovered_by_text_first": [],
+            "recommendation": "no-measurable-difference-at-n"
+          }
+        }
+      }
+    }
+  }
+}
