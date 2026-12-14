@@ -165,8 +165,7 @@ export function exportFixtureToMarkdown(
   for (let i = 0; i < pageEntries.length; i++) {
     const e = pageEntries[i]!;
     if (e.seq > fixture.cutoffSeq) postCutoffEntriesCount += 1;
-    const seqPrefix = String(e.seq).padStart(7, '0');
-    const fileName = `${seqPrefix}-${e.eventId}.md`;
+    const fileName = `${e.eventId}.md`;
 
     if (e.scope.tenantId === 'tenant-alpha') {
       const targetOk =

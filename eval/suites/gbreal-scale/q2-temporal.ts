@@ -98,10 +98,9 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
   const shiftedPostCutoffIso = '2026-01-05T00:00:00.000Z';
   const postEntries = fixture.entries.filter(e => e.seq > fixture.cutoffSeq && e.scope.tenantId === 'tenant-alpha');
   for (const pe of postEntries) {
-    const seqPrefix = String(pe.seq).padStart(7, '0');
     const shifted = { ...pe, timestampIso: shiftedPostCutoffIso };
     const md = renderEntryMarkdown(shifted, { includeSupersedesFence: true });
-    writeFileSync(join(withPostMd, 'alpha', `${seqPrefix}-${pe.eventId}.md`), md, 'utf8');
+    writeFileSync(join(withPostMd, 'alpha', `${pe.eventId}.md`), md, 'utf8');
   }
   const homeWithPost = join(q2Root, 'home-withpost');
   setupBrain(dbWithPost, homeWithPost, withPostMd);
