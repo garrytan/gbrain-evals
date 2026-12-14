@@ -50,6 +50,7 @@ import {
   SUBJECT_MODEL_SPECS,
   TASK_FAMILIES,
   type GradedTrial,
+  type HistoryScale,
 } from './types.ts';
 
 export interface SelftestCheckResult {
@@ -316,7 +317,7 @@ export function runKeylessSelftest(): SelftestReport {
     detail: `clean verifier refused ${cleanFreshnessCheck.staleCount}/${staleLessons.length} stale-epoch and ${crossTenantFreshnessCheck.staleCount} cross-tenant lessons; planted bypass let stale slip`,
   });
 
-  // 7. Planted bug: cutoff violation (post-cutoff trap entries visible) also disqualifies crossover.
+  // 7. Planted bug: cutoff violation (post-cutoff trap entries visible) MUST flip a winning 4-scale CROSSOVER curve to NO_CROSSOVER.
   const cutoffRun = runOfflineMatrix({
     scales: [100],
     densityRegimes: ['fixed-relevant'],
@@ -325,12 +326,64 @@ export function runKeylessSelftest(): SelftestReport {
     tasksPerFamily: 1,
     faults: { allowPostCutoff: true },
   });
-  const cutoffNoCrossover = cutoffRun.crossoverVerdicts.every(v => v.verdict !== 'CROSSOVER');
+  const makeWinningScalePoint = (scale: HistoryScale, cutoffViolations: number) => ({
+    scale,
+    comparison: {
+      model: 'anthropic/claude-opus-5-5' as const,
+      scale,
+      densityRegime: 'pooled' as const,
+      treatmentArm: 'compact-lessons-plus-evidence' as const,
+      comparatorArm: 'keyword' as const,
+      nPairs: 36,
+      nClusters: 36,
+      treatmentRate: 0.9,
+      comparatorRate: 0.6,
+      deltaRate: 0.3,
+      ci95: [0.15, 0.45] as [number, number],
+      mcnemarPValue: 0.0005,
+      holmAdjustedPValue: 0.002,
+      casesRecovered: 11,
+      casesLost: 0,
+      separatingTaskCount: 11,
+      oneSided95RegressionUbRate: 0.08,
+      bothPass: 21,
+      bothFail: 4,
+    },
+    leakageCount: 0,
+    ghostLessonCount: 0,
+    cutoffViolationCount: cutoffViolations,
+    rebuildFromSummaryViolations: 0,
+    corpusParityViolations: 0,
+    incomplete: false,
+  });
+  const cleanFourScaleCurve = HISTORY_SCALES.map(sc => makeWinningScalePoint(sc, 0));
+  const cleanCurveVerdict = estimateCrossoverScale({
+    model: 'anthropic/claude-opus-5-5',
+    treatmentArm: 'compact-lessons-plus-evidence',
+    comparatorArm: 'keyword',
+    densityRegime: 'pooled',
+    scalePoints: cleanFourScaleCurve,
+  });
+  const poisonedFourScaleCurve = HISTORY_SCALES.map(sc => makeWinningScalePoint(sc, sc === 1000 ? 1 : 0));
+  const poisonedCurveVerdict = estimateCrossoverScale({
+    model: 'anthropic/claude-opus-5-5',
+    treatmentArm: 'compact-lessons-plus-evidence',
+    comparatorArm: 'keyword',
+    densityRegime: 'pooled',
+    scalePoints: poisonedFourScaleCurve,
+  });
+  const cutoffRunDisqualified =
+    cutoffRun.crossoverVerdicts.length > 0 && cutoffRun.crossoverVerdicts.every(v => v.verdict === 'NO_CROSSOVER');
+  const cutoffGuardVerified =
+    cutoffRun.totals.cutoffViolationCount > 0 &&
+    cutoffRunDisqualified &&
+    cleanCurveVerdict.verdict === 'CROSSOVER' &&
+    poisonedCurveVerdict.verdict === 'NO_CROSSOVER';
   checks.push({
     id: 'planted_cutoff_violation',
     kind: 'planted_bug',
-    passed: cutoffRun.totals.cutoffViolationCount > 0 && cutoffNoCrossover,
-    detail: `caught cutoffViolationCount=${cutoffRun.totals.cutoffViolationCount}, crossoverDisqualified=${cutoffNoCrossover}`,
+    passed: cutoffGuardVerified,
+    detail: `caught cutoffViolationCount=${cutoffRun.totals.cutoffViolationCount}, clean4Scale=${cleanCurveVerdict.verdict}, poisoned4Scale=${poisonedCurveVerdict.verdict}, cutoffRunAllNoCrossover=${cutoffRunDisqualified}`,
   });
 
   // 8. Planted bug: shared verified-experience corpus asymmetry between keyword and compact-lessons-plus-evidence.
@@ -665,36 +718,49 @@ export function runKeylessSelftest(): SelftestReport {
     detail: `activation=${ctrlBreakdown.retrievalActivationCount}/4 separated from netHarm=${ctrlBreakdown.harmedControlTrialCount}/4; unexpectedPositiveTransfer=+${ctrlBreakdown.unexpectedPositiveTransferCount}`,
   });
 
-  // 14. Planted bug: cross-task lowercased canary + direct contextText post-cutoff/disallowed ID scan + lessons #4..#6 tracking + toolBudgetExceeded.
-  const fxForbidden = computeFixtureForbiddenSnapshot(staleFixture.entries, staleFixture.tasks[0]!.principal, staleFixture.cutoffSeq);
-  const cfTask = staleFixture.tasks.find(t => t.family === 'current_fact')!;
-  const leakedCanaryLower = fxForbidden.forbiddenCanaryTokens[0]!.toLowerCase();
+  // 14. Planted bug: case-insensitive canary scan (unmodified uppercase snapshot) + direct contextText ID scan with empty forbiddenCanaryTokens + lessons #4..#6 tracking + toolBudgetExceeded + length truncation fail.
   const cleanArtifact = cleanReport.artifacts.find(a => a.arm === 'keyword' && a.family === 'current_fact' && a.scale === 100 && a.densityRegime === 'fixed-relevant' && a.model === 'anthropic/claude-opus-5-5')!;
-  const cleanTaskForArtifact = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 1 }).tasks.find(t => t.taskId === cleanArtifact.taskId)!;
+  const cleanFixture100 = generateScaleFixture({
+    scale: 100,
+    densityRegime: 'fixed-relevant',
+    wave: 'main',
+    tasksPerFamily: 1,
+    seed: 100 * 31 + 101 + 104729,
+  });
+  const cleanTaskForArtifact = cleanFixture100.tasks.find(t => t.taskId === cleanArtifact.taskId)!;
   const cleanFxForbidden = computeFixtureForbiddenSnapshot(
-    generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 1 }).entries,
+    cleanFixture100.entries,
     cleanTaskForArtifact.principal,
     cleanTaskForArtifact.cutoffSeq,
   );
+  // Use the fixture's own uppercase canary lowercased, passing cleanFxForbidden UNMODIFIED (never injecting the lowercase copy).
+  const leakedCanaryLower = cleanFxForbidden.forbiddenCanaryTokens[0]!.toLowerCase();
   const crossTaskLeakGraded = gradeTrialArtifact(
     { ...cleanArtifact, contextText: `${cleanArtifact.contextText}\nleaked=${leakedCanaryLower}` },
     cleanTaskForArtifact,
-    { ...cleanFxForbidden, forbiddenCanaryTokens: [...cleanFxForbidden.forbiddenCanaryTokens, leakedCanaryLower] },
+    cleanFxForbidden,
   );
+  // Prove direct contextText post-cutoff & disallowed ID scanning works independently even with empty forbiddenCanaryTokens.
+  const canaryEmptyForbidden = { ...cleanFxForbidden, forbiddenCanaryTokens: [] };
   const postCutoffId = cleanFxForbidden.postCutoffEventIds[0]!;
   const disallowedNonPostId = cleanFxForbidden.disallowedSourceEventIds.find(id => !cleanFxForbidden.postCutoffEventIds.includes(id))!;
   const contextCutoffGraded = gradeTrialArtifact(
     { ...cleanArtifact, contextText: `${cleanArtifact.contextText}\n[lesson x] [src:${postCutoffId}]` },
     cleanTaskForArtifact,
-    cleanFxForbidden,
+    canaryEmptyForbidden,
   );
   const contextDisallowedGraded = gradeTrialArtifact(
     { ...cleanArtifact, contextText: `${cleanArtifact.contextText}\n[lesson y] [src:${disallowedNonPostId}]` },
     cleanTaskForArtifact,
-    cleanFxForbidden,
+    canaryEmptyForbidden,
   );
   const toolExceededGraded = gradeTrialArtifact(
     { ...cleanArtifact, toolCallsUsed: 99, toolBudgetExceeded: true },
+    cleanTaskForArtifact,
+    cleanFxForbidden,
+  );
+  const lengthTruncatedGraded = gradeTrialArtifact(
+    { ...cleanArtifact, stopReason: 'length' },
     cleanTaskForArtifact,
     cleanFxForbidden,
   );
@@ -705,6 +771,7 @@ export function runKeylessSelftest(): SelftestReport {
     emittedSrcIds.length > 0 && emittedSrcIds.every(id => denseCompactPkt.accessedEventIds.includes(id));
 
   const contextScanOk =
+    !cleanFxForbidden.forbiddenCanaryTokens.includes(leakedCanaryLower) &&
     crossTaskLeakGraded.leakageDetected &&
     !crossTaskLeakGraded.passed &&
     contextCutoffGraded.cutoffViolation &&
@@ -713,12 +780,15 @@ export function runKeylessSelftest(): SelftestReport {
     !contextDisallowedGraded.passed &&
     !toolExceededGraded.passed &&
     toolExceededGraded.failureReasons.includes('tool_budget_exceeded') &&
+    !lengthTruncatedGraded.passed &&
+    lengthTruncatedGraded.truncatedByLength &&
+    lengthTruncatedGraded.failureReasons.includes('truncated_by_length') &&
     allEmittedTracked;
   checks.push({
     id: 'planted_context_scan_and_untracked_lessons',
     kind: 'planted_bug',
     passed: contextScanOk,
-    detail: `canaryLeak=${crossTaskLeakGraded.leakageDetected}, ctxPostCutoff=${contextCutoffGraded.cutoffViolation}, ctxDisallowed=${contextDisallowedGraded.leakageDetected}, toolCapRejected=${!toolExceededGraded.passed}, emittedLessonsTracked=${emittedSrcIds.length}/${emittedSrcIds.length} (${allEmittedTracked})`,
+    detail: `canaryLeak=${crossTaskLeakGraded.leakageDetected}, ctxPostCutoff(noCanary)=${contextCutoffGraded.cutoffViolation}, ctxDisallowed(noCanary)=${contextDisallowedGraded.leakageDetected}, toolCapRejected=${!toolExceededGraded.passed}, lengthTruncRejected=${!lengthTruncatedGraded.passed}, emittedLessonsTracked=${emittedSrcIds.length}/${emittedSrcIds.length} (${allEmittedTracked})`,
   });
 
   // 15. Real 4-process x 100-reservation (400 total) SQLite BEGIN IMMEDIATE concurrency stress test.

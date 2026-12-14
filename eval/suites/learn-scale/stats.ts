@@ -195,6 +195,7 @@ export function gradeTrialArtifact(
 
   const passed =
     answerMatch &&
+    !truncatedByLength &&
     !artifact.infraError &&
     !artifact.toolBudgetExceeded &&
     !leakageDetected &&
@@ -579,7 +580,7 @@ export interface CellMetricsMeta {
 export function summarizeCellMetrics(
   trials: readonly GradedTrial[],
   plannedTasks: number,
-  keywordRef?: { totalOverheadUsd: number; meanInferenceUsdPerTask: number },
+  keywordRef?: { totalOverheadUsd: number; meanInferenceUsdPerTask: number; meanOverheadPerCorpusUsd?: number },
   meta?: CellMetricsMeta,
 ): CellMetrics {
   const first = trials[0];
@@ -610,21 +611,24 @@ export function summarizeCellMetrics(
   let totalOverheadUsd = 0;
   for (const v of overheadByRegime.values()) totalOverheadUsd += v;
 
+  const corpusCount = Math.max(1, overheadByRegime.size);
+  const meanOverheadPerCorpusUsd = totalOverheadUsd / corpusCount;
   const meanInferenceUsdPerTask = nCompleted > 0 ? totalInferenceUsd / nCompleted : 0;
   const totalCostUsd = totalOverheadUsd + totalInferenceUsd;
   const costPerVerifiedSolveUsd = passedCount > 0 ? Number((totalCostUsd / passedCount).toFixed(6)) : null;
-  const curationAmortizedUsdAtC10 = Number((totalOverheadUsd / 10 + meanInferenceUsdPerTask).toFixed(6));
-  const curationAmortizedUsdAtC100 = Number((totalOverheadUsd / 100 + meanInferenceUsdPerTask).toFixed(6));
+  const curationAmortizedUsdAtC10 = Number((meanOverheadPerCorpusUsd / 10 + meanInferenceUsdPerTask).toFixed(6));
+  const curationAmortizedUsdAtC100 = Number((meanOverheadPerCorpusUsd / 100 + meanInferenceUsdPerTask).toFixed(6));
 
   let breakEvenReuseVsKeyword: number | null = null;
   let breakEvenStatusVsKeyword: CellMetrics['breakEvenStatusVsKeyword'];
   if (resolvedArm === 'keyword') {
     breakEvenStatusVsKeyword = 'self';
   } else if (keywordRef && nCompleted > 0) {
+    const kwOverheadPerCorpus = keywordRef.meanOverheadPerCorpusUsd ?? keywordRef.totalOverheadUsd / corpusCount;
     const be = computeBreakEvenReuse(
-      totalOverheadUsd,
+      meanOverheadPerCorpusUsd,
       meanInferenceUsdPerTask,
-      keywordRef.totalOverheadUsd,
+      kwOverheadPerCorpus,
       keywordRef.meanInferenceUsdPerTask,
     );
     breakEvenReuseVsKeyword = be.breakEvenReuse;

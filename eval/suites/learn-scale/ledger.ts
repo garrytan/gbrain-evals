@@ -85,6 +85,18 @@ export interface WorstCaseQuote {
 
 export type ReservationStatus = 'active' | 'settled' | 'charged_reservation' | 'released';
 
+export interface SettleOvershootEvent {
+  reservationId: string;
+  callId: string;
+  cellKey: string | null;
+  reservedWorstCaseUsd: number;
+  settledActualUsd: number;
+  overshootUsd: number;
+  exceededLeaseCeiling: boolean;
+  exceededGlobalCeiling: boolean;
+  at: string;
+}
+
 export interface ActiveReservation {
   reservationId: string;
   callId: string;
@@ -95,6 +107,8 @@ export interface ActiveReservation {
   status: ReservationStatus;
   createdAt: string;
   settledAt: string | null;
+  overshootUsd?: number;
+  ceilingExceeded?: boolean;
 }
 
 export interface LeaseState {
@@ -114,6 +128,9 @@ export interface LeaseState {
     reason: string;
     at: string;
   }>;
+  overshoots: SettleOvershootEvent[];
+  totalOvershootUsd: number;
+  ceilingExceeded: boolean;
   incompleteCells: string[];
   reservations: ActiveReservation[];
   updatedAt: string;
@@ -247,6 +264,18 @@ interface RefusedRow {
   requested_worst_case_usd: number;
   available_headroom_usd: number;
   reason: string;
+  at: string;
+}
+
+interface OvershootRow {
+  reservation_id: string;
+  call_id: string;
+  cell_key: string | null;
+  reserved_worst_case_usd: number;
+  settled_actual_usd: number;
+  overshoot_usd: number;
+  exceeded_lease_ceiling: number;
+  exceeded_global_ceiling: number;
   at: string;
 }
 
@@ -419,6 +448,18 @@ export class AtomicFailClosedLease {
         CREATE TABLE IF NOT EXISTS incomplete_cells (
           cell_key TEXT PRIMARY KEY
         );
+        CREATE TABLE IF NOT EXISTS settle_overshoots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          reservation_id TEXT NOT NULL,
+          call_id TEXT NOT NULL,
+          cell_key TEXT,
+          reserved_worst_case_usd REAL NOT NULL,
+          settled_actual_usd REAL NOT NULL,
+          overshoot_usd REAL NOT NULL,
+          exceeded_lease_ceiling INTEGER NOT NULL,
+          exceeded_global_ceiling INTEGER NOT NULL,
+          at TEXT NOT NULL
+        );
       `);
 
       const existing = this.db.query<MetaRow, []>('SELECT * FROM lease_meta WHERE singleton = 1').get();
@@ -559,7 +600,27 @@ export class AtomicFailClosedLease {
     }
 
     const refusedRows = this.db.query<RefusedRow, []>('SELECT call_id, cell_key, requested_worst_case_usd, available_headroom_usd, reason, at FROM refused_calls ORDER BY id ASC').all();
+    const overshootRows = this.db
+      .query<OvershootRow, []>(
+        'SELECT reservation_id, call_id, cell_key, reserved_worst_case_usd, settled_actual_usd, overshoot_usd, exceeded_lease_ceiling, exceeded_global_ceiling, at FROM settle_overshoots ORDER BY id ASC',
+      )
+      .all();
     const incompleteRows = this.db.query<{ cell_key: string }, []>('SELECT cell_key FROM incomplete_cells ORDER BY cell_key ASC').all();
+    const overshoots: SettleOvershootEvent[] = overshootRows.map(r => ({
+      reservationId: r.reservation_id,
+      callId: r.call_id,
+      cellKey: r.cell_key,
+      reservedWorstCaseUsd: r.reserved_worst_case_usd,
+      settledActualUsd: r.settled_actual_usd,
+      overshootUsd: r.overshoot_usd,
+      exceededLeaseCeiling: r.exceeded_lease_ceiling !== 0,
+      exceededGlobalCeiling: r.exceeded_global_ceiling !== 0,
+      at: r.at,
+    }));
+    const totalOvershootUsd = Number(overshoots.reduce((acc, o) => acc + o.overshootUsd, 0).toFixed(8));
+    const ceilingExceeded =
+      meta.settled_actual_usd + meta.active_reserved_usd > meta.lease_ceiling_usd + EPS ||
+      meta.global_prior_committed_usd + meta.settled_actual_usd + meta.active_reserved_usd > meta.global_ceiling_usd + EPS;
 
     return {
       leaseId: meta.lease_id,
@@ -578,6 +639,9 @@ export class AtomicFailClosedLease {
         reason: r.reason,
         at: r.at,
       })),
+      overshoots,
+      totalOvershootUsd,
+      ceilingExceeded,
       incompleteCells: incompleteRows.map(r => r.cell_key),
       reservations,
       updatedAt: meta.updated_at,
@@ -632,6 +696,8 @@ export class AtomicFailClosedLease {
     quoteDetails: Record<string, unknown>;
   }): { refused?: LeaseRefusedError; reservation?: ActiveReservation } {
     const cur = this.reloadValidatedLocked();
+    const rawLeaseAvail = cur.leaseCeilingUsd - cur.settledActualUsd - cur.activeReservedUsd;
+    const rawGlobalAvail = cur.globalCeilingUsd - cur.globalPriorCommittedUsd - cur.settledActualUsd - cur.activeReservedUsd;
     const leaseAvail = this.computeLeaseAvail(cur);
     const globalAvail = this.computeGlobalAvail(cur);
     const nowIso = new Date().toISOString();
@@ -641,7 +707,7 @@ export class AtomicFailClosedLease {
       throw new LeaseRefusedError('INVALID_CEILING', `invalid reservedWorstCaseUsd ${params.reservedWorstCaseUsd}`);
     }
 
-    if (!(reqUsd <= leaseAvail + EPS)) {
+    if (rawLeaseAvail < -EPS || !(reqUsd <= leaseAvail + EPS)) {
       this.db
         .query(
           'INSERT INTO refused_calls (call_id, cell_key, requested_worst_case_usd, available_headroom_usd, reason, at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -655,12 +721,12 @@ export class AtomicFailClosedLease {
         refused: new LeaseRefusedError(
           'WORST_CASE_EXCEEDS_LEASE_HEADROOM',
           `worst-case call ${reqUsd.toFixed(6)} exceeds lease headroom ${leaseAvail.toFixed(6)}`,
-          { ...params.quoteDetails, availableLeaseHeadroomUsd: leaseAvail, cellKey: params.cellKey },
+          { ...params.quoteDetails, availableLeaseHeadroomUsd: leaseAvail, ceilingExceeded: rawLeaseAvail < -EPS, cellKey: params.cellKey },
         ),
       };
     }
 
-    if (!(reqUsd <= globalAvail + EPS)) {
+    if (rawGlobalAvail < -EPS || !(reqUsd <= globalAvail + EPS)) {
       this.db
         .query(
           'INSERT INTO refused_calls (call_id, cell_key, requested_worst_case_usd, available_headroom_usd, reason, at) VALUES (?, ?, ?, ?, ?, ?)',
@@ -778,6 +844,13 @@ export class AtomicFailClosedLease {
       const settledUsd = Number(actualUsd.toFixed(8));
       const nextActive = Math.max(0, Number((cur.activeReservedUsd - entry.reservedWorstCaseUsd).toFixed(8)));
       const nextSettled = Number((cur.settledActualUsd + settledUsd).toFixed(8));
+      const overshootUsd =
+        settledUsd > entry.reservedWorstCaseUsd + EPS
+          ? Number((settledUsd - entry.reservedWorstCaseUsd).toFixed(8))
+          : 0;
+      const exceededLease = nextSettled + nextActive > cur.leaseCeilingUsd + EPS;
+      const exceededGlobal = cur.globalPriorCommittedUsd + nextSettled + nextActive > cur.globalCeilingUsd + EPS;
+      const ceilingExceeded = exceededLease || exceededGlobal;
 
       this.db
         .query("UPDATE reservations SET status = 'settled', settled_actual_usd = ?, settled_at = ? WHERE reservation_id = ?")
@@ -786,11 +859,37 @@ export class AtomicFailClosedLease {
         .query('UPDATE lease_meta SET active_reserved_usd = ?, settled_actual_usd = ?, updated_at = ? WHERE singleton = 1')
         .run(nextActive, nextSettled, nowIso);
 
+      if (overshootUsd > 0) {
+        this.db
+          .query(
+            `INSERT INTO settle_overshoots (
+              reservation_id, call_id, cell_key, reserved_worst_case_usd, settled_actual_usd,
+              overshoot_usd, exceeded_lease_ceiling, exceeded_global_ceiling, at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            reservationId,
+            entry.callId,
+            entry.cellKey,
+            entry.reservedWorstCaseUsd,
+            settledUsd,
+            overshootUsd,
+            exceededLease ? 1 : 0,
+            exceededGlobal ? 1 : 0,
+            nowIso,
+          );
+      }
+      if (ceilingExceeded && entry.cellKey) {
+        this.db.query('INSERT OR IGNORE INTO incomplete_cells (cell_key) VALUES (?)').run(entry.cellKey);
+      }
+
       return {
         ...entry,
         status: 'settled',
         settledActualUsd: settledUsd,
         settledAt: nowIso,
+        overshootUsd,
+        ceilingExceeded,
       };
     });
   }

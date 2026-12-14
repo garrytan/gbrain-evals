@@ -482,34 +482,9 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
         }
       }
 
-      // Reserve and settle corpus-level LLM extraction + rebuild overhead for compact-lessons-plus-evidence
-      // against the shared lease BEFORE dispatching trials on this corpus snapshot.
-      if (options.lease && arms.includes('compact-lessons-plus-evidence')) {
-        const samplePacket = packetCache.get(`${fixture.tasks[0]!.taskId}|compact-lessons-plus-evidence`)!;
-        const overheadCost = computeLifecycleCostUsd(models[0]!, 'compact-lessons-plus-evidence', {
-          ...samplePacket.lifecycleTokens,
-          inferenceInputTokens: 0,
-          inferenceOutputTokens: 0,
-        });
-        if (overheadCost.totalOverheadUsd > 0) {
-          try {
-            const ovRes = options.lease.reserveFixedOverhead({
-              callId: `overhead|compact-lessons-plus-evidence|${scale}|${densityRegime}`,
-              label: 'compact-lessons-extraction-and-rebuild',
-              baseUsd: overheadCost.totalOverheadUsd,
-              retryMarginMultiplier: controls.retryMarginMultiplier,
-              cellKey: `all-models|compact-lessons-plus-evidence|${scale}|${densityRegime}`,
-            });
-            options.lease.settle(ovRes.reservationId, overheadCost.totalOverheadUsd);
-          } catch (err) {
-            if (isHeadroomRefusal(err)) {
-              haltedByLease = true;
-              break;
-            }
-            throw err;
-          }
-        }
-      }
+      // Phase 1 deterministic extraction dispatches zero extractor LLM calls, so modeled
+      // curation overhead is reported honestly in CellMetrics without billing the live SQLite lease.
+      // Reserve curation on the SQLite lease only when a live extractor LLM is actually dispatched.
 
       // Interleave paired arms across models for every task; halt wave cleanly on headroom refusal.
       taskLoop: for (const task of fixture.tasks) {
@@ -571,22 +546,26 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
               inferenceOutputTokens: billedOutputTokens,
             };
             const computedCostUsd = computeLifecycleCostUsd(model, arm, tokens);
+            const hasPositiveActualUsd = validActualUsd && resp.actualCostUsd !== undefined && resp.actualCostUsd > 0;
+            const zeroOrMissingActualUsd = resp.actualCostUsd !== undefined && resp.actualCostUsd <= 0;
             const unverifiedUsage =
               !validOutputTok ||
               !validInputTok ||
               !validActualUsd ||
-              (isLive && resp.actualCostUsd === undefined && resp.inputTokens === undefined) ||
-              (resp.infraError === true &&
-                resp.actualCostUsd === undefined &&
-                (billedOutputTokens <= 0 || resp.inputTokens === undefined));
+              ((isLive || resp.infraError === true || resp.stopReason === 'length') && zeroOrMissingActualUsd) ||
+              (isLive && !hasPositiveActualUsd && (resp.inputTokens === undefined || resp.inputTokens <= 0 || billedOutputTokens <= 0)) ||
+              (resp.stopReason === 'length' && !hasPositiveActualUsd && billedOutputTokens <= 0) ||
+              (resp.infraError === true && !hasPositiveActualUsd && (billedOutputTokens <= 0 || resp.inputTokens === undefined || resp.inputTokens <= 0));
 
-            let settledInferenceUsd = validActualUsd && resp.actualCostUsd !== undefined ? resp.actualCostUsd : computedCostUsd.inferenceUsd;
+            let settledInferenceUsd = hasPositiveActualUsd ? resp.actualCostUsd! : computedCostUsd.inferenceUsd;
+            let settleExceededCeiling = false;
             if (options.lease && reservationId) {
               if (unverifiedUsage) {
                 const charged = options.lease.chargeReservation(reservationId);
                 settledInferenceUsd = charged.settledActualUsd ?? computedCostUsd.inferenceUsd;
               } else {
-                options.lease.settle(reservationId, settledInferenceUsd);
+                const settled = options.lease.settle(reservationId, settledInferenceUsd);
+                settleExceededCeiling = Boolean(settled.ceilingExceeded);
               }
             }
 
@@ -627,6 +606,10 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
             };
             artifacts.push(artifact);
             gradedTrials.push(gradeTrialArtifact(artifact, task, fixtureForbidden));
+            if (settleExceededCeiling) {
+              haltedByLease = true;
+              break taskLoop;
+            }
           }
         }
       }
@@ -661,7 +644,12 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
               cellTrials,
               expectedN,
               kwSummary
-                ? { totalOverheadUsd: kwSummary.totalOverheadUsd, meanInferenceUsdPerTask: kwSummary.meanInferenceUsdPerTask }
+                ? {
+                    totalOverheadUsd: kwSummary.totalOverheadUsd,
+                    meanInferenceUsdPerTask: kwSummary.meanInferenceUsdPerTask,
+                    meanOverheadPerCorpusUsd:
+                      kwSummary.totalOverheadUsd / Math.max(1, new Set(kwTrials.map(t => t.densityRegime)).size),
+                  }
                 : undefined,
               { model, arm, scale, densityRegime: regimeView },
             ),

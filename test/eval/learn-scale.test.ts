@@ -45,6 +45,7 @@ import {
 import {
   DEFAULT_MATCHED_CONTROLS,
   HISTORY_SCALES,
+  LEARN_SCALE_ARMS,
   MODELS_NOT_RUN,
   SUBJECT_MODEL_SPECS,
   TASK_FAMILIES,
@@ -650,6 +651,12 @@ describe('learn-scale grading, sparse paired CI, 4-scale Holm padding, and cross
     expect(gradeTrialArtifact({ ...kwArt, citedEventIds: [] }, cfTask, forbidden).passed).toBe(false);
     expect(gradeTrialArtifact({ ...kwArt, toolCallsUsed: 99, toolBudgetExceeded: true }, cfTask, forbidden).passed).toBe(false);
 
+    // B1: stopReason 'length' MUST fail even when answerToken matches expected canonical answer.
+    const truncatedGraded = gradeTrialArtifact({ ...kwArt, stopReason: 'length' }, cfTask, forbidden);
+    expect(truncatedGraded.passed).toBe(false);
+    expect(truncatedGraded.truncatedByLength).toBe(true);
+    expect(truncatedGraded.failureReasons).toContain('truncated_by_length');
+
     // Post-cutoff event ID directly in contextText (absent from accessedEventIds/citedEventIds) triggers cutoffViolation.
     const postId = forbidden.postCutoffEventIds[0]!;
     const ctxCutoff = gradeTrialArtifact({ ...kwArt, contextText: `${kwArt.contextText}\n[src:${postId}]` }, cfTask, forbidden);
@@ -676,12 +683,12 @@ describe('learn-scale grading, sparse paired CI, 4-scale Holm padding, and cross
     expect(neverBe).toEqual({ breakEvenReuse: null, status: 'never_higher_marginal' });
 
     const partialCell = summarizeCellMetrics(
-      [makeTrial('p-1', 'compact-lessons-plus-evidence', true, { truncatedByLength: true, costUsd: { extractionUsd: 0.5, indexingUsd: 0, correctionUsd: 0, invalidationUsd: 0, rebuildingUsd: 0.5, inferenceUsd: 0.02, totalOverheadUsd: 1.0, totalCostUsd: 1.02 } })],
+      [makeTrial('p-1', 'compact-lessons-plus-evidence', false, { truncatedByLength: true, costUsd: { extractionUsd: 0.5, indexingUsd: 0, correctionUsd: 0, invalidationUsd: 0, rebuildingUsd: 0.5, inferenceUsd: 0.02, totalOverheadUsd: 1.0, totalCostUsd: 1.02 } })],
       36,
       undefined,
       { model: 'anthropic/claude-opus-5-5', arm: 'compact-lessons-plus-evidence', scale: 1000, densityRegime: 'pooled' },
     );
-    expect(partialCell.successRate).toBeCloseTo(1 / 36, 5);
+    expect(partialCell.successRate).toBe(0);
     expect(partialCell.truncationCount).toBe(1);
     expect(partialCell.truncationRate).toBeCloseTo(1 / 36, 5);
     expect(partialCell.curationAmortizedUsdAtC10).toBeCloseTo(0.12, 5);
@@ -871,6 +878,234 @@ describe('learn-scale keyless planted-bug --selftest and offline matrix integrat
     expect(tightLease.snapshot().activeReservedUsd).toBe(0);
     tightLease.close();
   });
+
+  test('B1-B5 & settle overshoot regression suite: zero-usage live charging, overshoot ceiling block, pooled per-corpus amortization, and live-only pilot lease sizing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'learn-scale-b1b5-'));
+    try {
+      // B2: Zero-defaulted live usage, actualCostUsd=0 on live/infraError, and stopReason='length' with outputTokens=0
+      // MUST all charge worst-case reservations fail-closed (never settling to $0 or input-only).
+      const b2Cases: Array<{
+        name: string;
+        model: 'openai/gpt-6.3-astra' | 'google/gemini-4-neon' | 'anthropic/claude-opus-5-5';
+        resp: {
+          answerToken: string;
+          citedEventIds: string[];
+          inputTokens?: number;
+          outputTokens: number;
+          actualCostUsd?: number;
+          stopReason?: 'stop' | 'length';
+          infraError?: boolean;
+          infraErrorCode?: string;
+          inferenceLatencyMs: number;
+        };
+        minSpend: number;
+      }> = [
+        {
+          name: 'live-zero-tokens',
+          model: 'anthropic/claude-opus-5-5',
+          resp: { answerToken: 'ABSTAIN_UNAVAILABLE', citedEventIds: [], inputTokens: 0, outputTokens: 0, stopReason: 'stop', inferenceLatencyMs: 5 },
+          minSpend: 1.0,
+        },
+        {
+          name: 'live-zero-actual-cost',
+          model: 'anthropic/claude-opus-5-5',
+          resp: { answerToken: 'ABSTAIN_UNAVAILABLE', citedEventIds: [], inputTokens: 1024, outputTokens: 500, actualCostUsd: 0, stopReason: 'stop', inferenceLatencyMs: 5 },
+          minSpend: 1.0,
+        },
+        {
+          name: 'infra-error-zero-actual-cost',
+          model: 'anthropic/claude-opus-5-5',
+          resp: { answerToken: '', citedEventIds: [], inputTokens: 0, outputTokens: 0, actualCostUsd: 0, infraError: true, infraErrorCode: 'http_502', inferenceLatencyMs: 5 },
+          minSpend: 1.0,
+        },
+        {
+          name: 'live-length-zero-output',
+          model: 'google/gemini-4-neon',
+          resp: { answerToken: 'ABSTAIN_UNAVAILABLE', citedEventIds: [], inputTokens: 1024, outputTokens: 0, stopReason: 'length', infraError: false, inferenceLatencyMs: 5 },
+          minSpend: 1.2,
+        },
+      ];
+      for (const tc of b2Cases) {
+        const l = new AtomicFailClosedLease({
+          leaseId: `b2-${tc.name}`,
+          leaseCeilingUsd: 20,
+          minRetryMargin: 1.35,
+          statePath: join(dir, `${tc.name}.sqlite`),
+        });
+        const rep = runOfflineMatrix({
+          scales: [100],
+          densityRegimes: ['fixed-relevant'],
+          models: [tc.model],
+          arms: ['no-memory'],
+          wave: 'pilot',
+          liveRequested: true,
+          nativeGateApproved: true,
+          selftestPassed: true,
+          lease: l,
+          executor: { kind: 'live-gated', run: () => tc.resp },
+        });
+        expect(rep.liveSpendUsd).toBeGreaterThan(tc.minSpend);
+        expect(l.snapshot().reservations.every(r => r.status === 'charged_reservation')).toBe(true);
+        if (tc.resp.stopReason === 'length') {
+          expect(rep.gradedTrials.every(t => !t.passed && t.truncatedByLength)).toBe(true);
+        }
+        l.close();
+      }
+
+      // Capy Round 3 settle() overshoot guard: records overshoot explicitly and blocks ALL subsequent admissions (even baseUsd=0).
+      const ovDb = join(dir, 'overshoot.sqlite');
+      const ovLease = new AtomicFailClosedLease({
+        leaseId: 'overshoot-guard',
+        leaseCeilingUsd: 1.0,
+        globalCeilingUsd: 1.0,
+        minRetryMargin: 1.35,
+        statePath: ovDb,
+      });
+      const r1 = ovLease.reserveBeforeCall({
+        callId: 'ov-1',
+        model: 'anthropic/claude-opus-5-5',
+        promptTokens: 1000,
+        maxOutputTokens: 20480,
+        retryMarginMultiplier: 1.4,
+        cellKey: 'opus|no-memory|100|fixed-relevant',
+      });
+      const settledOv = ovLease.settle(r1.reservationId, 1.25);
+      expect(settledOv.overshootUsd).toBeGreaterThan(0.6);
+      expect(settledOv.ceilingExceeded).toBe(true);
+      const ovSnap = ovLease.snapshot();
+      expect(ovSnap.settledActualUsd).toBeCloseTo(1.25, 6);
+      expect(ovSnap.ceilingExceeded).toBe(true);
+      expect(ovSnap.overshoots).toHaveLength(1);
+      expect(ovSnap.overshoots[0]!.exceededLeaseCeiling).toBe(true);
+      expect(ovSnap.totalOvershootUsd).toBeCloseTo(settledOv.overshootUsd!, 6);
+      expect(ovSnap.incompleteCells).toContain('opus|no-memory|100|fixed-relevant');
+      expect(ovLease.availableLeaseHeadroomUsd).toBe(0);
+      expect(() =>
+        ovLease.reserveFixedOverhead({ callId: 'ov-zero', label: 'zero-after-overshoot', baseUsd: 0, retryMarginMultiplier: 1.4 }),
+      ).toThrow(LeaseRefusedError);
+      expect(() =>
+        ovLease.reserveBeforeCall({ callId: 'ov-2', model: 'anthropic/claude-opus-5-5', promptTokens: 1000, maxOutputTokens: 20480, retryMarginMultiplier: 1.4 }),
+      ).toThrow(LeaseRefusedError);
+      ovLease.close();
+
+      // B3: Pooled c10/c100 and breakEvenReuseVsKeyword divide per-corpus mean overhead (strictly between constituent sub-regimes).
+      const b3Run = runOfflineMatrix({
+        scales: [100, 100_000],
+        models: ['anthropic/claude-opus-5-5'],
+        arms: ['keyword', 'compact-lessons-plus-evidence'],
+        tasksPerFamily: 3,
+      });
+      for (const sc of [100, 100_000] as const) {
+        const fixC = b3Run.cellMetrics.find(c => c.scale === sc && c.arm === 'compact-lessons-plus-evidence' && c.densityRegime === 'fixed-relevant')!;
+        const propC = b3Run.cellMetrics.find(c => c.scale === sc && c.arm === 'compact-lessons-plus-evidence' && c.densityRegime === 'constant-proportion')!;
+        const poolC = b3Run.cellMetrics.find(c => c.scale === sc && c.arm === 'compact-lessons-plus-evidence' && c.densityRegime === 'pooled')!;
+        const expectedC10 = Number(((fixC.curationAmortizedUsdAtC10 + propC.curationAmortizedUsdAtC10) / 2).toFixed(6));
+        const expectedC100 = Number(((fixC.curationAmortizedUsdAtC100 + propC.curationAmortizedUsdAtC100) / 2).toFixed(6));
+        expect(poolC.curationAmortizedUsdAtC10).toBeCloseTo(expectedC10, 5);
+        expect(poolC.curationAmortizedUsdAtC100).toBeCloseTo(expectedC100, 5);
+        expect(poolC.curationAmortizedUsdAtC10).toBeGreaterThanOrEqual(Math.min(fixC.curationAmortizedUsdAtC10, propC.curationAmortizedUsdAtC10) - 1e-6);
+        expect(poolC.curationAmortizedUsdAtC10).toBeLessThanOrEqual(Math.max(fixC.curationAmortizedUsdAtC10, propC.curationAmortizedUsdAtC10) + 1e-6);
+        if (fixC.breakEvenReuseVsKeyword !== null && propC.breakEvenReuseVsKeyword !== null && poolC.breakEvenReuseVsKeyword !== null) {
+          expect(poolC.breakEvenReuseVsKeyword).toBeGreaterThanOrEqual(Math.min(fixC.breakEvenReuseVsKeyword, propC.breakEvenReuseVsKeyword));
+          expect(poolC.breakEvenReuseVsKeyword).toBeLessThanOrEqual(Math.max(fixC.breakEvenReuseVsKeyword, propC.breakEvenReuseVsKeyword));
+        }
+      }
+
+      // B5: Live-only SQLite lease billing during Phase 1 deterministic extraction:
+      // (a) liveSpendUsd records ONLY dispatched live subject LLM calls (0 modeled curation charged to lease),
+      // (b) CellMetrics still reports full modeled curation economics separately,
+      // (c) BOTH bounded operational and full-cap pilot API ceilings complete 240/240 pilot trials with <=10.3% per-arm spend share.
+      const realisticExecutor = {
+        kind: 'live-gated' as const,
+        run({ model, arm }: { model: 'openai/gpt-6.3-astra' | 'google/gemini-4-neon' | 'anthropic/claude-opus-5-5'; arm: string }) {
+          const isNoMem = arm === 'no-memory';
+          const inputTokens = isNoMem ? 800 : 4500;
+          const baseOut = model === 'google/gemini-4-neon' ? 2400 : 1200;
+          const outputTokens = isNoMem ? Math.round(baseOut * 0.7) : baseOut;
+          return {
+            answerToken: 'ABSTAIN_UNAVAILABLE',
+            citedEventIds: [],
+            inputTokens,
+            outputTokens,
+            stopReason: 'stop' as const,
+            inferenceLatencyMs: 12,
+          };
+        },
+      };
+      // Bounded operational pilot API lease with realistic expected actual subject tokens:
+      const optBLease = new AtomicFailClosedLease({
+        leaseId: 'pilot-opt-b',
+        leaseCeilingUsd: 40.7,
+        minRetryMargin: 1.35,
+        statePath: join(dir, 'pilot-opt-b.sqlite'),
+      });
+      const optBReport = runOfflineMatrix({
+        wave: 'pilot',
+        liveRequested: true,
+        nativeGateApproved: true,
+        selftestPassed: true,
+        lease: optBLease,
+        executor: realisticExecutor,
+      });
+      expect(optBReport.totals.completedTrials).toBe(240);
+      expect(optBReport.totals.plannedTrials).toBe(240);
+      expect(optBReport.haltedByLease).toBe(false);
+      expect(optBReport.liveSpendUsd).toBeCloseTo(12.6336, 3);
+      expect(optBLease.snapshot().reservations).toHaveLength(240);
+      expect(optBLease.snapshot().reservations.every(r => r.model !== 'curation-overhead')).toBe(true);
+      const compact100kCell = optBReport.cellMetrics.find(
+        c => c.model === 'anthropic/claude-opus-5-5' && c.arm === 'compact-lessons-plus-evidence' && c.scale === 100_000 && c.densityRegime === 'constant-proportion',
+      )!;
+      expect(compact100kCell.totalOverheadUsd).toBeGreaterThan(20);
+      expect(compact100kCell.curationAmortizedUsdAtC10).toBeGreaterThan(2);
+
+      // Verify per-arm live pilot spend share vs main (10% trial allocation => <=10.3% per-arm live spend):
+      const pilotArmSpend = new Map<string, number>();
+      for (const a of optBReport.artifacts) {
+        pilotArmSpend.set(a.arm, (pilotArmSpend.get(a.arm) ?? 0) + a.costUsd.inferenceUsd);
+      }
+      for (const arm of LEARN_SCALE_ARMS) {
+        const pUsd = pilotArmSpend.get(arm) ?? 0;
+        const mainProjectedUsd = pUsd * 9;
+        const share = pUsd / (pUsd + mainProjectedUsd);
+        expect(share).toBeLessThanOrEqual(0.103);
+      }
+      optBLease.close();
+
+      // Full-cap pilot API lease under worst-case 1.40x reservation charging on all 240 calls:
+      const optALease = new AtomicFailClosedLease({
+        leaseId: 'pilot-opt-a',
+        leaseCeilingUsd: 202.48,
+        minRetryMargin: 1.35,
+        statePath: join(dir, 'pilot-opt-a.sqlite'),
+      });
+      const optAReport = runOfflineMatrix({
+        wave: 'pilot',
+        liveRequested: true,
+        nativeGateApproved: true,
+        selftestPassed: true,
+        lease: optALease,
+        executor: {
+          kind: 'live-gated',
+          run: () => ({
+            answerToken: '',
+            citedEventIds: [],
+            inputTokens: 0,
+            outputTokens: 0,
+            stopReason: 'length' as const,
+            inferenceLatencyMs: 5,
+          }),
+        },
+      });
+      expect(optAReport.totals.completedTrials).toBe(240);
+      expect(optAReport.haltedByLease).toBe(false);
+      expect(optAReport.liveSpendUsd).toBeLessThanOrEqual(202.48);
+      expect(optALease.snapshot().reservations.every(r => r.status === 'charged_reservation')).toBe(true);
+      optALease.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('learn-scale preregistration registry and public-repo hygiene', () => {
