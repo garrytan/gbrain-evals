@@ -12,6 +12,10 @@ import {
 
 export const LEARN_SCALE_SCHEMA = 'gbrain-evals/learn-scale/v1' as const;
 
+export const FIXTURE_VERSIONS = ['v1', 'v2'] as const;
+export type FixtureVersion = (typeof FIXTURE_VERSIONS)[number];
+export const DEFAULT_FIXTURE_VERSION: FixtureVersion = 'v2';
+
 export const HISTORY_SCALES = [100, 1_000, 10_000, 100_000] as const;
 export type HistoryScale = (typeof HISTORY_SCALES)[number];
 
@@ -172,6 +176,7 @@ export interface RunProvenanceMetadata {
   gbrainEvalsGitSha: string;
   gbrainPinSpec: string;
   repairedFullRetrievalImpl: string;
+  fixtureVersion: FixtureVersion;
   generatedAtUtc: string;
 }
 
@@ -226,6 +231,8 @@ export interface ScaleTask {
   taskId: string;
   /** Independent cluster identifier so paired resampling never inflates effective N. */
   clusterId: string;
+  /** Underlying engineering problem scenario identifier (distinct across main-wave tasks in v2). */
+  problemScenarioId?: string;
   wave: WaveKind;
   family: TaskFamily;
   scale: HistoryScale;
@@ -264,6 +271,7 @@ export interface FixtureForbiddenSnapshot {
 
 export interface GeneratedScaleFixture {
   schema: typeof LEARN_SCALE_SCHEMA;
+  fixtureVersion: FixtureVersion;
   wave: WaveKind;
   scale: HistoryScale;
   densityRegime: DensityRegime;

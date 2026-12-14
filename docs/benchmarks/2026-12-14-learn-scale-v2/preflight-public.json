@@ -1,0 +1,67 @@
+{
+  "schema": "gbrain-evals/learn-scale-preflight/v1",
+  "checkedAtUtc": "2026-12-14T18:00:17.013Z",
+  "headSha": "aca2f6343ae19ebfc2f08c5e83d9c55d34235373",
+  "branchName": "learn-scale-v2-amendment-gst-6880",
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-14-learn-scale-preregistration-v2-amendment.md",
+    "preregistration_commit": "aca2f6343ae19ebfc2f08c5e83d9c55d34235373",
+    "runner_commit": "aca2f6343ae19ebfc2f08c5e83d9c55d34235373",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "attested_at": "2026-12-14T18:00:00.484Z"
+  },
+  "selftest": {
+    "ok": true,
+    "checksPassed": 18,
+    "checksTotal": 18,
+    "durationMs": 12384.46
+  },
+  "liveProviderPreflight": {
+    "allOk": true,
+    "providers": [
+      {
+        "model": "openai/gpt-6.3-astra",
+        "responseModel": "gpt-6.3-astra",
+        "httpStatus": 200,
+        "finishReason": "completed",
+        "inputTokens": 17,
+        "outputTokens": 9,
+        "reasoningTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "unitCallUsd": 0.000496,
+        "latencyMs": 2164.2,
+        "ok": true
+      },
+      {
+        "model": "google/gemini-4-neon",
+        "responseModel": "gemini-4-neon",
+        "httpStatus": 200,
+        "finishReason": "stop",
+        "inputTokens": 45,
+        "outputTokens": 56,
+        "reasoningTokens": 50,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "unitCallUsd": 0.000975,
+        "latencyMs": 3979.8,
+        "ok": true
+      },
+      {
+        "model": "anthropic/claude-opus-5-5",
+        "responseModel": "claude-opus-5-5",
+        "httpStatus": 200,
+        "finishReason": "end_turn",
+        "inputTokens": 31,
+        "outputTokens": 11,
+        "reasoningTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "unitCallUsd": 0.000344,
+        "latencyMs": 1191.2,
+        "ok": true
+      }
+    ]
+  }
+}

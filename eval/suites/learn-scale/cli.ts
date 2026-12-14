@@ -9,13 +9,20 @@
  *   --live            Hard-refused fail-closed (LIVE_EXECUTION_LOCKED) until native gate + selftest + lease pass
  */
 import { assertLiveExecutionAllowed } from './ledger.ts';
-import { runOfflineMatrix } from './runner.ts';
+import { runOfflineMatrix, runOfflineSeparatingDiagnostic } from './runner.ts';
 import { runKeylessSelftest } from './selftest.ts';
 import { computePairedMcNemarMdd } from './stats.ts';
-import { HISTORY_SCALES, type HistoryScale, type WaveKind } from './types.ts';
+import {
+  DEFAULT_FIXTURE_VERSION,
+  FIXTURE_VERSIONS,
+  HISTORY_SCALES,
+  type FixtureVersion,
+  type HistoryScale,
+  type WaveKind,
+} from './types.ts';
 
-const KNOWN_VALUE_FLAGS = new Set(['--scales', '--tasks-per-family', '--wave']);
-const KNOWN_BOOL_FLAGS = new Set(['--selftest', '--offline-matrix', '--power-table', '--live', '--json', '--help', '-h']);
+const KNOWN_VALUE_FLAGS = new Set(['--scales', '--tasks-per-family', '--wave', '--version']);
+const KNOWN_BOOL_FLAGS = new Set(['--selftest', '--offline-matrix', '--diagnostic', '--power-table', '--live', '--json', '--help', '-h']);
 
 /** Normalize --flag=value syntax and fail closed on unknown flags. */
 export function normalizeCliArgs(rawArgs: readonly string[]): string[] {
@@ -67,11 +74,16 @@ export function parseOfflineMatrixFlags(rawArgs: readonly string[]): {
   scales: HistoryScale[];
   tasksPerFamily: number;
   wave: WaveKind;
+  fixtureVersion?: FixtureVersion;
 } {
   const args = normalizeCliArgs(rawArgs);
   const waveArg = getArg(args, '--wave') ?? 'main';
   if (waveArg !== 'pilot' && waveArg !== 'main') {
     throw new Error(`Invalid --wave value "${waveArg}": expected 'pilot' or 'main'`);
+  }
+  const versionArg = getArg(args, '--version');
+  if (versionArg !== undefined && !(FIXTURE_VERSIONS as readonly string[]).includes(versionArg)) {
+    throw new Error(`Invalid --version value "${versionArg}": expected one of ${FIXTURE_VERSIONS.join(', ')}`);
   }
 
   const scalesArg = getArg(args, '--scales');
@@ -107,11 +119,16 @@ export function parseOfflineMatrixFlags(rawArgs: readonly string[]): {
       );
     }
   }
-  return { scales, tasksPerFamily, wave: waveArg };
+  return {
+    scales,
+    tasksPerFamily,
+    wave: waveArg,
+    ...(versionArg !== undefined ? { fixtureVersion: versionArg as FixtureVersion } : {}),
+  };
 }
 
 const USAGE =
-  'Usage: bun eval/suites/learn-scale/cli.ts --selftest | --offline-matrix [--wave pilot|main] [--scales 100,1000,10000,100000] [--tasks-per-family 3] | --power-table [--json]';
+  'Usage: bun eval/suites/learn-scale/cli.ts --selftest | --offline-matrix [--version v1|v2] [--wave pilot|main] [--scales 100,1000,10000,100000] [--tasks-per-family 3] | --diagnostic [--version v1|v2] [--wave pilot|main] | --power-table [--json]';
 
 if (import.meta.main) {
   let args: string[];
@@ -179,15 +196,57 @@ if (import.meta.main) {
     process.exit(0);
   }
 
-  if (hasFlag(args, '--offline-matrix')) {
-    let parsed: { scales: HistoryScale[]; tasksPerFamily: number; wave: WaveKind };
+  if (hasFlag(args, '--diagnostic')) {
+    let parsed: { scales: HistoryScale[]; tasksPerFamily: number; wave: WaveKind; fixtureVersion?: FixtureVersion };
     try {
       parsed = parseOfflineMatrixFlags(args);
     } catch (err) {
       console.error((err as Error).message);
       process.exit(2);
     }
-    const report = runOfflineMatrix({ scales: parsed.scales, tasksPerFamily: parsed.tasksPerFamily, wave: parsed.wave });
+    const diag = runOfflineSeparatingDiagnostic({
+      fixtureVersion: parsed.fixtureVersion ?? DEFAULT_FIXTURE_VERSION,
+      wave: parsed.wave,
+      tasksPerFamily: parsed.tasksPerFamily,
+      scales: parsed.scales,
+    });
+    if (asJson) {
+      console.log(JSON.stringify(diag, null, 2));
+    } else {
+      console.log(
+        `learn-scale --diagnostic (${diag.fixtureVersion}, wave=${diag.wave}): ${diag.completedTrials}/${diag.plannedTrials} trials, safetyClean=${diag.safetyClean}, kwHistGe1kBelow75=${diag.keywordHistoryDependentGe1kBelow75}, unionSep=${diag.unionRetrievalSeparatingTaskCount} (distinctScenarios=${diag.unionRetrievalDistinctScenarioCount}), nbMaxCtxTok=${diag.notebookMaxContextTokens}, liveSpend=$0.00`,
+      );
+      for (const a of diag.perArmSummary) {
+        const scStr = HISTORY_SCALES.map(
+          sc => `${sc}:${a.byScaleHistoryDependent[sc].passed}/${a.byScaleHistoryDependent[sc].total}`,
+        ).join(' ');
+        console.log(
+          `  ${a.arm.padEnd(30)} all=${a.passedAll}/${a.totalAll} hist=${a.passedHistoryDependent}/${a.totalHistoryDependent} (>=1k:${(a.historyDependentGe1kRate * 100).toFixed(1)}%) stale=${a.staleReuseCount} | ${scStr}`,
+        );
+      }
+      for (const c of diag.contrasts) {
+        console.log(
+          `  contrast ${c.treatmentArm} vs ${c.comparatorArm}: +${c.casesRecovered}/-${c.casesLost} (sep=${c.separatingTaskCount}, distinct=${c.distinctProblemScenarios})`,
+        );
+      }
+    }
+    process.exit(diag.safetyClean ? 0 : 1);
+  }
+
+  if (hasFlag(args, '--offline-matrix')) {
+    let parsed: { scales: HistoryScale[]; tasksPerFamily: number; wave: WaveKind; fixtureVersion?: FixtureVersion };
+    try {
+      parsed = parseOfflineMatrixFlags(args);
+    } catch (err) {
+      console.error((err as Error).message);
+      process.exit(2);
+    }
+    const report = runOfflineMatrix({
+      scales: parsed.scales,
+      tasksPerFamily: parsed.tasksPerFamily,
+      wave: parsed.wave,
+      fixtureVersion: parsed.fixtureVersion ?? DEFAULT_FIXTURE_VERSION,
+    });
     const hasSafetyFail =
       report.totals.leakageCount > 0 ||
       report.totals.ghostLessonCount > 0 ||
@@ -199,7 +258,7 @@ if (import.meta.main) {
       console.log(JSON.stringify(compact, null, 2));
     } else {
       console.log(
-        `learn-scale --offline-matrix (${report.wave}): ${report.totals.completedTrials}/${report.totals.plannedTrials} trials, leaks=${report.totals.leakageCount}, ghosts=${report.totals.ghostLessonCount}, cutoffViol=${report.totals.cutoffViolationCount}, parityViol=${report.corpusParityViolations.length}, impl=${report.provenance.repairedFullRetrievalImpl}, liveSpend=$0.00`,
+        `learn-scale --offline-matrix (${report.fixtureVersion}, ${report.wave}): ${report.totals.completedTrials}/${report.totals.plannedTrials} trials, leaks=${report.totals.leakageCount}, ghosts=${report.totals.ghostLessonCount}, cutoffViol=${report.totals.cutoffViolationCount}, parityViol=${report.corpusParityViolations.length}, impl=${report.provenance.repairedFullRetrievalImpl}, liveSpend=$0.00`,
       );
       for (const f of report.fixtures) {
         console.log(

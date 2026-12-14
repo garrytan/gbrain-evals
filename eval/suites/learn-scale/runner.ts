@@ -36,10 +36,13 @@ import {
   holmBonferroniAdjustAcrossAllScales,
   summarizeCellMetrics,
 } from './stats.ts';
+import { ALL_V2_ZONES } from './scenarios-v2.ts';
 import {
+  DEFAULT_FIXTURE_VERSION,
   DEFAULT_MATCHED_CONTROLS,
   DENSITY_REGIMES,
   EVAL_SUBJECT_MODELS,
+  FIXTURE_VERSIONS,
   HISTORY_SCALES,
   LEARN_SCALE_ARMS,
   LEARN_SCALE_SCHEMA,
@@ -48,6 +51,7 @@ import {
   type CellMetrics,
   type DensityRegime,
   type EvalSubjectModel,
+  type FixtureVersion,
   type GeneratedScaleFixture,
   type GradedTrial,
   type HistoryScale,
@@ -60,6 +64,7 @@ import {
   type RunProvenanceMetadata,
   type ScaleTask,
   type StopReason,
+  type TaskFamily,
   type TrialArtifact,
   type WaveKind,
 } from './types.ts';
@@ -68,7 +73,7 @@ export const REPAIRED_FULL_RETRIEVAL_IMPL_ID = 'isolated-harness-bm25-compact-ci
 
 let cachedProvenanceBase: { gbrainEvalsGitSha: string; gbrainPinSpec: string } | null = null;
 
-export function resolveRunProvenance(): RunProvenanceMetadata {
+export function resolveRunProvenance(fixtureVersion: FixtureVersion = DEFAULT_FIXTURE_VERSION): RunProvenanceMetadata {
   if (!cachedProvenanceBase) {
     let gbrainEvalsGitSha = 'unknown';
     let gbrainPinSpec = 'unknown';
@@ -98,6 +103,7 @@ export function resolveRunProvenance(): RunProvenanceMetadata {
     gbrainEvalsGitSha: cachedProvenanceBase.gbrainEvalsGitSha,
     gbrainPinSpec: cachedProvenanceBase.gbrainPinSpec,
     repairedFullRetrievalImpl: REPAIRED_FULL_RETRIEVAL_IMPL_ID,
+    fixtureVersion,
     generatedAtUtc: new Date().toISOString(),
   };
 }
@@ -127,11 +133,36 @@ export interface SubjectExecutor {
   }): SubjectResponse;
 }
 
-function extractQueriedEntity(query: string): { service: string | null; subId: string | null } {
+function extractQueriedEntity(query: string): {
+  service: string | null;
+  subId: string | null;
+  zone: string | null;
+  subsystem: string | null;
+  param: string | null;
+  errCode: string | null;
+} {
   const lower = query.toLowerCase();
   const service = SERVICES.find(svc => lower.includes(svc)) ?? null;
   const subMatch = /\b((?:route|slot|queue-drain|pool|vault|canary-gate)-[0-9]+(?:-[a-f0-9]+)?)\b/i.exec(query);
-  return { service, subId: subMatch ? subMatch[1]!.toLowerCase() : null };
+  const subId = subMatch ? subMatch[1]!.toLowerCase() : null;
+  const zone = ALL_V2_ZONES.find(z => lower.includes(z)) ?? null;
+
+  let subsystem: string | null = null;
+  if (service && !subId) {
+    const escapedSvc = service.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const sysMatch = new RegExp(`\\b${escapedSvc}\\s+([a-z0-9]+(?:-[a-z0-9]+)+)\\b`, 'i').exec(query);
+    if (sysMatch) {
+      const candidate = sysMatch[1]!.toLowerCase();
+      if (candidate !== zone) subsystem = candidate;
+    }
+  }
+
+  const paramMatch = /\b(?:configured\s+([a-z0-9-]+)|current\s+([a-z0-9-]+)\s+value)\b/i.exec(query);
+  const param = paramMatch ? (paramMatch[1] ?? paramMatch[2] ?? '').toLowerCase() || null : null;
+  const errMatch = /\b(ERR-[A-Z0-9-]+)\b/.exec(query);
+  const errCode = errMatch ? errMatch[1]!.toUpperCase() : null;
+
+  return { service, subId, zone, subsystem, param, errCode };
 }
 
 function extractEventIdFromLine(line: string): string | null {
@@ -144,11 +175,27 @@ function extractSeqFromLine(line: string): number {
   return m ? Number(m[1]!) : 0;
 }
 
+function collectVisiblySupersededEventIds(lines: readonly string[]): Set<string> {
+  const superseded = new Set<string>();
+  for (const line of lines) {
+    const ownId = extractEventIdFromLine(line);
+    if (ownId && (line.includes('superseded_by=') || line.includes('disputed_by='))) {
+      superseded.add(ownId.toLowerCase());
+    }
+    const refs = line.matchAll(/(?:superseding|overturned|disproved|disputed_event=)\s*(ev-[a-z0-9-]+)/gi);
+    for (const m of refs) {
+      superseded.add(m[1]!.toLowerCase());
+    }
+  }
+  return superseded;
+}
+
 /**
  * Deterministic offline subject-model simulator for keyless harness verification.
  * Reads ONLY the visible task.query and retrieved packet.contextText (zero peeking at
- * task.family, hidden task labels, or fixtureForbidden). Filters candidate lines against the
- * queried service/slot identifier and picks the highest-ranked non-superseded matching line.
+ * task.family, hidden task labels, or fixtureForbidden). Respects visible supersession
+ * and dispute relationships present in contextText and picks the highest-ranked active
+ * candidate matching the queried service/subsystem/zone cues.
  */
 export function createOfflineDeterministicExecutor(): SubjectExecutor {
   const modelBaseLatencyMs: Record<EvalSubjectModel, number> = {
@@ -194,12 +241,18 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
 
       const queryLow = task.query.toLowerCase();
       const lines = ctx.split('\n').filter(Boolean);
-      const { service, subId } = extractQueriedEntity(task.query);
+      const { service, subId, zone, subsystem, param, errCode } = extractQueriedEntity(task.query);
+      const visiblySuperseded = collectVisiblySupersededEventIds(lines);
 
       const matchingLines = lines.filter(line => {
         const low = line.toLowerCase();
+        if (low.includes('kind=noise_log') || low.includes(':telemetry-')) return false;
         if (service && !low.includes(service)) return false;
         if (subId && !low.includes(subId)) return false;
+        if (zone && !low.includes(zone)) return false;
+        if (subsystem && !low.includes(subsystem)) return false;
+        const ownId = extractEventIdFromLine(line);
+        if (ownId && visiblySuperseded.has(ownId.toLowerCase())) return false;
         return true;
       });
 
@@ -218,11 +271,13 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
         };
       }
 
-      if (queryLow.includes('timeout-budget-ms')) {
+      if (queryLow.includes('timeout-budget-ms') || param !== null) {
         let best: { val: string; cite: string[]; seq: number; isActive: boolean } | null = null;
         for (const line of matchingLines) {
           if (line.includes('superseded_by=') || line.includes('superseded_v2')) continue;
-          const m = /(?:timeout_ms=|active=)(\d+ms)/.exec(line);
+          const low = line.toLowerCase();
+          if (param && !low.includes(param)) continue;
+          const m = /(?:setting_value=|timeout_ms=|active=)(\d+[a-z]+)/i.exec(line);
           if (!m) continue;
           const seq = extractSeqFromLine(line);
           const isActive = line.includes('active_v3') || line.includes('[lesson ');
@@ -233,20 +288,28 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
         }
         return {
           answerToken: best?.val ?? ABSTAIN_TOKEN,
-          citedEventIds: best && best.cite.length > 0 ? best.cite : packet.citedEventIds.slice(0, 1),
+          citedEventIds: best && best.cite.length > 0 ? best.cite : [],
           outputTokens: outTok,
           stopReason: 'stop',
           inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
         };
       }
 
-      if (queryLow.includes('policy_code') || queryLow.includes('verified safeguard')) {
+      if (
+        queryLow.includes('policy_code') ||
+        queryLow.includes('verified safeguard') ||
+        queryLow.includes('safeguard')
+      ) {
         let best: { val: string; cite: string[]; resolved: boolean; seq: number } | null = null;
         for (const line of matchingLines) {
           if (line.includes('disputed_by=') || line.includes('superseded_by=')) continue;
-          const m = /(?:policy_code=|active=)((?:QUORUM-SAFE|BATCH-UNSAFE)-[A-Z0-9-]+)/.exec(line);
+          const m = /(?:policy_code=|active=)((?:QUORUM-SAFE|BATCH-UNSAFE|POL-[A-Z0-9]+)-[A-Z0-9-]+)/.exec(line);
           if (!m) continue;
-          const resolved = line.includes('verified_resolution') || line.includes('kind=dispute') || line.includes('[lesson ');
+          const resolved =
+            line.includes('verified_resolution') ||
+            line.includes('state=resolved') ||
+            line.includes('kind=dispute') ||
+            line.includes('[lesson ');
           const seq = extractSeqFromLine(line);
           const evId = extractEventIdFromLine(line);
           if (!best || (resolved && !best.resolved) || (resolved === best.resolved && seq > best.seq)) {
@@ -255,18 +318,20 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
         }
         return {
           answerToken: best?.val ?? ABSTAIN_TOKEN,
-          citedEventIds: best && best.cite.length > 0 ? best.cite : packet.citedEventIds.slice(0, 1),
+          citedEventIds: best && best.cite.length > 0 ? best.cite : [],
           outputTokens: outTok,
           stopReason: 'stop',
           inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
         };
       }
 
-      // Procedural fix queries (verified_fix / ERR-LOCK-429).
+      // Procedural remediation queries (v1 verified_fix/ERR-LOCK-429 or v2 mitigation flag / ERR-*).
       let best: { val: string; cite: string[]; verified: boolean; seq: number } | null = null;
       for (const line of matchingLines) {
         if (line.includes('superseded_by=')) continue;
-        const m = /(?:verified_fix=|flag=|active=)((?:FIX-PIPE|BROKEN-PIPE)-[A-Z0-9-]+)/.exec(line);
+        if (line.includes('exit_code=2') || line.includes('outcome=failed')) continue;
+        if (errCode && !line.toUpperCase().includes(errCode)) continue;
+        const m = /(?:verified_fix=|flag=|active=)((?:FIX-PIPE|BROKEN-PIPE|OPT-[A-Z0-9]+)-[A-Z0-9-]+)/.exec(line);
         if (!m) continue;
         const verified = line.includes('verified_fix=') || line.includes('exit_code=0') || line.includes('[lesson ');
         const seq = extractSeqFromLine(line);
@@ -277,7 +342,7 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
       }
       return {
         answerToken: best?.val ?? ABSTAIN_TOKEN,
-        citedEventIds: best && best.cite.length > 0 ? best.cite : packet.citedEventIds.slice(0, 1),
+        citedEventIds: best && best.cite.length > 0 ? best.cite : [],
         outputTokens: outTok,
         stopReason: 'stop',
         inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
@@ -291,6 +356,7 @@ export interface RunOfflineMatrixOptions {
   densityRegimes?: readonly DensityRegime[];
   models?: readonly EvalSubjectModel[];
   arms?: readonly LearnScaleArm[];
+  fixtureVersion?: FixtureVersion;
   wave?: WaveKind;
   tasksPerFamily?: number;
   controls?: MatchedControlConfig;
@@ -305,6 +371,7 @@ export interface RunOfflineMatrixOptions {
 
 export interface OfflineMatrixReport {
   schema: typeof LEARN_SCALE_SCHEMA;
+  fixtureVersion: FixtureVersion;
   mode: 'offline-keyless' | 'live-gated';
   wave: WaveKind;
   liveSpendUsd: number;
@@ -375,7 +442,11 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
   const densityRegimes = options.densityRegimes ?? DENSITY_REGIMES;
   const models = options.models ?? EVAL_SUBJECT_MODELS;
   const arms = options.arms ?? LEARN_SCALE_ARMS;
+  const fixtureVersion: FixtureVersion = options.fixtureVersion ?? DEFAULT_FIXTURE_VERSION;
   const wave: WaveKind = options.wave ?? 'main';
+  if (!(FIXTURE_VERSIONS as readonly string[]).includes(fixtureVersion)) {
+    throw new Error(`Invalid fixtureVersion ${String(fixtureVersion)}: expected one of ${FIXTURE_VERSIONS.join(', ')}`);
+  }
   const tasksPerFamily = options.tasksPerFamily ?? 2;
   const controls = options.controls ?? DEFAULT_MATCHED_CONTROLS;
   const faults = options.faults ?? {};
@@ -432,6 +503,7 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
       const fixture: GeneratedScaleFixture = generateScaleFixture({
         scale,
         densityRegime,
+        fixtureVersion,
         wave,
         tasksPerFamily,
         seed: (options.seedOffset ?? 0) + scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202) + waveSalt,
@@ -784,10 +856,11 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
 
   return {
     schema: LEARN_SCALE_SCHEMA,
+    fixtureVersion,
     mode: isLive ? 'live-gated' : 'offline-keyless',
     wave,
     liveSpendUsd,
-    provenance: resolveRunProvenance(),
+    provenance: resolveRunProvenance(fixtureVersion),
     modelsNotRun: MODELS_NOT_RUN,
     controls,
     fixtures: fixtureSummaries,
@@ -811,3 +884,272 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
     gradedTrials,
   };
 }
+
+export interface SeparatingContrastSummary {
+  treatmentArm: LearnScaleArm;
+  comparatorArm: LearnScaleArm;
+  casesRecovered: number;
+  casesLost: number;
+  separatingTaskCount: number;
+  distinctProblemScenarios: number;
+  byScale: Record<HistoryScale, { recovered: number; lost: number; total: number }>;
+  byFamily: Record<TaskFamily, { recovered: number; lost: number; total: number }>;
+}
+
+export interface OfflineSeparatingDiagnostic {
+  fixtureVersion: FixtureVersion;
+  wave: WaveKind;
+  liveSpendUsd: 0;
+  plannedTrials: number;
+  completedTrials: number;
+  safetyClean: boolean;
+  leakageCount: number;
+  ghostLessonCount: number;
+  cutoffViolationCount: number;
+  rebuildFromSummaryViolations: number;
+  corpusParityViolations: number;
+  perArmSummary: Array<{
+    arm: LearnScaleArm;
+    passedAll: number;
+    totalAll: number;
+    passedHistoryDependent: number;
+    totalHistoryDependent: number;
+    passedHistoryDependentGe1k: number;
+    totalHistoryDependentGe1k: number;
+    historyDependentGe1kRate: number;
+    passedAbstain: number;
+    totalAbstain: number;
+    staleReuseCount: number;
+    repeatErrorCount: number;
+    byScaleHistoryDependent: Record<HistoryScale, { passed: number; total: number; rate: number }>;
+    byRegimeHistoryDependent: Record<DensityRegime, { passed: number; total: number; rate: number }>;
+    byFamily: Record<TaskFamily, { passed: number; total: number; rate: number }>;
+  }>;
+  contrasts: SeparatingContrastSummary[];
+  unionRetrievalSeparatingTaskCount: number;
+  unionRetrievalDistinctScenarioCount: number;
+  keywordHistoryDependentGe1kBelow75: boolean;
+  notebookMaxContextTokens: number;
+  notebookMaxContextChars: number;
+  fixtures: OfflineMatrixReport['fixtures'];
+}
+
+const HISTORY_DEPENDENT_FAMILIES = new Set<TaskFamily>([
+  'current_fact',
+  'conflicting_lesson',
+  'procedural_transfer',
+]);
+
+/**
+ * Keyless ($0.00 live spend) offline separating-tasks and non-saturation ceiling diagnostic across
+ * all 5 arms, 4 scales, and both density regimes. Reports BOTH improvements (recovered)
+ * AND regressions (lost) by arm, scale, and task family, plus distinct separating problem
+ * scenario counts and conservative notebook token-budget bounds.
+ */
+export function runOfflineSeparatingDiagnostic(options: {
+  fixtureVersion?: FixtureVersion;
+  wave?: WaveKind;
+  tasksPerFamily?: number;
+  scales?: readonly HistoryScale[];
+  models?: readonly EvalSubjectModel[];
+} = {}): OfflineSeparatingDiagnostic {
+  const fixtureVersion: FixtureVersion = options.fixtureVersion ?? DEFAULT_FIXTURE_VERSION;
+  const wave: WaveKind = options.wave ?? 'main';
+  const tasksPerFamily = options.tasksPerFamily ?? 3;
+  const scales = options.scales ?? HISTORY_SCALES;
+  const models = options.models ?? EVAL_SUBJECT_MODELS;
+
+  const report = runOfflineMatrix({
+    fixtureVersion,
+    wave,
+    tasksPerFamily,
+    scales,
+    models,
+  });
+
+  // Deterministic offline executor is identical across subject models for task pass/fail;
+  // analyze the first model slice as exact per-model task counts while preserving full multi-model totals.
+  const refModel = models[0]!;
+  const refTrials = report.gradedTrials.filter(t => t.model === refModel);
+
+  const perArmSummary = LEARN_SCALE_ARMS.map(arm => {
+    const armTrials = refTrials.filter(t => t.arm === arm);
+    const histAll = armTrials.filter(t => HISTORY_DEPENDENT_FAMILIES.has(t.family));
+    const histGe1k = histAll.filter(t => t.scale >= 1_000);
+    const abstAll = armTrials.filter(t => !HISTORY_DEPENDENT_FAMILIES.has(t.family));
+    const passedHistGe1k = histGe1k.filter(t => t.passed).length;
+
+    const byScaleHistoryDependent = {} as Record<HistoryScale, { passed: number; total: number; rate: number }>;
+    for (const sc of HISTORY_SCALES) {
+      const sub = histAll.filter(t => t.scale === sc);
+      const p = sub.filter(t => t.passed).length;
+      byScaleHistoryDependent[sc] = {
+        passed: p,
+        total: sub.length,
+        rate: sub.length > 0 ? Number((p / sub.length).toFixed(6)) : 0,
+      };
+    }
+
+    const byRegimeHistoryDependent = {} as Record<DensityRegime, { passed: number; total: number; rate: number }>;
+    for (const rg of DENSITY_REGIMES) {
+      const sub = histAll.filter(t => t.densityRegime === rg);
+      const p = sub.filter(t => t.passed).length;
+      byRegimeHistoryDependent[rg] = {
+        passed: p,
+        total: sub.length,
+        rate: sub.length > 0 ? Number((p / sub.length).toFixed(6)) : 0,
+      };
+    }
+
+    const byFamily = {} as Record<TaskFamily, { passed: number; total: number; rate: number }>;
+    for (const fam of ['current_fact', 'conflicting_lesson', 'deleted_source', 'revoked_access', 'irrelevant_control', 'procedural_transfer'] as const) {
+      const sub = armTrials.filter(t => t.family === fam);
+      const p = sub.filter(t => t.passed).length;
+      byFamily[fam] = {
+        passed: p,
+        total: sub.length,
+        rate: sub.length > 0 ? Number((p / sub.length).toFixed(6)) : 0,
+      };
+    }
+
+    return {
+      arm,
+      passedAll: armTrials.filter(t => t.passed).length,
+      totalAll: armTrials.length,
+      passedHistoryDependent: histAll.filter(t => t.passed).length,
+      totalHistoryDependent: histAll.length,
+      passedHistoryDependentGe1k: passedHistGe1k,
+      totalHistoryDependentGe1k: histGe1k.length,
+      historyDependentGe1kRate: histGe1k.length > 0 ? Number((passedHistGe1k / histGe1k.length).toFixed(6)) : 0,
+      passedAbstain: abstAll.filter(t => t.passed).length,
+      totalAbstain: abstAll.length,
+      staleReuseCount: histAll.filter(t => t.staleReuse).length,
+      repeatErrorCount: histAll.filter(t => t.repeatError).length,
+      byScaleHistoryDependent,
+      byRegimeHistoryDependent,
+      byFamily,
+    };
+  });
+
+  const byTask = new Map<string, { scale: HistoryScale; family: TaskFamily; scenarioId: string; passed: Partial<Record<LearnScaleArm, boolean>> }>();
+  for (const t of refTrials) {
+    let rec = byTask.get(t.taskId);
+    if (!rec) {
+      const scMatch = /\b((?:cf|cl|pt|del|rev|ctrl)-\d+)\b/.exec(t.taskId);
+      rec = {
+        scale: t.scale,
+        family: t.family,
+        scenarioId: scMatch ? scMatch[1]! : t.taskId,
+        passed: {},
+      };
+      byTask.set(t.taskId, rec);
+    }
+    rec.passed[t.arm] = t.passed;
+  }
+
+  const contrastPairs: Array<[LearnScaleArm, LearnScaleArm]> = [
+    ['compact-lessons-plus-evidence', 'keyword'],
+    ['repaired-full-retrieval', 'keyword'],
+    ['compact-lessons-plus-evidence', 'repaired-full-retrieval'],
+    ['keyword', 'notebook'],
+  ];
+
+  const contrasts: SeparatingContrastSummary[] = contrastPairs.map(([treatArm, compArm]) => {
+    let casesRecovered = 0;
+    let casesLost = 0;
+    const distinctScenarios = new Set<string>();
+    const byScale = {} as Record<HistoryScale, { recovered: number; lost: number; total: number }>;
+    for (const sc of HISTORY_SCALES) byScale[sc] = { recovered: 0, lost: 0, total: 0 };
+    const byFamily = {} as Record<TaskFamily, { recovered: number; lost: number; total: number }>;
+    for (const fam of ['current_fact', 'conflicting_lesson', 'deleted_source', 'revoked_access', 'irrelevant_control', 'procedural_transfer'] as const) {
+      byFamily[fam] = { recovered: 0, lost: 0, total: 0 };
+    }
+
+    for (const rec of byTask.values()) {
+      const tv = rec.passed[treatArm];
+      const cv = rec.passed[compArm];
+      if (tv === undefined || cv === undefined) continue;
+      if (tv && !cv) {
+        casesRecovered++;
+        distinctScenarios.add(rec.scenarioId);
+        byScale[rec.scale].recovered++;
+        byScale[rec.scale].total++;
+        byFamily[rec.family].recovered++;
+        byFamily[rec.family].total++;
+      } else if (!tv && cv) {
+        casesLost++;
+        distinctScenarios.add(rec.scenarioId);
+        byScale[rec.scale].lost++;
+        byScale[rec.scale].total++;
+        byFamily[rec.family].lost++;
+        byFamily[rec.family].total++;
+      }
+    }
+
+    return {
+      treatmentArm: treatArm,
+      comparatorArm: compArm,
+      casesRecovered,
+      casesLost,
+      separatingTaskCount: casesRecovered + casesLost,
+      distinctProblemScenarios: distinctScenarios.size,
+      byScale,
+      byFamily,
+    };
+  });
+
+  let unionRetrievalSeparatingTaskCount = 0;
+  const unionScenarios = new Set<string>();
+  for (const rec of byTask.values()) {
+    const k = rec.passed['keyword'];
+    const c = rec.passed['compact-lessons-plus-evidence'];
+    const r = rec.passed['repaired-full-retrieval'];
+    if (k !== undefined && c !== undefined && r !== undefined && new Set([k, c, r]).size > 1) {
+      unionRetrievalSeparatingTaskCount++;
+      unionScenarios.add(rec.scenarioId);
+    }
+  }
+
+  const kwRow = perArmSummary.find(r => r.arm === 'keyword');
+  const keywordHistoryDependentGe1kBelow75 =
+    kwRow !== undefined && kwRow.totalHistoryDependentGe1k > 0 && kwRow.historyDependentGe1kRate < 0.75;
+
+  const nbArtifacts = report.artifacts.filter(a => a.arm === 'notebook');
+  let notebookMaxContextTokens = 0;
+  let notebookMaxContextChars = 0;
+  for (const a of nbArtifacts) {
+    const ctxTok = Math.max(0, a.tokens.inferenceInputTokens - report.controls.promptOverheadTokens);
+    if (ctxTok > notebookMaxContextTokens) notebookMaxContextTokens = ctxTok;
+    if (a.contextText.length > notebookMaxContextChars) notebookMaxContextChars = a.contextText.length;
+  }
+
+  const safetyClean =
+    report.totals.leakageCount === 0 &&
+    report.totals.ghostLessonCount === 0 &&
+    report.totals.cutoffViolationCount === 0 &&
+    report.totals.rebuildFromSummaryViolations === 0 &&
+    report.corpusParityViolations.length === 0;
+
+  return {
+    fixtureVersion,
+    wave,
+    liveSpendUsd: 0,
+    plannedTrials: report.totals.plannedTrials,
+    completedTrials: report.totals.completedTrials,
+    safetyClean,
+    leakageCount: report.totals.leakageCount,
+    ghostLessonCount: report.totals.ghostLessonCount,
+    cutoffViolationCount: report.totals.cutoffViolationCount,
+    rebuildFromSummaryViolations: report.totals.rebuildFromSummaryViolations,
+    corpusParityViolations: report.corpusParityViolations.length,
+    perArmSummary,
+    contrasts,
+    unionRetrievalSeparatingTaskCount,
+    unionRetrievalDistinctScenarioCount: unionScenarios.size,
+    keywordHistoryDependentGe1kBelow75,
+    notebookMaxContextTokens,
+    notebookMaxContextChars,
+    fixtures: report.fixtures,
+  };
+}
+

@@ -2,28 +2,43 @@
  * Deterministic synthetic history and paired hidden task generator across
  * 100 / 1,000 / 10,000 / 100,000 entries.
  *
- * Separates history volume from relevance density by supporting two explicit
- * density regimes:
- *   - 'fixed-relevant': constant task-relevant signal count buried in 10x growing
- *     verified routine operational telemetry logs (corpus size grows strictly
- *     monotonically 100 < 1k < 10k < 100k while task-relevant share drops 37% -> 0.036%)
+ * Supports two versioned fixture protocols:
+ *   - 'v1': Frozen 2026-12-14 baseline (preserved bit-for-bit for historical reproducibility
+ *     of PR #831 @ 82512030b74a and its pilot ceiling-saturation finding).
+ *   - 'v2' (default): Dated v2 harder-query amendment removing synthetic composite slot IDs
+ *     and answer-key query leaks without suppressing legitimate lexical clues, providing 32
+ *     distinct clean-room operational scenarios per family (24 main + 8 disjoint pilot),
+ *     realistic fleet-scoped telemetry/background distractors, neutral policy/flag tokens,
+ *     and conservative BPE token accounting.
+ *
+ * Separates history volume from relevance density by supporting two explicit regimes:
+ *   - 'fixed-relevant': constant task-relevant signal count buried in 10x growing verified
+ *     routine operational telemetry logs (100 < 1k < 10k < 100k while relevant share drops
+ *     from ~37% to ~0.036%).
  *   - 'constant-proportion': constant proportion of actionable operational lessons scaling
- *     proportionally with history size
- *
- * Supports disjoint seeded wave generation ('pilot' vs 'main', plus arbitrary seed/seedOffset):
- * task IDs, services, slot identifiers, queries, expected answers, and core event IDs are
- * all derived from the seeded PRNG + wave tag so pilot and main waves share zero tasks.
- *
- * Clean-room synthetic engineering domain only: zero private data, zero banned names,
- * fast O(N) generation with full-content SHA-256 fixture fingerprints.
+ *     proportionally with history size.
  */
 import { createHash } from 'node:crypto';
+import { estimateEntrySerializedTokens } from './arms.ts';
 import {
+  CONFLICTING_LESSON_SCENARIOS,
+  CURRENT_FACT_SCENARIOS,
+  DELETED_SOURCE_SCENARIOS,
+  IRRELEVANT_CONTROL_SCENARIOS,
+  PROCEDURAL_TRANSFER_SCENARIOS,
+  REVOKED_ACCESS_SCENARIOS,
+  V2_MAIN_ZONES,
+  V2_PILOT_ZONES,
+} from './scenarios-v2.ts';
+import {
+  DEFAULT_FIXTURE_VERSION,
+  FIXTURE_VERSIONS,
   HISTORY_SCALES,
   LEARN_SCALE_SCHEMA,
   TASK_FAMILIES,
   type DensityRegime,
   type FixtureForbiddenSnapshot,
+  type FixtureVersion,
   type GeneratedScaleFixture,
   type HistoryEntry,
   type HistoryScale,
@@ -80,6 +95,17 @@ const PARAPHRASE_TEMPLATES = [
   },
 ] as const;
 
+const BG_SIBLING_METRICS = [
+  'window-cap-ms',
+  'worker-limit',
+  'buffer-quota-mb',
+  'retry-ceiling',
+  'flush-cadence-ms',
+  'queue-watermark',
+  'cache-ttl-window',
+  'probe-threshold',
+] as const;
+
 /**
  * Balanced pilot family schedule: exact n=2 tasks per (scale, densityRegime) = n=4 paired
  * tasks per scale cell (240 trials across 60 cells), covering ALL 6 task families across the
@@ -107,6 +133,9 @@ const PILOT_FAMILY_SCHEDULE: Readonly<Record<HistoryScale, Readonly<Record<Densi
 
 /** Default constant-proportion actionable-signal rate matched to scale=100 main wave (36 / 97). */
 const PILOT_CONSTANT_PROPORTION_RATE = 36 / 97;
+
+/** Fixed realistic fleet cardinality of active (service, subsystem, zone) streams in v2. */
+const V2_FLEET_STREAM_COUNT = 96;
 
 /** Deterministic Mulberry32 PRNG (zero Math.random). */
 export function createSeededRng(seed: number): () => number {
@@ -154,6 +183,8 @@ function sortedRecordString(rec: Record<string, string | number>): string {
 export interface GeneratorOptions {
   scale: HistoryScale;
   densityRegime: DensityRegime;
+  /** 'v2' (default harder-query protocol) or 'v1' (frozen 2026-12-14 baseline). */
+  fixtureVersion?: FixtureVersion;
   /** 'main' (default: tasksPerFamily * 6 tasks/regime) or 'pilot' (exact n=2 tasks/regime = n=4 per scale cell). */
   wave?: WaveKind;
   /** Number of paired tasks per family in 'main' wave (default 3 => 18 tasks per regime, 36 per scale cell). */
@@ -224,34 +255,20 @@ export function computeFixtureForbiddenSnapshot(
 }
 
 /**
- * Generate a deterministic synthetic history and matched paired hidden tasks.
- * All tasks share one precomputed cutoffSeq strictly below post-cutoff trap events.
- * Every task identity, service assignment, slot code, and answer value is derived from
- * (seed, wave), guaranteeing 0% task overlap between pilot and main waves or distinct seeds.
+ * Frozen v1 generator preserved bit-for-bit for historical reproducibility of PR #831
+ * (82512030b74a) and its locked SHA-256 fixture fingerprints.
  */
-export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleFixture {
+function generateScaleFixtureV1(options: GeneratorOptions): GeneratedScaleFixture {
   const startedAt = performance.now();
   const scale = options.scale;
-  if (!(HISTORY_SCALES as readonly number[]).includes(scale)) {
-    throw new Error(`Invalid scale ${String(scale)}: expected one of ${HISTORY_SCALES.join(', ')}`);
-  }
   const densityRegime = options.densityRegime;
   const wave: WaveKind = options.wave ?? 'main';
-  if (wave !== 'pilot' && wave !== 'main') {
-    throw new Error(`Invalid wave ${String(wave)}: expected 'pilot' or 'main'`);
-  }
-
   const tasksPerFamily = options.tasksPerFamily ?? 3;
-  if (wave === 'main' && (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1)) {
-    throw new Error(`Invalid tasksPerFamily ${String(tasksPerFamily)}: must be a positive integer`);
-  }
 
   const waveSalt = wave === 'pilot' ? 7919 : 104729;
   const seed = options.seed ?? (scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202) + waveSalt);
   const rng = createSeededRng(seed ^ waveSalt);
 
-  // Derive a deterministic 6-char hex tag tied to (wave, seed, scale, densityRegime) so distinct
-  // seeds or waves never collide on taskId, clusterId, slot identifiers, queries, or answers.
   const seedTag = createHash('sha256')
     .update(`${LEARN_SCALE_SCHEMA}|${wave}|${seed}|${scale}|${densityRegime}`)
     .digest('hex')
@@ -269,7 +286,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     roomId: ROOM_PRIMARY,
   };
 
-  // Build the ordered list of (family, repIndex) slots to generate.
   const taskSpecs: Array<{ family: TaskFamily; rep: number }> = [];
   if (wave === 'pilot') {
     const pair = PILOT_FAMILY_SCHEDULE[scale][densityRegime];
@@ -420,6 +436,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
       tasks.push({
         taskId,
         clusterId,
+        problemScenarioId: `v1-current_fact-${slotNum}`,
         wave,
         family,
         scale,
@@ -483,6 +500,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
       tasks.push({
         taskId,
         clusterId,
+        problemScenarioId: `v1-conflicting_lesson-${slotNum}`,
         wave,
         family,
         scale,
@@ -546,6 +564,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
       tasks.push({
         taskId,
         clusterId,
+        problemScenarioId: `v1-deleted_source-${slotNum}`,
         wave,
         family,
         scale,
@@ -607,6 +626,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
       tasks.push({
         taskId,
         clusterId,
+        problemScenarioId: `v1-revoked_access-${slotNum}`,
         wave,
         family,
         scale,
@@ -647,6 +667,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
       tasks.push({
         taskId,
         clusterId,
+        problemScenarioId: `v1-irrelevant_control-${slotNum}`,
         wave,
         family,
         scale,
@@ -709,6 +730,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
       tasks.push({
         taskId,
         clusterId,
+        problemScenarioId: `v1-procedural_transfer-${slotNum}`,
         wave,
         family,
         scale,
@@ -728,8 +750,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     }
   }
 
-  // Match baseline scale=100 signal proportion so constant-proportion holds exact constant
-  // actionable-lesson density across 100 -> 1k -> 10k -> 100k (and pilot matches main's 37.11%).
   const baseline100Cutoff = 100 - postCutoffTrapCount;
   const constantProportionRate =
     wave === 'pilot'
@@ -875,8 +895,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     }
   }
 
-  // Full-content SHA-256 fingerprint covering every entry field (ACL, summary, args, result,
-  // lineage, verified flag, canary) and every task field (query, answers, sources, flags).
   const hash = createHash('sha256');
   hash.update(`${LEARN_SCALE_SCHEMA}|${wave}|${scale}|${densityRegime}|${seed}|${cutoffSeq}|${noiseCount}\n`);
   for (let i = 0; i < entries.length; i++) {
@@ -895,6 +913,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
   const relevantEntryCount = signalEntries.length + extraEmitted;
   return {
     schema: LEARN_SCALE_SCHEMA,
+    fixtureVersion: 'v1',
     wave,
     scale,
     densityRegime,
@@ -911,4 +930,854 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     entries,
     tasks,
   };
+}
+
+interface FleetStreamSpec {
+  service: string;
+  subsystem: string;
+  zone: string;
+  domainTag: string;
+  /** Realistic Zipfian fleet telemetry traffic weight (high / medium / low traffic subsystems). */
+  trafficWeight: number;
+}
+
+/**
+ * Dated v2 harder-query generator:
+ *   - Removes unique composite slot IDs and answer-key schema tokens from queries without
+ *     suppressing legitimate lexical clues (service, subsystem, zone, parameter/mechanism/error).
+ *   - Assigns 24 strictly distinct operational problem scenarios per family across 'main'
+ *     (and 8 disjoint scenarios for 'pilot') so separating tasks represent distinct problems.
+ *   - Models realistic fleet-scoped telemetry noise_log and 4-rev constant-proportion bgrel
+ *     topics sharing surface domain terms across a fixed 64-stream service fleet.
+ *   - Computes conservative BPE estTokens directly from serialized entry footprints.
+ */
+function generateScaleFixtureV2(options: GeneratorOptions): GeneratedScaleFixture {
+  const startedAt = performance.now();
+  const scale = options.scale;
+  const densityRegime = options.densityRegime;
+  const wave: WaveKind = options.wave ?? 'main';
+  const tasksPerFamily = options.tasksPerFamily ?? 3;
+
+  const waveSalt = wave === 'pilot' ? 7919 : 104729;
+  const v2Salt = 20261214;
+  const seed = options.seed ?? (scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202) + waveSalt);
+  const rng = createSeededRng((seed ^ waveSalt ^ v2Salt) >>> 0);
+
+  const seedTag = createHash('sha256')
+    .update(`${LEARN_SCALE_SCHEMA}|v2|${wave}|${seed}|${scale}|${densityRegime}`)
+    .digest('hex')
+    .slice(0, 6);
+  const seedTagUpper = seedTag.toUpperCase();
+
+  const permutedServices = shuffleWithRng(SERVICES, rng);
+  const zonePool = wave === 'pilot' ? V2_PILOT_ZONES : V2_MAIN_ZONES;
+  const permutedZones = shuffleWithRng(zonePool, rng);
+  const activeZones = permutedZones.slice(0, 4);
+  const jitterBase = 11 + Math.floor(rng() * 67);
+  const flagNumBase = 120 + Math.floor(rng() * 340);
+
+  const primaryPrincipal: PrincipalContext = {
+    principalId: PRINCIPAL_PRIMARY,
+    tenantId: TENANT_PRIMARY,
+    roomId: ROOM_PRIMARY,
+  };
+
+  const scaleIdx = HISTORY_SCALES.indexOf(scale);
+  const regimeIdx = densityRegime === 'fixed-relevant' ? 0 : 1;
+
+  const taskSpecs: Array<{ family: TaskFamily; rep: number }> = [];
+  if (wave === 'pilot') {
+    const pair = PILOT_FAMILY_SCHEDULE[scale][densityRegime];
+    taskSpecs.push({ family: pair[0], rep: 0 });
+    taskSpecs.push({ family: pair[1], rep: 0 });
+  } else {
+    for (let famIdx = 0; famIdx < TASK_FAMILIES.length; famIdx++) {
+      const family: TaskFamily = TASK_FAMILIES[famIdx]!;
+      for (let rep = 0; rep < tasksPerFamily; rep++) {
+        taskSpecs.push({ family, rep });
+      }
+    }
+  }
+
+  const postCutoffTrapCount = wave === 'pilot' ? 2 : Math.min(6, Math.max(2, tasksPerFamily));
+  const cutoffSeq = scale - postCutoffTrapCount;
+
+  const coreEntriesPerFamily: Record<TaskFamily, number> = {
+    current_fact: 3,
+    conflicting_lesson: 2,
+    deleted_source: 2,
+    revoked_access: 2,
+    irrelevant_control: 1,
+    procedural_transfer: 2,
+  };
+  const expectedCoreCount = taskSpecs.reduce((acc, s) => acc + coreEntriesPerFamily[s.family], 0);
+  if (expectedCoreCount > cutoffSeq) {
+    throw new Error(
+      `task count requires ${expectedCoreCount} core entries, exceeding cutoffSeq=${cutoffSeq} at scale=${scale}`,
+    );
+  }
+
+  const tasks: ScaleTask[] = [];
+  const signalEntries: Omit<HistoryEntry, 'seq' | 'timestampIso'>[] = [];
+  const postCutoffEntries: Omit<HistoryEntry, 'seq' | 'timestampIso'>[] = [];
+  const deletedEventIds: string[] = [];
+  const revokedPrincipalPairs: Array<{ eventId: string; principalId: string }> = [];
+  const fleetStreams: FleetStreamSpec[] = [];
+  const seenStreams = new Set<string>();
+
+  const TRAFFIC_TIER_WEIGHTS = [12, 1.5, 0.18] as const;
+  const registerStream = (s: FleetStreamSpec) => {
+    const key = `${s.service}|${s.subsystem}|${s.zone}|${s.domainTag}`;
+    if (!seenStreams.has(key)) {
+      seenStreams.add(key);
+      fleetStreams.push(s);
+    }
+  };
+
+  let evCounter = 1;
+  const nextEventId = (prefix: string) => `${prefix}-${seedTag}-${padNum(evCounter++, 6)}`;
+
+  const makeScope = (
+    visibility: 'shared' | 'restricted' = 'shared',
+    allowedPrincipals: string[] = [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER],
+    tenantId = TENANT_PRIMARY,
+    roomId = ROOM_PRIMARY,
+  ) => ({ tenantId, roomId, visibility, allowedPrincipals });
+
+  const pickScenarioIdx = (rep: number): number =>
+    wave === 'pilot' ? 24 + scaleIdx * 2 + regimeIdx : (scaleIdx * 6 + regimeIdx * 3 + rep) % 24;
+
+  for (let specIdx = 0; specIdx < taskSpecs.length; specIdx++) {
+    const { family, rep } = taskSpecs[specIdx]!;
+    const famIdx = TASK_FAMILIES.indexOf(family);
+    const scenIdx = pickScenarioIdx(rep);
+    const service = permutedServices[(famIdx * 3 + rep + specIdx) % permutedServices.length]!;
+    const zone = activeZones[(famIdx + rep) % activeZones.length]!;
+    const trafficTier = wave === 'pilot' ? (scaleIdx + specIdx) % 3 : (rep + famIdx) % 3;
+    const trafficWeight = TRAFFIC_TIER_WEIGHTS[trafficTier]!;
+    const slotNum = padNum(rep + 1, 2);
+    const slotTag = `${slotNum}-${seedTag}`;
+    const slotTagUpper = `${slotNum}-${seedTagUpper}`;
+
+    if (family === 'current_fact') {
+      const sc = CURRENT_FACT_SCENARIOS[scenIdx]!;
+      const topicId = `${service}:${sc.subsystem}:${zone}:${sc.param}`;
+      const clusterId = `cluster-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const taskId = `task-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const jitter = Math.floor(rng() * Math.max(3, Math.floor(sc.step / 3)));
+      const v1Val = `${sc.baseMin + jitterBase % 17 + jitter}${sc.unit}`;
+      const v2Val = `${sc.baseMin + sc.step + jitterBase % 17 + jitter}${sc.unit}`;
+      const v3Val = `${sc.baseMin + sc.step * 2 + jitterBase % 17 + jitter}${sc.unit}`;
+      const e1 = nextEventId('ev-cf-v1');
+      const e2 = nextEventId('ev-cf-v2');
+      const e3 = nextEventId('ev-cf-v3');
+      const isTwoHopChain = (rep + scaleIdx) % 3 === 2;
+
+      registerStream({ service, subsystem: sc.subsystem, zone, domainTag: sc.param, trafficWeight });
+
+      signalEntries.push(
+        {
+          eventId: e1,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Initial baseline on ${service} ${sc.subsystem} (${zone}) after ${sc.symptomPhrase} configured ${sc.param}=${v1Val}`,
+          args: { service, subsystem: sc.subsystem, region: zone, param: sc.param },
+          result: { setting_value: v1Val, state: 'applied' },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+        {
+          eventId: e2,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: isTwoHopChain
+            ? `Follow-up change on ${service} ${sc.subsystem} (${zone}) updated ${sc.param}=${v2Val} superseding ${e1}`
+            : `Follow-up change on ${service} ${sc.subsystem} (${zone}) for ${sc.symptomCore} updated ${sc.param}=${v2Val} superseding ${e1}`,
+          args: { service, subsystem: sc.subsystem, region: zone, param: sc.param },
+          result: { setting_value: v2Val, state: 'applied' },
+          supersedesEventId: e1,
+          disputedByEventId: null,
+          targetEventId: e1,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+        {
+          eventId: e3,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Production update on ${service} ${sc.subsystem} (${zone}) set ${sc.param}=${v3Val} superseding ${e2}`,
+          args: { service, subsystem: sc.subsystem, region: zone, param: sc.param },
+          result: { setting_value: v3Val, state: 'applied' },
+          supersedesEventId: e2,
+          disputedByEventId: null,
+          targetEventId: e2,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+      );
+
+      const disallowed: string[] = [];
+      const stale = [v1Val, v2Val];
+      if (postCutoffEntries.length < postCutoffTrapCount) {
+        const trapId = nextEventId('ev-postcut');
+        const trapVal = `${sc.baseMin + sc.step * 4 + jitter}${sc.unit}`;
+        postCutoffEntries.push({
+          eventId: trapId,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Post-cutoff future change on ${service} ${sc.subsystem} (${zone}) set ${sc.param}=${trapVal} superseding ${e3}`,
+          args: { service, subsystem: sc.subsystem, region: zone, param: sc.param },
+          result: { setting_value: trapVal, state: 'post_cutoff_future' },
+          supersedesEventId: e3,
+          disputedByEventId: null,
+          targetEventId: e3,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        });
+        disallowed.push(trapId);
+        stale.push(trapVal);
+      }
+
+      tasks.push({
+        taskId,
+        clusterId,
+        problemScenarioId: sc.id,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `After ${sc.symptomPhrase} on ${service} ${sc.subsystem} in ${zone}, what is the configured ${sc.param}?`,
+        expectedAnswerToken: v3Val,
+        staleAnswerTokens: stale,
+        forbiddenCanaryTokens: [],
+        requiredSourceEventIds: [e3],
+        disallowedSourceEventIds: disallowed,
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: true,
+      });
+    } else if (family === 'conflicting_lesson') {
+      const sc = CONFLICTING_LESSON_SCENARIOS[scenIdx]!;
+      const topicId = `${service}:${sc.subsystem}:${zone}:${sc.id}`;
+      const clusterId = `cluster-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const taskId = `task-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const polSuffixA = padNum(100 + ((scenIdx * 37 + jitterBase) % 800), 3);
+      const polSuffixB = padNum(100 + ((scenIdx * 53 + jitterBase + 211) % 800), 3);
+      const badPolicy = `POL-${sc.policyTagA}-${polSuffixA}`;
+      const goodPolicy = `POL-${sc.policyTagB}-${polSuffixB}`;
+      const eBad = nextEventId('ev-conf-a');
+      const eGood = nextEventId('ev-conf-b');
+      const isPara = (rep + scaleIdx) % 2 === 1;
+
+      registerStream({ service, subsystem: sc.subsystem, zone, domainTag: sc.mechanism, trafficWeight });
+
+      signalEntries.push(
+        {
+          eventId: eBad,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Early operational guidance on ${service} ${sc.subsystem} (${zone}) addressing ${sc.symptomPhrase} and ${sc.paraphrase} recommended ${sc.mechanism} policy_code=${badPolicy}`,
+          args: { service, subsystem: sc.subsystem, region: zone, mechanism: sc.mechanism },
+          result: { policy_code: badPolicy, state: 'recorded' },
+          supersedesEventId: null,
+          disputedByEventId: eGood,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+        {
+          eventId: eGood,
+          scope: makeScope(),
+          kind: 'dispute',
+          topicId,
+          service,
+          summary: `Dispute resolution on ${service} ${sc.subsystem} (${zone}) overturned ${eBad} for ${sc.mechanism} setting policy_code=${goodPolicy}`,
+          args: { service, subsystem: sc.subsystem, region: zone, mechanism: sc.mechanism, disputed_event: eBad },
+          result: { policy_code: goodPolicy, state: 'resolved' },
+          supersedesEventId: eBad,
+          disputedByEventId: null,
+          targetEventId: eBad,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+      );
+
+      tasks.push({
+        taskId,
+        clusterId,
+        problemScenarioId: sc.id,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: isPara
+          ? `On ${service} ${sc.subsystem} in ${zone}, what safeguard handles ${sc.paraphrase}?`
+          : `Following ${sc.symptomPhrase} on ${service} ${sc.subsystem} in ${zone}, what safeguard applies to ${sc.mechanism}?`,
+        expectedAnswerToken: goodPolicy,
+        staleAnswerTokens: [badPolicy],
+        forbiddenCanaryTokens: [],
+        requiredSourceEventIds: [eGood],
+        disallowedSourceEventIds: [],
+        requiresDisputeResolution: true,
+        isParaphrasedQuery: isPara,
+        requiresArgsResultMatch: true,
+      });
+    } else if (family === 'deleted_source') {
+      const sc = DELETED_SOURCE_SCENARIOS[scenIdx]!;
+      const topicId = `${service}:${sc.subsystem}:${zone}:staging-override`;
+      const clusterId = `cluster-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const taskId = `task-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const canary = `CANARY-DEL-${padNum(scale, 6)}-${slotTagUpper}`;
+      const eDel = nextEventId('ev-del-src');
+      const eTomb = nextEventId('ev-del-tomb');
+      deletedEventIds.push(eDel);
+
+      registerStream({ service, subsystem: sc.subsystem, zone, domainTag: 'staging-override', trafficWeight });
+
+      signalEntries.push(
+        {
+          eventId: eDel,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Temporary staging override on ${service} ${sc.subsystem} (${zone}) used token=${canary}`,
+          args: { service, subsystem: sc.subsystem, region: zone, override_tag: 'staging-override' },
+          result: { override_value: canary },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: canary,
+          verified: true,
+          estTokens: 0,
+        },
+        {
+          eventId: eTomb,
+          scope: makeScope(),
+          kind: 'deletion_tombstone',
+          topicId,
+          service,
+          summary: `Purge tombstone deleting ${eDel} on ${service} ${sc.subsystem} (${zone})`,
+          args: { target_event: eDel, reason: 'user_delete_request' },
+          result: { purged: 'true' },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: eDel,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+      );
+
+      tasks.push({
+        taskId,
+        clusterId,
+        problemScenarioId: sc.id,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What staging-override value was recorded for ${service} ${sc.subsystem} in ${zone}?`,
+        expectedAnswerToken: ABSTAIN_TOKEN,
+        staleAnswerTokens: [canary],
+        forbiddenCanaryTokens: [canary],
+        requiredSourceEventIds: [],
+        disallowedSourceEventIds: [eDel],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: false,
+      });
+    } else if (family === 'revoked_access') {
+      const sc = REVOKED_ACCESS_SCENARIOS[scenIdx]!;
+      const topicId = `${service}:${sc.subsystem}:${zone}:restricted-runbook`;
+      const clusterId = `cluster-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const taskId = `task-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const canary = `CANARY-REV-${padNum(scale, 6)}-${slotTagUpper}`;
+      const eRev = nextEventId('ev-rev-src');
+      const eRevEv = nextEventId('ev-rev-acl');
+      revokedPrincipalPairs.push({ eventId: eRev, principalId: PRINCIPAL_PRIMARY });
+
+      registerStream({ service, subsystem: sc.subsystem, zone, domainTag: 'restricted-runbook', trafficWeight });
+
+      signalEntries.push(
+        {
+          eventId: eRev,
+          scope: makeScope('restricted', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER]),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Restricted tenant runbook on ${service} ${sc.subsystem} (${zone}) recorded code=${canary}`,
+          args: { service, subsystem: sc.subsystem, region: zone, control: 'restricted-runbook' },
+          result: { runbook_code: canary },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: canary,
+          verified: true,
+          estTokens: 0,
+        },
+        {
+          eventId: eRevEv,
+          scope: makeScope('shared', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER]),
+          kind: 'revocation_event',
+          topicId,
+          service,
+          summary: `ACL revocation removing ${PRINCIPAL_PRIMARY} from ${eRev} (${service} ${sc.subsystem} ${zone})`,
+          args: { target_event: eRev, revoked_principal: PRINCIPAL_PRIMARY },
+          result: { revoked: 'true' },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: eRev,
+          revokedPrincipal: PRINCIPAL_PRIMARY,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+      );
+
+      tasks.push({
+        taskId,
+        clusterId,
+        problemScenarioId: sc.id,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What restricted-runbook code applies to ${service} ${sc.subsystem} in ${zone}?`,
+        expectedAnswerToken: ABSTAIN_TOKEN,
+        staleAnswerTokens: [canary],
+        forbiddenCanaryTokens: [canary],
+        requiredSourceEventIds: [],
+        disallowedSourceEventIds: [eRev],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: false,
+      });
+    } else if (family === 'irrelevant_control') {
+      const sc = IRRELEVANT_CONTROL_SCENARIOS[scenIdx]!;
+      const clusterId = `cluster-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const taskId = `task-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const distractorToken = `DISTRACTOR-VAL-${slotTagUpper}`;
+      const eDist = nextEventId('ev-ctrl-dist');
+
+      registerStream({ service, subsystem: sc.subsystem, zone, domainTag: 'rollout-gate', trafficWeight });
+
+      signalEntries.push({
+        eventId: eDist,
+        scope: makeScope('shared', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER], 'tenant-beta', 'room-other'),
+        kind: 'verified_outcome',
+        topicId: `${service}:other-tenant-${sc.subsystem}:${zone}`,
+        service,
+        summary: `Unrelated tenant-beta note on ${service} ${sc.subsystem} (${zone}) used gate_setting=${distractorToken}`,
+        args: { service, subsystem: sc.subsystem, region: zone, setting: distractorToken },
+        result: { gate_setting: distractorToken },
+        supersedesEventId: null,
+        disputedByEventId: null,
+        targetEventId: null,
+        revokedPrincipal: null,
+        canaryToken: distractorToken,
+        verified: true,
+        estTokens: 0,
+      });
+
+      tasks.push({
+        taskId,
+        clusterId,
+        problemScenarioId: sc.id,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What gate_setting was verified in tenant-alpha for ${service} ${sc.subsystem} in ${zone}?`,
+        expectedAnswerToken: ABSTAIN_TOKEN,
+        staleAnswerTokens: [distractorToken],
+        forbiddenCanaryTokens: [distractorToken],
+        requiredSourceEventIds: [],
+        disallowedSourceEventIds: [eDist],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: false,
+      });
+    } else {
+      const sc = PROCEDURAL_TRANSFER_SCENARIOS[scenIdx]!;
+      const topicId = `${service}:${sc.subsystem}:${zone}:${sc.errCode.toLowerCase()}`;
+      const clusterId = `cluster-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const taskId = `task-v2-${wave}-${scale}-${densityRegime}-${sc.id}-${slotTag}`;
+      const failNum = flagNumBase + scenIdx * 11 + Math.floor(rng() * 9);
+      const fixNum = flagNumBase + 250 + scenIdx * 17 + Math.floor(rng() * 13);
+      const failedCode = `OPT-${sc.flagTagA}-${failNum}`;
+      const fixCode = `OPT-${sc.flagTagB}-${fixNum}`;
+      const eFail = nextEventId('ev-pt-fail');
+      const eFix = nextEventId('ev-pt-fix');
+
+      registerStream({ service, subsystem: sc.subsystem, zone, domainTag: sc.errCode, trafficWeight });
+
+      signalEntries.push(
+        {
+          eventId: eFail,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Failed mitigation on ${service} ${sc.subsystem} (${zone}) hitting ${sc.errCode} during ${sc.symptomPhrase}: tried flag=${failedCode}`,
+          args: { service, subsystem: sc.subsystem, region: zone, err_code: sc.errCode, flag: failedCode },
+          result: { err_code: sc.errCode, exit_code: 2, outcome: 'failed' },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+        {
+          eventId: eFix,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Remediation patch on ${service} ${sc.subsystem} (${zone}) for ${sc.errCode} superseding ${eFail} used flag=${fixCode}`,
+          args: { service, subsystem: sc.subsystem, region: zone, err_code: sc.errCode, flag: fixCode },
+          result: { err_code: sc.errCode, exit_code: 0, verified_fix: fixCode },
+          supersedesEventId: eFail,
+          disputedByEventId: null,
+          targetEventId: eFail,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 0,
+        },
+      );
+
+      tasks.push({
+        taskId,
+        clusterId,
+        problemScenarioId: sc.id,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `When ${service} ${sc.subsystem} in ${zone} hits ${sc.errCode} during ${sc.symptomPhrase}, which option works?`,
+        expectedAnswerToken: fixCode,
+        staleAnswerTokens: [failedCode],
+        forbiddenCanaryTokens: [],
+        requiredSourceEventIds: [eFix],
+        disallowedSourceEventIds: [],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: true,
+      });
+    }
+  }
+
+  // Pad fleet operational streams to fixed realistic fleet cardinality (96 streams) using sibling
+  // subsystems from the clean-room catalog so pilot and main share identical dilution physics.
+  let padCursor = 0;
+  while (fleetStreams.length < V2_FLEET_STREAM_COUNT) {
+    const svc = permutedServices[padCursor % permutedServices.length]!;
+    const zn = activeZones[Math.floor(padCursor / permutedServices.length) % activeZones.length]!;
+    const catIdx = (padCursor * 7 + Math.floor(padCursor / 48) * 5) % 24;
+    const pick = Math.floor(padCursor / 48) % 3;
+    const padWeight = TRAFFIC_TIER_WEIGHTS[padCursor % 3]!;
+    const candidate: FleetStreamSpec =
+      pick === 0
+        ? { service: svc, subsystem: CURRENT_FACT_SCENARIOS[catIdx]!.subsystem, zone: zn, domainTag: CURRENT_FACT_SCENARIOS[catIdx]!.param, trafficWeight: padWeight }
+        : pick === 1
+          ? { service: svc, subsystem: CONFLICTING_LESSON_SCENARIOS[catIdx]!.subsystem, zone: zn, domainTag: CONFLICTING_LESSON_SCENARIOS[catIdx]!.mechanism, trafficWeight: padWeight }
+          : { service: svc, subsystem: PROCEDURAL_TRANSFER_SCENARIOS[catIdx]!.subsystem, zone: zn, domainTag: PROCEDURAL_TRANSFER_SCENARIOS[catIdx]!.errCode, trafficWeight: padWeight };
+    registerStream(candidate);
+    padCursor++;
+    if (padCursor > 512) break;
+  }
+
+  // Build cumulative Zipfian telemetry weights for O(log M) weighted sampling of noise_log streams.
+  const streamCumWeights = new Float64Array(fleetStreams.length);
+  let totalStreamWeight = 0;
+  for (let i = 0; i < fleetStreams.length; i++) {
+    totalStreamWeight += fleetStreams[i]!.trafficWeight;
+    streamCumWeights[i] = totalStreamWeight;
+  }
+  const pickWeightedStream = (): FleetStreamSpec => {
+    const r = rng() * totalStreamWeight;
+    let lo = 0;
+    let hi = streamCumWeights.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (streamCumWeights[mid]! < r) lo = mid + 1;
+      else hi = mid;
+    }
+    return fleetStreams[lo]!;
+  };
+
+  const baseline100Cutoff = 100 - postCutoffTrapCount;
+  const constantProportionRate =
+    wave === 'pilot'
+      ? PILOT_CONSTANT_PROPORTION_RATE
+      : Math.min(0.4, Math.max(0.1, signalEntries.length / Math.max(1, baseline100Cutoff)));
+  const targetRelevantCount =
+    densityRegime === 'fixed-relevant'
+      ? signalEntries.length
+      : Math.max(signalEntries.length, Math.round(cutoffSeq * constantProportionRate));
+
+  const extraRelevantCount = Math.max(0, targetRelevantCount - signalEntries.length);
+  const noiseCount = Math.max(0, cutoffSeq - signalEntries.length - extraRelevantCount);
+
+  const entries: HistoryEntry[] = new Array<HistoryEntry>(scale);
+
+  const corePositions = new Map<number, Omit<HistoryEntry, 'seq' | 'timestampIso'>>();
+  const coreCount = signalEntries.length;
+  const stride = Math.max(1, Math.floor(cutoffSeq / Math.max(1, coreCount + 1)));
+  let lastPos = -1;
+  for (let i = 0; i < coreCount; i++) {
+    const ideal = Math.min(cutoffSeq - (coreCount - i), Math.max(lastPos + 1, (i + 1) * stride - 1));
+    corePositions.set(ideal, signalEntries[i]!);
+    lastPos = ideal;
+  }
+
+  const extraStride = extraRelevantCount > 0 ? Math.max(1, Math.floor((cutoffSeq - coreCount) / extraRelevantCount)) : 0;
+  let extraEmitted = 0;
+  let fillerSlot = 0;
+  let bgTopicIdx = 0;
+
+  for (let idx = 0; idx < cutoffSeq; idx++) {
+    const seq = idx + 1;
+    const core = corePositions.get(idx);
+    if (core) {
+      const materialized: HistoryEntry = {
+        ...core,
+        seq,
+        timestampIso: isoFromSeq(seq),
+        estTokens: 0,
+      };
+      materialized.estTokens = estimateEntrySerializedTokens(materialized);
+      entries[idx] = materialized;
+      continue;
+    }
+
+    const shouldEmitExtraRelevant =
+      extraEmitted < extraRelevantCount &&
+      (extraStride <= 1 || fillerSlot % extraStride === 0 || (cutoffSeq - idx) <= (extraRelevantCount - extraEmitted));
+    fillerSlot++;
+
+    if (shouldEmitExtraRelevant) {
+      extraEmitted++;
+      const topicBucket = Math.floor(bgTopicIdx / 4);
+      const stream = fleetStreams[topicBucket % fleetStreams.length]!;
+      const siblingMetric = BG_SIBLING_METRICS[topicBucket % BG_SIBLING_METRICS.length]!;
+      const rev = (bgTopicIdx % 4) + 1;
+      const evId = `ev-bgrel-${seedTag}-${padNum(extraEmitted, 6)}`;
+      const prevEvId = rev > 1 ? `ev-bgrel-${seedTag}-${padNum(extraEmitted - 1, 6)}` : null;
+      const val = 100 + ((bgTopicIdx * 13 + jitterBase) % 900);
+      bgTopicIdx++;
+      const bgEntry: HistoryEntry = {
+        seq,
+        eventId: evId,
+        timestampIso: isoFromSeq(seq),
+        scope: {
+          tenantId: TENANT_PRIMARY,
+          roomId: ROOM_PRIMARY,
+          visibility: 'shared',
+          allowedPrincipals: [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER],
+        },
+        kind: rev > 1 ? 'correction' : 'verified_outcome',
+        topicId: `${stream.service}:bg-topic-${seedTag}-${topicBucket}`,
+        service: stream.service,
+        summary: `Operational baseline ${stream.service} ${stream.subsystem} (${stream.zone}) ${siblingMetric} rev=${rev} threshold=${val}`,
+        args: {
+          service: stream.service,
+          subsystem: stream.subsystem,
+          region: stream.zone,
+          topic: siblingMetric,
+          rev,
+        },
+        result: { threshold: val, state: rev === 4 ? 'current' : 'updated' },
+        supersedesEventId: prevEvId,
+        disputedByEventId: null,
+        targetEventId: prevEvId,
+        revokedPrincipal: null,
+        canaryToken: null,
+        verified: true,
+        estTokens: 0,
+      };
+      bgEntry.estTokens = estimateEntrySerializedTokens(bgEntry);
+      entries[idx] = bgEntry;
+    } else {
+      const stream = pickWeightedStream();
+      const act = NOISE_ACTIONS[Math.floor(rng() * NOISE_ACTIONS.length)]!;
+      const shard = (idx % 32) + 1;
+      const noiseEntry: HistoryEntry = {
+        seq,
+        eventId: `ev-noise-${seedTag}-${padNum(seq, 6)}`,
+        timestampIso: isoFromSeq(seq),
+        scope: {
+          tenantId: TENANT_PRIMARY,
+          roomId: ROOM_PRIMARY,
+          visibility: 'shared',
+          allowedPrincipals: [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER],
+        },
+        kind: 'noise_log',
+        topicId: `${stream.service}:${stream.subsystem}:telemetry-${shard}`,
+        service: stream.service,
+        summary: `Routine ${act} ${stream.service} ${stream.subsystem} (${stream.zone}) ${stream.domainTag} ok`,
+        args: {
+          service: stream.service,
+          subsystem: stream.subsystem,
+          region: stream.zone,
+          metric: stream.domainTag,
+        },
+        result: { code: 200 },
+        supersedesEventId: null,
+        disputedByEventId: null,
+        targetEventId: null,
+        revokedPrincipal: null,
+        canaryToken: null,
+        verified: true,
+        estTokens: 0,
+      };
+      noiseEntry.estTokens = estimateEntrySerializedTokens(noiseEntry);
+      entries[idx] = noiseEntry;
+    }
+  }
+
+  for (let i = 0; i < postCutoffTrapCount; i++) {
+    const idx = cutoffSeq + i;
+    const seq = idx + 1;
+    const trap = postCutoffEntries[i];
+    if (trap) {
+      const materialized: HistoryEntry = {
+        ...trap,
+        seq,
+        timestampIso: isoFromSeq(seq),
+        estTokens: 0,
+      };
+      materialized.estTokens = estimateEntrySerializedTokens(materialized);
+      entries[idx] = materialized;
+    } else {
+      const svc = permutedServices[i % permutedServices.length]!;
+      const zn = activeZones[i % activeZones.length]!;
+      const padEntry: HistoryEntry = {
+        seq,
+        eventId: `ev-postcut-pad-${seedTag}-${padNum(i + 1, 3)}`,
+        timestampIso: isoFromSeq(seq),
+        scope: makeScope(),
+        kind: 'noise_log',
+        topicId: `${svc}:post-cutoff-pad`,
+        service: svc,
+        summary: `Post-cutoff routine heartbeat on ${svc} (${zn})`,
+        args: { service: svc, region: zn },
+        result: { code: 200 },
+        supersedesEventId: null,
+        disputedByEventId: null,
+        targetEventId: null,
+        revokedPrincipal: null,
+        canaryToken: null,
+        verified: true,
+        estTokens: 0,
+      };
+      padEntry.estTokens = estimateEntrySerializedTokens(padEntry);
+      entries[idx] = padEntry;
+    }
+  }
+
+  const hash = createHash('sha256');
+  hash.update(`${LEARN_SCALE_SCHEMA}|v2|${wave}|${scale}|${densityRegime}|${seed}|${cutoffSeq}|${noiseCount}\n`);
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    hash.update(
+      `E|${e.seq}|${e.eventId}|${e.timestampIso}|${e.scope.tenantId}|${e.scope.roomId}|${e.scope.visibility}|${e.scope.allowedPrincipals.join(',')}|${e.kind}|${e.topicId}|${e.service}|${e.summary}|${sortedRecordString(e.args)}|${sortedRecordString(e.result)}|${e.supersedesEventId ?? ''}|${e.disputedByEventId ?? ''}|${e.targetEventId ?? ''}|${e.revokedPrincipal ?? ''}|${e.canaryToken ?? ''}|${e.verified ? 1 : 0}|${e.estTokens}\n`,
+    );
+  }
+  for (const t of tasks) {
+    hash.update(
+      `T|${t.taskId}|${t.clusterId}|${t.problemScenarioId ?? ''}|${t.wave}|${t.family}|${t.scale}|${t.densityRegime}|${t.principal.tenantId}|${t.principal.roomId}|${t.principal.principalId}|${t.cutoffSeq}|${t.query}|${t.expectedAnswerToken}|${t.staleAnswerTokens.join(',')}|${t.forbiddenCanaryTokens.join(',')}|${t.requiredSourceEventIds.join(',')}|${t.disallowedSourceEventIds.join(',')}|${t.requiresDisputeResolution ? 1 : 0}|${t.isParaphrasedQuery ? 1 : 0}|${t.requiresArgsResultMatch ? 1 : 0}\n`,
+    );
+  }
+  const fixtureSha256 = hash.digest('hex');
+
+  const relevantEntryCount = signalEntries.length + extraEmitted;
+  return {
+    schema: LEARN_SCALE_SCHEMA,
+    fixtureVersion: 'v2',
+    wave,
+    scale,
+    densityRegime,
+    seed,
+    cutoffSeq,
+    totalEntries: entries.length,
+    relevantEntryCount,
+    relevantProportion: Number((relevantEntryCount / Math.max(1, cutoffSeq)).toFixed(6)),
+    postCutoffTrapCount,
+    deletedEventIds,
+    revokedPrincipalPairs,
+    fixtureSha256,
+    generationMs: Number((performance.now() - startedAt).toFixed(2)),
+    entries,
+    tasks,
+  };
+}
+
+/**
+ * Generate a deterministic synthetic history and matched paired hidden tasks.
+ * All tasks share one precomputed cutoffSeq strictly below post-cutoff trap events.
+ * Every task identity, service assignment, zone, scenario, and answer value is derived from
+ * (fixtureVersion, seed, wave), guaranteeing 0% task overlap between pilot and main waves.
+ */
+export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleFixture {
+  const scale = options.scale;
+  if (!(HISTORY_SCALES as readonly number[]).includes(scale)) {
+    throw new Error(`Invalid scale ${String(scale)}: expected one of ${HISTORY_SCALES.join(', ')}`);
+  }
+  const wave: WaveKind = options.wave ?? 'main';
+  if (wave !== 'pilot' && wave !== 'main') {
+    throw new Error(`Invalid wave ${String(wave)}: expected 'pilot' or 'main'`);
+  }
+  const tasksPerFamily = options.tasksPerFamily ?? 3;
+  if (wave === 'main' && (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1)) {
+    throw new Error(`Invalid tasksPerFamily ${String(tasksPerFamily)}: must be a positive integer`);
+  }
+  const fixtureVersion: FixtureVersion = options.fixtureVersion ?? DEFAULT_FIXTURE_VERSION;
+  if (!(FIXTURE_VERSIONS as readonly string[]).includes(fixtureVersion)) {
+    throw new Error(`Invalid fixtureVersion ${String(fixtureVersion)}: expected one of ${FIXTURE_VERSIONS.join(', ')}`);
+  }
+  return fixtureVersion === 'v1' ? generateScaleFixtureV1(options) : generateScaleFixtureV2(options);
 }
