@@ -56,6 +56,9 @@
  * eval/data/cat9-workflows-v1/scenarios.json.
  *
  * Usage: bun eval/runner/cat9-workflows.ts --checks [--gbrain <checkout>[@ref]] [--scenarios <file>] [--only id,id] [--output <dir>] [--keep] [--json]
+ *        GBRAIN_EVAL_ENGINE=postgres|rust picks the engine of the checks' brains (default PGLite). Postgres needs an admin
+ *        URL (--pg-url or LIFECYCLE_PG_URL) and makes one scratch database per brain; Rust uses GBRAIN_RUST_ENGINE_ADDON.
+ *        A check the engine refuses with engine_capability_missing is not run (NOT COVERED), never a fail.
  */
 
 import type { Anthropic } from '@anthropic-ai/sdk';
@@ -95,12 +98,18 @@ import {
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
 import { gbrainSpecFrom, overlaySummary, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
 import { emitBundle, type Transcript, type Scorecard, type JudgeNote } from './recorder.ts';
+import { EVAL_ENGINE_REFUSED_EXIT, evalEngineKind, rustEngineEnv } from './eval-engine.ts';
 import {
   cliExec,
+  pgliteBrainInit,
+  postgresBrainInit,
   runScenarioChecks,
+  rustBrainInit,
   scenarioStatus,
   summarizeChecks,
   validateChecks,
+  type Cat9BrainEngine,
+  type Cat9BrainInit,
   type Cat9Check,
   type Cat9CheckRow,
   type Cat9Requirement,
@@ -658,7 +667,7 @@ export interface Cat9ChecksReport {
   gbrain_version: string;
   /** The commit actually run: the overlay's commit, or the declared pin. */
   gbrain_commit: string;
-  engine: 'pglite';
+  engine: Cat9BrainEngine;
   summary: ReturnType<typeof summarizeChecks>;
   scenarios: Cat9ChecksScenarioRow[];
 }
@@ -668,6 +677,8 @@ export interface RunCat9ChecksOptions {
   catalogPath: string;
   exec: GbrainExec;
   gbrain: { version: string; commit: string };
+  /** How each brain is created; default PGLite. */
+  brainInit?: Cat9BrainInit;
   only?: string[];
   tmpRoot?: string;
   keep?: boolean;
@@ -685,7 +696,7 @@ export function runCat9Checks(o: RunCat9ChecksOptions): Cat9ChecksReport {
   }
   const scenarios: Cat9ChecksScenarioRow[] = [];
   for (const s of picked) {
-    const rows = runScenarioChecks(s, { exec: o.exec, corpusDir, tmpRoot: o.tmpRoot, keep: o.keep });
+    const rows = runScenarioChecks(s, { exec: o.exec, brainInit: o.brainInit, corpusDir, tmpRoot: o.tmpRoot, keep: o.keep });
     const status = scenarioStatus(rows);
     o.log?.(`[cat9 checks] ${s.id}: ${status}${rows.length ? ` (${rows.map(r => `${r.check_id}=${r.status}`).join(', ')})` : ''}`);
     scenarios.push({ scenario_id: s.id, workflow: s.workflow, status, checks: rows });
@@ -694,16 +705,27 @@ export function runCat9Checks(o: RunCat9ChecksOptions): Cat9ChecksReport {
     ran_at: new Date().toISOString(),
     gbrain_version: o.gbrain.version,
     gbrain_commit: o.gbrain.commit,
-    engine: 'pglite',
+    engine: o.brainInit?.engine ?? 'pglite',
     summary: summarizeChecks(scenarios.flatMap(s => s.checks)),
     scenarios,
   };
 }
 
+const ENGINE_LABEL: Record<Cat9BrainEngine, string> = { pglite: 'PGLite', postgres: 'Postgres', rust: 'Rust' };
+
+/** The brain init GBRAIN_EVAL_ENGINE asks for: Postgres needs an admin URL (--pg-url or LIFECYCLE_PG_URL). */
+export function cat9BrainInitFor(kind: Cat9BrainEngine, pgAdminUrl: string | undefined): Cat9BrainInit {
+  if (kind === 'postgres') {
+    if (!pgAdminUrl) throw new Error('GBRAIN_EVAL_ENGINE=postgres needs an admin URL to create scratch databases (--pg-url or LIFECYCLE_PG_URL)');
+    return postgresBrainInit(pgAdminUrl);
+  }
+  return kind === 'rust' ? rustBrainInit() : pgliteBrainInit();
+}
+
 /** Markdown table of a checks report: one row per check. */
 export function renderChecksTable(r: Cat9ChecksReport): string {
   const lines = [
-    `gbrain ${r.gbrain_version} (${r.gbrain_commit.slice(0, 10)}), PGLite, keyword-only, no judge`,
+    `gbrain ${r.gbrain_version} (${r.gbrain_commit.slice(0, 10)}), ${ENGINE_LABEL[r.engine]}, keyword-only, no judge`,
     '',
     '| Scenario | Check | Result | Finding |',
     '|---|---|---|---|',
@@ -736,11 +758,13 @@ async function mainChecks(argv: string[]): Promise<number> {
   const gut: GbrainUnderTest = resolveGbrainUnderTest(gbrainSpecFrom(argv));
   const commit = gut.overlay?.build.commit ?? gbrainPin();
   const log = (l: string) => console.error(l);
-  log(`# Cat 9 free checks: gbrain ${gut.version} (${gut.overlay ? `overlay ${commit.slice(0, 10)}` : 'pinned'}), PGLite, no judge`);
+  const kind = evalEngineKind() as Cat9BrainEngine;
+  const brainInit = cat9BrainInitFor(kind, argValue(argv, '--pg-url') ?? process.env.LIFECYCLE_PG_URL);
+  log(`# Cat 9 free checks: gbrain ${gut.version} (${gut.overlay ? `overlay ${commit.slice(0, 10)}` : 'pinned'}), ${ENGINE_LABEL[kind]}, no judge`);
   const startedAt = new Date().toISOString();
   const only = argValue(argv, '--only')?.split(',').filter(Boolean);
   const report = runCat9Checks({
-    catalog, catalogPath, exec: cliExec(gut.root), gbrain: { version: gut.version, commit }, only, keep: argv.includes('--keep'), log,
+    catalog, catalogPath, exec: cliExec(gut.root, undefined, kind === 'rust' ? rustEngineEnv() : {}), brainInit, gbrain: { version: gut.version, commit }, only, keep: argv.includes('--keep'), log,
   });
   const errorRows = report.scenarios.flatMap(s => s.checks.filter(c => c.status === 'error'));
   const ran = report.scenarios.flatMap(s => s.checks).filter(c => c.status !== 'not_run');
@@ -749,7 +773,7 @@ async function mainChecks(argv: string[]): Promise<number> {
   const output = argValue(argv, '--output');
   const path = output ? join(output, 'receipt.json') : receiptPath(CAT9_CHECKS_CATEGORY);
   writeReceipt(path, {
-    ...noModelSpend('hermetic: provider keys stripped, keyword-only PGLite brains, gbrain CLI only; no model and no judge'),
+    ...noModelSpend(`hermetic: provider keys stripped, keyword-only ${ENGINE_LABEL[kind]} brains, gbrain CLI only; no model and no judge`),
     schema_version: RECEIPT_SCHEMA_VERSION,
     benchmark_version: BENCHMARK_VERSION,
     category: CAT9_CHECKS_CATEGORY,
@@ -767,7 +791,7 @@ async function mainChecks(argv: string[]): Promise<number> {
     gbrain_pin: gbrainPin(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
     resolved_config: {
-      engine: 'pglite (gbrain init --pglite, one fresh brain per scenario and brain name)',
+      engine: `${kind} (${{ pglite: 'gbrain init --pglite', postgres: 'gbrain init --url on a scratch database', rust: 'a rust config, then gbrain init --migrate-only' }[kind]}, one fresh brain per scenario and brain name)`,
       embeddings: 'none: keyword-only brain, provider keys stripped from the child environment',
       catalog: catalogIdentity(catalogPath),
       only: only ?? null,
@@ -781,7 +805,10 @@ async function mainChecks(argv: string[]): Promise<number> {
   if (argv.includes('--json')) console.log(JSON.stringify(report, null, 2));
   else console.log(renderChecksTable(report));
   log(`[cat9 checks] receipt: ${path}`);
-  return errorRows.length > 0 ? 1 : 0;
+  if (errorRows.length > 0) return 1;
+  // Nothing ran because the engine refused every scenario: unavailable, not a pass.
+  const refused = report.scenarios.flatMap(sc => sc.checks).some(c => c.reasons.some(r => r.startsWith('NOT COVERED')));
+  return ran.length === 0 && refused ? EVAL_ENGINE_REFUSED_EXIT : 0;
 }
 
 if (import.meta.main) {

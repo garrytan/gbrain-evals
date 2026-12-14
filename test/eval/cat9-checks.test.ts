@@ -17,10 +17,12 @@ import {
   jsonPath,
   parseJsonOutput,
   runScenarioChecks,
+  rustBrainInit,
   scenarioStatus,
   substitute,
   substituteDeep,
   validateChecks,
+  type Cat9BrainInit,
   type Cat9CheckedScenario,
   type ExecResult,
   type GbrainExec,
@@ -34,6 +36,7 @@ import {
   loadCat9Catalog,
   renderChecksTable,
   runCat9,
+  cat9BrainInitFor,
   runCat9Checks,
   validateCatalog,
   type Cat9Catalog,
@@ -286,6 +289,50 @@ describe('Cat 9 checks: runScenarioChecks with a stub CLI', () => {
     expect(calls.filter(c => c.argv[0] !== 'init')).toHaveLength(0);
   });
 
+  test('a brain init other than PGLite creates each brain and cleans up once; datastore steps refuse it', () => {
+    const { exec, calls } = stubExec(() => ok('[]'));
+    const inits: string[] = [];
+    let cleaned = 0;
+    const custom: Cat9BrainInit = { engine: 'postgres', init: (x, home, root) => { inits.push(home); return x(['init', '--url', 'x', '--non-interactive'], { home, cwd: root }); }, cleanup: () => { cleaned++; } };
+    const rows = runScenarioChecks({
+      id: 's-engine', setup: [{ run: ['import', '{corpus}/default'], brain: 'A' }],
+      checks: [{ id: 'b', description: 'd', run: ['stats', '--json'], brain: 'B', expect: { exit: 'zero' } }],
+    }, { exec, corpusDir: tinyCorpus(), brainInit: custom });
+    expect(rows.map(r => r.status)).toEqual(['pass']);
+    expect(inits).toHaveLength(2);
+    expect(cleaned).toBe(1);
+    expect(calls.filter(c => c.argv[0] === 'init').map(c => c.argv[1])).toEqual(['--url', '--url']);
+    const moved = runScenarioChecks({
+      id: 's-engine-ds', setup: [{ remove_datastore: 'A' }],
+      checks: [{ id: 'c', description: 'd', run: ['stats'], expect: { exit: 'zero' } }],
+    }, { exec, corpusDir: tinyCorpus(), brainInit: custom });
+    expect(moved[0].status).toBe('error');
+    expect(moved[0].reasons[0]).toContain('PGLite only');
+  });
+
+  test('an engine_capability_missing refusal is not_run (NOT COVERED), never a fail or a harness error', () => {
+    const refusal = { exit: 1, stdout: '', stderr: "engine_capability_missing: This brain's engine does not support executeRaw yet" };
+    const { exec } = stubExec(argv => (argv[0] === 'tag' ? refusal : ok('[]')));
+    const rows = runScenarioChecks({
+      id: 's-refused', checks: [{ id: 'tag', description: 'd', run: ['tag', 'a', 'b'], expect: { exit: 'zero' } }],
+    }, { exec, corpusDir: tinyCorpus(), brainInit: rustBrainInit() });
+    expect(rows[0].status).toBe('not_run');
+    expect(rows[0].reasons[0]).toStartWith('NOT COVERED (engine_not_supported_by_runner): the rust engine refused: engine_capability_missing');
+    const setupRefused = runScenarioChecks({
+      id: 's-refused-setup', setup: [{ run: ['tag', 'a', 'b'] }],
+      checks: [{ id: 'c', description: 'd', run: ['stats'], expect: { exit: 'zero' } }],
+    }, { exec, corpusDir: tinyCorpus(), brainInit: rustBrainInit() });
+    expect(setupRefused[0].status).toBe('not_run');
+    expect(setupRefused[0].reasons[0]).toContain('NOT COVERED');
+  });
+
+  test('cat9BrainInitFor: postgres needs an admin URL; pglite and rust need none', () => {
+    expect(() => cat9BrainInitFor('postgres', undefined)).toThrow('admin URL');
+    expect(cat9BrainInitFor('postgres', 'postgres://u@localhost:1/postgres').engine).toBe('postgres');
+    expect(cat9BrainInitFor('rust', undefined).engine).toBe('rust');
+    expect(cat9BrainInitFor('pglite', undefined).datastore?.('/h')).toBe('/h/.gbrain/brain.pglite');
+  });
+
   test('a manual setup step marks every check not_run without building a brain', () => {
     const { exec, calls } = stubExec(() => ok('{}'));
     const rows = runScenarioChecks({
@@ -379,9 +426,9 @@ function markdownFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('Cat 9 catalog (eval/data/cat9-workflows-v1)', () => {
-  test('validates, with 24 scenarios across the five workflows', () => {
+  test('validates, with 25 scenarios across the five workflows', () => {
     expect(validateCatalog(catalog)).toEqual([]);
-    expect(catalog.scenarios).toHaveLength(24);
+    expect(catalog.scenarios).toHaveLength(25);
     for (const w of new Set(catalog.scenarios.map(s => s.workflow))) expect(ALL_WORKFLOWS).toContain(w);
   });
 

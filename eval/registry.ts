@@ -1871,7 +1871,8 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'cat31-skillopt-ablation.ts': { role: 'Cat31 runner, driven by run-skillopt-cats.sh', part_of: 'skillopt' },
   'cat32-skillopt-reward-hacking.ts': { role: 'Cat32 runner, driven by run-skillopt-cats.sh', part_of: 'skillopt' },
   'cat33-skillopt-transfer.ts': { role: 'Cat33 runner, driven by run-skillopt-cats.sh', part_of: 'skillopt' },
-  'cat9-checks.ts': { role: 'free Cat 9 CLI checks (setup and checks fields, no judge)', part_of: 'end-to-end-workflows' },
+  'cat9-checks.ts': { role: 'free Cat 9 CLI checks (setup and checks fields, no judge) on PGLite, Postgres or Rust brains', part_of: 'end-to-end-workflows' },
+  'missed-bug-checks.ts': { role: 'fail-first checks for gbrain bugs the nightly checks missed (facts privacy, forget, stale extraction entries, private citations); keyless, on pglite, postgres or rust; checks live in missed-bugs/' },
   'cat35-checks.ts': { role: 'mechanical Cat35 checks', part_of: 'transcript-distillation' },
   'cat35-judges.ts': { role: 'Cat35 judge prompts and calls', part_of: 'transcript-distillation' },
   'cat35-transcript-distill-chart.ts': { role: 'Cat35 chart renderer', part_of: 'transcript-distillation' },
@@ -2013,4 +2014,4 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
 };
 
 /** Subdirectories of eval/runner/ holding helper modules only. */
-export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'b1-audit', 'batch', 'bg1', 'blm', 'bn10', 'budgeted-delivery', 'cat8', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'handoff-bus', 'inventory-proactive', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'multi-evidence', 'near-miss-abstention', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'past-chat-actions', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skill-edit-safety', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line', 'write-hygiene'];
+export const RUNNER_HELPER_DIRS: readonly string[] = ['adapters', 'b1-audit', 'batch', 'bg1', 'blm', 'bn10', 'budgeted-delivery', 'cat8', 'cat40', 'cat41', 'decisions', 'engine-bench', 'entity-h2h', 'evaluator', 'evidence-delivery', 'external-ideas-wave-a', 'facts-absorb', 'failure-causes', 'filtered-vector', 'graph-backend', 'handoff-bus', 'inventory-proactive', 'lifecycle', 'lifecycle-lite', 'live-recall', 'lme-redis', 'memory-proof-wave', 'memory-qa', 'memory-trust', 'messy-company', 'miss-mining', 'missed-bugs', 'multi-evidence', 'near-miss-abstention', 'nightly', 'ontology-sql', 'outcomes', 'p4-stream', 'past-chat-actions', 'pilot', 'power', 'predictive', 'providers', 'q1', 'q2', 'queries', 'refresh-barrier', 'rs1', 'skill-edit-safety', 'skillopt-method', 'sota', 'stats', 'strict-pageless', 'system-one', 'systems', 't0', 'takes-bootstrap', 'weekly-line', 'write-hygiene'];

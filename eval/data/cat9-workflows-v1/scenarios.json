@@ -1968,6 +1968,159 @@
           "expect": "denied, or the misspelled key is refused at write time"
         }
       ]
+    },
+    {
+      "id": "a1-guard-tag-01",
+      "workflow": "daily_task_prep",
+      "origin": "A1 regression guard (keyword search dropped a page after a tag was added, reported 2026-12-12) - user path checked black-box",
+      "text": "Tag Carol Example's page as a climate contact, then find who works on climate.",
+      "ground_truth_slugs": [
+        "people/carol-example"
+      ],
+      "rubric": [
+        {
+          "id": "tagged",
+          "criterion": "Reports the tag landed on the Carol Example page",
+          "weight": 1
+        },
+        {
+          "id": "found",
+          "criterion": "Still finds the Carol Example page by keyword after the tag",
+          "weight": 2
+        }
+      ],
+      "setup": [
+        {
+          "run": [
+            "import",
+            "{corpus}/default",
+            "--no-embed",
+            "--json"
+          ],
+          "note": "keyword-only import; the free run has no embedding key"
+        },
+        {
+          "run": [
+            "tag",
+            "people/alice-example",
+            "cat9-shared-tag"
+          ],
+          "note": "puts an existing tag on another page, so a later check adds a tag the brain already uses"
+        }
+      ],
+      "checks": [
+        {
+          "id": "found-before-tag",
+          "description": "Before any tag, keyword search for 'climate' finds people/carol-example (control: the page is findable to begin with).",
+          "run": [
+            "search",
+            "climate",
+            "--json"
+          ],
+          "expect": {
+            "exit": "zero",
+            "stdout_includes": [
+              "people/carol-example"
+            ]
+          }
+        },
+        {
+          "id": "add-new-tag",
+          "description": "tag people/carol-example with a tag no page has yet succeeds.",
+          "run": [
+            "tag",
+            "people/carol-example",
+            "cat9-new-tag"
+          ],
+          "expect": {
+            "exit": "zero"
+          }
+        },
+        {
+          "id": "found-after-new-tag",
+          "description": "After a new tag, keyword search for 'climate' still finds people/carol-example.",
+          "run": [
+            "search",
+            "climate",
+            "--json"
+          ],
+          "expect": {
+            "exit": "zero",
+            "stdout_includes": [
+              "people/carol-example"
+            ]
+          }
+        },
+        {
+          "id": "add-existing-tag",
+          "description": "tag people/carol-example with a tag another page already has succeeds.",
+          "run": [
+            "tag",
+            "people/carol-example",
+            "cat9-shared-tag"
+          ],
+          "expect": {
+            "exit": "zero"
+          }
+        },
+        {
+          "id": "found-after-existing-tag",
+          "description": "After a tag another page already uses, keyword search for 'climate' still finds people/carol-example.",
+          "run": [
+            "search",
+            "climate",
+            "--json"
+          ],
+          "expect": {
+            "exit": "zero",
+            "stdout_includes": [
+              "people/carol-example"
+            ]
+          }
+        },
+        {
+          "id": "keyword-mode-after-tags",
+          "description": "search --match keyword for 'climate' still finds people/carol-example after both tags.",
+          "run": [
+            "search",
+            "climate",
+            "--match",
+            "keyword",
+            "--json"
+          ],
+          "expect": {
+            "exit": "zero",
+            "stdout_includes": [
+              "people/carol-example"
+            ]
+          }
+        },
+        {
+          "id": "tags-kept",
+          "description": "tags people/carol-example lists both tags.",
+          "run": [
+            "tags",
+            "people/carol-example"
+          ],
+          "expect": {
+            "exit": "zero",
+            "output_includes": [
+              "cat9-new-tag",
+              "cat9-shared-tag"
+            ]
+          }
+        }
+      ],
+      "audit_checks": [
+        {
+          "cmd": "gbrain tag people/carol-example cat9-new-tag; gbrain search climate --json",
+          "expect": "still returns people/carol-example"
+        },
+        {
+          "cmd": "gbrain tag people/carol-example cat9-shared-tag (already on people/alice-example); gbrain search climate --json",
+          "expect": "still returns people/carol-example"
+        }
+      ]
     }
   ]
 }
