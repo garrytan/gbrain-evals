@@ -379,9 +379,9 @@ function markdownFiles(dir: string, out: string[] = []): string[] {
 }
 
 describe('Cat 9 catalog (eval/data/cat9-workflows-v1)', () => {
-  test('validates, with 24 scenarios across the five workflows', () => {
+  test('validates, with 25 scenarios across the five workflows', () => {
     expect(validateCatalog(catalog)).toEqual([]);
-    expect(catalog.scenarios).toHaveLength(24);
+    expect(catalog.scenarios).toHaveLength(25);
     for (const w of new Set(catalog.scenarios.map(s => s.workflow))) expect(ALL_WORKFLOWS).toContain(w);
   });
 
