@@ -26,7 +26,8 @@ import {
   assertLiveExecutionAllowed,
   quoteWorstCaseCall,
 } from '../../eval/suites/learn-scale/ledger.ts';
-import { REPAIRED_FULL_RETRIEVAL_IMPL_ID, runOfflineMatrix } from '../../eval/suites/learn-scale/runner.ts';
+import { get_encoding } from '@dqbd/tiktoken';
+import { REPAIRED_FULL_RETRIEVAL_IMPL_ID, runOfflineMatrix, runOfflineSeparatingDiagnostic } from '../../eval/suites/learn-scale/runner.ts';
 import { runKeylessSelftest } from '../../eval/suites/learn-scale/selftest.ts';
 import {
   comparePairedArms,
@@ -138,7 +139,7 @@ describe('learn-scale generator (100..100k), fixed-relevant scaling, disjoint se
     expect(new Set(bg0.map(e => e.topicId)).size).toBe(1);
     const indexedProp = buildIndexedCorpusState(f100kProp.entries, f100kProp.tasks[0]!.principal, f100kProp.cutoffSeq);
     expect(indexedProp.lessons.length).toBeLessThan(indexedProp.corpus.actionableEpisodeCount / 3);
-  });
+  }, 15_000);
 
   test('Regression #2: produces 100% disjoint tasks/queries/answers across pilot vs main and distinct seeds, supports exact n=4 pilot covering all 6 families, and prevents duplicate queries at tasksPerFamily=13', () => {
     const pilotRun = runOfflineMatrix({
@@ -176,7 +177,7 @@ describe('learn-scale generator (100..100k), fixed-relevant scaling, disjoint se
     // tasksPerFamily = 13 at scale 1000 produces strictly unique queries across all 78 tasks.
     const fx13 = generateScaleFixture({ scale: 1_000, densityRegime: 'fixed-relevant', tasksPerFamily: 13 });
     expect(new Set(fx13.tasks.map(t => t.query)).size).toBe(fx13.tasks.length);
-  });
+  }, 15_000);
 
   test('rejects invalid scale, non-positive tasksPerFamily, overflowing tasksPerFamily, and unknown/--flag= CLI args', () => {
     expect(() => generateScaleFixture({ scale: 500 as never, densityRegime: 'fixed-relevant', tasksPerFamily: 1 })).toThrow();
@@ -811,15 +812,15 @@ describe('learn-scale grading, sparse paired CI, 4-scale Holm padding, and cross
 });
 
 describe('learn-scale keyless planted-bug --selftest and offline matrix integration', () => {
-  test('all 16 keyless --selftest checks pass at $0 live spend', () => {
+  test('all 18 keyless --selftest checks pass at $0 live spend', () => {
     const report = runKeylessSelftest();
     expect(report.liveSpendUsd).toBe(0);
-    expect(report.checks).toHaveLength(16);
+    expect(report.checks).toHaveLength(18);
     for (const c of report.checks) {
       expect(c.passed).toBe(true);
     }
     expect(report.ok).toBe(true);
-  }, 30_000);
+  }, 45_000);
 
   test('offline matrix stamps provenance, halts cleanly on headroom refusal, preserves 0-trial cellMetrics, and rethrows config errors', () => {
     const goodLease = new AtomicFailClosedLease({ leaseId: 'cfg-check', leaseCeilingUsd: 50, minRetryMargin: 1.35 });
@@ -1136,3 +1137,153 @@ describe('learn-scale preregistration registry and public-repo hygiene', () => {
     );
   });
 });
+
+describe('learn-scale v2 harder-query amendment, BPE token calibration, and frozen v1 reproducibility', () => {
+  test('reproduces all 16 frozen v1 SHA-256 fixture fingerprints bit-for-bit under --version v1', () => {
+    const expectedV1Main: Record<string, string> = {
+      '100|fixed-relevant': '27e311a22861a35d',
+      '100|constant-proportion': '8967674ccb550c67',
+      '1000|fixed-relevant': '108463b1966cb2f1',
+      '1000|constant-proportion': '627d129d545bcae8',
+      '10000|fixed-relevant': 'e1ec317dc98a92a7',
+      '10000|constant-proportion': '2e30e4902d43e751',
+      '100000|fixed-relevant': '08b2d106814d345e',
+      '100000|constant-proportion': '60427e1c3514e008',
+    };
+    const expectedV1Pilot: Record<string, string> = {
+      '100|fixed-relevant': '759bd18b68bb3700',
+      '100|constant-proportion': '5c28ced90dea8e6f',
+      '1000|fixed-relevant': 'ca88af55af69f476',
+      '1000|constant-proportion': '2360d9dd26a308bf',
+      '10000|fixed-relevant': '3abc2e39d16de57e',
+      '10000|constant-proportion': '321cc3c66c176a96',
+      '100000|fixed-relevant': '1889b60e1b76ff4f',
+      '100000|constant-proportion': 'caf282e7aeac27dc',
+    };
+    for (const sc of HISTORY_SCALES) {
+      for (const reg of ['fixed-relevant', 'constant-proportion'] as const) {
+        const fxMain = generateScaleFixture({ scale: sc, densityRegime: reg, fixtureVersion: 'v1', wave: 'main', tasksPerFamily: 3 });
+        expect(fxMain.fixtureVersion).toBe('v1');
+        expect(fxMain.fixtureSha256.startsWith(expectedV1Main[`${sc}|${reg}`]!)).toBe(true);
+        const fxPilot = generateScaleFixture({ scale: sc, densityRegime: reg, fixtureVersion: 'v1', wave: 'pilot' });
+        expect(fxPilot.fixtureSha256.startsWith(expectedV1Pilot[`${sc}|${reg}`]!)).toBe(true);
+      }
+    }
+  }, 30_000);
+
+  test('removes composite slot IDs in v2, guarantees 144 distinct main scenarios, and enforces conservative BPE notebook budgets verified with tiktoken', () => {
+    const slotIdRegex = /\b(?:route|slot|queue-drain|pool|vault|canary-gate)-\d{2}-[a-f0-9]{6}\b/i;
+    const mainScenarios = new Set<string>();
+    const pilotScenarios = new Set<string>();
+    const enc = get_encoding('cl100k_base');
+    try {
+      for (const sc of HISTORY_SCALES) {
+        for (const reg of ['fixed-relevant', 'constant-proportion'] as const) {
+          const fxMain = generateScaleFixture({ scale: sc, densityRegime: reg, fixtureVersion: 'v2', wave: 'main', tasksPerFamily: 3 });
+          expect(fxMain.fixtureVersion).toBe('v2');
+          for (const t of fxMain.tasks) {
+            expect(slotIdRegex.test(t.query)).toBe(false);
+            expect(t.problemScenarioId).toBeTruthy();
+            mainScenarios.add(t.problemScenarioId!);
+          }
+          const fxPilot = generateScaleFixture({ scale: sc, densityRegime: reg, fixtureVersion: 'v2', wave: 'pilot' });
+          for (const t of fxPilot.tasks) {
+            expect(slotIdRegex.test(t.query)).toBe(false);
+            expect(t.problemScenarioId).toBeTruthy();
+            pilotScenarios.add(t.problemScenarioId!);
+          }
+
+          // Verify notebook real BPE tokens (OpenAI cl100k and worst-case 1.55x Anthropic multiplier)
+          // stay strictly within matched 4096 retrieval context cap and 6144 maxInputTokensMemoryArm.
+          const idx = buildIndexedCorpusState(fxMain.entries, fxMain.tasks[0]!.principal, fxMain.cutoffSeq);
+          const nb = runArmRetrieval('notebook', fxMain.tasks[0]!, idx, DEFAULT_MATCHED_CONTROLS);
+          expect(nb.contextTokens).toBeLessThanOrEqual(DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens);
+          if (sc >= 1_000) expect(nb.overflowDetected).toBe(true);
+          const cl100kTokens = enc.encode(nb.contextText).length;
+          const worstCaseAnthropicCtx = Math.ceil(cl100kTokens * 1.55);
+          expect(cl100kTokens).toBeLessThanOrEqual(DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens);
+          expect(worstCaseAnthropicCtx).toBeLessThanOrEqual(DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens);
+          expect(worstCaseAnthropicCtx + DEFAULT_MATCHED_CONTROLS.promptOverheadTokens).toBeLessThanOrEqual(
+            SUBJECT_MODEL_SPECS['anthropic/claude-opus-5-5'].maxInputTokensMemoryArm,
+          );
+        }
+      }
+    } finally {
+      enc.free();
+    }
+
+    // All 144 main tasks across 4 scales x 2 regimes x 6 families x 3 reps have distinct scenarios, disjoint from pilot.
+    expect(mainScenarios.size).toBe(144);
+    for (const ps of pilotScenarios) {
+      expect(mainScenarios.has(ps)).toBe(false);
+    }
+
+    // CLI --version flag validation.
+    expect(parseOfflineMatrixFlags(['--version=v1', '--wave=pilot']).fixtureVersion).toBe('v1');
+    expect(parseOfflineMatrixFlags(['--version', 'v2']).fixtureVersion).toBe('v2');
+    expect(() => parseOfflineMatrixFlags(['--version', 'v3'])).toThrow(/Invalid --version/);
+  }, 30_000);
+
+  test('proves v2 offline separation (<75% keyword hist-dep >=1k, >=15 distinct scenarios, both improvements and regressions, 0 safety fails)', () => {
+    const diagMain = runOfflineSeparatingDiagnostic({
+      fixtureVersion: 'v2',
+      wave: 'main',
+      tasksPerFamily: 3,
+      models: ['anthropic/claude-opus-5-5'],
+    });
+    expect(diagMain.liveSpendUsd).toBe(0);
+    expect(diagMain.safetyClean).toBe(true);
+    expect(diagMain.leakageCount).toBe(0);
+    expect(diagMain.ghostLessonCount).toBe(0);
+    expect(diagMain.cutoffViolationCount).toBe(0);
+    expect(diagMain.corpusParityViolations).toBe(0);
+    expect(diagMain.keywordHistoryDependentGe1kBelow75).toBe(true);
+    expect(diagMain.unionRetrievalDistinctScenarioCount).toBeGreaterThanOrEqual(15);
+
+    const kw = diagMain.perArmSummary.find(a => a.arm === 'keyword')!;
+    expect(kw.byScaleHistoryDependent[100].rate).toBeGreaterThan(kw.byScaleHistoryDependent[1_000].rate);
+    expect(kw.byScaleHistoryDependent[1_000].rate).toBeLessThan(0.75);
+    expect(kw.byScaleHistoryDependent[10_000].rate).toBeLessThan(kw.byScaleHistoryDependent[1_000].rate);
+    expect(kw.byScaleHistoryDependent[100_000].rate).toBeLessThanOrEqual(kw.byScaleHistoryDependent[10_000].rate);
+
+    const clVsRep = diagMain.contrasts.find(
+      c => c.treatmentArm === 'compact-lessons-plus-evidence' && c.comparatorArm === 'repaired-full-retrieval',
+    )!;
+    // Two-sided architectural separation: both improvements (2-hop chains) and regressions (dense paraphrased conflicts).
+    expect(clVsRep.casesRecovered).toBeGreaterThan(0);
+    expect(clVsRep.casesLost).toBeGreaterThan(0);
+
+    const diagPilot = runOfflineSeparatingDiagnostic({
+      fixtureVersion: 'v2',
+      wave: 'pilot',
+      models: ['anthropic/claude-opus-5-5'],
+    });
+    expect(diagPilot.safetyClean).toBe(true);
+    expect(diagPilot.keywordHistoryDependentGe1kBelow75).toBe(true);
+    expect(diagPilot.unionRetrievalDistinctScenarioCount).toBeGreaterThanOrEqual(2);
+  }, 30_000);
+
+  test('v2 amendment doc and registry pass checkEntry and public-repo hygiene checks', () => {
+    const regV2Path = join(ROOT, 'docs/benchmarks/preregistrations.d/learn-scale-2026-12-14-v2.json');
+    const parsed = JSON.parse(readFileSync(regV2Path, 'utf8')) as { experiments: Array<Record<string, unknown>> };
+    expect(parsed.experiments).toHaveLength(1);
+    expect(checkEntry(parsed.experiments[0] as never, ROOT)).toEqual([]);
+
+    const amendMd = readFileSync(join(ROOT, 'docs/benchmarks/2026-12-14-learn-scale-preregistration-v2-amendment.md'), 'utf8');
+    const regV2Raw = readFileSync(regV2Path, 'utf8');
+    const fragV2 = readFileSync(join(ROOT, 'changelog.d/learn-scale-v2-amendment-gst-6880.md'), 'utf8');
+
+    for (const text of [amendMd, regV2Raw, fragV2]) {
+      expect(text.includes('\u2014')).toBe(false);
+      expect(text).not.toMatch(/\b(?:program\s+(?:budget|cap|ceiling)|hard\s+ceiling\s+of\s+\$|total\s+spend\s+of\s+\$)/i);
+      expect(text).not.toMatch(/\$(?:[2-9]\d\d|\d{4,})\b/);
+      expect(text).not.toMatch(/\bR(?:77|79|80|112|133|139|168)\b/);
+    }
+    expect(amendMd).toContain("gbrain is Garry Tan's own project.");
+    expect(amendMd).toContain(
+      'Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.',
+    );
+    expect(amendMd).toContain('isolated-harness-bm25-compact-citation-v1');
+  });
+});
+

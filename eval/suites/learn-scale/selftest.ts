@@ -36,7 +36,7 @@ import {
   assertLiveExecutionAllowed,
   quoteWorstCaseCall,
 } from './ledger.ts';
-import { runOfflineMatrix } from './runner.ts';
+import { runOfflineMatrix, runOfflineSeparatingDiagnostic } from './runner.ts';
 import {
   comparePairedArms,
   computeIrrelevantControlBreakdown,
@@ -861,6 +861,45 @@ export function runKeylessSelftest(): SelftestReport {
     kind: 'clean_baseline',
     passed: concOk,
     detail: concDetail,
+  });
+
+  // 16. Frozen v1 bit-for-bit SHA-256 reproducibility + v2 zero composite slot-ID invariant.
+  const v1Main100 = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', fixtureVersion: 'v1', wave: 'main', tasksPerFamily: 3 });
+  const v1Pilot100 = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', fixtureVersion: 'v1', wave: 'pilot' });
+  const v2Main1k = generateScaleFixture({ scale: 1_000, densityRegime: 'fixed-relevant', fixtureVersion: 'v2', wave: 'main', tasksPerFamily: 3 });
+  const v2Pilot1k = generateScaleFixture({ scale: 1_000, densityRegime: 'fixed-relevant', fixtureVersion: 'v2', wave: 'pilot' });
+  const slotIdRegex = /\b(?:route|slot|queue-drain|pool|vault|canary-gate)-\d{2}-[a-f0-9]{6}\b/i;
+  const v2SlotIdMatches = [...v2Main1k.tasks, ...v2Pilot1k.tasks].filter(t => slotIdRegex.test(t.query)).length;
+  const v1ReproOk =
+    v1Main100.fixtureSha256.startsWith('27e311a22861a35d') &&
+    v1Pilot100.fixtureSha256.startsWith('759bd18b68bb3700') &&
+    v2SlotIdMatches === 0;
+  checks.push({
+    id: 'v1_reproducibility_and_v2_no_slot_ids',
+    kind: 'clean_baseline',
+    passed: v1ReproOk,
+    detail: `v1Main100Sha=${v1Main100.fixtureSha256.slice(0, 16)}, v1Pilot100Sha=${v1Pilot100.fixtureSha256.slice(0, 16)}, v2CompositeSlotIdQueries=${v2SlotIdMatches}`,
+  });
+
+  // 17. v2 non-saturation ceiling (<75% keyword on hist-dep >=1k), >=15 distinct separating problem scenarios, and conservative notebook BPE cap.
+  const v2Diag = runOfflineSeparatingDiagnostic({
+    fixtureVersion: 'v2',
+    wave: 'main',
+    tasksPerFamily: 3,
+    models: ['anthropic/claude-opus-5-5'],
+  });
+  const kwDiag = v2Diag.perArmSummary.find(a => a.arm === 'keyword');
+  const v2CeilingAndBpeOk =
+    v2Diag.safetyClean &&
+    v2Diag.keywordHistoryDependentGe1kBelow75 &&
+    v2Diag.unionRetrievalDistinctScenarioCount >= 15 &&
+    v2Diag.notebookMaxContextTokens <= DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens &&
+    Math.ceil(v2Diag.notebookMaxContextChars * 0.55) <= DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens;
+  checks.push({
+    id: 'v2_ceiling_separating_and_bpe_budget',
+    kind: 'clean_baseline',
+    passed: v2CeilingAndBpeOk,
+    detail: `kwHistGe1k=${kwDiag ? (kwDiag.historyDependentGe1kRate * 100).toFixed(1) : 'na'}% (<75%=${v2Diag.keywordHistoryDependentGe1kBelow75}), distinctSepScenarios=${v2Diag.unionRetrievalDistinctScenarioCount} (>=15), nbMaxCtxTok=${v2Diag.notebookMaxContextTokens}/4096 (maxChars=${v2Diag.notebookMaxContextChars}), safetyClean=${v2Diag.safetyClean}`,
   });
 
   return {
