@@ -98,8 +98,15 @@ first.
   the gbrain, Particle and OpenAI lines in their closing Disclosures section, and their [docs index](README.md) row
   carries all three, because they report gbrain, `particle-1` and `gpt-6.2-sol` results. README's changing-facts
   section relies on README's closing Disclosures section.
+- The [Findings index](FINDINGS_INDEX.md) and the converted [November 23 weekly held-out line results](benchmarks/2026-11-23-weekly-outcome-line.md)
+  carry the gbrain, Particle and OpenAI lines in their closing Disclosures sections, because they report results across
+  gbrain, `particle-1`, and OpenAI models.
 
 ## Changelog
+
+### 2026-12-14: Findings index and converted November 23 weekly held-out line report
+
+"In this repository" lists the [Findings index](FINDINGS_INDEX.md) and the converted [November 23 weekly held-out line results](benchmarks/2026-11-23-weekly-outcome-line.md), which carry the gbrain, Particle and OpenAI lines in their closing Disclosures sections.
 
 ### 2026-12-08: BG1-C2 changing-facts confirmation results
 

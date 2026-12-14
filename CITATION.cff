@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "gbrain-evals: Empirical Evaluation Suite for Agent External Memory"
+message: "If you use this benchmark suite, datasets, or empirical findings in your research, please cite it using the metadata from this file."
+type: software
+authors:
+  - family-names: Tan
+    given-names: Garry
+    alias: garrytan
+repository-code: "https://github.com/garrytan/gbrain-evals"
+url: "https://github.com/garrytan/gbrain-evals"
+license: MIT
+abstract: >-
+  Public empirical evaluation suite investigating when external memory beats
+  alternatives for LLM agents. Contains benchmark datasets, comparison adapters
+  for gbrain, baseline file/grep agents, plain Postgres hybrid search,
+  whole-context pasting, and peer memory servers, alongside preregistered study
+  protocols, keyless offline recount scripts, and verifiable receipts.
+keywords:
+  - agent-memory
+  - external-memory
+  - llm-evaluation
+  - retrieval-augmented-generation
+  - memory-benchmarks
+  - gbrain
+  - reproducible-evaluation
