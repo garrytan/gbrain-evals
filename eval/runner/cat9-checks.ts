@@ -32,7 +32,8 @@
  *
  * Usage: bun eval/runner/cat9-workflows.ts --checks [--gbrain <checkout>[@ref]] [--scenarios <file>] [--only id,id] [--output <dir>] [--json]
  */
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { HERMETIC_KEY_PATTERN, HERMETIC_STRIPPED_KEYS, redactUrlPasswords } from './hermetic-env.ts';
@@ -369,19 +370,86 @@ export function hermeticChildEnv(home: string, env: Record<string, string | unde
   return out;
 }
 
-/** Run `bun <gbrainRoot>/src/cli.ts <argv>` in a hermetic child process. */
-export function cliExec(gbrainRoot: string, timeoutMs = 120_000): GbrainExec {
+/**
+ * Run `bun <gbrainRoot>/src/cli.ts <argv>` in a hermetic child process. `extraEnv` is added after the strip (the Rust
+ * engine's addon path and multi-user switch, which start with GBRAIN_ and are otherwise removed).
+ */
+export function cliExec(gbrainRoot: string, timeoutMs = 120_000, extraEnv: Record<string, string> = {}): GbrainExec {
   const cli = join(gbrainRoot, 'src/cli.ts');
   return (argv, { home, cwd, stdin }) => {
     const p = Bun.spawnSync([process.execPath, cli, ...argv], {
-      cwd, env: hermeticChildEnv(home), stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin), stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs,
+      cwd, env: { ...hermeticChildEnv(home), ...extraEnv }, stdin: stdin === undefined ? 'ignore' : Buffer.from(stdin), stdout: 'pipe', stderr: 'pipe', timeout: timeoutMs,
     });
     return { exit: p.exitCode ?? -1, stdout: p.stdout.toString(), stderr: p.stderr.toString() };
   };
 }
 
+/** The engine a scenario's brains use. PGLite is the free default; Postgres and Rust follow GBRAIN_EVAL_ENGINE. */
+export type Cat9BrainEngine = 'pglite' | 'postgres' | 'rust';
+
+/**
+ * How a scenario creates each brain and removes what it made. `datastore` names the brain's on-disk store when the
+ * engine keeps one in the brain's home (PGLite only), for `remove_datastore` and `datastore_absent`.
+ */
+export interface Cat9BrainInit {
+  engine: Cat9BrainEngine;
+  init(exec: GbrainExec, home: string, root: string): ExecResult;
+  datastore?(home: string): string;
+  cleanup?(): void;
+}
+
+export const pgliteBrainInit = (): Cat9BrainInit => ({
+  engine: 'pglite',
+  init: (exec, home, root) => exec(['init', '--pglite'], { home, cwd: root }),
+  datastore: home => join(home, '.gbrain', 'brain.pglite'),
+});
+
+/** Run SQL statements against `url` in a synchronous Bun child (scenario setup is synchronous). */
+function adminSqlSync(url: string, statements: string[]): void {
+  const script = 'const s = new Bun.SQL(process.env.CAT9_PG_ADMIN_URL); try { for (const q of JSON.parse(process.env.CAT9_PG_SQL)) await s.unsafe(q); } finally { await s.close(); }';
+  const p = Bun.spawnSync([process.execPath, '-e', script], {
+    env: { PATH: process.env.PATH ?? '', CAT9_PG_ADMIN_URL: url, CAT9_PG_SQL: JSON.stringify(statements) }, stdout: 'pipe', stderr: 'pipe', timeout: 60_000,
+  });
+  if (p.exitCode !== 0) throw new Error(`Postgres admin statement failed: ${redactUrlPasswords(p.stderr.toString()).slice(0, 400)}`);
+}
+
+/** One scratch Postgres database per brain, created from `adminUrl` and dropped at cleanup; `gbrain init --url` sets it up. */
+export function postgresBrainInit(adminUrl: string): Cat9BrainInit {
+  const made: string[] = [];
+  return {
+    engine: 'postgres',
+    init(exec, home, root) {
+      const db = `cat9_${process.pid}_${randomUUID().slice(0, 8)}`;
+      adminSqlSync(adminUrl, [`CREATE DATABASE ${db}`]);
+      made.push(db);
+      const url = new URL(adminUrl);
+      url.pathname = `/${db}`;
+      return exec(['init', '--url', url.toString(), '--non-interactive'], { home, cwd: root });
+    },
+    cleanup() {
+      if (made.length > 0) adminSqlSync(adminUrl, made.splice(0).map(db => `DROP DATABASE IF EXISTS ${db} WITH (FORCE)`));
+    },
+  };
+}
+
+/**
+ * A Rust store in the brain's home: gbrain init has no Rust flag, so the config is written first and
+ * `init --migrate-only` brings the store up. The exec must carry the addon environment (cliExec's extraEnv).
+ */
+export const rustBrainInit = (): Cat9BrainInit => ({
+  engine: 'rust',
+  init(exec, home, root) {
+    mkdirSync(join(home, '.gbrain'), { recursive: true });
+    const config = { engine: 'rust', database_path: join(home, '.gbrain', 'brain.rust'), embedding_disabled: true, schema_pack: 'gbrain-base-v2' };
+    writeFileSync(join(home, '.gbrain', 'config.json'), `${JSON.stringify(config, null, 2)}\n`);
+    return exec(['init', '--migrate-only', '--non-interactive'], { home, cwd: root });
+  },
+});
+
 export interface ScenarioCheckOptions {
   exec: GbrainExec;
+  /** How each brain is created; default PGLite. */
+  brainInit?: Cat9BrainInit;
   /** The committed corpus directory; copied per scenario. */
   corpusDir: string;
   /** Requirements this run can meet. The free run meets none. */
@@ -396,6 +464,15 @@ export interface ScenarioCheckOptions {
 function head(text: string, root: string): string {
   return redactUrlPasswords(text.split(root).join('<tmp>')).slice(0, 600);
 }
+
+/** gbrain refused the call because the engine lacks a capability (the Rust engine's executeRaw, for one): not a fail. */
+const refusedByEngine = (text: string) => /engine_capability_missing/.test(text);
+const notCovered = (engine: Cat9BrainEngine, detail: string) => {
+  const flat = detail.replace(/\s+/g, ' ');
+  const at = flat.indexOf('engine_capability_missing');
+  const call = flat.match(/^setup\[\d+\] `[^`]*`/)?.[0];
+  return `NOT COVERED (engine_not_supported_by_runner): the ${engine} engine refused${call ? ` ${call}` : ''}: ${flat.slice(Math.max(0, at), Math.max(0, at) + 300)}`;
+};
 
 /** Run one scenario's setup and checks on fresh brains. Scenarios without checks give no rows. */
 export function runScenarioChecks(s: Cat9CheckedScenario, o: ScenarioCheckOptions): Cat9CheckRow[] {
@@ -423,14 +500,22 @@ export function runScenarioChecks(s: Cat9CheckedScenario, o: ScenarioCheckOption
   const vars: Record<string, string> = { corpus };
   const brains = new Map<string, string>();
   const homeOf = (name: string) => join(root, `home-${name}`);
-  const datastoreOf = (name: string) => join(homeOf(name), '.gbrain', 'brain.pglite');
+  const init = o.brainInit ?? pgliteBrainInit();
+  const datastoreOf = (name: string) => {
+    if (!init.datastore) throw new Error(`the ${init.engine} engine keeps no datastore in the brain home, so remove_datastore and datastore_absent apply to PGLite only`);
+    return init.datastore(homeOf(name));
+  };
+  const finish = () => {
+    try { init.cleanup?.(); } catch { /* a scratch database left behind is not a check result */ }
+    if (!o.keep) rmSync(root, { recursive: true, force: true });
+  };
   const brain = (name = 'A'): string => {
     let home = brains.get(name);
     if (home) return home;
     home = homeOf(name);
     mkdirSync(home, { recursive: true });
-    const r = o.exec(['init', '--pglite'], { home, cwd: root });
-    if (r.exit !== 0) throw new Error(`gbrain init --pglite for brain ${name} exited ${r.exit}: ${head(r.stderr || r.stdout, root)}`);
+    const r = init.init(o.exec, home, root);
+    if (r.exit !== 0) throw new Error(`gbrain init (${init.engine}) for brain ${name} exited ${r.exit}: ${head(r.stderr || r.stdout, root)}`);
     brains.set(name, home);
     vars[`home:${name}`] = home;
     return home;
@@ -479,7 +564,8 @@ export function runScenarioChecks(s: Cat9CheckedScenario, o: ScenarioCheckOption
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (!o.keep) rmSync(root, { recursive: true, force: true });
+    finish();
+    if (refusedByEngine(msg)) return checks.map(c => row(c, 'not_run', [notCovered(init.engine, msg.split(root).join('<tmp>'))]));
     return checks.map(c => row(c, 'error', [`harness: ${msg.split(root).join('<tmp>')}`]));
   }
 
@@ -491,6 +577,10 @@ export function runScenarioChecks(s: Cat9CheckedScenario, o: ScenarioCheckOption
       const { argv, r } = call({ run: c.run, stdin: c.stdin, brain: c.brain });
       const reasons = evaluateExpect(substituteDeep(c.expect, vars), r, { datastoreExists: name => existsSync(datastoreOf(name)) });
       const errs = capture(c, r.stdout);
+      if ((reasons.length > 0 || errs.length > 0) && refusedByEngine(`${r.stderr}\n${r.stdout}`)) {
+        rows.push(row(c, 'not_run', [notCovered(init.engine, head(r.stderr || r.stdout, root))], { exit_code: r.exit, argv: argv.map(a => a.split(root).join('<tmp>')) }));
+        continue;
+      }
       rows.push(row(c, classify([...reasons, ...errs], c.known_failure), [...reasons, ...errs], {
         exit_code: r.exit, argv: argv.map(a => a.split(root).join('<tmp>')), stdout_head: head(r.stdout, root), stderr_head: head(r.stderr, root),
       }));
@@ -499,7 +589,7 @@ export function runScenarioChecks(s: Cat9CheckedScenario, o: ScenarioCheckOption
       rows.push(row(c, 'error', [`harness: ${msg.split(root).join('<tmp>')}`]));
     }
   }
-  if (!o.keep) rmSync(root, { recursive: true, force: true });
+  finish();
   return rows;
 }
 
