@@ -10,6 +10,9 @@ Start with [what gbrain does today](../README.md), then follow the route that fi
 
 | Your question | Read this |
 |---|---|
+| Where is the versioned master catalog of all 244 published studies, with exact commit SHA permalinks and replication tiers? | [Findings index](FINDINGS_INDEX.md) (plus the staged [backfill inventory](BACKFILL_INVENTORY.md)) |
+| How do I install `gbrain-evals`, run `$0` keyless checks, and execute an evaluation suite? | [Quickstart](QUICKSTART.md) (detailed CLI guide split from the research-first [README](../README.md)) |
+| What structure and evidence bar do new empirical study reports follow, and how do I cite this repository? | [Empirical report template](REPORT_TEMPLATE.md) and [CITATION.cff](../CITATION.cff) |
 | How do words, vectors, and relationships work together? | [Retrieval lessons](retrieval-lessons.md) |
 | Which setup should I evaluate for my application? | [Settings by workload](settings.md) |
 | Which gbrain do these results test, and what changed since each was measured? | [The gbrain under test](gbrain-under-test.md) |
@@ -342,6 +345,10 @@ gbrain or gbrain-evals commit in a time window `yes`, `maybe` or `no` for whethe
 measures.
 
 ## Changelog
+
+### 2026-12-14: Adopt research-first documentation standard and versioned findings index
+
+Added top guide rows linking the [Findings index](FINDINGS_INDEX.md) (244 versioned studies with exact commit permalinks and replication tiers), the standalone [Quickstart](QUICKSTART.md) split from `README.md`, the 8-section [Empirical report template](REPORT_TEMPLATE.md), the [Backfill inventory](BACKFILL_INVENTORY.md), and [CITATION.cff](../CITATION.cff). The [November 23 weekly held-out line results](benchmarks/2026-11-23-weekly-outcome-line.md) were converted to the 8-section research-first standard without changing any benchmark numbers.
 
 ### 2026-12-12: Mark past-chat-actions row shelved after Stage-0 smokes
 

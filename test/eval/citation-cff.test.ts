@@ -1,0 +1,185 @@
+/**
+ * Validates root CITATION.cff against Citation File Format (CFF) 1.2.0 requirements and
+ * repository attribution policy (responsible human/project attribution, no DOI minting,
+ * no model authorship, matching MIT license and repository URL). Keyless.
+ */
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import yaml from 'js-yaml';
+
+const ROOT = join(import.meta.dir, '..', '..');
+const CFF_PATH = join(ROOT, 'CITATION.cff');
+const PKG = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
+  license: string;
+  repository: { url: string };
+};
+
+interface CffAuthor {
+  'family-names'?: unknown;
+  'given-names'?: unknown;
+  name?: unknown;
+  alias?: unknown;
+}
+
+interface CffIdentifier {
+  type?: unknown;
+  value?: unknown;
+}
+
+interface CffDocument {
+  'cff-version'?: unknown;
+  title?: unknown;
+  message?: unknown;
+  type?: unknown;
+  authors?: unknown;
+  'repository-code'?: unknown;
+  url?: unknown;
+  license?: unknown;
+  abstract?: unknown;
+  keywords?: unknown;
+  doi?: unknown;
+  identifiers?: unknown;
+  'preferred-citation'?: unknown;
+}
+
+const MODEL_AUTHOR_PATTERN =
+  /\b(claude|opus|sonnet|haiku|fable|gpt|astra|sol|gemini|neon|carbon|particle-1|grok|deepseek|llama|llm|capy)\b/i;
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function validateCff(
+  raw: string,
+  expected: { license: string; repoUrl: string } = {
+    license: PKG.license,
+    repoUrl: 'https://github.com/garrytan/gbrain-evals',
+  },
+): CffDocument {
+  const parsed = yaml.load(raw, { schema: yaml.JSON_SCHEMA });
+  if (!isPlainObject(parsed)) {
+    throw new Error('CITATION.cff root must be a YAML mapping, not an array or scalar');
+  }
+  const doc = parsed as CffDocument;
+
+  if (doc['cff-version'] !== '1.2.0') {
+    throw new Error(`Expected cff-version 1.2.0, got ${String(doc['cff-version'])}`);
+  }
+  if (!isNonEmptyString(doc.title) || doc.title.trim().length <= 5) {
+    throw new Error('CITATION.cff title must be a non-empty string (>5 chars)');
+  }
+  if (!isNonEmptyString(doc.message) || doc.message.trim().length <= 10) {
+    throw new Error('CITATION.cff message must be a non-empty string (>10 chars)');
+  }
+  if (doc.type !== 'software') {
+    throw new Error(`Expected type "software", got ${String(doc.type)}`);
+  }
+  if (!isNonEmptyString(doc.abstract) || !doc.abstract.toLowerCase().includes('external memory')) {
+    throw new Error('CITATION.cff abstract must frame the external memory research focus');
+  }
+
+  if (!Array.isArray(doc.authors) || doc.authors.length === 0) {
+    throw new Error('CITATION.cff must declare at least one author');
+  }
+  let hasGarryTan = false;
+  for (const entry of doc.authors) {
+    if (!isPlainObject(entry)) {
+      throw new Error('Each CITATION.cff author entry must be a mapping');
+    }
+    const author = entry as CffAuthor;
+    const hasPerson = isNonEmptyString(author['family-names']) && isNonEmptyString(author['given-names']);
+    const hasEntity = isNonEmptyString(author.name);
+    if (!hasPerson && !hasEntity) {
+      throw new Error('Each author must provide non-empty family-names + given-names or non-empty name');
+    }
+    const rendered = [author['given-names'], author['family-names'], author.name, author.alias]
+      .filter(isNonEmptyString)
+      .join(' ');
+    if (MODEL_AUTHOR_PATTERN.test(rendered)) {
+      throw new Error(`Model authorship is forbidden in CITATION.cff: ${rendered}`);
+    }
+    if (
+      isNonEmptyString(author['family-names']) &&
+      author['family-names'].trim() === 'Tan' &&
+      isNonEmptyString(author['given-names']) &&
+      author['given-names'].trim() === 'Garry'
+    ) {
+      hasGarryTan = true;
+    }
+  }
+  if (!hasGarryTan) {
+    throw new Error('CITATION.cff must include Garry Tan as responsible author');
+  }
+
+  if (doc.license !== expected.license) {
+    throw new Error(`License mismatch: expected ${expected.license}, got ${String(doc.license)}`);
+  }
+  if (doc['repository-code'] !== expected.repoUrl || doc.url !== expected.repoUrl) {
+    throw new Error(`Repository URL mismatch: expected ${expected.repoUrl}`);
+  }
+  if (!Array.isArray(doc.keywords) || doc.keywords.length < 4 || !doc.keywords.every(isNonEmptyString)) {
+    throw new Error('CITATION.cff must include at least 4 non-empty keywords');
+  }
+
+  // No DOI minting at root, identifiers (case-insensitive), preferred-citation, or doi.org URLs
+  if (doc.doi !== undefined) {
+    throw new Error('CITATION.cff must not register a top-level doi');
+  }
+  if (Array.isArray(doc.identifiers)) {
+    for (const id of doc.identifiers) {
+      if (!isPlainObject(id)) continue;
+      const ident = id as CffIdentifier;
+      if (isNonEmptyString(ident.type) && ident.type.trim().toLowerCase() === 'doi') {
+        throw new Error('CITATION.cff must not register a DOI identifier');
+      }
+      if (isNonEmptyString(ident.value) && /doi\.org\//i.test(ident.value)) {
+        throw new Error('CITATION.cff must not register a doi.org identifier URL');
+      }
+    }
+  }
+  if (isPlainObject(doc['preferred-citation']) && doc['preferred-citation'].doi !== undefined) {
+    throw new Error('CITATION.cff must not register preferred-citation.doi');
+  }
+  if (/doi\.org\//i.test(raw)) {
+    throw new Error('CITATION.cff must not contain doi.org URLs');
+  }
+
+  return doc;
+}
+
+describe('CITATION.cff conforms to CFF 1.2.0 and project attribution policy', () => {
+  test('root CITATION.cff passes schema, attribution, license, URL, and no-DOI validation', () => {
+    const raw = readFileSync(CFF_PATH, 'utf8');
+    const doc = validateCff(raw);
+    expect(doc['cff-version']).toBe('1.2.0');
+    expect(PKG.repository.url).toContain('garrytan/gbrain-evals');
+  });
+
+  test('validator rejects array roots, whitespace authors, model authors, and case-insensitive/nested DOIs', () => {
+    const validBase = readFileSync(CFF_PATH, 'utf8');
+    expect(() => validateCff('- not-an-object')).toThrow(/YAML mapping/);
+    expect(() =>
+      validateCff(validBase.replace('given-names: Garry', 'given-names: "   "')),
+    ).toThrow(/non-empty/);
+    expect(() =>
+      validateCff(validBase.replace('alias: garrytan', 'alias: garrytan\n  - name: openai/gpt-6.3-astra')),
+    ).toThrow(/Model authorship/);
+    expect(() =>
+      validateCff(validBase.replace('alias: garrytan', 'alias: garrytan\n  - name: Claude Opus 5.5')),
+    ).toThrow(/Model authorship/);
+    expect(() =>
+      validateCff(`${validBase}\nidentifiers:\n  - type: DOI\n    value: 10.5281/zenodo.1\n`),
+    ).toThrow(/DOI identifier/);
+    expect(() =>
+      validateCff(`${validBase}\npreferred-citation:\n  type: article\n  doi: 10.5281/zenodo.2\n`),
+    ).toThrow(/preferred-citation\.doi/);
+    expect(() =>
+      validateCff(`${validBase}\nidentifiers:\n  - type: url\n    value: https://doi.org/10.5281/zenodo.3\n`),
+    ).toThrow(/doi\.org/);
+  });
+});
