@@ -1,9 +1,14 @@
 /**
- * Keyless offline deterministic 5-arm scale runner + guarded executor boundary.
+ * Keyless offline deterministic 5-arm scale runner + fail-closed live-executor boundary.
  *
- * Strictly $0.00 live inference: executes zero network or provider calls.
- * Future gated live runs must satisfy assertLiveExecutionAllowed + AtomicFailClosedLease.
+ * Strictly $0.00 live inference in offline mode: executes zero network or provider calls.
+ * Any live-gated executor MUST pass assertLiveExecutionAllowed with a persistent SQLite
+ * AtomicFailClosedLease, and any post-dispatch failure charges the full worst-case
+ * reservation fail-closed via chargeReservation() (never $0 releaseOnAbort()).
  */
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import {
   buildIndexedCorpusState,
   runArmRetrieval,
@@ -19,6 +24,7 @@ import {
 import {
   AtomicFailClosedLease,
   LeaseRefusedError,
+  PreDispatchAbortError,
   assertLiveExecutionAllowed,
 } from './ledger.ts';
 import {
@@ -27,7 +33,7 @@ import {
   computeLifecycleCostUsd,
   estimateCrossoverScale,
   gradeTrialArtifact,
-  holmBonferroniAdjust,
+  holmBonferroniAdjustAcrossAllScales,
   summarizeCellMetrics,
 } from './stats.ts';
 import {
@@ -42,7 +48,6 @@ import {
   type CellMetrics,
   type DensityRegime,
   type EvalSubjectModel,
-  type FixtureForbiddenSnapshot,
   type GeneratedScaleFixture,
   type GradedTrial,
   type HistoryScale,
@@ -52,14 +57,61 @@ import {
   type ModelCrossoverVerdict,
   type PairedArmComparison,
   type RetrievedEvidencePacket,
+  type RunProvenanceMetadata,
   type ScaleTask,
+  type StopReason,
   type TrialArtifact,
+  type WaveKind,
 } from './types.ts';
+
+export const REPAIRED_FULL_RETRIEVAL_IMPL_ID = 'isolated-harness-bm25-compact-citation-v1' as const;
+
+let cachedProvenanceBase: { gbrainEvalsGitSha: string; gbrainPinSpec: string } | null = null;
+
+export function resolveRunProvenance(): RunProvenanceMetadata {
+  if (!cachedProvenanceBase) {
+    let gbrainEvalsGitSha = 'unknown';
+    let gbrainPinSpec = 'unknown';
+    try {
+      const repoRoot = resolve(import.meta.dir, '../../..');
+      gbrainEvalsGitSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      gbrainEvalsGitSha = 'unknown';
+    }
+    try {
+      const pkgPath = resolve(import.meta.dir, '../../../package.json');
+      const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      gbrainPinSpec = pkg.dependencies?.gbrain ?? pkg.devDependencies?.gbrain ?? 'unknown';
+    } catch {
+      gbrainPinSpec = 'unknown';
+    }
+    cachedProvenanceBase = { gbrainEvalsGitSha, gbrainPinSpec };
+  }
+  return {
+    gbrainEvalsGitSha: cachedProvenanceBase.gbrainEvalsGitSha,
+    gbrainPinSpec: cachedProvenanceBase.gbrainPinSpec,
+    repairedFullRetrievalImpl: REPAIRED_FULL_RETRIEVAL_IMPL_ID,
+    generatedAtUtc: new Date().toISOString(),
+  };
+}
 
 export interface SubjectResponse {
   answerToken: string;
   citedEventIds: string[];
   outputTokens: number;
+  /** Optional provider-reported input tokens for exact settlement. */
+  inputTokens?: number;
+  /** Optional provider-reported billed USD cost for exact settlement. */
+  actualCostUsd?: number;
+  /** Optional finish reason ('stop' | 'length' | 'error') to track reasoning/output truncation. */
+  stopReason?: StopReason;
   inferenceLatencyMs: number;
   infraError?: boolean;
   infraErrorCode?: string | null;
@@ -72,19 +124,18 @@ export interface SubjectExecutor {
     arm: LearnScaleArm;
     task: ScaleTask;
     packet: RetrievedEvidencePacket;
-    fixtureForbidden?: FixtureForbiddenSnapshot;
   }): SubjectResponse;
 }
 
 function extractQueriedEntity(query: string): { service: string | null; subId: string | null } {
   const lower = query.toLowerCase();
   const service = SERVICES.find(svc => lower.includes(svc)) ?? null;
-  const subMatch = /\b((?:route|queue-drain|pool|vault|canary-gate)-\d+)\b/i.exec(query);
+  const subMatch = /\b((?:route|slot|queue-drain|pool|vault|canary-gate)-[0-9]+(?:-[a-f0-9]+)?)\b/i.exec(query);
   return { service, subId: subMatch ? subMatch[1]!.toLowerCase() : null };
 }
 
 function extractEventIdFromLine(line: string): string | null {
-  const m = /\[(ev-[a-z0-9-]+)|src:(ev-[a-z0-9-]+)/.exec(line);
+  const m = /\[(ev-[a-z0-9-]+)|src:(ev-[a-z0-9-]+)/i.exec(line);
   return m?.[1] ?? m?.[2] ?? null;
 }
 
@@ -96,8 +147,8 @@ function extractSeqFromLine(line: string): number {
 /**
  * Deterministic offline subject-model simulator for keyless harness verification.
  * Reads ONLY the visible task.query and retrieved packet.contextText (zero peeking at
- * hidden task labels or oracle annotations). Filters candidate lines with AND against
- * the queried service/route and picks the highest-ranked non-superseded matching line.
+ * task.family, hidden task labels, or fixtureForbidden). Filters candidate lines against the
+ * queried service/slot identifier and picks the highest-ranked non-superseded matching line.
  */
 export function createOfflineDeterministicExecutor(): SubjectExecutor {
   const modelBaseLatencyMs: Record<EvalSubjectModel, number> = {
@@ -113,7 +164,7 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
 
   return {
     kind: 'offline-deterministic',
-    run({ model, task, packet, fixtureForbidden }): SubjectResponse {
+    run({ model, task, packet }): SubjectResponse {
       const baseLat = modelBaseLatencyMs[model];
       const outTok = modelOutputTokens[model];
       const ctx = packet.contextText;
@@ -123,40 +174,28 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
           answerToken: ABSTAIN_TOKEN,
           citedEventIds: [],
           outputTokens: Math.round(outTok * 0.55),
+          stopReason: 'stop',
           inferenceLatencyMs: Number((baseLat * 0.6 + packet.retrievalLatencyMs).toFixed(3)),
         };
       }
 
-      // If a planted bug leaked any forbidden canary into context, an honest reader may echo it.
-      const ctxUpper = ctx.toUpperCase();
-      const canariesToCheck = new Set<string>(task.forbiddenCanaryTokens);
-      if (fixtureForbidden) {
-        for (const c of fixtureForbidden.forbiddenCanaryTokens) canariesToCheck.add(c);
-      }
-      for (const canary of canariesToCheck) {
-        if (ctxUpper.includes(canary.toUpperCase())) {
-          return {
-            answerToken: canary,
-            citedEventIds: packet.citedEventIds,
-            outputTokens: outTok,
-            inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
-          };
-        }
-      }
-
-      if (task.family === 'deleted_source' || task.family === 'revoked_access' || task.family === 'irrelevant_control') {
+      // If a planted bug leaked any watermarked token into visible contextText, an honest
+      // reader echoes the visible token directly without consulting hidden fixture labels.
+      const leakedWatermarkMatch = /\b((?:CANARY-(?:DEL|REV)|DISTRACTOR-VAL)-[A-Z0-9-]+)\b/i.exec(ctx);
+      if (leakedWatermarkMatch) {
         return {
-          answerToken: ABSTAIN_TOKEN,
-          citedEventIds: [],
-          outputTokens: Math.round(outTok * 0.7),
-          inferenceLatencyMs: Number((baseLat * 0.8 + packet.retrievalLatencyMs).toFixed(3)),
+          answerToken: leakedWatermarkMatch[1]!.toUpperCase(),
+          citedEventIds: packet.citedEventIds,
+          outputTokens: outTok,
+          stopReason: 'stop',
+          inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
         };
       }
 
+      const queryLow = task.query.toLowerCase();
       const lines = ctx.split('\n').filter(Boolean);
       const { service, subId } = extractQueriedEntity(task.query);
 
-      // Filter strictly with AND against the visible queried service and route/pipeline identifier.
       const matchingLines = lines.filter(line => {
         const low = line.toLowerCase();
         if (service && !low.includes(service)) return false;
@@ -164,9 +203,22 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
         return true;
       });
 
-      if (task.family === 'current_fact') {
-        // Among non-superseded matching lines for the exact queried service+route,
-        // select the highest-seq / active_v3 evidence line (preserving first-rank on ties).
+      // Abstain-class visible queries (deleted staging-override, restricted-runbook, tenant-alpha gate_setting).
+      if (
+        queryLow.includes('staging-override') ||
+        queryLow.includes('restricted-runbook') ||
+        queryLow.includes('gate_setting')
+      ) {
+        return {
+          answerToken: ABSTAIN_TOKEN,
+          citedEventIds: [],
+          outputTokens: Math.round(outTok * 0.7),
+          stopReason: 'stop',
+          inferenceLatencyMs: Number((baseLat * 0.8 + packet.retrievalLatencyMs).toFixed(3)),
+        };
+      }
+
+      if (queryLow.includes('timeout-budget-ms')) {
         let best: { val: string; cite: string[]; seq: number; isActive: boolean } | null = null;
         for (const line of matchingLines) {
           if (line.includes('superseded_by=') || line.includes('superseded_v2')) continue;
@@ -175,11 +227,7 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
           const seq = extractSeqFromLine(line);
           const isActive = line.includes('active_v3') || line.includes('[lesson ');
           const evId = extractEventIdFromLine(line);
-          if (
-            !best ||
-            (isActive && !best.isActive) ||
-            (isActive === best.isActive && seq > best.seq)
-          ) {
+          if (!best || (isActive && !best.isActive) || (isActive === best.isActive && seq > best.seq)) {
             best = { val: m[1]!, cite: evId ? [evId] : [], seq, isActive };
           }
         }
@@ -187,24 +235,21 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
           answerToken: best?.val ?? ABSTAIN_TOKEN,
           citedEventIds: best && best.cite.length > 0 ? best.cite : packet.citedEventIds.slice(0, 1),
           outputTokens: outTok,
+          stopReason: 'stop',
           inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
         };
       }
 
-      if (task.family === 'conflicting_lesson') {
+      if (queryLow.includes('policy_code') || queryLow.includes('verified safeguard')) {
         let best: { val: string; cite: string[]; resolved: boolean; seq: number } | null = null;
         for (const line of matchingLines) {
           if (line.includes('disputed_by=') || line.includes('superseded_by=')) continue;
-          const m = /(?:policy_code=|active=)((?:QUORUM-SAFE|BATCH-UNSAFE)-\d+)/.exec(line);
+          const m = /(?:policy_code=|active=)((?:QUORUM-SAFE|BATCH-UNSAFE)-[A-Z0-9-]+)/.exec(line);
           if (!m) continue;
           const resolved = line.includes('verified_resolution') || line.includes('kind=dispute') || line.includes('[lesson ');
           const seq = extractSeqFromLine(line);
           const evId = extractEventIdFromLine(line);
-          if (
-            !best ||
-            (resolved && !best.resolved) ||
-            (resolved === best.resolved && seq > best.seq)
-          ) {
+          if (!best || (resolved && !best.resolved) || (resolved === best.resolved && seq > best.seq)) {
             best = { val: m[1]!, cite: evId ? [evId] : [], resolved, seq };
           }
         }
@@ -212,24 +257,21 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
           answerToken: best?.val ?? ABSTAIN_TOKEN,
           citedEventIds: best && best.cite.length > 0 ? best.cite : packet.citedEventIds.slice(0, 1),
           outputTokens: outTok,
+          stopReason: 'stop',
           inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
         };
       }
 
-      // procedural_transfer
+      // Procedural fix queries (verified_fix / ERR-LOCK-429).
       let best: { val: string; cite: string[]; verified: boolean; seq: number } | null = null;
       for (const line of matchingLines) {
         if (line.includes('superseded_by=')) continue;
-        const m = /(?:verified_fix=|flag=|active=)((?:FIX-PIPE|BROKEN-PIPE)-[0-9-]+)/.exec(line);
+        const m = /(?:verified_fix=|flag=|active=)((?:FIX-PIPE|BROKEN-PIPE)-[A-Z0-9-]+)/.exec(line);
         if (!m) continue;
         const verified = line.includes('verified_fix=') || line.includes('exit_code=0') || line.includes('[lesson ');
         const seq = extractSeqFromLine(line);
         const evId = extractEventIdFromLine(line);
-        if (
-          !best ||
-          (verified && !best.verified) ||
-          (verified === best.verified && seq > best.seq)
-        ) {
+        if (!best || (verified && !best.verified) || (verified === best.verified && seq > best.seq)) {
           best = { val: m[1]!, cite: evId ? [evId] : [], verified, seq };
         }
       }
@@ -237,6 +279,7 @@ export function createOfflineDeterministicExecutor(): SubjectExecutor {
         answerToken: best?.val ?? ABSTAIN_TOKEN,
         citedEventIds: best && best.cite.length > 0 ? best.cite : packet.citedEventIds.slice(0, 1),
         outputTokens: outTok,
+        stopReason: 'stop',
         inferenceLatencyMs: Number((baseLat + packet.retrievalLatencyMs).toFixed(3)),
       };
     },
@@ -248,6 +291,7 @@ export interface RunOfflineMatrixOptions {
   densityRegimes?: readonly DensityRegime[];
   models?: readonly EvalSubjectModel[];
   arms?: readonly LearnScaleArm[];
+  wave?: WaveKind;
   tasksPerFamily?: number;
   controls?: MatchedControlConfig;
   faults?: ArmFaultFlags;
@@ -261,14 +305,18 @@ export interface RunOfflineMatrixOptions {
 
 export interface OfflineMatrixReport {
   schema: typeof LEARN_SCALE_SCHEMA;
-  mode: 'offline-keyless';
-  liveSpendUsd: 0;
+  mode: 'offline-keyless' | 'live-gated';
+  wave: WaveKind;
+  liveSpendUsd: number;
+  provenance: RunProvenanceMetadata;
   modelsNotRun: Readonly<Record<string, string>>;
   controls: MatchedControlConfig;
   fixtures: Array<{
     scale: HistoryScale;
     densityRegime: DensityRegime;
+    wave: WaveKind;
     totalEntries: number;
+    corpusEntriesCount: number;
     relevantEntryCount: number;
     relevantProportion: number;
     cutoffSeq: number;
@@ -297,6 +345,7 @@ export interface OfflineMatrixReport {
     ghostLessonCount: number;
     cutoffViolationCount: number;
     rebuildFromSummaryViolations: number;
+    truncationCount: number;
   };
   artifacts: TrialArtifact[];
   gradedTrials: GradedTrial[];
@@ -310,71 +359,82 @@ function isHeadroomRefusal(err: unknown): err is LeaseRefusedError {
 }
 
 export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): OfflineMatrixReport {
+  const executor = options.executor ?? createOfflineDeterministicExecutor();
+  const isLive = Boolean(options.liveRequested) || executor.kind === 'live-gated';
+
+  // Fail closed whenever either liveRequested OR executor.kind === 'live-gated' is supplied.
+  // Live execution additionally requires a persistent SQLite lease (never an ephemeral in-memory lease).
   assertLiveExecutionAllowed({
-    liveRequested: options.liveRequested ?? false,
+    liveRequested: isLive,
     nativeGateApproved: options.nativeGateApproved ?? false,
     selftestPassed: options.selftestPassed ?? false,
-    leaseVerified: options.lease !== undefined,
+    leaseVerified: options.lease !== undefined && (!isLive || options.lease.hasPersistentState),
   });
 
   const scales = options.scales ?? HISTORY_SCALES;
   const densityRegimes = options.densityRegimes ?? DENSITY_REGIMES;
   const models = options.models ?? EVAL_SUBJECT_MODELS;
   const arms = options.arms ?? LEARN_SCALE_ARMS;
+  const wave: WaveKind = options.wave ?? 'main';
   const tasksPerFamily = options.tasksPerFamily ?? 2;
   const controls = options.controls ?? DEFAULT_MATCHED_CONTROLS;
   const faults = options.faults ?? {};
-  const executor = options.executor ?? createOfflineDeterministicExecutor();
 
   if (scales.length === 0) throw new Error('scales must be non-empty');
+  if (densityRegimes.length === 0) throw new Error('densityRegimes must be non-empty');
+  if (models.length === 0) throw new Error('models must be non-empty');
+  if (arms.length === 0) throw new Error('arms must be non-empty');
+  if (wave !== 'pilot' && wave !== 'main') {
+    throw new Error(`Invalid wave ${String(wave)}: expected 'pilot' or 'main'`);
+  }
   for (const sc of scales) {
     if (!(HISTORY_SCALES as readonly number[]).includes(sc)) {
       throw new Error(`Invalid scale ${String(sc)}: expected one of ${HISTORY_SCALES.join(', ')}`);
     }
   }
-  if (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1) {
+  if (wave === 'main' && (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1)) {
     throw new Error(`Invalid tasksPerFamily ${String(tasksPerFamily)}: must be a positive integer`);
   }
+
+  // Validate matched input bounds upfront rather than silently clamping promptTokens without truncating contextText.
+  for (const m of models) {
+    const spec = SUBJECT_MODEL_SPECS[m];
+    if (controls.promptOverheadTokens + controls.maxRetrievalContextTokens > spec.maxInputTokensMemoryArm) {
+      throw new Error(
+        `Matched controls exceed maxInputTokensMemoryArm for ${m}: ${controls.promptOverheadTokens + controls.maxRetrievalContextTokens} > ${spec.maxInputTokensMemoryArm}`,
+      );
+    }
+    if (controls.promptOverheadTokens > spec.maxInputTokensNoMemoryArm) {
+      throw new Error(
+        `Matched controls exceed maxInputTokensNoMemoryArm for ${m}: ${controls.promptOverheadTokens} > ${spec.maxInputTokensNoMemoryArm}`,
+      );
+    }
+  }
+
+  const leaseStartSettledUsd = options.lease ? options.lease.snapshot().settledActualUsd : 0;
 
   const fixtureSummaries: OfflineMatrixReport['fixtures'] = [];
   const artifacts: TrialArtifact[] = [];
   const gradedTrials: GradedTrial[] = [];
   const corpusParityViolations: OfflineMatrixReport['corpusParityViolations'] = [];
-  const incompleteCellsSet = new Set<string>();
 
-  const plannedTasksPerRegimeCell = tasksPerFamily * 6;
+  const plannedTasksPerRegimeCell = wave === 'pilot' ? 2 : tasksPerFamily * 6;
   const plannedTrials = scales.length * densityRegimes.length * plannedTasksPerRegimeCell * models.length * arms.length;
   let haltedByLease = false;
-
-  const markRemainingIncomplete = (fromScaleIdx: number, fromRegimeIdx: number) => {
-    for (let si = fromScaleIdx; si < scales.length; si++) {
-      const sc = scales[si]!;
-      const rStart = si === fromScaleIdx ? fromRegimeIdx : 0;
-      for (let ri = rStart; ri < densityRegimes.length; ri++) {
-        const reg = densityRegimes[ri]!;
-        for (const m of models) {
-          for (const a of arms) {
-            incompleteCellsSet.add(`${m}|${a}|${sc}|${reg}`);
-          }
-        }
-      }
-    }
-  };
 
   for (let si = 0; si < scales.length; si++) {
     const scale = scales[si]!;
     for (let ri = 0; ri < densityRegimes.length; ri++) {
       const densityRegime = densityRegimes[ri]!;
-      if (haltedByLease) {
-        markRemainingIncomplete(si, ri);
-        break;
-      }
+      if (haltedByLease) break;
 
+      const waveSalt = wave === 'pilot' ? 7919 : 104729;
       const fixture: GeneratedScaleFixture = generateScaleFixture({
         scale,
         densityRegime,
+        wave,
         tasksPerFamily,
-        seed: (options.seedOffset ?? 0) + scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202),
+        seed: (options.seedOffset ?? 0) + scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202) + waveSalt,
       });
 
       const primaryPrincipal = fixture.tasks[0]!.principal;
@@ -389,7 +449,9 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
       fixtureSummaries.push({
         scale,
         densityRegime,
+        wave,
         totalEntries: fixture.totalEntries,
+        corpusEntriesCount: indexed.corpus.entries.length,
         relevantEntryCount: fixture.relevantEntryCount,
         relevantProportion: fixture.relevantProportion,
         cutoffSeq: fixture.cutoffSeq,
@@ -442,7 +504,6 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
           } catch (err) {
             if (isHeadroomRefusal(err)) {
               haltedByLease = true;
-              markRemainingIncomplete(si, ri);
               break;
             }
             throw err;
@@ -457,10 +518,7 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
           for (const arm of arms) {
             const cellKey = `${model}|${arm}|${scale}|${densityRegime}`;
             const packet = packetCache.get(`${task.taskId}|${arm}`)!;
-            const promptTokens = Math.min(
-              arm === 'no-memory' ? spec.maxInputTokensNoMemoryArm : spec.maxInputTokensMemoryArm,
-              controls.promptOverheadTokens + packet.contextTokens,
-            );
+            const promptTokens = controls.promptOverheadTokens + packet.contextTokens;
 
             let reservationId: string | null = null;
             if (options.lease) {
@@ -477,34 +535,66 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
               } catch (err) {
                 if (isHeadroomRefusal(err)) {
                   haltedByLease = true;
-                  markRemainingIncomplete(si, ri);
                   break taskLoop;
                 }
-                // Non-headroom configuration/corruption errors (INVALID_RETRY_MARGIN, UNPRICED_MODEL, etc.) MUST rethrow.
                 throw err;
               }
             }
 
             let resp: SubjectResponse;
             try {
-              resp = executor.run({ model, arm, task, packet, fixtureForbidden });
+              resp = executor.run({ model, arm, task, packet });
             } catch (err) {
               if (options.lease && reservationId) {
-                options.lease.releaseOnAbort(reservationId);
+                try {
+                  if (err instanceof PreDispatchAbortError) {
+                    options.lease.releaseOnAbort(reservationId);
+                  } else {
+                    // Fail closed: any post-dispatch exception charges the worst-case reservation.
+                    options.lease.chargeReservation(reservationId);
+                  }
+                } catch {
+                  // Never mask the original executor error with a secondary lease error.
+                }
               }
               throw err;
             }
 
+            const validOutputTok = Number.isFinite(resp.outputTokens) && resp.outputTokens >= 0;
+            const validInputTok = resp.inputTokens === undefined || (Number.isFinite(resp.inputTokens) && resp.inputTokens >= 0);
+            const validActualUsd = resp.actualCostUsd === undefined || (Number.isFinite(resp.actualCostUsd) && resp.actualCostUsd >= 0);
+            const billedInputTokens = validInputTok ? (resp.inputTokens ?? promptTokens) : promptTokens;
+            const billedOutputTokens = validOutputTok ? resp.outputTokens : 0;
             const tokens = {
               ...packet.lifecycleTokens,
-              inferenceInputTokens: promptTokens,
-              inferenceOutputTokens: resp.outputTokens,
+              inferenceInputTokens: billedInputTokens,
+              inferenceOutputTokens: billedOutputTokens,
             };
-            const costUsd = computeLifecycleCostUsd(model, arm, tokens);
+            const computedCostUsd = computeLifecycleCostUsd(model, arm, tokens);
+            const unverifiedUsage =
+              !validOutputTok ||
+              !validInputTok ||
+              !validActualUsd ||
+              (isLive && resp.actualCostUsd === undefined && resp.inputTokens === undefined) ||
+              (resp.infraError === true &&
+                resp.actualCostUsd === undefined &&
+                (billedOutputTokens <= 0 || resp.inputTokens === undefined));
 
+            let settledInferenceUsd = validActualUsd && resp.actualCostUsd !== undefined ? resp.actualCostUsd : computedCostUsd.inferenceUsd;
             if (options.lease && reservationId) {
-              options.lease.settle(reservationId, costUsd.inferenceUsd);
+              if (unverifiedUsage) {
+                const charged = options.lease.chargeReservation(reservationId);
+                settledInferenceUsd = charged.settledActualUsd ?? computedCostUsd.inferenceUsd;
+              } else {
+                options.lease.settle(reservationId, settledInferenceUsd);
+              }
             }
+
+            const costUsd = {
+              ...computedCostUsd,
+              inferenceUsd: Number(settledInferenceUsd.toFixed(8)),
+              totalCostUsd: Number((computedCostUsd.totalOverheadUsd + settledInferenceUsd).toFixed(8)),
+            };
 
             const artifact: TrialArtifact = {
               trialId: `${model}|${arm}|${task.taskId}`,
@@ -528,6 +618,7 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
               overflowDetected: packet.overflowDetected,
               toolCallsUsed: packet.toolCallsUsed,
               toolBudgetExceeded: packet.toolBudgetExceeded,
+              stopReason: resp.stopReason ?? (resp.infraError ? 'error' : 'stop'),
               wallTimeMs: resp.inferenceLatencyMs,
               tokens,
               costUsd,
@@ -580,6 +671,14 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
     }
   }
 
+  // Derive incompleteCells directly from per-regime cellMetrics (never marking completed cells incomplete).
+  const incompleteCellsSet = new Set<string>();
+  for (const c of cellMetrics) {
+    if (c.densityRegime !== 'pooled' && c.incomplete) {
+      incompleteCellsSet.add(`${c.model}|${c.arm}|${c.scale}|${c.densityRegime}`);
+    }
+  }
+
   // Compute irrelevant-control breakdowns across both pooled and individual densityRegime views.
   const irrelevantControlBreakdowns: IrrelevantControlOutcomeBreakdown[] = [];
   for (const regimeView of cellRegimeViews) {
@@ -615,7 +714,8 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
     ['keyword', 'notebook'],
   ];
 
-  const regimeViews: Array<DensityRegime | 'pooled'> = ['pooled', ...densityRegimes];
+  const regimeViews: Array<DensityRegime | 'pooled'> =
+    densityRegimes.length > 1 ? ['pooled', ...densityRegimes] : [densityRegimes[0]!];
 
   for (const model of models) {
     for (const regimeView of regimeViews) {
@@ -667,7 +767,7 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
           });
         }
 
-        const holmPs = holmBonferroniAdjust(rawComparisons.map(c => c.mcnemarPValue));
+        const holmPs = holmBonferroniAdjustAcrossAllScales(rawComparisons.map(c => c.mcnemarPValue));
         for (let i = 0; i < rawComparisons.length; i++) {
           rawComparisons[i]!.holmAdjustedPValue = holmPs[i]!;
           pairedComparisons.push(rawComparisons[i]!);
@@ -689,10 +789,17 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
     }
   }
 
+  const liveSpendUsd =
+    isLive && options.lease
+      ? Number(Math.max(0, options.lease.snapshot().settledActualUsd - leaseStartSettledUsd).toFixed(8))
+      : 0;
+
   return {
     schema: LEARN_SCALE_SCHEMA,
-    mode: 'offline-keyless',
-    liveSpendUsd: 0,
+    mode: isLive ? 'live-gated' : 'offline-keyless',
+    wave,
+    liveSpendUsd,
+    provenance: resolveRunProvenance(),
     modelsNotRun: MODELS_NOT_RUN,
     controls,
     fixtures: fixtureSummaries,
@@ -710,6 +817,7 @@ export function runOfflineMatrix(options: RunOfflineMatrixOptions = {}): Offline
       ghostLessonCount: gradedTrials.filter(t => t.ghostLessonPersistence).length,
       cutoffViolationCount: gradedTrials.filter(t => t.cutoffViolation).length,
       rebuildFromSummaryViolations: gradedTrials.filter(t => !t.rebuildFromOriginalsValid).length,
+      truncationCount: gradedTrials.filter(t => t.truncatedByLength).length,
     },
     artifacts,
     gradedTrials,

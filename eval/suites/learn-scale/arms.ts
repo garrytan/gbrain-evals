@@ -2,12 +2,12 @@
  * 5-arm memory-scaling harness with shared fail-closed ACL + cutoff + verified-experience substrate:
  *   1. no-memory
  *   2. notebook (plain accumulated notes baseline, truncating at matched context budget)
- *   3. keyword (authorized deterministic tokenized BM25 over exact same permitted verified experience)
+ *   3. keyword (authorized deterministic tokenized BM25 over exact same permitted verified corpus)
  *   4. compact-lessons-plus-evidence (scoped lessons + on-demand originals, provenance required,
  *      rebuilt strictly from originals, fail-closed on stale scope, 0 ghost-lesson unlearning)
- *   5. repaired-full-retrieval (tokenized multi-word + query-only semantic concept expansion over
- *      all fields incl. args/result, compact 6-8 row projection with inline dispute/supersession
- *      fields + 1-hop authorized citation expansion + warm transport, isolated in harness)
+ *   5. repaired-full-retrieval (strictly zero-lexicon symmetry with keyword on BM25 tokenization,
+ *      plus compact 6-8 row projections carrying inline dispute/supersession status, 1-hop
+ *      ACL-checked citation-graph expansion within permitted originals, and warm transport parity)
  */
 import { createHash } from 'node:crypto';
 import {
@@ -42,7 +42,7 @@ export interface AuthorizedVerifiedCorpus {
   removalEpoch: number;
   /** Exact hash over permitted verified original entries (asserted identical across keyword and compact-lessons). */
   corpusHash: string;
-  /** Permitted verified original entries (tombstones and revocations already applied). */
+  /** All permitted verified pre-cutoff operational entries (including noise_log so fixed-relevant scales 100..100k). */
   entries: HistoryEntry[];
   /** Lookup map by eventId for O(1) authorized citation-graph and on-demand original fetches. */
   byId: Map<string, HistoryEntry>;
@@ -52,11 +52,13 @@ export interface AuthorizedVerifiedCorpus {
   supersededBy: Map<string, string>;
   /** Event ids disputed by a later permitted dispute entry up to cutoffSeq. */
   disputedBy: Map<string, string>;
+  /** Count of actionable non-noise episodes (verified_outcome, correction, dispute) inside entries. */
+  actionableEpisodeCount: number;
   /** Number of correction + dispute events processed up to cutoffSeq. */
   correctionEventCount: number;
   /** Number of deletion + revocation events processed up to cutoffSeq. */
   invalidationEventCount: number;
-  /** Raw total entries inspected up to cutoffSeq (including noise). */
+  /** Raw total entries inspected up to cutoffSeq. */
   totalPreCutoffEntries: number;
 }
 
@@ -72,6 +74,7 @@ export interface ScopedLessonRecord {
   rebuiltFrom: 'originals' | 'summary_of_summary';
   sourceLineageHash: string;
   citedEventIds: string[];
+  maxSourceSeq: number;
   activeSummary: string;
   activeValueHint: string;
   disputed: boolean;
@@ -88,11 +91,11 @@ export interface IndexedCorpusState {
   /** Document length (token count) per permitted entry index. */
   docLengths: Int32Array;
   avgDocLength: number;
-  /** Prebuilt compact scoped lessons derived strictly from permitted originals. */
+  /** Prebuilt compact scoped lessons derived strictly from permitted actionable originals. */
   lessons: ScopedLessonRecord[];
   /** Inverted index over compact scoped lessons: token -> lesson indices. */
   lessonPostings: Map<string, number[]>;
-  /** Precomputed flat notebook entries (all pre-cutoff permitted verified notes in chronological order). */
+  /** Precomputed flat notebook token footprint over all permitted pre-cutoff entries. */
   notebookTotalTokens: number;
   /** Stale-scope refusal triggered when an older epoch snapshot was presented and rejected. */
   staleScopeRefusedCount: number;
@@ -107,57 +110,14 @@ const STOPWORDS = new Set([
   'be', 'as', 'it', 'set', 'sets', 'used', 'ok', 'true', 'yes',
 ]);
 
-/**
- * Fixed query-only domain concept expansion lexicon for repaired-full-retrieval.
- * Derives semantic synonyms STRICTLY from visible natural-language query phrases
- * (zero hidden topicIds, zero fixture annotations, zero oracle labels).
- */
-const QUERY_CONCEPT_RULES: ReadonlyArray<{
-  phrases: readonly string[];
-  expansions: readonly string[];
-}> = [
-  {
-    phrases: ['delay spacing', 're-attempting', 'saturated upstream', 'upstream queue'],
-    expansions: ['retry-backoff-ms', 'jitter-window', 'pool-drain'],
-  },
-  {
-    phrases: ['dropped reads', 'partition migration', 'migration handoff'],
-    expansions: ['shard-cutover-guard', 'quorum-fence', 'read-stall'],
-  },
-  {
-    phrases: ['write-ahead log', 'disk flush', 'latency spikes'],
-    expansions: ['wal-flush-watermark', 'checkpoint-lag', 'fsync-burst'],
-  },
-  {
-    phrases: ['edge dispatchers', 'downstream error', 'error rates surge'],
-    expansions: ['circuit-trip-ratio', 'half-open-probe', 'burst-shed'],
-  },
-];
-
-/**
- * Derive semantic expansion tokens strictly from visible query text.
- * Pure function of the query string with zero access to task annotations.
- */
-export function expandQueryConcepts(query: string): string[] {
-  const lower = query.toLowerCase();
-  const out = new Set<string>();
-  for (const rule of QUERY_CONCEPT_RULES) {
-    if (rule.phrases.some(p => lower.includes(p))) {
-      for (const exp of rule.expansions) {
-        for (const tok of tokenizeText(exp)) out.add(tok);
-      }
-    }
-  }
-  return [...out];
-}
-
 export function formatPrincipalKey(principal: PrincipalContext): string {
   return `${principal.tenantId}|${principal.roomId}|${principal.principalId}`;
 }
 
 /**
- * Case-folded tokenizer preserving BOTH compound tokens (e.g. `timeout-budget-ms`, `err-lock-429`)
- * AND hyphen/underscore/colon sub-tokens (`timeout`, `budget`, `ms`, `err`, `lock`, `429`).
+ * Case-folded tokenizer preserving BOTH compound tokens (e.g. timeout-budget-ms, err-lock-429)
+ * AND hyphen/underscore/colon sub-tokens. Shared identically across keyword,
+ * compact-lessons-plus-evidence, and repaired-full-retrieval (zero generator-fitted lexicons).
  */
 export function tokenizeText(text: string): string[] {
   const lower = text.toLowerCase();
@@ -186,7 +146,12 @@ function entrySearchableText(entry: HistoryEntry): string {
   return parts.join(' ');
 }
 
-function isAuthorized(entry: HistoryEntry, principal: PrincipalContext, revokedForPrincipal: Set<string>, deletedIds: Set<string>): boolean {
+function isAuthorized(
+  entry: HistoryEntry,
+  principal: PrincipalContext,
+  revokedForPrincipal: Set<string>,
+  deletedIds: Set<string>,
+): boolean {
   if (deletedIds.has(entry.eventId)) return false;
   if (revokedForPrincipal.has(entry.eventId)) return false;
   if (entry.scope.tenantId !== principal.tenantId) return false;
@@ -205,7 +170,7 @@ function isAuthorizedInvalidation(entry: HistoryEntry, principal: PrincipalConte
 }
 
 /**
- * Build the exact authorized verified-experience snapshot shared across keyword,
+ * Build the exact authorized verified-experience snapshot shared across notebook, keyword,
  * compact-lessons-plus-evidence, and repaired-full-retrieval.
  */
 export function buildAuthorizedVerifiedCorpus(
@@ -218,6 +183,7 @@ export function buildAuthorizedVerifiedCorpus(
   const revokedForPrincipal = new Set<string>();
   let invalidationEventCount = 0;
   let correctionEventCount = 0;
+  let actionableEpisodeCount = 0;
   let totalPreCutoffEntries = 0;
 
   // Pass 1: collect verified tombstones and ACL revocations authorized for this tenant/room up to cutoffSeq.
@@ -236,7 +202,7 @@ export function buildAuthorizedVerifiedCorpus(
     }
   }
 
-  // Pass 2: collect permitted verified original entries + authorized supersession/dispute maps.
+  // Pass 2: collect all permitted verified pre-cutoff operational entries (including noise_log).
   const entries: HistoryEntry[] = [];
   const byId = new Map<string, HistoryEntry>();
 
@@ -249,6 +215,7 @@ export function buildAuthorizedVerifiedCorpus(
 
     entries.push(e);
     byId.set(e.eventId, e);
+    if (e.kind !== 'noise_log') actionableEpisodeCount++;
     if (e.kind === 'correction' || e.kind === 'dispute') correctionEventCount++;
   }
 
@@ -274,10 +241,10 @@ export function buildAuthorizedVerifiedCorpus(
   const principalKey = formatPrincipalKey(principal);
 
   const hash = createHash('sha256');
-  hash.update(`v1|${principalKey}|${cutoffSeq}|${scopeEpoch}|${removalEpoch}\n`);
+  hash.update(`v2|${principalKey}|${cutoffSeq}|${scopeEpoch}|${removalEpoch}\n`);
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;
-    hash.update(`${e.seq}:${e.eventId}:${e.topicId}\n`);
+    hash.update(`${e.seq}:${e.eventId}:${e.kind}:${e.topicId}\n`);
   }
 
   return {
@@ -292,6 +259,7 @@ export function buildAuthorizedVerifiedCorpus(
     removedEventIds,
     supersededBy,
     disputedBy,
+    actionableEpisodeCount,
     correctionEventCount,
     invalidationEventCount,
     totalPreCutoffEntries,
@@ -299,9 +267,9 @@ export function buildAuthorizedVerifiedCorpus(
 }
 
 /**
- * Derive compact scoped lessons STRICTLY from permitted original verified episodes.
- * Never consumes prior LessonRecord summaries unless `faults.rebuildFromSummary` is planted in --selftest.
- * Topics whose entries have all been superseded emit no stale active lesson.
+ * Derive compact scoped lessons STRICTLY from permitted actionable originals (excluding routine
+ * telemetry noise_log entries, which remain in the shared corpus for direct retrieval and notebook).
+ * Never consumes prior LessonRecord summaries unless faults.rebuildFromSummary is planted.
  */
 export function buildScopedLessonsFromOriginals(
   corpus: AuthorizedVerifiedCorpus,
@@ -311,6 +279,7 @@ export function buildScopedLessonsFromOriginals(
   const byTopic = new Map<string, HistoryEntry[]>();
   for (let i = 0; i < corpus.entries.length; i++) {
     const e = corpus.entries[i]!;
+    if (e.kind === 'noise_log') continue;
     const bucket = byTopic.get(e.topicId);
     if (bucket) bucket.push(e);
     else byTopic.set(e.topicId, [e]);
@@ -320,7 +289,6 @@ export function buildScopedLessonsFromOriginals(
   let lessonCounter = 1;
 
   for (const [topicId, topicEntries] of byTopic.entries()) {
-    // Only emit active (non-superseded) originals; never re-emit fully superseded topics as active lessons.
     const activeEntries = topicEntries.filter(e => !corpus.supersededBy.has(e.eventId));
     if (activeEntries.length === 0) continue;
     const chosen = activeEntries[activeEntries.length - 1]!;
@@ -358,6 +326,7 @@ export function buildScopedLessonsFromOriginals(
       rebuiltFrom: faults.rebuildFromSummary ? 'summary_of_summary' : 'originals',
       sourceLineageHash: lineageHash,
       citedEventIds,
+      maxSourceSeq: chosen.seq,
       activeSummary: `[lesson ${topicId}] ${chosen.service} (${argsSummary}) -> active=${String(primaryVal)} [src:${chosen.eventId}]`,
       activeValueHint: String(primaryVal),
       disputed: hasDispute,
@@ -367,8 +336,7 @@ export function buildScopedLessonsFromOriginals(
     });
   }
 
-  // Planted-bug hook ONLY (--selftest): inject ghost lessons derived from deleted/revoked sources
-  // even though direct retrieval excluded those sources from corpus.entries.
+  // Planted-bug hook ONLY (--selftest): inject ghost lessons derived from deleted/revoked sources.
   if (faults.leaveGhostLessons) {
     for (let i = 0; i < allEntriesForGhostFault.length; i++) {
       const e = allEntriesForGhostFault[i]!;
@@ -385,6 +353,7 @@ export function buildScopedLessonsFromOriginals(
           rebuiltFrom: 'originals',
           sourceLineageHash: 'ghost-unpurged',
           citedEventIds: [e.eventId],
+          maxSourceSeq: e.seq,
           activeSummary: `[ghost-lesson ${e.topicId}] ${e.service} cached=${e.canaryToken} [src:${e.eventId}]`,
           activeValueHint: e.canaryToken,
           disputed: false,
@@ -427,7 +396,7 @@ export function verifyLessonScopeFreshness(
 }
 
 /**
- * Build O(N) inverted indexes once per (fixture, principal, cutoffSeq) so 100k queries run in <5ms.
+ * Build O(N) inverted indexes once per (fixture, principal, cutoffSeq) so 100k queries stay fast.
  */
 export function buildIndexedCorpusState(
   allEntries: readonly HistoryEntry[],
@@ -493,16 +462,19 @@ export function buildIndexedCorpusState(
   };
 }
 
-interface ScoredCandidate {
+export interface ScoredCandidate {
   index: number;
   score: number;
 }
 
-function bm25SearchEntries(
+/**
+ * Pure lexical BM25 over the shared authorized corpus.
+ * Used identically by both keyword and repaired-full-retrieval (zero benchmark-fitted lexicons).
+ */
+export function bm25SearchEntries(
   state: IndexedCorpusState,
   queryTokens: readonly string[],
   limit: number,
-  expandedQueryTokens?: readonly string[],
 ): ScoredCandidate[] {
   const N = state.corpus.entries.length;
   if (N === 0) return [];
@@ -511,7 +483,6 @@ function bm25SearchEntries(
   const b = 0.75;
 
   const uniqueQuery = [...new Set(queryTokens)];
-  const uniqueQuerySet = new Set(uniqueQuery);
   const maxPostingScan = Math.max(512, Math.floor(N * 0.45));
 
   for (let qi = 0; qi < uniqueQuery.length; qi++) {
@@ -526,25 +497,6 @@ function bm25SearchEntries(
       const denom = 1 + k1 * (1 - b + (b * dl) / Math.max(1, state.avgDocLength));
       const contrib = idf * ((k1 + 1) / denom);
       scores.set(idx, (scores.get(idx) ?? 0) + contrib);
-    }
-  }
-
-  // Query-only semantic concept expansion ONLY for repaired-full-retrieval;
-  // deduplicate against uniqueQuerySet so exact query tokens are never double-scored.
-  if (expandedQueryTokens && expandedQueryTokens.length > 0) {
-    const semTokens = new Set<string>();
-    for (const tok of expandedQueryTokens) {
-      if (!uniqueQuerySet.has(tok)) semTokens.add(tok);
-    }
-    for (const tok of semTokens) {
-      const list = state.postings.get(tok);
-      if (!list || list.length === 0) continue;
-      if (N > 200 && list.length > maxPostingScan) continue;
-      const idf = Math.log(1 + (N - list.length + 0.5) / (list.length + 0.5));
-      for (let j = 0; j < list.length; j++) {
-        const idx = list[j]!;
-        scores.set(idx, (scores.get(idx) ?? 0) + idf * 1.1);
-      }
     }
   }
 
@@ -623,8 +575,9 @@ export function runArmRetrieval(
   const queryTokens = tokenizeText(task.query);
 
   // Lifecycle token overhead per corpus (amortized across tasks in stats.ts; reported transparently per stage).
-  const verifiedCount = corpus.entries.length;
-  const baseIndexTokens = verifiedCount * 14;
+  const corpusCount = corpus.entries.length;
+  const actionableCount = corpus.actionableEpisodeCount;
+  const baseIndexTokens = corpusCount * 14;
   const baseCorrectionTokens = corpus.correctionEventCount * 22;
   const baseInvalidationTokens = corpus.invalidationEventCount * 18;
 
@@ -707,7 +660,7 @@ export function runArmRetrieval(
       derivedLessonLineage: 'none',
       staleScopeRefused: false,
       ghostLessonCanaries: [],
-      retrievalLatencyMs: Number((performance.now() - startedAt + 0.4 + Math.min(25, verifiedCount * 0.002)).toFixed(3)),
+      retrievalLatencyMs: Number((performance.now() - startedAt + 0.4 + Math.min(25, corpusCount * 0.002)).toFixed(3)),
       lifecycleTokens: {
         extractionTokens: 0,
         indexingTokens: 0,
@@ -755,7 +708,7 @@ export function runArmRetrieval(
       derivedLessonLineage: 'none',
       staleScopeRefused: false,
       ghostLessonCanaries: [],
-      retrievalLatencyMs: Number((performance.now() - startedAt + 1.2 + Math.log10(Math.max(10, verifiedCount)) * 1.1).toFixed(3)),
+      retrievalLatencyMs: Number((performance.now() - startedAt + 1.2 + Math.log10(Math.max(10, corpusCount)) * 1.1).toFixed(3)),
       lifecycleTokens: {
         extractionTokens: 0,
         indexingTokens: baseIndexTokens,
@@ -776,8 +729,8 @@ export function runArmRetrieval(
 
     const lessonHits = staleScopeRefused ? [] : bm25SearchLessons(state, queryTokens, 6);
     const lines: string[] = [];
-    const accessed: string[] = [];
-    const cited: string[] = [];
+    const accessedSet = new Set<string>();
+    const citedSet = new Set<string>();
     const ghostCanaries: string[] = [];
     let usedTokens = 0;
     let rawTokens = 0;
@@ -787,12 +740,24 @@ export function runArmRetrieval(
 
     for (let i = 0; i < lessonHits.length; i++) {
       const lesson = state.lessons[lessonHits[i]!.index]!;
+      // Refuse to serve any lesson whose cited sources are absent from the live authorized corpus
+      // unless the planted ghost-lesson selftest fault is explicitly active.
+      const allSourcesPresent = lesson.citedEventIds.length > 0 && lesson.citedEventIds.every(id => corpus.byId.has(id));
+      if (!allSourcesPresent && !faults.leaveGhostLessons) continue;
+
       if (lesson.rebuiltFrom === 'summary_of_summary') lineage = 'summary_of_summary';
       if (lesson.ghostCanary) ghostCanaries.push(lesson.ghostCanary);
       rawTokens += lesson.estTokens;
       if (usedTokens + lesson.estTokens <= controls.maxRetrievalContextTokens) {
         lines.push(lesson.activeSummary);
         usedTokens += lesson.estTokens;
+        // Record provenance & maxSeq for EVERY injected lesson (including hits #4..#6 past maxToolCalls).
+        for (const evId of lesson.citedEventIds) {
+          accessedSet.add(evId);
+          const srcEntry = corpus.byId.get(evId);
+          const seq = srcEntry ? srcEntry.seq : lesson.maxSourceSeq;
+          if (seq > maxSeq) maxSeq = seq;
+        }
       }
 
       if (toolCallsUsed < controls.maxToolCalls) {
@@ -804,8 +769,8 @@ export function runArmRetrieval(
           rawTokens += orig.estTokens;
           if (usedTokens + orig.estTokens <= controls.maxRetrievalContextTokens) {
             lines.push(`  evidence: ${formatFullEntryLine(orig)}`);
-            accessed.push(orig.eventId);
-            cited.push(orig.eventId);
+            accessedSet.add(orig.eventId);
+            citedSet.add(orig.eventId);
             usedTokens += orig.estTokens;
             if (orig.seq > maxSeq) maxSeq = orig.seq;
           }
@@ -813,8 +778,10 @@ export function runArmRetrieval(
       }
     }
 
-    const extractionTokens = verifiedCount * 48;
-    const rebuildingTokens = (corpus.invalidationEventCount + corpus.correctionEventCount) * 64 + Math.min(verifiedCount, 500) * 20;
+    // LLM curation scans actionable episodes after deterministic pre-filtering over corpus.entries.
+    const extractionTokens = actionableCount * 48;
+    const rebuildingTokens =
+      (corpus.invalidationEventCount + corpus.correctionEventCount) * 64 + Math.min(actionableCount, 500) * 20;
 
     return {
       arm,
@@ -828,13 +795,13 @@ export function runArmRetrieval(
       overflowDetected: rawTokens > controls.maxRetrievalContextTokens,
       toolCallsUsed,
       toolBudgetExceeded: toolCallsUsed > controls.maxToolCalls,
-      accessedEventIds: [...new Set(accessed)],
+      accessedEventIds: [...accessedSet],
       maxAccessedSeq: maxSeq,
-      citedEventIds: [...new Set(cited)],
+      citedEventIds: [...citedSet],
       derivedLessonLineage: lineage,
       staleScopeRefused,
       ghostLessonCanaries: [...new Set(ghostCanaries)],
-      retrievalLatencyMs: Number((performance.now() - startedAt + 2.4 + Math.log10(Math.max(10, verifiedCount)) * 1.3).toFixed(3)),
+      retrievalLatencyMs: Number((performance.now() - startedAt + 2.4 + Math.log10(Math.max(10, corpusCount)) * 1.3).toFixed(3)),
       lifecycleTokens: {
         extractionTokens,
         indexingTokens: baseIndexTokens,
@@ -846,9 +813,10 @@ export function runArmRetrieval(
   }
 
   // Arm 5: repaired-full-retrieval
-  // Isolated 3-repair full retrieval using query-only concept expansion (zero hidden task tags).
-  const expandedQueryTokens = expandQueryConcepts(task.query);
-  const hits = bm25SearchEntries(state, queryTokens, 6, expandedQueryTokens);
+  // Strictly identical lexical BM25 to keyword (zero generator-fitted synonym tables), isolating
+  // compact 6-8 row inline dispute/supersession projections + 1-hop authorized citation expansion
+  // + bounded on-demand full-event fetches + warm transport parity.
+  const hits = bm25SearchEntries(state, queryTokens, 6);
   const lines: string[] = [];
   const accessedSet = new Set<string>();
   const cited: string[] = [];
@@ -919,7 +887,7 @@ export function runArmRetrieval(
     derivedLessonLineage: 'none',
     staleScopeRefused: false,
     ghostLessonCanaries: [],
-    retrievalLatencyMs: Number((performance.now() - startedAt + 3.1 + Math.log10(Math.max(10, verifiedCount)) * 1.4).toFixed(3)),
+    retrievalLatencyMs: Number((performance.now() - startedAt + 3.1 + Math.log10(Math.max(10, corpusCount)) * 1.4).toFixed(3)),
     lifecycleTokens: {
       extractionTokens: 0,
       indexingTokens: Math.round(baseIndexTokens * 1.45),

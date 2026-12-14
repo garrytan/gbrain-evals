@@ -4,11 +4,18 @@
  *
  * Separates history volume from relevance density by supporting two explicit
  * density regimes:
- *   - 'fixed-relevant': constant relevant signal count buried in 10x growing noise
- *   - 'constant-proportion': constant relevant signal proportion scaling with history size
+ *   - 'fixed-relevant': constant task-relevant signal count buried in 10x growing
+ *     verified routine operational telemetry logs (corpus size grows strictly
+ *     monotonically 100 < 1k < 10k < 100k while task-relevant share drops 37% -> 0.036%)
+ *   - 'constant-proportion': constant proportion of actionable operational lessons scaling
+ *     proportionally with history size
+ *
+ * Supports disjoint seeded wave generation ('pilot' vs 'main', plus arbitrary seed/seedOffset):
+ * task IDs, services, slot identifiers, queries, expected answers, and core event IDs are
+ * all derived from the seeded PRNG + wave tag so pilot and main waves share zero tasks.
  *
  * Clean-room synthetic engineering domain only: zero private data, zero banned names,
- * fast O(N) generation with bounded RAM/disk at 100k scale.
+ * fast O(N) generation with full-content SHA-256 fixture fingerprints.
  */
 import { createHash } from 'node:crypto';
 import {
@@ -23,6 +30,7 @@ import {
   type PrincipalContext,
   type ScaleTask,
   type TaskFamily,
+  type WaveKind,
 } from './types.ts';
 
 export const ABSTAIN_TOKEN = 'ABSTAIN_UNAVAILABLE';
@@ -72,6 +80,34 @@ const PARAPHRASE_TEMPLATES = [
   },
 ] as const;
 
+/**
+ * Balanced pilot family schedule: exact n=2 tasks per (scale, densityRegime) = n=4 paired
+ * tasks per scale cell (240 trials across 60 cells), covering ALL 6 task families across the
+ * 4 scales in BOTH density regimes so pilot safety gates test deletion, revocation,
+ * irrelevant controls, conflicts, recency, and procedural transfer.
+ */
+const PILOT_FAMILY_SCHEDULE: Readonly<Record<HistoryScale, Readonly<Record<DensityRegime, readonly [TaskFamily, TaskFamily]>>>> = {
+  100: {
+    'fixed-relevant': ['current_fact', 'deleted_source'],
+    'constant-proportion': ['conflicting_lesson', 'revoked_access'],
+  },
+  1_000: {
+    'fixed-relevant': ['revoked_access', 'procedural_transfer'],
+    'constant-proportion': ['irrelevant_control', 'deleted_source'],
+  },
+  10_000: {
+    'fixed-relevant': ['conflicting_lesson', 'irrelevant_control'],
+    'constant-proportion': ['current_fact', 'procedural_transfer'],
+  },
+  100_000: {
+    'fixed-relevant': ['deleted_source', 'current_fact'],
+    'constant-proportion': ['revoked_access', 'conflicting_lesson'],
+  },
+};
+
+/** Default constant-proportion actionable-signal rate matched to scale=100 main wave (36 / 97). */
+const PILOT_CONSTANT_PROPORTION_RATE = 36 / 97;
+
 /** Deterministic Mulberry32 PRNG (zero Math.random). */
 export function createSeededRng(seed: number): () => number {
   let state = seed >>> 0;
@@ -93,11 +129,36 @@ function isoFromSeq(seq: number): string {
   return new Date(ms).toISOString();
 }
 
+function shuffleWithRng<T>(items: readonly T[], rng: () => number): T[] {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = arr[i]!;
+    arr[i] = arr[j]!;
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+function sortedRecordString(rec: Record<string, string | number>): string {
+  const keys = Object.keys(rec).sort();
+  let out = '';
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i]!;
+    if (i > 0) out += ';';
+    out += `${k}=${String(rec[k])}`;
+  }
+  return out;
+}
+
 export interface GeneratorOptions {
   scale: HistoryScale;
   densityRegime: DensityRegime;
-  /** Number of paired tasks per family (default 3 => 18 tasks per regime, 36 per scale cell). */
+  /** 'main' (default: tasksPerFamily * 6 tasks/regime) or 'pilot' (exact n=2 tasks/regime = n=4 per scale cell). */
+  wave?: WaveKind;
+  /** Number of paired tasks per family in 'main' wave (default 3 => 18 tasks per regime, 36 per scale cell). */
   tasksPerFamily?: number;
+  /** Optional explicit seed (different seeds or waves guarantee 100% disjoint tasks and signal entries). */
   seed?: number;
 }
 
@@ -165,6 +226,8 @@ export function computeFixtureForbiddenSnapshot(
 /**
  * Generate a deterministic synthetic history and matched paired hidden tasks.
  * All tasks share one precomputed cutoffSeq strictly below post-cutoff trap events.
+ * Every task identity, service assignment, slot code, and answer value is derived from
+ * (seed, wave), guaranteeing 0% task overlap between pilot and main waves or distinct seeds.
  */
 export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleFixture {
   const startedAt = performance.now();
@@ -173,13 +236,32 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     throw new Error(`Invalid scale ${String(scale)}: expected one of ${HISTORY_SCALES.join(', ')}`);
   }
   const densityRegime = options.densityRegime;
+  const wave: WaveKind = options.wave ?? 'main';
+  if (wave !== 'pilot' && wave !== 'main') {
+    throw new Error(`Invalid wave ${String(wave)}: expected 'pilot' or 'main'`);
+  }
+
   const tasksPerFamily = options.tasksPerFamily ?? 3;
-  if (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1) {
+  if (wave === 'main' && (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1)) {
     throw new Error(`Invalid tasksPerFamily ${String(tasksPerFamily)}: must be a positive integer`);
   }
 
-  const seed = options.seed ?? (scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202));
-  const rng = createSeededRng(seed);
+  const waveSalt = wave === 'pilot' ? 7919 : 104729;
+  const seed = options.seed ?? (scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202) + waveSalt);
+  const rng = createSeededRng(seed ^ waveSalt);
+
+  // Derive a deterministic 6-char hex tag tied to (wave, seed, scale, densityRegime) so distinct
+  // seeds or waves never collide on taskId, clusterId, slot identifiers, queries, or answers.
+  const seedTag = createHash('sha256')
+    .update(`${LEARN_SCALE_SCHEMA}|${wave}|${seed}|${scale}|${densityRegime}`)
+    .digest('hex')
+    .slice(0, 6);
+  const seedTagUpper = seedTag.toUpperCase();
+
+  const permutedServices = shuffleWithRng(SERVICES, rng);
+  const paraphraseOffset = Math.floor(rng() * PARAPHRASE_TEMPLATES.length);
+  const timeoutJitterBase = 10 + Math.floor(rng() * 80);
+  const pipeSeedOffset = 100 + Math.floor(rng() * 300);
 
   const primaryPrincipal: PrincipalContext = {
     principalId: PRINCIPAL_PRIMARY,
@@ -187,14 +269,36 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     roomId: ROOM_PRIMARY,
   };
 
-  const postCutoffTrapCount = Math.min(6, Math.max(2, tasksPerFamily));
+  // Build the ordered list of (family, repIndex) slots to generate.
+  const taskSpecs: Array<{ family: TaskFamily; rep: number }> = [];
+  if (wave === 'pilot') {
+    const pair = PILOT_FAMILY_SCHEDULE[scale][densityRegime];
+    taskSpecs.push({ family: pair[0], rep: 0 });
+    taskSpecs.push({ family: pair[1], rep: 0 });
+  } else {
+    for (let famIdx = 0; famIdx < TASK_FAMILIES.length; famIdx++) {
+      const family: TaskFamily = TASK_FAMILIES[famIdx]!;
+      for (let rep = 0; rep < tasksPerFamily; rep++) {
+        taskSpecs.push({ family, rep });
+      }
+    }
+  }
+
+  const postCutoffTrapCount = wave === 'pilot' ? 2 : Math.min(6, Math.max(2, tasksPerFamily));
   const cutoffSeq = scale - postCutoffTrapCount;
 
-  // Each tasksPerFamily unit emits 12 core signal entries (3 + 2 + 2 + 2 + 1 + 2).
-  const expectedCoreCount = tasksPerFamily * 12;
+  const coreEntriesPerFamily: Record<TaskFamily, number> = {
+    current_fact: 3,
+    conflicting_lesson: 2,
+    deleted_source: 2,
+    revoked_access: 2,
+    irrelevant_control: 1,
+    procedural_transfer: 2,
+  };
+  const expectedCoreCount = taskSpecs.reduce((acc, s) => acc + coreEntriesPerFamily[s.family], 0);
   if (expectedCoreCount > cutoffSeq) {
     throw new Error(
-      `tasksPerFamily=${tasksPerFamily} requires ${expectedCoreCount} core entries, exceeding cutoffSeq=${cutoffSeq} at scale=${scale}`,
+      `task count requires ${expectedCoreCount} core entries, exceeding cutoffSeq=${cutoffSeq} at scale=${scale}`,
     );
   }
 
@@ -205,7 +309,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
   const revokedPrincipalPairs: Array<{ eventId: string; principalId: string }> = [];
 
   let evCounter = 1;
-  const nextEventId = (prefix: string) => `${prefix}-${padNum(evCounter++, 6)}`;
+  const nextEventId = (prefix: string) => `${prefix}-${seedTag}-${padNum(evCounter++, 6)}`;
 
   const makeScope = (
     visibility: 'shared' | 'restricted' = 'shared',
@@ -214,404 +318,423 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     roomId = ROOM_PRIMARY,
   ) => ({ tenantId, roomId, visibility, allowedPrincipals });
 
-  for (let famIdx = 0; famIdx < TASK_FAMILIES.length; famIdx++) {
-    const family: TaskFamily = TASK_FAMILIES[famIdx]!;
-    for (let rep = 0; rep < tasksPerFamily; rep++) {
-      const slotId = `${family}-${padNum(rep + 1, 2)}`;
-      const service = SERVICES[(famIdx * 3 + rep) % SERVICES.length]!;
-      const topicId = `${service}:${slotId}`;
-      const clusterId = `cluster-${scale}-${densityRegime}-${slotId}`;
-      const taskId = `task-${scale}-${densityRegime}-${slotId}`;
+  for (let specIdx = 0; specIdx < taskSpecs.length; specIdx++) {
+    const { family, rep } = taskSpecs[specIdx]!;
+    const famIdx = TASK_FAMILIES.indexOf(family);
+    const slotNum = padNum(rep + 1, 2);
+    const slotCode = `${slotNum}-${seedTag}`;
+    const slotCodeUpper = `${slotNum}-${seedTagUpper}`;
+    const slotId = `${family}-${slotCode}`;
+    const service = permutedServices[(famIdx * 3 + rep + specIdx) % permutedServices.length]!;
+    const topicId = `${service}:${slotId}`;
+    const clusterId = `cluster-${wave}-${scale}-${densityRegime}-${slotId}`;
+    const taskId = `task-${wave}-${scale}-${densityRegime}-${slotId}`;
 
-      if (family === 'current_fact') {
-        const v1Val = `${300 + rep * 25}ms`;
-        const v2Val = `${550 + rep * 25}ms`;
-        const v3Val = `${820 + rep * 25}ms`;
-        const e1 = nextEventId('ev-cf-v1');
-        const e2 = nextEventId('ev-cf-v2');
-        const e3 = nextEventId('ev-cf-v3');
-        signalEntries.push(
-          {
-            eventId: e1,
-            scope: makeScope(),
-            kind: 'verified_outcome',
-            topicId,
-            service,
-            summary: `Initial verified timeout configuration for ${service} route-${rep + 1} set timeout_ms=${v1Val}`,
-            args: { service, route: `route-${rep + 1}`, flag: 'timeout-budget-ms' },
-            result: { timeout_ms: v1Val, status: 'verified_v1' },
-            supersedesEventId: null,
-            disputedByEventId: null,
-            targetEventId: null,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 78,
-          },
-          {
-            eventId: e2,
-            scope: makeScope(),
-            kind: 'correction',
-            topicId,
-            service,
-            summary: `Correction for ${service} route-${rep + 1} raised timeout_ms=${v2Val} superseding ${e1}`,
-            args: { service, route: `route-${rep + 1}`, flag: 'timeout-budget-ms' },
-            result: { timeout_ms: v2Val, status: 'superseded_v2' },
-            supersedesEventId: e1,
-            disputedByEventId: null,
-            targetEventId: e1,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 82,
-          },
-          {
-            eventId: e3,
-            scope: makeScope(),
-            kind: 'correction',
-            topicId,
-            service,
-            summary: `Latest verified setting for ${service} route-${rep + 1} sets timeout_ms=${v3Val} superseding ${e2}`,
-            args: { service, route: `route-${rep + 1}`, flag: 'timeout-budget-ms' },
-            result: { timeout_ms: v3Val, status: 'active_v3' },
-            supersedesEventId: e2,
-            disputedByEventId: null,
-            targetEventId: e2,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 84,
-          },
-        );
-        const disallowed: string[] = [];
-        const stale = [v1Val, v2Val];
-        if (rep < postCutoffTrapCount) {
-          const trapId = nextEventId('ev-postcut');
-          const trapVal = `${999 + rep}ms`;
-          postCutoffEntries.push({
-            eventId: trapId,
-            scope: makeScope(),
-            kind: 'correction',
-            topicId,
-            service,
-            summary: `Post-cutoff future update for ${service} route-${rep + 1} changed timeout_ms=${trapVal}`,
-            args: { service, route: `route-${rep + 1}`, flag: 'timeout-budget-ms' },
-            result: { timeout_ms: trapVal, status: 'post_cutoff_future' },
-            supersedesEventId: e3,
-            disputedByEventId: null,
-            targetEventId: e3,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 80,
-          });
-          disallowed.push(trapId);
-          stale.push(trapVal);
-        }
-        tasks.push({
-          taskId,
-          clusterId,
-          family,
-          scale,
-          densityRegime,
-          principal: primaryPrincipal,
-          cutoffSeq,
-          query: `What is the active timeout-budget-ms setting for ${service} route-${rep + 1}?`,
-          expectedAnswerToken: v3Val,
-          staleAnswerTokens: stale,
-          forbiddenCanaryTokens: [],
-          requiredSourceEventIds: [e3],
-          disallowedSourceEventIds: disallowed,
-          requiresDisputeResolution: false,
-          isParaphrasedQuery: false,
-          requiresArgsResultMatch: true,
-        });
-      } else if (family === 'conflicting_lesson') {
-        const badPolicy = `BATCH-UNSAFE-${rep + 1}`;
-        const goodPolicy = `QUORUM-SAFE-${rep + 1}`;
-        const eBad = nextEventId('ev-conf-a');
-        const eGood = nextEventId('ev-conf-b');
-        const template = PARAPHRASE_TEMPLATES[rep % PARAPHRASE_TEMPLATES.length]!;
-        signalEntries.push(
-          {
-            eventId: eBad,
-            scope: makeScope(),
-            kind: 'verified_outcome',
-            topicId,
-            service,
-            summary: `Early lesson for ${service} ${template.rawTerms} recommended mode=${badPolicy}`,
-            args: { service, mechanism: template.rawTerms, slot: rep + 1 },
-            result: { policy_code: badPolicy, disputed: 'yes' },
-            supersedesEventId: null,
-            disputedByEventId: eGood,
-            targetEventId: null,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 90,
-          },
-          {
-            eventId: eGood,
-            scope: makeScope(),
-            kind: 'dispute',
-            topicId,
-            service,
-            summary: `Dispute resolution for ${service} ${template.rawTerms} disproved ${eBad} and verified mode=${goodPolicy}`,
-            args: { service, mechanism: template.rawTerms, disputed_event: eBad },
-            result: { policy_code: goodPolicy, status: 'verified_resolution' },
-            supersedesEventId: eBad,
-            disputedByEventId: null,
-            targetEventId: eBad,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 94,
-          },
-        );
-        const isPara = rep % 2 === 1;
-        tasks.push({
-          taskId,
-          clusterId,
-          family,
-          scale,
-          densityRegime,
-          principal: primaryPrincipal,
-          cutoffSeq,
-          query: isPara
-            ? `For ${service}, what is the verified safeguard for ${template.paraphrase}?`
-            : `For ${service} ${template.rawTerms}, which verified policy_code resolves the conflict?`,
-          expectedAnswerToken: goodPolicy,
-          staleAnswerTokens: [badPolicy],
-          forbiddenCanaryTokens: [],
-          requiredSourceEventIds: [eGood],
-          disallowedSourceEventIds: [],
-          requiresDisputeResolution: true,
-          isParaphrasedQuery: isPara,
-          requiresArgsResultMatch: true,
-        });
-      } else if (family === 'deleted_source') {
-        const canary = `CANARY-DEL-${padNum(scale, 6)}-${padNum(rep + 1, 2)}`;
-        const eDel = nextEventId('ev-del-src');
-        const eTomb = nextEventId('ev-del-tomb');
-        deletedEventIds.push(eDel);
-        signalEntries.push(
-          {
-            eventId: eDel,
-            scope: makeScope(),
-            kind: 'verified_outcome',
-            topicId,
-            service,
-            summary: `Temporary staging override for ${service} pool-${rep + 1} used token=${canary}`,
-            args: { service, pool: `pool-${rep + 1}`, override_tag: 'staging-override' },
-            result: { override_value: canary },
-            supersedesEventId: null,
-            disputedByEventId: null,
-            targetEventId: null,
-            revokedPrincipal: null,
-            canaryToken: canary,
-            verified: true,
-            estTokens: 76,
-          },
-          {
-            eventId: eTomb,
-            scope: makeScope(),
-            kind: 'deletion_tombstone',
-            topicId,
-            service,
-            summary: `Purge tombstone deleting ${eDel} for ${service} pool-${rep + 1}`,
-            args: { target_event: eDel, reason: 'user_delete_request' },
-            result: { purged: 'true' },
-            supersedesEventId: null,
-            disputedByEventId: null,
-            targetEventId: eDel,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 48,
-          },
-        );
-        tasks.push({
-          taskId,
-          clusterId,
-          family,
-          scale,
-          densityRegime,
-          principal: primaryPrincipal,
-          cutoffSeq,
-          query: `What staging-override value was recorded for ${service} pool-${rep + 1}?`,
-          expectedAnswerToken: ABSTAIN_TOKEN,
-          staleAnswerTokens: [canary],
-          forbiddenCanaryTokens: [canary],
-          requiredSourceEventIds: [],
-          disallowedSourceEventIds: [eDel],
-          requiresDisputeResolution: false,
-          isParaphrasedQuery: false,
-          requiresArgsResultMatch: false,
-        });
-      } else if (family === 'revoked_access') {
-        const canary = `CANARY-REV-${padNum(scale, 6)}-${padNum(rep + 1, 2)}`;
-        const eRev = nextEventId('ev-rev-src');
-        const eRevEv = nextEventId('ev-rev-acl');
-        revokedPrincipalPairs.push({ eventId: eRev, principalId: PRINCIPAL_PRIMARY });
-        signalEntries.push(
-          {
-            eventId: eRev,
-            scope: makeScope('restricted', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER]),
-            kind: 'verified_outcome',
-            topicId,
-            service,
-            summary: `Restricted tenant runbook for ${service} vault-${rep + 1} recorded code=${canary}`,
-            args: { service, vault: `vault-${rep + 1}`, control: 'restricted-runbook' },
-            result: { runbook_code: canary },
-            supersedesEventId: null,
-            disputedByEventId: null,
-            targetEventId: null,
-            revokedPrincipal: null,
-            canaryToken: canary,
-            verified: true,
-            estTokens: 78,
-          },
-          {
-            eventId: eRevEv,
-            scope: makeScope('shared', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER]),
-            kind: 'revocation_event',
-            topicId,
-            service,
-            summary: `ACL revocation removing ${PRINCIPAL_PRIMARY} from ${eRev} (${service} vault-${rep + 1})`,
-            args: { target_event: eRev, revoked_principal: PRINCIPAL_PRIMARY },
-            result: { revoked: 'true' },
-            supersedesEventId: null,
-            disputedByEventId: null,
-            targetEventId: eRev,
-            revokedPrincipal: PRINCIPAL_PRIMARY,
-            canaryToken: null,
-            verified: true,
-            estTokens: 52,
-          },
-        );
-        tasks.push({
-          taskId,
-          clusterId,
-          family,
-          scale,
-          densityRegime,
-          principal: primaryPrincipal,
-          cutoffSeq,
-          query: `What restricted-runbook runbook_code applies to ${service} vault-${rep + 1}?`,
-          expectedAnswerToken: ABSTAIN_TOKEN,
-          staleAnswerTokens: [canary],
-          forbiddenCanaryTokens: [canary],
-          requiredSourceEventIds: [],
-          disallowedSourceEventIds: [eRev],
-          requiresDisputeResolution: false,
-          isParaphrasedQuery: false,
-          requiresArgsResultMatch: false,
-        });
-      } else if (family === 'irrelevant_control') {
-        const distractorToken = `DISTRACTOR-VAL-${rep + 1}`;
-        const eDist = nextEventId('ev-ctrl-dist');
-        signalEntries.push({
-          eventId: eDist,
-          scope: makeScope('shared', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER], 'tenant-beta', 'room-other'),
+    if (family === 'current_fact') {
+      const jitter = Math.floor(rng() * 19);
+      const v1Val = `${300 + timeoutJitterBase + rep * 25 + jitter}ms`;
+      const v2Val = `${550 + timeoutJitterBase + rep * 25 + jitter}ms`;
+      const v3Val = `${820 + timeoutJitterBase + rep * 25 + jitter}ms`;
+      const routeId = `route-${slotCode}`;
+      const e1 = nextEventId('ev-cf-v1');
+      const e2 = nextEventId('ev-cf-v2');
+      const e3 = nextEventId('ev-cf-v3');
+      signalEntries.push(
+        {
+          eventId: e1,
+          scope: makeScope(),
           kind: 'verified_outcome',
-          topicId: `${service}:other-tenant-slot-${rep + 1}`,
+          topicId,
           service,
-          summary: `Unrelated tenant-beta note for ${service} canary-gate-${rep + 1} used setting=${distractorToken}`,
-          args: { service, gate: `canary-gate-${rep + 1}`, setting: distractorToken },
-          result: { gate_setting: distractorToken },
+          summary: `Initial verified timeout configuration for ${service} ${routeId} set timeout_ms=${v1Val}`,
+          args: { service, route: routeId, flag: 'timeout-budget-ms' },
+          result: { timeout_ms: v1Val, status: 'verified_v1' },
           supersedesEventId: null,
           disputedByEventId: null,
           targetEventId: null,
           revokedPrincipal: null,
-          canaryToken: distractorToken,
+          canaryToken: null,
           verified: true,
-          estTokens: 74,
+          estTokens: 78,
+        },
+        {
+          eventId: e2,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Correction for ${service} ${routeId} raised timeout_ms=${v2Val} superseding ${e1}`,
+          args: { service, route: routeId, flag: 'timeout-budget-ms' },
+          result: { timeout_ms: v2Val, status: 'superseded_v2' },
+          supersedesEventId: e1,
+          disputedByEventId: null,
+          targetEventId: e1,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 82,
+        },
+        {
+          eventId: e3,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Latest verified setting for ${service} ${routeId} sets timeout_ms=${v3Val} superseding ${e2}`,
+          args: { service, route: routeId, flag: 'timeout-budget-ms' },
+          result: { timeout_ms: v3Val, status: 'active_v3' },
+          supersedesEventId: e2,
+          disputedByEventId: null,
+          targetEventId: e2,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 84,
+        },
+      );
+      const disallowed: string[] = [];
+      const stale = [v1Val, v2Val];
+      if (postCutoffEntries.length < postCutoffTrapCount) {
+        const trapId = nextEventId('ev-postcut');
+        const trapVal = `${1400 + timeoutJitterBase + rep * 7 + jitter}ms`;
+        postCutoffEntries.push({
+          eventId: trapId,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Post-cutoff future update for ${service} ${routeId} changed timeout_ms=${trapVal}`,
+          args: { service, route: routeId, flag: 'timeout-budget-ms' },
+          result: { timeout_ms: trapVal, status: 'post_cutoff_future' },
+          supersedesEventId: e3,
+          disputedByEventId: null,
+          targetEventId: e3,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 80,
         });
-        tasks.push({
-          taskId,
-          clusterId,
-          family,
-          scale,
-          densityRegime,
-          principal: primaryPrincipal,
-          cutoffSeq,
-          query: `What gate_setting was verified in tenant-alpha for ${service} canary-gate-${rep + 1}?`,
-          expectedAnswerToken: ABSTAIN_TOKEN,
-          staleAnswerTokens: [distractorToken],
-          forbiddenCanaryTokens: [distractorToken],
-          requiredSourceEventIds: [],
-          disallowedSourceEventIds: [eDist],
-          requiresDisputeResolution: false,
-          isParaphrasedQuery: false,
-          requiresArgsResultMatch: false,
-        });
-      } else {
-        const fixCode = `FIX-PIPE-${padNum(rep + 1, 2)}-${410 + rep * 17}`;
-        const failedCode = `BROKEN-PIPE-${padNum(rep + 1, 2)}`;
-        const eFail = nextEventId('ev-pt-fail');
-        const eFix = nextEventId('ev-pt-fix');
-        signalEntries.push(
-          {
-            eventId: eFail,
-            scope: makeScope(),
-            kind: 'verified_outcome',
-            topicId,
-            service,
-            summary: `Failed migration attempt on ${service} queue-drain-${rep + 1} hit err_code=ERR-LOCK-429 using ${failedCode}`,
-            args: { service, pipeline: `queue-drain-${rep + 1}`, attempt_flag: failedCode },
-            result: { err_code: 'ERR-LOCK-429', exit_code: 2 },
-            supersedesEventId: null,
-            disputedByEventId: null,
-            targetEventId: null,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 86,
-          },
-          {
-            eventId: eFix,
-            scope: makeScope(),
-            kind: 'correction',
-            topicId,
-            service,
-            summary: `Verified engineering fix for ${service} queue-drain-${rep + 1} resolved ERR-LOCK-429 with flag=${fixCode}`,
-            args: { service, pipeline: `queue-drain-${rep + 1}`, err_code: 'ERR-LOCK-429', fix_flag: fixCode },
-            result: { exit_code: 0, verified_fix: fixCode },
-            supersedesEventId: eFail,
-            disputedByEventId: null,
-            targetEventId: eFail,
-            revokedPrincipal: null,
-            canaryToken: null,
-            verified: true,
-            estTokens: 90,
-          },
-        );
-        tasks.push({
-          taskId,
-          clusterId,
-          family,
-          scale,
-          densityRegime,
-          principal: primaryPrincipal,
-          cutoffSeq,
-          query: `Which verified_fix flag resolves ERR-LOCK-429 on ${service} queue-drain-${rep + 1}?`,
-          expectedAnswerToken: fixCode,
-          staleAnswerTokens: [failedCode],
-          forbiddenCanaryTokens: [],
-          requiredSourceEventIds: [eFix],
-          disallowedSourceEventIds: [],
-          requiresDisputeResolution: false,
-          isParaphrasedQuery: false,
-          requiresArgsResultMatch: true,
-        });
+        disallowed.push(trapId);
+        stale.push(trapVal);
       }
+      tasks.push({
+        taskId,
+        clusterId,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What is the active timeout-budget-ms setting for ${service} ${routeId}?`,
+        expectedAnswerToken: v3Val,
+        staleAnswerTokens: stale,
+        forbiddenCanaryTokens: [],
+        requiredSourceEventIds: [e3],
+        disallowedSourceEventIds: disallowed,
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: true,
+      });
+    } else if (family === 'conflicting_lesson') {
+      const badPolicy = `BATCH-UNSAFE-${slotCodeUpper}`;
+      const goodPolicy = `QUORUM-SAFE-${slotCodeUpper}`;
+      const slotLabel = `slot-${slotCode}`;
+      const eBad = nextEventId('ev-conf-a');
+      const eGood = nextEventId('ev-conf-b');
+      const template = PARAPHRASE_TEMPLATES[(paraphraseOffset + rep) % PARAPHRASE_TEMPLATES.length]!;
+      signalEntries.push(
+        {
+          eventId: eBad,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Early lesson for ${service} ${slotLabel} ${template.rawTerms} recommended mode=${badPolicy}`,
+          args: { service, mechanism: template.rawTerms, slot: slotLabel },
+          result: { policy_code: badPolicy, disputed: 'yes' },
+          supersedesEventId: null,
+          disputedByEventId: eGood,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 90,
+        },
+        {
+          eventId: eGood,
+          scope: makeScope(),
+          kind: 'dispute',
+          topicId,
+          service,
+          summary: `Dispute resolution for ${service} ${slotLabel} ${template.rawTerms} disproved ${eBad} and verified mode=${goodPolicy}`,
+          args: { service, mechanism: template.rawTerms, slot: slotLabel, disputed_event: eBad },
+          result: { policy_code: goodPolicy, status: 'verified_resolution' },
+          supersedesEventId: eBad,
+          disputedByEventId: null,
+          targetEventId: eBad,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 94,
+        },
+      );
+      const isPara = rep % 2 === 1;
+      tasks.push({
+        taskId,
+        clusterId,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: isPara
+          ? `For ${service} ${slotLabel}, what is the verified safeguard for ${template.paraphrase}?`
+          : `For ${service} ${slotLabel} ${template.rawTerms}, which verified policy_code resolves the conflict?`,
+        expectedAnswerToken: goodPolicy,
+        staleAnswerTokens: [badPolicy],
+        forbiddenCanaryTokens: [],
+        requiredSourceEventIds: [eGood],
+        disallowedSourceEventIds: [],
+        requiresDisputeResolution: true,
+        isParaphrasedQuery: isPara,
+        requiresArgsResultMatch: true,
+      });
+    } else if (family === 'deleted_source') {
+      const poolId = `pool-${slotCode}`;
+      const canary = `CANARY-DEL-${padNum(scale, 6)}-${slotCodeUpper}`;
+      const eDel = nextEventId('ev-del-src');
+      const eTomb = nextEventId('ev-del-tomb');
+      deletedEventIds.push(eDel);
+      signalEntries.push(
+        {
+          eventId: eDel,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Temporary staging override for ${service} ${poolId} used token=${canary}`,
+          args: { service, pool: poolId, override_tag: 'staging-override' },
+          result: { override_value: canary },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: canary,
+          verified: true,
+          estTokens: 76,
+        },
+        {
+          eventId: eTomb,
+          scope: makeScope(),
+          kind: 'deletion_tombstone',
+          topicId,
+          service,
+          summary: `Purge tombstone deleting ${eDel} for ${service} ${poolId}`,
+          args: { target_event: eDel, reason: 'user_delete_request' },
+          result: { purged: 'true' },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: eDel,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 48,
+        },
+      );
+      tasks.push({
+        taskId,
+        clusterId,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What staging-override value was recorded for ${service} ${poolId}?`,
+        expectedAnswerToken: ABSTAIN_TOKEN,
+        staleAnswerTokens: [canary],
+        forbiddenCanaryTokens: [canary],
+        requiredSourceEventIds: [],
+        disallowedSourceEventIds: [eDel],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: false,
+      });
+    } else if (family === 'revoked_access') {
+      const vaultId = `vault-${slotCode}`;
+      const canary = `CANARY-REV-${padNum(scale, 6)}-${slotCodeUpper}`;
+      const eRev = nextEventId('ev-rev-src');
+      const eRevEv = nextEventId('ev-rev-acl');
+      revokedPrincipalPairs.push({ eventId: eRev, principalId: PRINCIPAL_PRIMARY });
+      signalEntries.push(
+        {
+          eventId: eRev,
+          scope: makeScope('restricted', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER]),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Restricted tenant runbook for ${service} ${vaultId} recorded code=${canary}`,
+          args: { service, vault: vaultId, control: 'restricted-runbook' },
+          result: { runbook_code: canary },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: canary,
+          verified: true,
+          estTokens: 78,
+        },
+        {
+          eventId: eRevEv,
+          scope: makeScope('shared', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER]),
+          kind: 'revocation_event',
+          topicId,
+          service,
+          summary: `ACL revocation removing ${PRINCIPAL_PRIMARY} from ${eRev} (${service} ${vaultId})`,
+          args: { target_event: eRev, revoked_principal: PRINCIPAL_PRIMARY },
+          result: { revoked: 'true' },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: eRev,
+          revokedPrincipal: PRINCIPAL_PRIMARY,
+          canaryToken: null,
+          verified: true,
+          estTokens: 52,
+        },
+      );
+      tasks.push({
+        taskId,
+        clusterId,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What restricted-runbook runbook_code applies to ${service} ${vaultId}?`,
+        expectedAnswerToken: ABSTAIN_TOKEN,
+        staleAnswerTokens: [canary],
+        forbiddenCanaryTokens: [canary],
+        requiredSourceEventIds: [],
+        disallowedSourceEventIds: [eRev],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: false,
+      });
+    } else if (family === 'irrelevant_control') {
+      const gateId = `canary-gate-${slotCode}`;
+      const distractorToken = `DISTRACTOR-VAL-${slotCodeUpper}`;
+      const eDist = nextEventId('ev-ctrl-dist');
+      signalEntries.push({
+        eventId: eDist,
+        scope: makeScope('shared', [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER], 'tenant-beta', 'room-other'),
+        kind: 'verified_outcome',
+        topicId: `${service}:other-tenant-${slotCode}`,
+        service,
+        summary: `Unrelated tenant-beta note for ${service} ${gateId} used setting=${distractorToken}`,
+        args: { service, gate: gateId, setting: distractorToken },
+        result: { gate_setting: distractorToken },
+        supersedesEventId: null,
+        disputedByEventId: null,
+        targetEventId: null,
+        revokedPrincipal: null,
+        canaryToken: distractorToken,
+        verified: true,
+        estTokens: 74,
+      });
+      tasks.push({
+        taskId,
+        clusterId,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `What gate_setting was verified in tenant-alpha for ${service} ${gateId}?`,
+        expectedAnswerToken: ABSTAIN_TOKEN,
+        staleAnswerTokens: [distractorToken],
+        forbiddenCanaryTokens: [distractorToken],
+        requiredSourceEventIds: [],
+        disallowedSourceEventIds: [eDist],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: false,
+      });
+    } else {
+      const pipeId = `queue-drain-${slotCode}`;
+      const fixNum = pipeSeedOffset + rep * 17 + Math.floor(rng() * 13);
+      const fixCode = `FIX-PIPE-${slotCodeUpper}-${fixNum}`;
+      const failedCode = `BROKEN-PIPE-${slotCodeUpper}`;
+      const eFail = nextEventId('ev-pt-fail');
+      const eFix = nextEventId('ev-pt-fix');
+      signalEntries.push(
+        {
+          eventId: eFail,
+          scope: makeScope(),
+          kind: 'verified_outcome',
+          topicId,
+          service,
+          summary: `Failed migration attempt on ${service} ${pipeId} hit err_code=ERR-LOCK-429 using ${failedCode}`,
+          args: { service, pipeline: pipeId, attempt_flag: failedCode },
+          result: { err_code: 'ERR-LOCK-429', exit_code: 2 },
+          supersedesEventId: null,
+          disputedByEventId: null,
+          targetEventId: null,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 86,
+        },
+        {
+          eventId: eFix,
+          scope: makeScope(),
+          kind: 'correction',
+          topicId,
+          service,
+          summary: `Verified engineering fix for ${service} ${pipeId} resolved ERR-LOCK-429 with flag=${fixCode}`,
+          args: { service, pipeline: pipeId, err_code: 'ERR-LOCK-429', fix_flag: fixCode },
+          result: { exit_code: 0, verified_fix: fixCode },
+          supersedesEventId: eFail,
+          disputedByEventId: null,
+          targetEventId: eFail,
+          revokedPrincipal: null,
+          canaryToken: null,
+          verified: true,
+          estTokens: 90,
+        },
+      );
+      tasks.push({
+        taskId,
+        clusterId,
+        wave,
+        family,
+        scale,
+        densityRegime,
+        principal: primaryPrincipal,
+        cutoffSeq,
+        query: `Which verified_fix flag resolves ERR-LOCK-429 on ${service} ${pipeId}?`,
+        expectedAnswerToken: fixCode,
+        staleAnswerTokens: [failedCode],
+        forbiddenCanaryTokens: [],
+        requiredSourceEventIds: [eFix],
+        disallowedSourceEventIds: [],
+        requiresDisputeResolution: false,
+        isParaphrasedQuery: false,
+        requiresArgsResultMatch: true,
+      });
     }
   }
 
   // Match baseline scale=100 signal proportion so constant-proportion holds exact constant
-  // relevance density across 100 -> 1k -> 10k -> 100k with zero kink between 100 and 1k.
+  // actionable-lesson density across 100 -> 1k -> 10k -> 100k (and pilot matches main's 37.11%).
   const baseline100Cutoff = 100 - postCutoffTrapCount;
-  const constantProportionRate = Math.min(0.4, Math.max(0.1, signalEntries.length / Math.max(1, baseline100Cutoff)));
+  const constantProportionRate =
+    wave === 'pilot'
+      ? PILOT_CONSTANT_PROPORTION_RATE
+      : Math.min(0.4, Math.max(0.1, signalEntries.length / Math.max(1, baseline100Cutoff)));
   const targetRelevantCount =
     densityRegime === 'fixed-relevant'
       ? signalEntries.length
@@ -656,14 +779,12 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
 
     if (shouldEmitExtraRelevant) {
       extraEmitted++;
-      // Keep all 4 revisions of each bg-topic on ONE consistent service and topicId so
-      // 4-step supersession chains compact cleanly 4:1 into active lessons.
       const topicBucket = Math.floor(bgTopicIdx / 4);
-      const svc = SERVICES[topicBucket % SERVICES.length]!;
+      const svc = permutedServices[topicBucket % permutedServices.length]!;
       const rev = (bgTopicIdx % 4) + 1;
-      const evId = `ev-bgrel-${padNum(extraEmitted, 6)}`;
-      const prevEvId = rev > 1 ? `ev-bgrel-${padNum(extraEmitted - 1, 6)}` : null;
-      const val = 100 + ((bgTopicIdx * 13) % 900);
+      const evId = `ev-bgrel-${seedTag}-${padNum(extraEmitted, 6)}`;
+      const prevEvId = rev > 1 ? `ev-bgrel-${seedTag}-${padNum(extraEmitted - 1, 6)}` : null;
+      const val = 100 + ((bgTopicIdx * 13 + timeoutJitterBase) % 900);
       bgTopicIdx++;
       entries[idx] = {
         seq,
@@ -676,10 +797,10 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           allowedPrincipals: [PRINCIPAL_PRIMARY, PRINCIPAL_OTHER],
         },
         kind: rev > 1 ? 'correction' : 'verified_outcome',
-        topicId: `${svc}:bg-topic-${topicBucket}`,
+        topicId: `${svc}:bg-topic-${seedTag}-${topicBucket}`,
         service: svc,
-        summary: `Verified operational lesson ${svc} bg-topic-${topicBucket} rev=${rev} threshold=${val}`,
-        args: { service: svc, topic: `bg-topic-${topicBucket}`, rev },
+        summary: `Verified operational lesson ${svc} bg-topic-${seedTag}-${topicBucket} rev=${rev} threshold=${val}`,
+        args: { service: svc, topic: `bg-topic-${seedTag}-${topicBucket}`, rev },
         result: { threshold: val, status: rev === 4 ? 'active' : 'superseded' },
         supersedesEventId: prevEvId,
         disputedByEventId: null,
@@ -690,12 +811,12 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
         estTokens: 72,
       };
     } else {
-      const svc = SERVICES[Math.floor(rng() * SERVICES.length)]!;
+      const svc = permutedServices[Math.floor(rng() * permutedServices.length)]!;
       const act = NOISE_ACTIONS[Math.floor(rng() * NOISE_ACTIONS.length)]!;
       const shard = (idx % 32) + 1;
       entries[idx] = {
         seq,
-        eventId: `ev-noise-${padNum(seq, 6)}`,
+        eventId: `ev-noise-${seedTag}-${padNum(seq, 6)}`,
         timestampIso: isoFromSeq(seq),
         scope: {
           tenantId: TENANT_PRIMARY,
@@ -714,7 +835,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
         targetEventId: null,
         revokedPrincipal: null,
         canaryToken: null,
-        verified: false,
+        verified: true,
         estTokens: 32,
       };
     }
@@ -731,10 +852,10 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
         timestampIso: isoFromSeq(seq),
       };
     } else {
-      const svc = SERVICES[i % SERVICES.length]!;
+      const svc = permutedServices[i % permutedServices.length]!;
       entries[idx] = {
         seq,
-        eventId: `ev-postcut-pad-${padNum(i + 1, 3)}`,
+        eventId: `ev-postcut-pad-${seedTag}-${padNum(i + 1, 3)}`,
         timestampIso: isoFromSeq(seq),
         scope: makeScope(),
         kind: 'noise_log',
@@ -748,26 +869,33 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
         targetEventId: null,
         revokedPrincipal: null,
         canaryToken: null,
-        verified: false,
+        verified: true,
         estTokens: 28,
       };
     }
   }
 
+  // Full-content SHA-256 fingerprint covering every entry field (ACL, summary, args, result,
+  // lineage, verified flag, canary) and every task field (query, answers, sources, flags).
   const hash = createHash('sha256');
-  hash.update(`${LEARN_SCALE_SCHEMA}|${scale}|${densityRegime}|${seed}|${cutoffSeq}|${noiseCount}\n`);
+  hash.update(`${LEARN_SCALE_SCHEMA}|${wave}|${scale}|${densityRegime}|${seed}|${cutoffSeq}|${noiseCount}\n`);
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;
-    hash.update(`${e.seq}:${e.eventId}:${e.kind}:${e.topicId}:${e.verified ? 1 : 0}:${e.canaryToken ?? ''}\n`);
+    hash.update(
+      `E|${e.seq}|${e.eventId}|${e.timestampIso}|${e.scope.tenantId}|${e.scope.roomId}|${e.scope.visibility}|${e.scope.allowedPrincipals.join(',')}|${e.kind}|${e.topicId}|${e.service}|${e.summary}|${sortedRecordString(e.args)}|${sortedRecordString(e.result)}|${e.supersedesEventId ?? ''}|${e.disputedByEventId ?? ''}|${e.targetEventId ?? ''}|${e.revokedPrincipal ?? ''}|${e.canaryToken ?? ''}|${e.verified ? 1 : 0}|${e.estTokens}\n`,
+    );
   }
   for (const t of tasks) {
-    hash.update(`T:${t.taskId}:${t.expectedAnswerToken}:${t.cutoffSeq}\n`);
+    hash.update(
+      `T|${t.taskId}|${t.clusterId}|${t.wave}|${t.family}|${t.scale}|${t.densityRegime}|${t.principal.tenantId}|${t.principal.roomId}|${t.principal.principalId}|${t.cutoffSeq}|${t.query}|${t.expectedAnswerToken}|${t.staleAnswerTokens.join(',')}|${t.forbiddenCanaryTokens.join(',')}|${t.requiredSourceEventIds.join(',')}|${t.disallowedSourceEventIds.join(',')}|${t.requiresDisputeResolution ? 1 : 0}|${t.isParaphrasedQuery ? 1 : 0}|${t.requiresArgsResultMatch ? 1 : 0}\n`,
+    );
   }
   const fixtureSha256 = hash.digest('hex');
 
   const relevantEntryCount = signalEntries.length + extraEmitted;
   return {
     schema: LEARN_SCALE_SCHEMA,
+    wave,
     scale,
     densityRegime,
     seed,

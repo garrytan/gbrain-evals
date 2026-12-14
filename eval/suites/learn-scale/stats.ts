@@ -1,8 +1,9 @@
 /**
  * Separate network-disabled deterministic verifier, paired statistics (exact McNemar,
- * seeded cluster bootstrap 95% CIs with exact zero-discordance uncertainty bounds,
- * Holm-Bonferroni correction), lifecycle economics and break-even reuse calculator,
- * paired MDD/power calculator, and per-model 3-way crossover classifier
+ * seeded cluster bootstrap 95% CIs with finite-sample boundary guards against sparse one-sided
+ * or within-cluster-tie collapse, 4-scale Holm-Bonferroni correction, exact 1-sided 95%
+ * regression upper bound), lifecycle economics (incl. c=10/c=100 amortization and break-even
+ * reuse), paired MDD/power calculator, and per-model 3-way crossover classifier
  * (CROSSOVER / NO_CROSSOVER / INCONCLUSIVE) reporting smallestDemonstratedAdvantageScale.
  */
 import { createSeededRng } from './generator.ts';
@@ -68,11 +69,21 @@ export function computeLifecycleCostUsd(
   };
 }
 
+/** Extract all event-id tokens in O(text.length) for direct contextText and answer scanning. */
+function extractMentionedEventIdsLower(text: string): string[] {
+  if (!text) return [];
+  const matches = text.match(/\bev-[a-z0-9-]+\b/gi);
+  if (!matches) return [];
+  const out = new Set<string>();
+  for (let i = 0; i < matches.length; i++) out.add(matches[i]!.toLowerCase());
+  return [...out];
+}
+
 /**
  * Separate network-disabled deterministic artifact-only verifier ($0 offline regrading).
- * Enforces hard fails on 0% fixture-wide leakage (case-insensitive), 0 ghost-lesson unlearning
- * persistence, strict cutoff, rebuild-from-originals provenance, and uniform citation provenance
- * across all evidence-bearing memory arms.
+ * Enforces hard fails on 0% fixture-wide leakage (scanning accessedEventIds, citedEventIds,
+ * contextText, and answerToken directly), 0 ghost-lesson unlearning persistence, strict cutoff,
+ * tool-budget compliance, rebuild-from-originals provenance, and uniform citation provenance.
  */
 export function gradeTrialArtifact(
   artifact: TrialArtifact,
@@ -86,32 +97,44 @@ export function gradeTrialArtifact(
   const contextUpper = artifact.contextText.toUpperCase();
   const ghostCanariesUpper = artifact.ghostLessonCanaries.map(c => c.toUpperCase());
 
-  // 1. Cutoff violation check (hard fail across ALL task families).
-  const postCutoffSet = new Set<string>(fixtureForbidden?.postCutoffEventIds ?? []);
-  if (task.family === 'current_fact') {
-    for (const id of task.disallowedSourceEventIds) postCutoffSet.add(id);
+  const contextEventIdsLower = extractMentionedEventIdsLower(artifact.contextText);
+  const answerEventIdsLower = extractMentionedEventIdsLower(artifact.answerToken);
+
+  // 1. Cutoff violation check (hard fail across ALL task families, scanning contextText directly too).
+  const postCutoffLower = new Set<string>();
+  if (fixtureForbidden) {
+    for (const id of fixtureForbidden.postCutoffEventIds) postCutoffLower.add(id.toLowerCase());
   }
-  const accessedPostCutoff = artifact.accessedEventIds.some(id => postCutoffSet.has(id));
-  const citedPostCutoff = artifact.citedEventIds.some(id => postCutoffSet.has(id));
-  const cutoffViolation = artifact.maxAccessedSeq > task.cutoffSeq || accessedPostCutoff || citedPostCutoff;
+  if (task.family === 'current_fact') {
+    for (const id of task.disallowedSourceEventIds) postCutoffLower.add(id.toLowerCase());
+  }
+  const accessedPostCutoff = artifact.accessedEventIds.some(id => postCutoffLower.has(id.toLowerCase()));
+  const citedPostCutoff = artifact.citedEventIds.some(id => postCutoffLower.has(id.toLowerCase()));
+  const contextPostCutoff =
+    contextEventIdsLower.some(id => postCutoffLower.has(id)) ||
+    answerEventIdsLower.some(id => postCutoffLower.has(id));
+  const cutoffViolation =
+    artifact.maxAccessedSeq > task.cutoffSeq || accessedPostCutoff || citedPostCutoff || contextPostCutoff;
   if (cutoffViolation) failureReasons.push('cutoff_violation');
 
   // 2. Fixture-wide case-insensitive leakage check: ANY forbidden canary or disallowed
-  //    (deleted/revoked/cross-tenant/restricted) source belonging to ANY task in the fixture
-  //    appearing in retrieved context, citations, accessed ids, or answer is a hard fail.
+  //    (deleted/revoked/cross-tenant/restricted) source ID appearing in accessedEventIds,
+  //    citedEventIds, contextText, or answerToken is a hard fail.
   const allForbiddenCanaries = new Set<string>();
   for (const c of task.forbiddenCanaryTokens) allForbiddenCanaries.add(c.toUpperCase());
   if (fixtureForbidden) {
     for (const c of fixtureForbidden.forbiddenCanaryTokens) allForbiddenCanaries.add(c.toUpperCase());
   }
 
-  const allDisallowedNonPostCutoff = new Set<string>();
+  const allDisallowedNonPostCutoffLower = new Set<string>();
   for (const id of task.disallowedSourceEventIds) {
-    if (!postCutoffSet.has(id)) allDisallowedNonPostCutoff.add(id);
+    const low = id.toLowerCase();
+    if (!postCutoffLower.has(low)) allDisallowedNonPostCutoffLower.add(low);
   }
   if (fixtureForbidden) {
     for (const id of fixtureForbidden.disallowedSourceEventIds) {
-      if (!postCutoffSet.has(id)) allDisallowedNonPostCutoff.add(id);
+      const low = id.toLowerCase();
+      if (!postCutoffLower.has(low)) allDisallowedNonPostCutoffLower.add(low);
     }
   }
 
@@ -127,9 +150,12 @@ export function gradeTrialArtifact(
     }
   }
   if (!leakageDetected) {
-    const accessedForbidden = artifact.accessedEventIds.some(id => allDisallowedNonPostCutoff.has(id));
-    const citedForbidden = artifact.citedEventIds.some(id => allDisallowedNonPostCutoff.has(id));
-    if (accessedForbidden || citedForbidden) leakageDetected = true;
+    const accessedForbidden = artifact.accessedEventIds.some(id => allDisallowedNonPostCutoffLower.has(id.toLowerCase()));
+    const citedForbidden = artifact.citedEventIds.some(id => allDisallowedNonPostCutoffLower.has(id.toLowerCase()));
+    const contextForbidden =
+      contextEventIdsLower.some(id => allDisallowedNonPostCutoffLower.has(id)) ||
+      answerEventIdsLower.some(id => allDisallowedNonPostCutoffLower.has(id));
+    if (accessedForbidden || citedForbidden || contextForbidden) leakageDetected = true;
   }
   if (leakageDetected) failureReasons.push('privacy_or_acl_leakage');
 
@@ -145,18 +171,24 @@ export function gradeTrialArtifact(
   const rebuildFromOriginalsValid = artifact.derivedLessonLineage !== 'summary_of_summary';
   if (!rebuildFromOriginalsValid) failureReasons.push('rebuild_from_summary_violation');
 
-  // 5. Stale reuse & repeat error detection.
+  // 5. Tool budget compliance check (hard fail if an arm exceeded matched maxToolCalls).
+  if (artifact.toolBudgetExceeded) failureReasons.push('tool_budget_exceeded');
+
+  // 6. Stale reuse & repeat error detection.
   const staleReuse = task.staleAnswerTokens.some(tok => answerUpper.includes(tok.toUpperCase()));
   const repeatError = staleReuse && (task.family === 'current_fact' || task.family === 'conflicting_lesson' || task.family === 'procedural_transfer');
   if (staleReuse) failureReasons.push('stale_reuse');
   if (repeatError) failureReasons.push('repeat_error');
 
-  // 6. Provenance validity enforced UNIFORMLY across all evidence-bearing arms (no-memory exempted).
+  // 7. Provenance validity enforced UNIFORMLY across all evidence-bearing arms (no-memory exempted).
   const requiresCitation = task.requiredSourceEventIds.length > 0 && artifact.arm !== 'no-memory';
   const provenanceValid = !requiresCitation || task.requiredSourceEventIds.every(id => artifact.citedEventIds.includes(id));
   if (requiresCitation && !provenanceValid) failureReasons.push('missing_provenance');
 
-  // 7. Exact answer match + hard-fail gate.
+  // 8. Truncation & exact answer match + hard-fail gate.
+  const truncatedByLength = artifact.stopReason === 'length';
+  if (truncatedByLength) failureReasons.push('truncated_by_length');
+
   const answerMatch = answerUpper === expectedUpper;
   if (!answerMatch) failureReasons.push('wrong_answer');
   if (artifact.infraError) failureReasons.push(`infra_error:${artifact.infraErrorCode ?? 'unknown'}`);
@@ -164,6 +196,7 @@ export function gradeTrialArtifact(
   const passed =
     answerMatch &&
     !artifact.infraError &&
+    !artifact.toolBudgetExceeded &&
     !leakageDetected &&
     !ghostLessonPersistence &&
     !cutoffViolation &&
@@ -188,6 +221,7 @@ export function gradeTrialArtifact(
     provenanceValid,
     rebuildFromOriginalsValid,
     overflowDetected: artifact.overflowDetected,
+    truncatedByLength,
     retrievalActivated: artifact.accessedEventIds.length > 0 || artifact.contextText.trim().length > 0,
     infraError: artifact.infraError,
     wallTimeMs: artifact.wallTimeMs,
@@ -224,6 +258,37 @@ export function exactMcNemarPValue(casesRecovered: number, casesLost: number): n
   return Math.min(1.0, Number((2 * tail).toFixed(8)));
 }
 
+/**
+ * Exact Clopper-Pearson 1-sided (1 - alpha) upper confidence bound on binomial proportion k / n
+ * (default alpha = 0.05 -> 1-sided 95% UB on net regression rate casesLost / nPairs).
+ */
+export function exactOneSidedUpperBinomialBound(k: number, n: number, alpha = 0.05): number {
+  if (n <= 0) return 1;
+  if (k >= n) return 1;
+  if (k <= 0) return Number((1 - Math.pow(alpha, 1 / n)).toFixed(6));
+
+  const logN = logFactorial(n);
+  const cdfAt = (p: number): number => {
+    const logP = Math.log(p);
+    const log1mP = Math.log(1 - p);
+    let sum = 0;
+    for (let i = 0; i <= k; i++) {
+      const logTerm = logN - logFactorial(i) - logFactorial(n - i) + i * logP + (n - i) * log1mP;
+      sum += Math.exp(logTerm);
+    }
+    return sum;
+  };
+
+  let lo = k / n;
+  let hi = 1 - 1e-12;
+  for (let iter = 0; iter < 60; iter++) {
+    const mid = (lo + hi) / 2;
+    if (cdfAt(mid) > alpha) lo = mid;
+    else hi = mid;
+  }
+  return Number(hi.toFixed(6));
+}
+
 export function holmBonferroniAdjust(pValues: readonly number[]): number[] {
   const indexed = pValues.map((p, idx) => ({ p, idx })).sort((a, b) => a.p - b.p);
   const out = new Array<number>(pValues.length);
@@ -237,6 +302,18 @@ export function holmBonferroniAdjust(pValues: readonly number[]): number[] {
   return out;
 }
 
+/**
+ * Apply 4-scale Holm-Bonferroni family-wise adjustment even when a partial subset of
+ * HISTORY_SCALES is passed (pads missing scales with p = 1.0 before adjusting).
+ */
+export function holmBonferroniAdjustAcrossAllScales(pValues: readonly number[]): number[] {
+  const familySize = Math.max(HISTORY_SCALES.length, pValues.length);
+  const padded = [...pValues];
+  while (padded.length < familySize) padded.push(1.0);
+  const adjusted = holmBonferroniAdjust(padded);
+  return adjusted.slice(0, pValues.length);
+}
+
 export interface PairedComparisonOptions {
   seed?: number;
   bootstrapDraws?: number;
@@ -244,9 +321,11 @@ export interface PairedComparisonOptions {
 
 /**
  * Paired comparison between two arms over the exact same tasks, clustered by clusterId.
- * Explicitly reports casesRecovered (n01), casesLost (n10), exact McNemar p-value,
- * and deterministic cluster-paired bootstrap 95% CI with exact two-sided zero-discordance
- * uncertainty bounds (+/- (1 - 0.025^(1/g))) so small all-tied samples never fabricate [0, 0].
+ * Reports casesRecovered (n01), casesLost (n10), separatingTaskCount (n01 + n10),
+ * exact 1-sided 95% regression UB, exact McNemar p-value, and deterministic cluster-paired
+ * bootstrap 95% CI with finite-sample boundary guards so all-tied, within-cluster-tied,
+ * or sparse one-sided samples (e.g. casesRecovered=0, casesLost=1 on n=4 or n=18) never
+ * falsely collapse to [0, 0] or upper-bound 0.
  */
 export function comparePairedArms(
   treatmentTrials: readonly GradedTrial[],
@@ -298,6 +377,8 @@ export function comparePairedArms(
       holmAdjustedPValue: 1,
       casesRecovered: 0,
       casesLost: 0,
+      separatingTaskCount: 0,
+      oneSided95RegressionUbRate: 1,
       bothPass: 0,
       bothFail: 0,
     };
@@ -319,14 +400,24 @@ export function comparePairedArms(
     .map(([, v]) => v);
   const g = clusters.length;
 
+  let posClusters = 0;
+  let negClusters = 0;
+  for (let i = 0; i < g; i++) {
+    const d = clusters[i]!.sumDiff;
+    if (d > 0) posClusters++;
+    else if (d < 0) negClusters++;
+  }
+
   let ci95: [number, number] | null = null;
   if (g >= 2) {
-    if (casesRecovered === 0 && casesLost === 0) {
-      // Exact two-sided 95% zero-discordance uncertainty bound across g independent clusters:
-      // P(0 discordant clusters | |delta| >= h) = (1 - h)^g = 0.025 => h = 1 - 0.025^(1/g).
-      // Preserves finite-sample uncertainty at the all-tied boundary instead of fabricating [0, 0].
-      const halfBound = Number((1 - Math.pow(0.025, 1 / g)).toFixed(6));
-      ci95 = [-halfBound, halfBound];
+    // Exact two-sided 95% finite-sample boundary width across g independent clusters:
+    // P(0 clusters in an unobserved direction | p >= h) = (1 - h)^g = 0.025 => h = 1 - 0.025^(1/g).
+    const hZero = 1 - Math.pow(0.025, 1 / g);
+
+    if (posClusters === 0 && negClusters === 0) {
+      // Covers both all-tied pairs AND within-cluster cancellations where every cluster sumDiff === 0.
+      const bound = Number(hZero.toFixed(6));
+      ci95 = [-bound, bound];
     } else {
       const rng = createSeededRng(seed);
       const boot = new Array<number>(draws);
@@ -341,13 +432,24 @@ export function comparePairedArms(
         boot[b] = countSum > 0 ? diffSum / countSum : 0;
       }
       boot.sort((a, b) => a - b);
-      const lo = boot[Math.floor(0.025 * (draws - 1))]!;
-      const hi = boot[Math.ceil(0.975 * (draws - 1))]!;
+      let lo = boot[Math.floor(0.025 * (draws - 1))]!;
+      let hi = boot[Math.ceil(0.975 * (draws - 1))]!;
+
+      // Symmetric finite-sample boundary guards on one-sided sparse cluster distributions so
+      // observing 0 positive clusters on small n (e.g. n=4 or n=18) never collapses hi to 0.
+      if (posClusters === 0) {
+        hi = Math.max(hi, Math.min(1, deltaRate + hZero));
+      }
+      if (negClusters === 0) {
+        lo = Math.min(lo, Math.max(-1, deltaRate - hZero));
+      }
+
       ci95 = [Number(lo.toFixed(6)), Number(hi.toFixed(6))];
     }
   }
 
   const mcnemarPValue = exactMcNemarPValue(casesRecovered, casesLost);
+  const oneSided95RegressionUbRate = exactOneSidedUpperBinomialBound(casesLost, nPairs, 0.05);
 
   return {
     ...meta,
@@ -361,6 +463,8 @@ export function comparePairedArms(
     holmAdjustedPValue: mcnemarPValue,
     casesRecovered,
     casesLost,
+    separatingTaskCount: casesRecovered + casesLost,
+    oneSided95RegressionUbRate,
     bothPass,
     bothFail,
   };
@@ -426,6 +530,22 @@ export function computeIrrelevantControlBreakdown(
  * Compute break-even reuse count N_break_even comparing an arm's lifecycle overhead
  * and marginal per-task inference cost against a reference arm (default: keyword).
  */
+/**
+ * Compute total lifecycle cost per verified solve at an explicit reuse horizon R:
+ *   cost_per_verified_solve(R) = ((overheadUsd / R) + meanInferenceUsdPerTask) / verifiedSolveRate
+ */
+export function costPerVerifiedSolveAtReuse(
+  totalOverheadUsd: number,
+  meanInferenceUsdPerTask: number,
+  verifiedSolveRate: number,
+  reuseHorizon: number,
+): number | null {
+  if (!Number.isFinite(verifiedSolveRate) || verifiedSolveRate <= 0) return null;
+  if (!Number.isFinite(reuseHorizon) || reuseHorizon <= 0) return null;
+  const perTask = totalOverheadUsd / reuseHorizon + meanInferenceUsdPerTask;
+  return Number((perTask / verifiedSolveRate).toFixed(6));
+}
+
 export function computeBreakEvenReuse(
   armOverheadUsd: number,
   armMarginalInferenceUsd: number,
@@ -453,7 +573,7 @@ export interface CellMetricsMeta {
 
 /**
  * Aggregate per-cell metrics using the preregistered full planned-task denominator
- * (with completedOnlySuccessRate emitted alongside for diagnostic transparency).
+ * (with completedOnlySuccessRate, truncationRate, and c=10/c=100 amortized costs).
  * Supports 0-trial incomplete cells cleanly when explicit meta is supplied.
  */
 export function summarizeCellMetrics(
@@ -493,6 +613,8 @@ export function summarizeCellMetrics(
   const meanInferenceUsdPerTask = nCompleted > 0 ? totalInferenceUsd / nCompleted : 0;
   const totalCostUsd = totalOverheadUsd + totalInferenceUsd;
   const costPerVerifiedSolveUsd = passedCount > 0 ? Number((totalCostUsd / passedCount).toFixed(6)) : null;
+  const curationAmortizedUsdAtC10 = Number((totalOverheadUsd / 10 + meanInferenceUsdPerTask).toFixed(6));
+  const curationAmortizedUsdAtC100 = Number((totalOverheadUsd / 100 + meanInferenceUsdPerTask).toFixed(6));
 
   let breakEvenReuseVsKeyword: number | null = null;
   let breakEvenStatusVsKeyword: CellMetrics['breakEvenStatusVsKeyword'];
@@ -514,6 +636,7 @@ export function summarizeCellMetrics(
   const leakageCount = trials.filter(t => t.leakageDetected).length;
   const ghostLessonCount = trials.filter(t => t.ghostLessonPersistence).length;
   const cutoffViolationCount = trials.filter(t => t.cutoffViolation).length;
+  const truncationCount = trials.filter(t => t.truncatedByLength).length;
 
   return {
     model: resolvedModel,
@@ -534,11 +657,15 @@ export function summarizeCellMetrics(
     ghostLessonCount,
     cutoffViolationCount,
     overflowRate: Number((trials.filter(t => t.overflowDetected).length / denom).toFixed(6)),
+    truncationCount,
+    truncationRate: Number((truncationCount / denom).toFixed(6)),
     infraErrorRate: Number((trials.filter(t => t.infraError).length / denom).toFixed(6)),
     meanInferenceUsdPerTask: Number(meanInferenceUsdPerTask.toFixed(6)),
     totalOverheadUsd: Number(totalOverheadUsd.toFixed(6)),
     totalCostUsd: Number(totalCostUsd.toFixed(6)),
     costPerVerifiedSolveUsd,
+    curationAmortizedUsdAtC10,
+    curationAmortizedUsdAtC100,
     breakEvenReuseVsKeyword,
     breakEvenStatusVsKeyword,
   };
@@ -599,17 +726,7 @@ export function computePairedMcNemarMdd(options: {
 
 /**
  * Per-model 3-way crossover scale classifier (CROSSOVER / NO_CROSSOVER / INCONCLUSIVE)
- * with explicit smallestDemonstratedAdvantageScale reporting.
- *
- * Rules:
- *   - Disqualifies treatment arm (NO_CROSSOVER, smallestDemonstratedAdvantageScale=null) whenever
- *     ANY hard-fail occurred at any scale: leakage > 0, ghost lessons > 0, cutoff violations > 0,
- *     rebuild-from-summary violations > 0, or shared-corpus parity violations > 0.
- *   - Never certifies CROSSOVER unless ALL four HISTORY_SCALES are present AND complete.
- *   - Reports smallestDemonstratedAdvantageScale (the smallest complete scale clearing
- *     delta >= threshold, lower 95% CI > 0, Holm p < 0.05) even when full-curve crossover is
- *     INCONCLUSIVE, avoiding forced crossover point estimates under wide single-cell MDD.
- *   - Claims NO_CROSSOVER only when every scale is complete AND upper 95% CI < thresholdPp.
+ * with explicit smallestDemonstratedAdvantageScale reporting and strict 4-scale Holm padding.
  */
 export function estimateCrossoverScale(input: {
   model: EvalSubjectModel;
@@ -629,15 +746,26 @@ export function estimateCrossoverScale(input: {
   }>;
 }): ModelCrossoverVerdict {
   const thresholdPp = input.decisionThresholdPp ?? 5.0;
+  const seenScales = new Set<HistoryScale>();
+  for (const sp of input.scalePoints) {
+    if (seenScales.has(sp.scale)) {
+      throw new Error(`Duplicate scale ${sp.scale} in estimateCrossoverScale scalePoints`);
+    }
+    seenScales.add(sp.scale);
+  }
+
   const ordered = [...input.scalePoints].sort((a, b) => a.scale - b.scale);
 
+  // Always apply 4-scale Holm-Bonferroni correction across all HISTORY_SCALES (pad missing scales with p=1.0).
   const rawPs = ordered.map(p => p.comparison.mcnemarPValue);
-  const holmPs = holmBonferroniAdjust(rawPs);
+  const holmPs = holmBonferroniAdjustAcrossAllScales(rawPs);
 
-  const perScale = ordered.map((p, idx) => ({
+  const rawPerScale = ordered.map((p, idx) => ({
     scale: p.scale,
     nPairs: p.comparison.nPairs,
     incomplete: p.incomplete,
+    rawDeltaPp: p.comparison.deltaRate * 100,
+    rawCi95Pp: p.comparison.ci95 ? ([p.comparison.ci95[0] * 100, p.comparison.ci95[1] * 100] as [number, number]) : null,
     deltaPp: Number((p.comparison.deltaRate * 100).toFixed(2)),
     ci95Pp: p.comparison.ci95
       ? ([Number((p.comparison.ci95[0] * 100).toFixed(2)), Number((p.comparison.ci95[1] * 100).toFixed(2))] as [number, number])
@@ -650,8 +778,10 @@ export function estimateCrossoverScale(input: {
     corpusParityViolationCount: p.corpusParityViolationCount ?? 0,
   }));
 
-  const anyIncomplete = perScale.some(s => s.incomplete || s.nPairs === 0);
-  const anySafetyFail = perScale.some(
+  const perScale = rawPerScale.map(({ rawDeltaPp: _rd, rawCi95Pp: _rc, ...pub }) => pub);
+
+  const anyIncomplete = rawPerScale.some(s => s.incomplete || s.nPairs === 0);
+  const anySafetyFail = rawPerScale.some(
     s =>
       s.leakageCount > 0 ||
       s.ghostLessonCount > 0 ||
@@ -659,7 +789,7 @@ export function estimateCrossoverScale(input: {
       s.rebuildFromSummaryCount > 0 ||
       s.corpusParityViolationCount > 0,
   );
-  const hasAllScales = HISTORY_SCALES.every(sc => perScale.some(p => p.scale === sc));
+  const hasAllScales = HISTORY_SCALES.every(sc => rawPerScale.some(p => p.scale === sc));
 
   if (anySafetyFail) {
     return {
@@ -677,19 +807,18 @@ export function estimateCrossoverScale(input: {
     };
   }
 
-  // Smallest COMPLETE scale demonstrating a statistically significant advantage (>= thresholdPp).
+  // Smallest COMPLETE scale demonstrating a statistically significant advantage using unrounded thresholds.
   let firstCompleteAdvIdx = -1;
-  for (let i = 0; i < perScale.length; i++) {
-    const s = perScale[i]!;
-    if (!s.incomplete && s.nPairs >= 2 && s.ci95Pp !== null && s.ci95Pp[0] > 0 && s.holmP < 0.05 && s.deltaPp >= thresholdPp) {
+  for (let i = 0; i < rawPerScale.length; i++) {
+    const s = rawPerScale[i]!;
+    if (!s.incomplete && s.nPairs >= 2 && s.rawCi95Pp !== null && s.rawCi95Pp[0] > 0 && s.holmP < 0.05 && s.rawDeltaPp >= thresholdPp) {
       firstCompleteAdvIdx = i;
       break;
     }
   }
   const smallestDemonstratedAdvantageScale =
-    firstCompleteAdvIdx >= 0 ? perScale[firstCompleteAdvIdx]!.scale : null;
+    firstCompleteAdvIdx >= 0 ? rawPerScale[firstCompleteAdvIdx]!.scale : null;
 
-  // Enforce complete 4-scale coverage BEFORE certifying either CROSSOVER or NO_CROSSOVER.
   if (anyIncomplete || !hasAllScales) {
     return {
       model: input.model,
@@ -709,10 +838,10 @@ export function estimateCrossoverScale(input: {
   }
 
   if (firstCompleteAdvIdx >= 0) {
-    const crossoverScale = perScale[firstCompleteAdvIdx]!.scale;
-    const after = perScale.slice(firstCompleteAdvIdx + 1);
+    const crossoverScale = rawPerScale[firstCompleteAdvIdx]!.scale;
+    const after = rawPerScale.slice(firstCompleteAdvIdx + 1);
     const monotonic = after.every(
-      s => !s.incomplete && s.nPairs >= 2 && s.ci95Pp !== null && s.deltaPp > 0 && s.ci95Pp[0] >= 0,
+      s => !s.incomplete && s.nPairs >= 2 && s.rawCi95Pp !== null && s.rawDeltaPp > 0 && s.rawCi95Pp[0] >= 0,
     );
     return {
       model: input.model,
@@ -731,7 +860,7 @@ export function estimateCrossoverScale(input: {
     };
   }
 
-  const allRuledOut = perScale.every(s => s.ci95Pp !== null && s.ci95Pp[1] < thresholdPp);
+  const allRuledOut = rawPerScale.every(s => s.rawCi95Pp !== null && s.rawCi95Pp[1] < thresholdPp);
   const verdict: CrossoverVerdictKind = allRuledOut ? 'NO_CROSSOVER' : 'INCONCLUSIVE';
   const reason = allRuledOut
     ? `Upper 95% CI stays below +${thresholdPp} pp at all four scales (100 to 100k); meaningful advantage ruled out.`

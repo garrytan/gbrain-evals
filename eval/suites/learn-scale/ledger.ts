@@ -1,31 +1,24 @@
 /**
- * Atomic fail-closed worst-case lease and reservation wrapper.
+ * Atomic fail-closed worst-case lease and reservation wrapper backed by bun:sqlite
+ * (WAL mode, synchronous = FULL, busy_timeout = 20s, BEGIN IMMEDIATE transactions).
  *
  * Refuses ANY provider, extractor, or VM dispatch whose worst-case cost
- * (input + maxOutputTokens, using long-context rates when above threshold,
+ * (input + maxOutputTokens >= model floor, using long-context rates when above threshold,
  * multiplied by the configured retry/max-output safety margin >= 1.35x)
  * exceeds remaining lease or global headroom.
  *
  * Guarantees:
- *   - Every read-modify-write transaction reloads and validates persisted state
- *     inside an exclusive lockfile with PID/age stale-lock eviction.
- *   - Fail-closed schema and finiteness validation on persisted JSON (never fails open on NaN).
- *   - Staged clone mutation + fsyncSync + unique tmp rename so write failure never corrupts state.
+ *   - Every read-modify-write executes inside a kernel-serialized SQLite BEGIN IMMEDIATE
+ *     transaction so concurrent multi-process workers never lose reservations or steal locks.
+ *   - Fail-closed validation reconciles BOTH activeReservedUsd AND settledActualUsd against
+ *     persisted reservation rows on every read/write.
+ *   - Post-dispatch failures call chargeReservation() (charging worst-case fail-closed),
+ *     never releaseOnAbort() ($0 refund reserved strictly for verified PreDispatchAbortError).
  *   - Strictly zero hardcoded program dollar totals or ceilings: all ceilings come from runtime config.
  */
+import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import {
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeSync,
-} from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { SUBJECT_MODEL_SPECS, type EvalSubjectModel } from './types.ts';
 
@@ -46,6 +39,19 @@ export class LeaseRefusedError extends Error {
   ) {
     super(`${code}: ${message}`);
     this.name = 'LeaseRefusedError';
+  }
+}
+
+/**
+ * Explicit error type proving an abort occurred strictly BEFORE any provider/network call was
+ * dispatched. Only errors carrying this type permit releaseOnAbort(); every other exception
+ * charges the full worst-case reservation fail-closed via chargeReservation().
+ */
+export class PreDispatchAbortError extends Error {
+  readonly preDispatchProven = true as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'PreDispatchAbortError';
   }
 }
 
@@ -77,6 +83,8 @@ export interface WorstCaseQuote {
   usedLongContextTier: boolean;
 }
 
+export type ReservationStatus = 'active' | 'settled' | 'charged_reservation' | 'released';
+
 export interface ActiveReservation {
   reservationId: string;
   callId: string;
@@ -84,7 +92,7 @@ export interface ActiveReservation {
   cellKey: string | null;
   reservedWorstCaseUsd: number;
   settledActualUsd: number | null;
-  status: 'active' | 'settled' | 'released';
+  status: ReservationStatus;
   createdAt: string;
   settledAt: string | null;
 }
@@ -117,14 +125,13 @@ export interface AtomicLeaseOptions {
   globalCeilingUsd?: number;
   globalPriorCommittedUsd?: number;
   minRetryMargin?: number;
-  /** Optional path for crash-safe atomic JSON persistence with lockfile guard. */
+  /** Optional path for durable SQLite WAL persistence (atomic BEGIN IMMEDIATE across processes). */
   statePath?: string;
-  /** Stale lockfile eviction age in ms (default 30_000). */
-  staleLockMs?: number;
 }
 
 const EPS = 1e-9;
-const DEFAULT_STALE_LOCK_MS = 30_000;
+const BUSY_TIMEOUT_MS = 20_000;
+const SQLITE_HEADER_PREFIX = 'SQLite format 3\u0000';
 const SLEEP_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function sleepMs(ms: number): void {
@@ -135,81 +142,28 @@ function isNonNegFinite(v: unknown): v is number {
   return typeof v === 'number' && Number.isFinite(v) && v >= 0;
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === 'EPERM';
-  }
+function isBusyError(err: unknown): boolean {
+  const msg = String((err as Error)?.message ?? err ?? '');
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database table is locked/i.test(msg);
 }
 
-function validateLeaseState(raw: unknown): LeaseState {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease state is not a JSON object');
+function assertValidExistingSqliteHeader(filePath: string): void {
+  if (!existsSync(filePath)) return;
+  const st = statSync(filePath);
+  if (st.size === 0) return;
+  if (st.size < 16) {
+    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `persisted lease file at ${filePath} is truncated (< 16 bytes)`);
   }
-  const obj = raw as Record<string, unknown>;
-  if (typeof obj.leaseId !== 'string' || obj.leaseId.trim().length === 0) {
-    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease state missing valid leaseId');
+  const buf = Buffer.alloc(16);
+  const fd = openSync(filePath, 'r');
+  try {
+    readSync(fd, buf, 0, 16, 0);
+  } finally {
+    closeSync(fd);
   }
-  if (
-    !isNonNegFinite(obj.leaseCeilingUsd) ||
-    !isNonNegFinite(obj.globalCeilingUsd) ||
-    !isNonNegFinite(obj.globalPriorCommittedUsd) ||
-    !isNonNegFinite(obj.settledActualUsd) ||
-    !isNonNegFinite(obj.activeReservedUsd)
-  ) {
-    throw new LeaseRefusedError(
-      'CORRUPT_LEASE_STATE',
-      'persisted lease state contains missing, negative, or non-finite numeric fields',
-    );
+  if (buf.toString('binary') !== SQLITE_HEADER_PREFIX) {
+    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `persisted lease file at ${filePath} is not a valid SQLite database`);
   }
-  if (typeof obj.minRetryMargin !== 'number' || !Number.isFinite(obj.minRetryMargin) || obj.minRetryMargin < 1.35) {
-    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease state has invalid minRetryMargin (< 1.35 or non-finite)');
-  }
-  if (!Array.isArray(obj.refusedCalls) || !Array.isArray(obj.incompleteCells) || !Array.isArray(obj.reservations)) {
-    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease state missing required arrays');
-  }
-  let recomputedActive = 0;
-  for (const r of obj.reservations) {
-    if (!r || typeof r !== 'object') {
-      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted reservation entry is malformed');
-    }
-    const rec = r as Record<string, unknown>;
-    if (typeof rec.reservationId !== 'string' || !isNonNegFinite(rec.reservedWorstCaseUsd)) {
-      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted reservation has invalid id or reservedWorstCaseUsd');
-    }
-    if (rec.status !== 'active' && rec.status !== 'settled' && rec.status !== 'released') {
-      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `persisted reservation has invalid status ${String(rec.status)}`);
-    }
-    if (rec.status === 'active') recomputedActive += rec.reservedWorstCaseUsd;
-  }
-  if (Math.abs(recomputedActive - obj.activeReservedUsd) > 1e-4) {
-    throw new LeaseRefusedError(
-      'CORRUPT_LEASE_STATE',
-      `persisted activeReservedUsd (${obj.activeReservedUsd}) disagrees with active reservations sum (${recomputedActive})`,
-    );
-  }
-  const seq = obj.nextReservationSeq === undefined ? obj.reservations.length : obj.nextReservationSeq;
-  if (typeof seq !== 'number' || !Number.isInteger(seq) || seq < 0) {
-    throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease state has invalid nextReservationSeq');
-  }
-  return {
-    leaseId: obj.leaseId,
-    leaseCeilingUsd: obj.leaseCeilingUsd,
-    globalCeilingUsd: obj.globalCeilingUsd,
-    globalPriorCommittedUsd: obj.globalPriorCommittedUsd,
-    minRetryMargin: obj.minRetryMargin,
-    settledActualUsd: obj.settledActualUsd,
-    activeReservedUsd: obj.activeReservedUsd,
-    nextReservationSeq: Math.max(seq, obj.reservations.length),
-    refusedCalls: obj.refusedCalls as LeaseState['refusedCalls'],
-    incompleteCells: obj.incompleteCells as string[],
-    reservations: obj.reservations as ActiveReservation[],
-    updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date().toISOString(),
-  };
 }
 
 export function quoteWorstCaseCall(req: WorstCaseCallRequest, minRetryMargin = 1.35): WorstCaseQuote {
@@ -228,12 +182,16 @@ export function quoteWorstCaseCall(req: WorstCaseCallRequest, minRetryMargin = 1
       { margin, minRetryMargin },
     );
   }
-  if (!Number.isFinite(req.promptTokens) || req.promptTokens < 0) {
-    throw new LeaseRefusedError('INVALID_CEILING', `invalid promptTokens ${req.promptTokens}`);
+  if (!Number.isInteger(req.promptTokens) || req.promptTokens < 0) {
+    throw new LeaseRefusedError('INVALID_CEILING', `promptTokens must be a non-negative integer (got ${String(req.promptTokens)})`);
   }
   const maxOut = req.maxOutputTokens ?? spec.maxOutputTokens;
-  if (!Number.isFinite(maxOut) || maxOut <= 0) {
-    throw new LeaseRefusedError('INVALID_CEILING', `invalid maxOutputTokens ${maxOut}`);
+  if (!Number.isInteger(maxOut) || maxOut < spec.maxOutputTokens) {
+    throw new LeaseRefusedError(
+      'INVALID_CEILING',
+      `maxOutputTokens (${String(maxOut)}) must be an integer >= model reasoning floor ${spec.maxOutputTokens} for ${req.model}`,
+      { maxOut, floor: spec.maxOutputTokens, model: req.model },
+    );
   }
 
   const useLong = spec.longContext !== undefined && req.promptTokens > spec.longContext.aboveInputTokens;
@@ -259,21 +217,54 @@ export function quoteWorstCaseCall(req: WorstCaseCallRequest, minRetryMargin = 1
   };
 }
 
+interface MetaRow {
+  lease_id: string;
+  lease_ceiling_usd: number;
+  global_ceiling_usd: number;
+  global_prior_committed_usd: number;
+  min_retry_margin: number;
+  settled_actual_usd: number;
+  active_reserved_usd: number;
+  next_reservation_seq: number;
+  updated_at: string;
+}
+
+interface ReservationRow {
+  reservation_id: string;
+  call_id: string;
+  model: string;
+  cell_key: string | null;
+  reserved_worst_case_usd: number;
+  settled_actual_usd: number | null;
+  status: string;
+  created_at: string;
+  settled_at: string | null;
+}
+
+interface RefusedRow {
+  call_id: string;
+  cell_key: string | null;
+  requested_worst_case_usd: number;
+  available_headroom_usd: number;
+  reason: string;
+  at: string;
+}
+
 /**
- * Atomic fail-closed lease controller.
- * Invariant checked before every dispatch:
+ * Atomic fail-closed lease controller backed by SQLite BEGIN IMMEDIATE transactions.
+ * Invariant enforced inside every transaction before dispatch:
  *   settledActualUsd + activeReservedUsd + requestWorstCaseUsd <= leaseCeilingUsd
  *   AND globalPriorCommittedUsd + settledActualUsd + activeReservedUsd + requestWorstCaseUsd <= globalCeilingUsd
  */
 export class AtomicFailClosedLease {
-  private state!: LeaseState;
+  private readonly db: Database;
   private readonly statePath: string | null;
-  private readonly staleLockMs: number;
   private readonly expectedLeaseId: string;
   private readonly expectedLeaseCeilingUsd: number;
   private readonly expectedGlobalCeilingUsd: number;
   private readonly expectedGlobalPriorCommittedUsd: number;
   private readonly expectedMinRetryMargin: number;
+  private closed = false;
 
   constructor(options: AtomicLeaseOptions) {
     const minRetryMargin = options.minRetryMargin ?? 1.35;
@@ -293,35 +284,164 @@ export class AtomicFailClosedLease {
     }
 
     this.statePath = options.statePath ?? null;
-    this.staleLockMs = options.staleLockMs ?? DEFAULT_STALE_LOCK_MS;
     this.expectedLeaseId = options.leaseId;
     this.expectedLeaseCeilingUsd = options.leaseCeilingUsd;
     this.expectedGlobalCeilingUsd = globalCeilingUsd;
     this.expectedGlobalPriorCommittedUsd = globalPriorCommittedUsd;
     this.expectedMinRetryMargin = minRetryMargin;
 
-    this.withFileLock(() => {
-      if (this.statePath && existsSync(this.statePath)) {
-        const loaded = this.readValidatedFromDisk();
-        this.assertMatchesConfiguredCeilings(loaded);
-        this.state = loaded;
+    if (this.statePath) {
+      mkdirSync(dirname(this.statePath), { recursive: true });
+      assertValidExistingSqliteHeader(this.statePath);
+    }
+
+    let opened: Database;
+    try {
+      opened = new Database(this.statePath ?? ':memory:', { create: true });
+    } catch (err) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `failed to open lease SQLite DB: ${(err as Error).message}`);
+    }
+    this.db = opened;
+
+    try {
+      this.initializeSchemaWithRetry();
+    } catch (err) {
+      try {
+        this.db.close();
+      } catch {
+        // ignore close failure
+      }
+      if (err instanceof LeaseRefusedError) throw err;
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `failed to initialize lease SQLite DB: ${(err as Error).message}`);
+    }
+  }
+
+  get hasPersistentState(): boolean {
+    return this.statePath !== null;
+  }
+
+  close(): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.db.close();
+    }
+  }
+
+  private execWithBusyRetry<T>(fn: () => T): T {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 80; attempt++) {
+      try {
+        return fn();
+      } catch (err) {
+        if (isBusyError(err)) {
+          lastErr = err;
+          sleepMs(Math.min(100, 5 + attempt * 2));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw new LeaseRefusedError(
+      'CORRUPT_LEASE_STATE',
+      `SQLite busy timeout exceeded after retries: ${String((lastErr as Error)?.message ?? lastErr)}`,
+    );
+  }
+
+  private withImmediateTx<T>(fn: () => T): T {
+    if (this.closed) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'lease database handle is closed');
+    }
+    return this.execWithBusyRetry(() => {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const result = fn();
+        this.db.exec('COMMIT');
+        return result;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
+      }
+    });
+  }
+
+  private initializeSchemaWithRetry(): void {
+    this.execWithBusyRetry(() => {
+      this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS};`);
+      if (this.statePath) {
+        this.db.exec('PRAGMA journal_mode = WAL;');
+        this.db.exec('PRAGMA synchronous = FULL;');
+      }
+      const qc = this.db.query<{ quick_check: string }, []>('PRAGMA quick_check').get();
+      if (!qc || qc.quick_check !== 'ok') {
+        throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `SQLite quick_check failed: ${String(qc?.quick_check)}`);
+      }
+    });
+
+    this.withImmediateTx(() => {
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS lease_meta (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          lease_id TEXT NOT NULL,
+          lease_ceiling_usd REAL NOT NULL,
+          global_ceiling_usd REAL NOT NULL,
+          global_prior_committed_usd REAL NOT NULL,
+          min_retry_margin REAL NOT NULL,
+          settled_actual_usd REAL NOT NULL,
+          active_reserved_usd REAL NOT NULL,
+          next_reservation_seq INTEGER NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS reservations (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          reservation_id TEXT NOT NULL UNIQUE,
+          call_id TEXT NOT NULL,
+          model TEXT NOT NULL,
+          cell_key TEXT,
+          reserved_worst_case_usd REAL NOT NULL,
+          settled_actual_usd REAL,
+          status TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          settled_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS refused_calls (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          call_id TEXT NOT NULL,
+          cell_key TEXT,
+          requested_worst_case_usd REAL NOT NULL,
+          available_headroom_usd REAL NOT NULL,
+          reason TEXT NOT NULL,
+          at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS incomplete_cells (
+          cell_key TEXT PRIMARY KEY
+        );
+      `);
+
+      const existing = this.db.query<MetaRow, []>('SELECT * FROM lease_meta WHERE singleton = 1').get();
+      if (existing) {
+        const validated = this.validateLoadedStateLocked(existing);
+        this.assertMatchesConfiguredCeilings(validated);
       } else {
-        const fresh: LeaseState = {
-          leaseId: options.leaseId,
-          leaseCeilingUsd: options.leaseCeilingUsd,
-          globalCeilingUsd,
-          globalPriorCommittedUsd,
-          minRetryMargin,
-          settledActualUsd: 0,
-          activeReservedUsd: 0,
-          nextReservationSeq: 0,
-          refusedCalls: [],
-          incompleteCells: [],
-          reservations: [],
-          updatedAt: new Date().toISOString(),
-        };
-        this.persistState(fresh);
-        this.state = fresh;
+        const nowIso = new Date().toISOString();
+        this.db
+          .query(
+            `INSERT INTO lease_meta (
+              singleton, lease_id, lease_ceiling_usd, global_ceiling_usd, global_prior_committed_usd,
+              min_retry_margin, settled_actual_usd, active_reserved_usd, next_reservation_seq, updated_at
+            ) VALUES (1, ?, ?, ?, ?, ?, 0, 0, 0, ?)`,
+          )
+          .run(
+            this.expectedLeaseId,
+            this.expectedLeaseCeilingUsd,
+            this.expectedGlobalCeilingUsd,
+            this.expectedGlobalPriorCommittedUsd,
+            this.expectedMinRetryMargin,
+            nowIso,
+          );
       }
     });
   }
@@ -357,26 +477,118 @@ export class AtomicFailClosedLease {
     }
   }
 
-  private readValidatedFromDisk(): LeaseState {
-    if (!this.statePath) return structuredClone(this.state);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(readFileSync(this.statePath, 'utf8'));
-    } catch (err) {
-      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `failed to parse lease state JSON: ${(err as Error).message}`);
+  private validateLoadedStateLocked(meta: MetaRow | null): LeaseState {
+    if (!meta) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease_meta row is missing');
     }
-    return validateLeaseState(parsed);
+    if (typeof meta.lease_id !== 'string' || meta.lease_id.trim().length === 0) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease_id is invalid');
+    }
+    if (
+      !isNonNegFinite(meta.lease_ceiling_usd) ||
+      !isNonNegFinite(meta.global_ceiling_usd) ||
+      !isNonNegFinite(meta.global_prior_committed_usd) ||
+      !isNonNegFinite(meta.settled_actual_usd) ||
+      !isNonNegFinite(meta.active_reserved_usd)
+    ) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease_meta contains negative or non-finite numeric fields');
+    }
+    if (!Number.isFinite(meta.min_retry_margin) || meta.min_retry_margin < 1.35) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease_meta has invalid min_retry_margin (< 1.35)');
+    }
+    if (!Number.isInteger(meta.next_reservation_seq) || meta.next_reservation_seq < 0) {
+      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', 'persisted lease_meta has invalid next_reservation_seq');
+    }
+
+    const resRows = this.db.query<ReservationRow, []>('SELECT * FROM reservations ORDER BY seq ASC').all();
+    let recomputedActive = 0;
+    let recomputedSettled = 0;
+    const seenIds = new Set<string>();
+    const reservations: ActiveReservation[] = [];
+
+    for (const r of resRows) {
+      if (typeof r.reservation_id !== 'string' || seenIds.has(r.reservation_id) || !isNonNegFinite(r.reserved_worst_case_usd)) {
+        throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `persisted reservation ${String(r.reservation_id)} is invalid or duplicate`);
+      }
+      seenIds.add(r.reservation_id);
+      if (
+        r.status !== 'active' &&
+        r.status !== 'settled' &&
+        r.status !== 'charged_reservation' &&
+        r.status !== 'released'
+      ) {
+        throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `persisted reservation has invalid status ${String(r.status)}`);
+      }
+      if (r.status === 'active') {
+        if (r.settled_actual_usd !== null) {
+          throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `active reservation ${r.reservation_id} has non-null settled_actual_usd`);
+        }
+        recomputedActive += r.reserved_worst_case_usd;
+      } else {
+        if (!isNonNegFinite(r.settled_actual_usd)) {
+          throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `closed reservation ${r.reservation_id} has invalid settled_actual_usd`);
+        }
+        if (r.status === 'settled' || r.status === 'charged_reservation') {
+          recomputedSettled += r.settled_actual_usd;
+        }
+      }
+      reservations.push({
+        reservationId: r.reservation_id,
+        callId: r.call_id,
+        model: r.model as ActiveReservation['model'],
+        cellKey: r.cell_key,
+        reservedWorstCaseUsd: r.reserved_worst_case_usd,
+        settledActualUsd: r.settled_actual_usd,
+        status: r.status,
+        createdAt: r.created_at,
+        settledAt: r.settled_at,
+      });
+    }
+
+    if (Math.abs(recomputedActive - meta.active_reserved_usd) > 1e-4) {
+      throw new LeaseRefusedError(
+        'CORRUPT_LEASE_STATE',
+        `persisted activeReservedUsd (${meta.active_reserved_usd}) disagrees with active reservations sum (${recomputedActive})`,
+      );
+    }
+    if (Math.abs(recomputedSettled - meta.settled_actual_usd) > 1e-4) {
+      throw new LeaseRefusedError(
+        'CORRUPT_LEASE_STATE',
+        `persisted settledActualUsd (${meta.settled_actual_usd}) disagrees with settled/charged reservations sum (${recomputedSettled})`,
+      );
+    }
+
+    const refusedRows = this.db.query<RefusedRow, []>('SELECT call_id, cell_key, requested_worst_case_usd, available_headroom_usd, reason, at FROM refused_calls ORDER BY id ASC').all();
+    const incompleteRows = this.db.query<{ cell_key: string }, []>('SELECT cell_key FROM incomplete_cells ORDER BY cell_key ASC').all();
+
+    return {
+      leaseId: meta.lease_id,
+      leaseCeilingUsd: meta.lease_ceiling_usd,
+      globalCeilingUsd: meta.global_ceiling_usd,
+      globalPriorCommittedUsd: meta.global_prior_committed_usd,
+      minRetryMargin: meta.min_retry_margin,
+      settledActualUsd: meta.settled_actual_usd,
+      activeReservedUsd: meta.active_reserved_usd,
+      nextReservationSeq: Math.max(meta.next_reservation_seq, reservations.length),
+      refusedCalls: refusedRows.map(r => ({
+        callId: r.call_id,
+        cellKey: r.cell_key,
+        requestedWorstCaseUsd: r.requested_worst_case_usd,
+        availableHeadroomUsd: r.available_headroom_usd,
+        reason: r.reason,
+        at: r.at,
+      })),
+      incompleteCells: incompleteRows.map(r => r.cell_key),
+      reservations,
+      updatedAt: meta.updated_at,
+    };
   }
 
-  private reloadLocked(): LeaseState {
-    if (!this.statePath) return structuredClone(this.state);
-    if (!existsSync(this.statePath)) {
-      throw new LeaseRefusedError('CORRUPT_LEASE_STATE', `persisted lease state disappeared at ${this.statePath}`);
-    }
-    const loaded = this.readValidatedFromDisk();
-    this.assertMatchesConfiguredCeilings(loaded);
-    this.state = loaded;
-    return structuredClone(loaded);
+  private reloadValidatedLocked(): LeaseState {
+    const meta = this.db.query<MetaRow, []>('SELECT * FROM lease_meta WHERE singleton = 1').get();
+    const state = this.validateLoadedStateLocked(meta);
+    this.assertMatchesConfiguredCeilings(state);
+    return state;
   }
 
   private computeLeaseAvail(st: LeaseState): number {
@@ -396,13 +608,11 @@ export class AtomicFailClosedLease {
   }
 
   get availableLeaseHeadroomUsd(): number {
-    const st = this.snapshot();
-    return this.computeLeaseAvail(st);
+    return this.computeLeaseAvail(this.snapshot());
   }
 
   get availableGlobalHeadroomUsd(): number {
-    const st = this.snapshot();
-    return this.computeGlobalAvail(st);
+    return this.computeGlobalAvail(this.snapshot());
   }
 
   get effectiveAvailableHeadroomUsd(): number {
@@ -411,98 +621,7 @@ export class AtomicFailClosedLease {
   }
 
   snapshot(): LeaseState {
-    if (!this.statePath) return structuredClone(this.state);
-    return this.withFileLock(() => this.reloadLocked());
-  }
-
-  private tryEvictStaleLock(lockPath: string): void {
-    try {
-      const raw = readFileSync(lockPath, 'utf8');
-      let pid: number | null = null;
-      let createdAtMs: number | null = null;
-      try {
-        const parsed = JSON.parse(raw) as { pid?: unknown; createdAtMs?: unknown };
-        if (typeof parsed.pid === 'number') pid = parsed.pid;
-        if (typeof parsed.createdAtMs === 'number') createdAtMs = parsed.createdAtMs;
-      } catch {
-        // Fallback to stat mtime when lock content is empty/partial.
-      }
-      const mtimeMs = statSync(lockPath).mtimeMs;
-      const ageMs = Date.now() - (createdAtMs ?? mtimeMs);
-      const deadOwner = pid !== null && !isPidAlive(pid);
-      if (deadOwner || ageMs > this.staleLockMs) {
-        unlinkSync(lockPath);
-      }
-    } catch {
-      // Lock disappeared or could not be inspected; next acquire attempt retries cleanly.
-    }
-  }
-
-  private withFileLock<T>(fn: () => T): T {
-    if (!this.statePath) return fn();
-    mkdirSync(dirname(this.statePath), { recursive: true });
-    const lockPath = `${this.statePath}.lock`;
-    let fd: number | null = null;
-    for (let attempt = 0; attempt < 200; attempt++) {
-      try {
-        fd = openSync(lockPath, 'wx', 0o600);
-        const meta = JSON.stringify({ pid: process.pid, createdAtMs: Date.now() });
-        writeSync(fd, meta, 0, 'utf8');
-        fsyncSync(fd);
-        break;
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code === 'EEXIST') {
-          this.tryEvictStaleLock(lockPath);
-          sleepMs(10);
-          continue;
-        }
-        throw err;
-      }
-    }
-    if (fd === null) {
-      throw new Error(`failed to acquire atomic lease lock at ${lockPath}`);
-    }
-    try {
-      return fn();
-    } finally {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-      try {
-        unlinkSync(lockPath);
-      } catch {
-        // ignore cleanup race
-      }
-    }
-  }
-
-  private persistState(nextState: LeaseState): void {
-    if (!this.statePath) return;
-    mkdirSync(dirname(this.statePath), { recursive: true });
-    const tmpPath = `${this.statePath}.tmp.${process.pid}.${randomUUID()}`;
-    const payload = `${JSON.stringify(nextState, null, 2)}\n`;
-    const fd = openSync(tmpPath, 'wx', 0o600);
-    try {
-      writeSync(fd, payload, 0, 'utf8');
-      fsyncSync(fd);
-    } catch (err) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore
-      }
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        // ignore
-      }
-      throw err;
-    }
-    closeSync(fd);
-    renameSync(tmpPath, this.statePath);
+    return this.withImmediateTx(() => this.reloadValidatedLocked());
   }
 
   private reserveAmountLocked(params: {
@@ -511,10 +630,10 @@ export class AtomicFailClosedLease {
     reservedWorstCaseUsd: number;
     cellKey: string | null;
     quoteDetails: Record<string, unknown>;
-  }): ActiveReservation {
-    const next = this.reloadLocked();
-    const leaseAvail = this.computeLeaseAvail(next);
-    const globalAvail = this.computeGlobalAvail(next);
+  }): { refused?: LeaseRefusedError; reservation?: ActiveReservation } {
+    const cur = this.reloadValidatedLocked();
+    const leaseAvail = this.computeLeaseAvail(cur);
+    const globalAvail = this.computeGlobalAvail(cur);
     const nowIso = new Date().toISOString();
     const reqUsd = Number(params.reservedWorstCaseUsd.toFixed(8));
 
@@ -523,76 +642,81 @@ export class AtomicFailClosedLease {
     }
 
     if (!(reqUsd <= leaseAvail + EPS)) {
-      next.refusedCalls.push({
-        callId: params.callId,
-        cellKey: params.cellKey,
-        requestedWorstCaseUsd: reqUsd,
-        availableHeadroomUsd: leaseAvail,
-        reason: 'WORST_CASE_EXCEEDS_LEASE_HEADROOM',
-        at: nowIso,
-      });
-      if (params.cellKey && !next.incompleteCells.includes(params.cellKey)) {
-        next.incompleteCells.push(params.cellKey);
+      this.db
+        .query(
+          'INSERT INTO refused_calls (call_id, cell_key, requested_worst_case_usd, available_headroom_usd, reason, at) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(params.callId, params.cellKey, reqUsd, leaseAvail, 'WORST_CASE_EXCEEDS_LEASE_HEADROOM', nowIso);
+      if (params.cellKey) {
+        this.db.query('INSERT OR IGNORE INTO incomplete_cells (cell_key) VALUES (?)').run(params.cellKey);
       }
-      next.updatedAt = nowIso;
-      this.persistState(next);
-      this.state = next;
-      throw new LeaseRefusedError(
-        'WORST_CASE_EXCEEDS_LEASE_HEADROOM',
-        `worst-case call ${reqUsd.toFixed(6)} exceeds lease headroom ${leaseAvail.toFixed(6)}`,
-        { ...params.quoteDetails, availableLeaseHeadroomUsd: leaseAvail, cellKey: params.cellKey },
-      );
+      this.db.query('UPDATE lease_meta SET updated_at = ? WHERE singleton = 1').run(nowIso);
+      return {
+        refused: new LeaseRefusedError(
+          'WORST_CASE_EXCEEDS_LEASE_HEADROOM',
+          `worst-case call ${reqUsd.toFixed(6)} exceeds lease headroom ${leaseAvail.toFixed(6)}`,
+          { ...params.quoteDetails, availableLeaseHeadroomUsd: leaseAvail, cellKey: params.cellKey },
+        ),
+      };
     }
 
     if (!(reqUsd <= globalAvail + EPS)) {
-      next.refusedCalls.push({
-        callId: params.callId,
-        cellKey: params.cellKey,
-        requestedWorstCaseUsd: reqUsd,
-        availableHeadroomUsd: globalAvail,
-        reason: 'WORST_CASE_EXCEEDS_GLOBAL_HEADROOM',
-        at: nowIso,
-      });
-      if (params.cellKey && !next.incompleteCells.includes(params.cellKey)) {
-        next.incompleteCells.push(params.cellKey);
+      this.db
+        .query(
+          'INSERT INTO refused_calls (call_id, cell_key, requested_worst_case_usd, available_headroom_usd, reason, at) VALUES (?, ?, ?, ?, ?, ?)',
+        )
+        .run(params.callId, params.cellKey, reqUsd, globalAvail, 'WORST_CASE_EXCEEDS_GLOBAL_HEADROOM', nowIso);
+      if (params.cellKey) {
+        this.db.query('INSERT OR IGNORE INTO incomplete_cells (cell_key) VALUES (?)').run(params.cellKey);
       }
-      next.updatedAt = nowIso;
-      this.persistState(next);
-      this.state = next;
-      throw new LeaseRefusedError(
-        'WORST_CASE_EXCEEDS_GLOBAL_HEADROOM',
-        `worst-case call ${reqUsd.toFixed(6)} exceeds global headroom ${globalAvail.toFixed(6)}`,
-        { ...params.quoteDetails, availableGlobalHeadroomUsd: globalAvail, cellKey: params.cellKey },
-      );
+      this.db.query('UPDATE lease_meta SET updated_at = ? WHERE singleton = 1').run(nowIso);
+      return {
+        refused: new LeaseRefusedError(
+          'WORST_CASE_EXCEEDS_GLOBAL_HEADROOM',
+          `worst-case call ${reqUsd.toFixed(6)} exceeds global headroom ${globalAvail.toFixed(6)}`,
+          { ...params.quoteDetails, availableGlobalHeadroomUsd: globalAvail, cellKey: params.cellKey },
+        ),
+      };
     }
 
-    next.nextReservationSeq += 1;
-    const reservation: ActiveReservation = {
-      reservationId: `${next.leaseId}-r${next.nextReservationSeq}-${randomUUID().slice(0, 8)}`,
-      callId: params.callId,
-      model: params.model,
-      cellKey: params.cellKey,
-      reservedWorstCaseUsd: reqUsd,
-      settledActualUsd: null,
-      status: 'active',
-      createdAt: nowIso,
-      settledAt: null,
+    const nextSeq = cur.nextReservationSeq + 1;
+    const reservationId = `${cur.leaseId}-r${nextSeq}-${randomUUID().slice(0, 8)}`;
+    const nextActive = Number((cur.activeReservedUsd + reqUsd).toFixed(8));
+
+    this.db
+      .query(
+        `INSERT INTO reservations (
+          reservation_id, call_id, model, cell_key, reserved_worst_case_usd, settled_actual_usd, status, created_at, settled_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, 'active', ?, NULL)`,
+      )
+      .run(reservationId, params.callId, params.model, params.cellKey, reqUsd, nowIso);
+    this.db
+      .query('UPDATE lease_meta SET active_reserved_usd = ?, next_reservation_seq = ?, updated_at = ? WHERE singleton = 1')
+      .run(nextActive, nextSeq, nowIso);
+
+    return {
+      reservation: {
+        reservationId,
+        callId: params.callId,
+        model: params.model,
+        cellKey: params.cellKey,
+        reservedWorstCaseUsd: reqUsd,
+        settledActualUsd: null,
+        status: 'active',
+        createdAt: nowIso,
+        settledAt: null,
+      },
     };
-    next.activeReservedUsd = Number((next.activeReservedUsd + reqUsd).toFixed(8));
-    next.reservations.push(reservation);
-    next.updatedAt = nowIso;
-    this.persistState(next);
-    this.state = next;
-    return structuredClone(reservation);
   }
 
   /**
    * Atomically verify worst-case headroom and reserve before any provider/VM call.
-   * Throws LeaseRefusedError fail-closed if worst-case exceeds lease or global ceiling.
+   * Throws LeaseRefusedError fail-closed if worst-case exceeds lease or global ceiling
+   * (while committing the refusal and incompleteCell audit record atomically).
    */
   reserveBeforeCall(req: WorstCaseCallRequest): ActiveReservation {
-    return this.withFileLock(() => {
-      const current = this.reloadLocked();
+    const outcome = this.withImmediateTx(() => {
+      const current = this.reloadValidatedLocked();
       const quote = quoteWorstCaseCall(req, current.minRetryMargin);
       return this.reserveAmountLocked({
         callId: req.callId,
@@ -602,6 +726,8 @@ export class AtomicFailClosedLease {
         quoteDetails: { quote },
       });
     });
+    if (outcome.refused) throw outcome.refused;
+    return outcome.reservation!;
   }
 
   /**
@@ -609,8 +735,8 @@ export class AtomicFailClosedLease {
    * compact-lessons-plus-evidence builds against the shared lease ceiling.
    */
   reserveFixedOverhead(req: FixedOverheadReserveRequest): ActiveReservation {
-    return this.withFileLock(() => {
-      const current = this.reloadLocked();
+    const outcome = this.withImmediateTx(() => {
+      const current = this.reloadValidatedLocked();
       const margin = req.retryMarginMultiplier ?? Math.max(1.4, current.minRetryMargin);
       if (!Number.isFinite(margin) || margin < current.minRetryMargin) {
         throw new LeaseRefusedError(
@@ -631,58 +757,108 @@ export class AtomicFailClosedLease {
         quoteDetails: { label: req.label, baseUsd: req.baseUsd, retryMarginMultiplier: margin, reservedWorstCaseUsd },
       });
     });
+    if (outcome.refused) throw outcome.refused;
+    return outcome.reservation!;
   }
 
   /**
    * Reconcile exact actual cost on completion and release only verified unspent headroom.
    */
   settle(reservationId: string, actualUsd: number): ActiveReservation {
-    return this.withFileLock(() => {
-      if (!isNonNegFinite(actualUsd)) {
-        throw new LeaseRefusedError('INVALID_CEILING', `invalid actualUsd ${actualUsd}`);
-      }
-      const next = this.reloadLocked();
-      const entry = next.reservations.find(r => r.reservationId === reservationId);
+    if (!isNonNegFinite(actualUsd)) {
+      throw new LeaseRefusedError('INVALID_CEILING', `invalid actualUsd ${actualUsd}`);
+    }
+    return this.withImmediateTx(() => {
+      const cur = this.reloadValidatedLocked();
+      const entry = cur.reservations.find(r => r.reservationId === reservationId);
       if (!entry || entry.status !== 'active') {
         throw new LeaseRefusedError('LEASE_ALREADY_SETTLED', `reservation ${reservationId} is not active`);
       }
       const nowIso = new Date().toISOString();
-      entry.status = 'settled';
-      entry.settledActualUsd = Number(actualUsd.toFixed(8));
-      entry.settledAt = nowIso;
-      next.activeReservedUsd = Math.max(0, Number((next.activeReservedUsd - entry.reservedWorstCaseUsd).toFixed(8)));
-      next.settledActualUsd = Number((next.settledActualUsd + entry.settledActualUsd).toFixed(8));
-      next.updatedAt = nowIso;
-      this.persistState(next);
-      this.state = next;
-      return structuredClone(entry);
+      const settledUsd = Number(actualUsd.toFixed(8));
+      const nextActive = Math.max(0, Number((cur.activeReservedUsd - entry.reservedWorstCaseUsd).toFixed(8)));
+      const nextSettled = Number((cur.settledActualUsd + settledUsd).toFixed(8));
+
+      this.db
+        .query("UPDATE reservations SET status = 'settled', settled_actual_usd = ?, settled_at = ? WHERE reservation_id = ?")
+        .run(settledUsd, nowIso, reservationId);
+      this.db
+        .query('UPDATE lease_meta SET active_reserved_usd = ?, settled_actual_usd = ?, updated_at = ? WHERE singleton = 1')
+        .run(nextActive, nextSettled, nowIso);
+
+      return {
+        ...entry,
+        status: 'settled',
+        settledActualUsd: settledUsd,
+        settledAt: nowIso,
+      };
     });
   }
 
-  /** Release an unused reservation after a pre-dispatch abort (0 provider calls sent). */
-  releaseOnAbort(reservationId: string): ActiveReservation {
-    return this.withFileLock(() => {
-      const next = this.reloadLocked();
-      const entry = next.reservations.find(r => r.reservationId === reservationId);
+  /**
+   * Fail-closed post-dispatch settlement: charges the full reservedWorstCaseUsd when a provider
+   * call fails after dispatch (timeout, HTTP 5xx, connection drop, or missing usage) so billed
+   * failures can never be silently refunded to $0.
+   */
+  chargeReservation(reservationId: string): ActiveReservation {
+    return this.withImmediateTx(() => {
+      const cur = this.reloadValidatedLocked();
+      const entry = cur.reservations.find(r => r.reservationId === reservationId);
       if (!entry || entry.status !== 'active') {
         throw new LeaseRefusedError('LEASE_ALREADY_SETTLED', `reservation ${reservationId} is not active`);
       }
       const nowIso = new Date().toISOString();
-      entry.status = 'released';
-      entry.settledActualUsd = 0;
-      entry.settledAt = nowIso;
-      next.activeReservedUsd = Math.max(0, Number((next.activeReservedUsd - entry.reservedWorstCaseUsd).toFixed(8)));
-      next.updatedAt = nowIso;
-      this.persistState(next);
-      this.state = next;
-      return structuredClone(entry);
+      const chargedUsd = Number(entry.reservedWorstCaseUsd.toFixed(8));
+      const nextActive = Math.max(0, Number((cur.activeReservedUsd - entry.reservedWorstCaseUsd).toFixed(8)));
+      const nextSettled = Number((cur.settledActualUsd + chargedUsd).toFixed(8));
+
+      this.db
+        .query("UPDATE reservations SET status = 'charged_reservation', settled_actual_usd = ?, settled_at = ? WHERE reservation_id = ?")
+        .run(chargedUsd, nowIso, reservationId);
+      this.db
+        .query('UPDATE lease_meta SET active_reserved_usd = ?, settled_actual_usd = ?, updated_at = ? WHERE singleton = 1')
+        .run(nextActive, nextSettled, nowIso);
+
+      return {
+        ...entry,
+        status: 'charged_reservation',
+        settledActualUsd: chargedUsd,
+        settledAt: nowIso,
+      };
+    });
+  }
+
+  /** Release an unused reservation strictly after a proven pre-dispatch abort (0 provider calls sent). */
+  releaseOnAbort(reservationId: string): ActiveReservation {
+    return this.withImmediateTx(() => {
+      const cur = this.reloadValidatedLocked();
+      const entry = cur.reservations.find(r => r.reservationId === reservationId);
+      if (!entry || entry.status !== 'active') {
+        throw new LeaseRefusedError('LEASE_ALREADY_SETTLED', `reservation ${reservationId} is not active`);
+      }
+      const nowIso = new Date().toISOString();
+      const nextActive = Math.max(0, Number((cur.activeReservedUsd - entry.reservedWorstCaseUsd).toFixed(8)));
+
+      this.db
+        .query("UPDATE reservations SET status = 'released', settled_actual_usd = 0, settled_at = ? WHERE reservation_id = ?")
+        .run(nowIso, reservationId);
+      this.db
+        .query('UPDATE lease_meta SET active_reserved_usd = ?, updated_at = ? WHERE singleton = 1')
+        .run(nextActive, nowIso);
+
+      return {
+        ...entry,
+        status: 'released',
+        settledActualUsd: 0,
+        settledAt: nowIso,
+      };
     });
   }
 }
 
 /**
  * Guard preventing accidental live provider dispatch unless all required gates
- * (native approval token, verified lease, and passing keyless --selftest) are explicitly met.
+ * (native approval token, verified persistent lease, and passing keyless --selftest) are explicitly met.
  */
 export function assertLiveExecutionAllowed(gate: {
   liveRequested: boolean;
@@ -694,7 +870,7 @@ export function assertLiveExecutionAllowed(gate: {
   if (!gate.nativeGateApproved || !gate.selftestPassed || !gate.leaseVerified) {
     throw new LeaseRefusedError(
       'LIVE_EXECUTION_LOCKED',
-      'Live paid inference is hard-locked until native pre-spend gate approval, bounded lease verification, and keyless --selftest all pass.',
+      'Live paid inference is hard-locked until native pre-spend gate approval, bounded persistent lease verification, and keyless --selftest all pass.',
       gate,
     );
   }

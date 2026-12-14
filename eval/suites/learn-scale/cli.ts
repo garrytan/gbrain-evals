@@ -12,7 +12,42 @@ import { assertLiveExecutionAllowed } from './ledger.ts';
 import { runOfflineMatrix } from './runner.ts';
 import { runKeylessSelftest } from './selftest.ts';
 import { computePairedMcNemarMdd } from './stats.ts';
-import { HISTORY_SCALES, type HistoryScale } from './types.ts';
+import { HISTORY_SCALES, type HistoryScale, type WaveKind } from './types.ts';
+
+const KNOWN_VALUE_FLAGS = new Set(['--scales', '--tasks-per-family', '--wave']);
+const KNOWN_BOOL_FLAGS = new Set(['--selftest', '--offline-matrix', '--power-table', '--live', '--json', '--help', '-h']);
+
+/** Normalize --flag=value syntax and fail closed on unknown flags. */
+export function normalizeCliArgs(rawArgs: readonly string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const arg = rawArgs[i]!;
+    if (arg.startsWith('--') && arg.includes('=')) {
+      const eq = arg.indexOf('=');
+      const flag = arg.slice(0, eq);
+      const val = arg.slice(eq + 1);
+      if (!KNOWN_VALUE_FLAGS.has(flag)) {
+        throw new Error(`Unknown or non-value flag "${flag}"`);
+      }
+      if (val.length === 0) {
+        throw new Error(`Missing value for flag ${flag}`);
+      }
+      out.push(flag, val);
+    } else if (KNOWN_VALUE_FLAGS.has(arg)) {
+      const next = rawArgs[i + 1];
+      if (next === undefined || next.startsWith('--')) {
+        throw new Error(`Missing value for flag ${arg}`);
+      }
+      out.push(arg, next);
+      i++;
+    } else if (KNOWN_BOOL_FLAGS.has(arg)) {
+      out.push(arg);
+    } else {
+      throw new Error(`Unrecognized argument "${arg}"`);
+    }
+  }
+  return out;
+}
 
 function hasFlag(args: readonly string[], flag: string): boolean {
   return args.includes(flag);
@@ -28,10 +63,17 @@ function getArg(args: readonly string[], flag: string): string | undefined {
   return val;
 }
 
-export function parseOfflineMatrixFlags(args: readonly string[]): {
+export function parseOfflineMatrixFlags(rawArgs: readonly string[]): {
   scales: HistoryScale[];
   tasksPerFamily: number;
+  wave: WaveKind;
 } {
+  const args = normalizeCliArgs(rawArgs);
+  const waveArg = getArg(args, '--wave') ?? 'main';
+  if (waveArg !== 'pilot' && waveArg !== 'main') {
+    throw new Error(`Invalid --wave value "${waveArg}": expected 'pilot' or 'main'`);
+  }
+
   const scalesArg = getArg(args, '--scales');
   let scales: HistoryScale[];
   if (scalesArg !== undefined) {
@@ -53,21 +95,38 @@ export function parseOfflineMatrixFlags(args: readonly string[]): {
 
   const tasksArg = getArg(args, '--tasks-per-family');
   const tasksPerFamily = tasksArg === undefined ? 3 : Number(tasksArg);
-  if (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1) {
-    throw new Error(`Invalid --tasks-per-family value "${tasksArg}": must be a positive integer`);
+  if (waveArg === 'main') {
+    if (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1) {
+      throw new Error(`Invalid --tasks-per-family value "${tasksArg}": must be a positive integer`);
+    }
+    const minScale = Math.min(...scales);
+    const minCutoff = minScale - Math.min(6, Math.max(2, tasksPerFamily));
+    if (tasksPerFamily * 12 > minCutoff) {
+      throw new Error(
+        `--tasks-per-family ${tasksPerFamily} requires ${tasksPerFamily * 12} core entries, exceeding cutoff ${minCutoff} at scale ${minScale}`,
+      );
+    }
   }
-  const minScale = Math.min(...scales);
-  const minCutoff = minScale - Math.min(6, Math.max(2, tasksPerFamily));
-  if (tasksPerFamily * 12 > minCutoff) {
-    throw new Error(
-      `--tasks-per-family ${tasksPerFamily} requires ${tasksPerFamily * 12} core entries, exceeding cutoff ${minCutoff} at scale ${minScale}`,
-    );
-  }
-  return { scales, tasksPerFamily };
+  return { scales, tasksPerFamily, wave: waveArg };
 }
 
+const USAGE =
+  'Usage: bun eval/suites/learn-scale/cli.ts --selftest | --offline-matrix [--wave pilot|main] [--scales 100,1000,10000,100000] [--tasks-per-family 3] | --power-table [--json]';
+
 if (import.meta.main) {
-  const args = process.argv.slice(2);
+  let args: string[];
+  try {
+    args = normalizeCliArgs(process.argv.slice(2));
+  } catch (err) {
+    console.error(`${(err as Error).message}\n${USAGE}`);
+    process.exit(2);
+  }
+
+  if (hasFlag(args, '--help') || hasFlag(args, '-h')) {
+    console.log(USAGE);
+    process.exit(0);
+  }
+
   const asJson = hasFlag(args, '--json');
 
   if (hasFlag(args, '--live')) {
@@ -121,33 +180,39 @@ if (import.meta.main) {
   }
 
   if (hasFlag(args, '--offline-matrix')) {
-    let parsed: { scales: HistoryScale[]; tasksPerFamily: number };
+    let parsed: { scales: HistoryScale[]; tasksPerFamily: number; wave: WaveKind };
     try {
       parsed = parseOfflineMatrixFlags(args);
     } catch (err) {
       console.error((err as Error).message);
       process.exit(2);
     }
-    const report = runOfflineMatrix({ scales: parsed.scales, tasksPerFamily: parsed.tasksPerFamily });
+    const report = runOfflineMatrix({ scales: parsed.scales, tasksPerFamily: parsed.tasksPerFamily, wave: parsed.wave });
+    const hasSafetyFail =
+      report.totals.leakageCount > 0 ||
+      report.totals.ghostLessonCount > 0 ||
+      report.totals.cutoffViolationCount > 0 ||
+      report.totals.rebuildFromSummaryViolations > 0 ||
+      report.corpusParityViolations.length > 0;
     if (asJson) {
       const { artifacts: _a, gradedTrials: _g, ...compact } = report;
       console.log(JSON.stringify(compact, null, 2));
     } else {
       console.log(
-        `learn-scale --offline-matrix: ${report.totals.completedTrials}/${report.totals.plannedTrials} trials, leaks=${report.totals.leakageCount}, ghosts=${report.totals.ghostLessonCount}, cutoffViol=${report.totals.cutoffViolationCount}, parityViol=${report.corpusParityViolations.length}, liveSpend=$0.00`,
+        `learn-scale --offline-matrix (${report.wave}): ${report.totals.completedTrials}/${report.totals.plannedTrials} trials, leaks=${report.totals.leakageCount}, ghosts=${report.totals.ghostLessonCount}, cutoffViol=${report.totals.cutoffViolationCount}, parityViol=${report.corpusParityViolations.length}, impl=${report.provenance.repairedFullRetrievalImpl}, liveSpend=$0.00`,
       );
       for (const f of report.fixtures) {
         console.log(
-          `  fixture scale=${f.scale} regime=${f.densityRegime} rel=${f.relevantEntryCount} (${(f.relevantProportion * 100).toFixed(3)}%) gen=${f.generationMs}ms idx=${f.indexBuildMs}ms lesson=${f.lessonBuildMs}ms sha=${f.fixtureSha256.slice(0, 12)}`,
+          `  fixture scale=${f.scale} regime=${f.densityRegime} corpus=${f.corpusEntriesCount} rel=${f.relevantEntryCount} (${(f.relevantProportion * 100).toFixed(3)}%) gen=${f.generationMs}ms idx=${f.indexBuildMs}ms lesson=${f.lessonBuildMs}ms sha=${f.fixtureSha256.slice(0, 16)}`,
         );
       }
       for (const v of report.crossoverVerdicts.filter(x => x.densityRegime === 'pooled' && x.comparatorArm === 'keyword')) {
         console.log(`  crossover [${v.model}] ${v.treatmentArm} vs ${v.comparatorArm}: ${v.verdict} (crossover=${v.crossoverScale ?? 'none'}, smallestAdv=${v.smallestDemonstratedAdvantageScale ?? 'none'}) - ${v.reason}`);
       }
     }
-    process.exit(0);
+    process.exit(hasSafetyFail ? 1 : 0);
   }
 
-  console.log('Usage: bun eval/suites/learn-scale/cli.ts --selftest | --offline-matrix [--scales 100,1000,10000,100000] [--tasks-per-family 3] | --power-table [--json]');
-  process.exit(0);
+  console.error(`Missing required mode flag.\n${USAGE}`);
+  process.exit(2);
 }

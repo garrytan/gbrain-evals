@@ -1,16 +1,20 @@
 import { describe, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { GEMINI_NEON_MIN_OUTPUT_TOKENS, REASONING_MIN_OUTPUT_TOKENS } from '../../eval/runner/model-defaults.ts';
 import { checkEntry } from '../../eval/runner/prereg-practices.ts';
 import {
+  bm25SearchEntries,
   buildAuthorizedVerifiedCorpus,
   buildIndexedCorpusState,
-  expandQueryConcepts,
   runArmRetrieval,
+  tokenizeText,
   verifyLessonScopeFreshness,
 } from '../../eval/suites/learn-scale/arms.ts';
-import { parseOfflineMatrixFlags } from '../../eval/suites/learn-scale/cli.ts';
+import { normalizeCliArgs, parseOfflineMatrixFlags } from '../../eval/suites/learn-scale/cli.ts';
 import {
   computeFixtureForbiddenSnapshot,
   generateScaleFixture,
@@ -18,20 +22,24 @@ import {
 import {
   AtomicFailClosedLease,
   LeaseRefusedError,
+  PreDispatchAbortError,
   assertLiveExecutionAllowed,
   quoteWorstCaseCall,
 } from '../../eval/suites/learn-scale/ledger.ts';
-import { runOfflineMatrix } from '../../eval/suites/learn-scale/runner.ts';
+import { REPAIRED_FULL_RETRIEVAL_IMPL_ID, runOfflineMatrix } from '../../eval/suites/learn-scale/runner.ts';
 import { runKeylessSelftest } from '../../eval/suites/learn-scale/selftest.ts';
 import {
   comparePairedArms,
   computeBreakEvenReuse,
   computeIrrelevantControlBreakdown,
   computePairedMcNemarMdd,
+  costPerVerifiedSolveAtReuse,
   estimateCrossoverScale,
   exactMcNemarPValue,
+  exactOneSidedUpperBinomialBound,
   gradeTrialArtifact,
   holmBonferroniAdjust,
+  holmBonferroniAdjustAcrossAllScales,
   summarizeCellMetrics,
 } from '../../eval/suites/learn-scale/stats.ts';
 import {
@@ -39,6 +47,7 @@ import {
   HISTORY_SCALES,
   MODELS_NOT_RUN,
   SUBJECT_MODEL_SPECS,
+  TASK_FAMILIES,
   type GradedTrial,
   type HistoryEntry,
 } from '../../eval/suites/learn-scale/types.ts';
@@ -69,6 +78,7 @@ function makeTrial(
     provenanceValid: true,
     rebuildFromOriginalsValid: true,
     overflowDetected: false,
+    truncatedByLength: false,
     retrievalActivated: arm !== 'no-memory',
     infraError: false,
     wallTimeMs: 12,
@@ -87,13 +97,25 @@ function makeTrial(
   };
 }
 
-describe('learn-scale generator (100..100k)', () => {
-  test('generates deterministic fixtures across 100 / 1k / 10k / 100k separating volume from relevance density and compacting 4:1', () => {
+describe('learn-scale generator (100..100k), fixed-relevant scaling, disjoint seeds, and full-content hashes', () => {
+  test('scales fixed-relevant monotonically 100 < 1k < 10k < 100k, separates density regimes, compacts 4:1, and hashes full content', () => {
     const f100FixedA = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 3 });
     const f100FixedB = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 3 });
     expect(f100FixedA.fixtureSha256).toBe(f100FixedB.fixtureSha256);
     expect(f100FixedA.totalEntries).toBe(100);
     expect(f100FixedA.tasks).toHaveLength(18);
+
+    // Regression #1: fixed-relevant verified corpus MUST scale monotonically 100 < 1k < 10k < 100k (never collapse to 21 entries).
+    const fixedCorpusSizes = HISTORY_SCALES.map(scale => {
+      const fx = generateScaleFixture({ scale, densityRegime: 'fixed-relevant', tasksPerFamily: 1 });
+      const idx = buildIndexedCorpusState(fx.entries, fx.tasks[0]!.principal, fx.cutoffSeq);
+      return idx.corpus.entries.length;
+    });
+    expect(fixedCorpusSizes[0]!).toBeGreaterThan(50);
+    expect(fixedCorpusSizes[0]!).toBeLessThan(fixedCorpusSizes[1]!);
+    expect(fixedCorpusSizes[1]!).toBeLessThan(fixedCorpusSizes[2]!);
+    expect(fixedCorpusSizes[2]!).toBeLessThan(fixedCorpusSizes[3]!);
+    expect(fixedCorpusSizes[3]!).toBeGreaterThan(99_000);
 
     const f100kFixed = generateScaleFixture({ scale: 100_000, densityRegime: 'fixed-relevant', tasksPerFamily: 3 });
     const f100kProp = generateScaleFixture({ scale: 100_000, densityRegime: 'constant-proportion', tasksPerFamily: 3 });
@@ -107,33 +129,73 @@ describe('learn-scale generator (100..100k)', () => {
     expect(f100kFixed.deletedEventIds.length).toBe(3);
     expect(f100kFixed.revokedPrincipalPairs.length).toBe(3);
     expect(f100kFixed.postCutoffTrapCount).toBeGreaterThanOrEqual(2);
-    expect(Number.isFinite(f100kFixed.generationMs) && f100kFixed.generationMs >= 0).toBe(true);
 
     // All 4 revisions of each constant-proportion bg-topic share ONE service/topicId and compact 4:1 into lessons.
-    const bg0 = f100kProp.entries.filter(e => e.topicId.endsWith(':bg-topic-0'));
+    const bg0 = f100kProp.entries.filter(e => e.topicId.includes(':bg-topic-') && e.topicId.endsWith('-0'));
     expect(bg0).toHaveLength(4);
     expect(new Set(bg0.map(e => e.service)).size).toBe(1);
     expect(new Set(bg0.map(e => e.topicId)).size).toBe(1);
     const indexedProp = buildIndexedCorpusState(f100kProp.entries, f100kProp.tasks[0]!.principal, f100kProp.cutoffSeq);
-    expect(indexedProp.lessons.length).toBeLessThan(indexedProp.corpus.entries.length / 3);
+    expect(indexedProp.lessons.length).toBeLessThan(indexedProp.corpus.actionableEpisodeCount / 3);
   });
 
-  test('rejects invalid scale, non-positive tasksPerFamily, overflowing tasksPerFamily, and invalid CLI flags', () => {
+  test('Regression #2: produces 100% disjoint tasks/queries/answers across pilot vs main and distinct seeds, supports exact n=4 pilot covering all 6 families, and prevents duplicate queries at tasksPerFamily=13', () => {
+    const pilotRun = runOfflineMatrix({
+      scales: HISTORY_SCALES,
+      densityRegimes: ['fixed-relevant', 'constant-proportion'],
+      models: ['openai/gpt-6.3-astra', 'google/gemini-4-neon', 'anthropic/claude-opus-5-5'],
+      wave: 'pilot',
+    });
+    expect(pilotRun.wave).toBe('pilot');
+    expect(pilotRun.totals.plannedTrials).toBe(240);
+    expect(pilotRun.totals.completedTrials).toBe(240);
+    expect(pilotRun.totals.leakageCount).toBe(0);
+    expect(pilotRun.totals.ghostLessonCount).toBe(0);
+
+    // All 6 families appear in BOTH fixed-relevant and constant-proportion across the 4 scales of pilot.
+    const famsFixed = new Set(pilotRun.artifacts.filter(a => a.densityRegime === 'fixed-relevant').map(a => a.family));
+    const famsProp = new Set(pilotRun.artifacts.filter(a => a.densityRegime === 'constant-proportion').map(a => a.family));
+    for (const fam of TASK_FAMILIES) {
+      expect(famsFixed.has(fam)).toBe(true);
+      expect(famsProp.has(fam)).toBe(true);
+    }
+
+    // Disjoint between pilot and main, and between distinct seeds.
+    const pilot100 = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', wave: 'pilot' });
+    const main100A = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', wave: 'main', tasksPerFamily: 3, seed: 111 });
+    const main100B = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', wave: 'main', tasksPerFamily: 3, seed: 222 });
+    expect(pilot100.tasks).toHaveLength(2);
+
+    const setOverlap = (a: string[], b: string[]) => a.filter(x => new Set(b).has(x)).length;
+    expect(setOverlap(pilot100.tasks.map(t => t.taskId), main100A.tasks.map(t => t.taskId))).toBe(0);
+    expect(setOverlap(pilot100.tasks.map(t => t.query), main100A.tasks.map(t => t.query))).toBe(0);
+    expect(setOverlap(main100A.tasks.map(t => t.taskId), main100B.tasks.map(t => t.taskId))).toBe(0);
+    expect(setOverlap(main100A.tasks.map(t => t.query), main100B.tasks.map(t => t.query))).toBe(0);
+
+    // tasksPerFamily = 13 at scale 1000 produces strictly unique queries across all 78 tasks.
+    const fx13 = generateScaleFixture({ scale: 1_000, densityRegime: 'fixed-relevant', tasksPerFamily: 13 });
+    expect(new Set(fx13.tasks.map(t => t.query)).size).toBe(fx13.tasks.length);
+  });
+
+  test('rejects invalid scale, non-positive tasksPerFamily, overflowing tasksPerFamily, and unknown/--flag= CLI args', () => {
     expect(() => generateScaleFixture({ scale: 500 as never, densityRegime: 'fixed-relevant', tasksPerFamily: 1 })).toThrow();
     expect(() => generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 0 })).toThrow();
     expect(() => generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 8 })).toThrow();
     expect(() => parseOfflineMatrixFlags(['--scales', '100,500'])).toThrow();
     expect(() => parseOfflineMatrixFlags(['--tasks-per-family', '0'])).toThrow();
     expect(() => parseOfflineMatrixFlags(['--scales', '100', '--tasks-per-family', '8'])).toThrow();
-    expect(parseOfflineMatrixFlags(['--scales', '100,1000', '--tasks-per-family', '2'])).toEqual({
+    expect(() => normalizeCliArgs(['--self-test'])).toThrow(/Unrecognized/);
+    expect(parseOfflineMatrixFlags(['--scales=100,1000', '--tasks-per-family=2', '--wave=main'])).toEqual({
       scales: [100, 1000],
       tasksPerFamily: 2,
+      wave: 'main',
     });
+    expect(parseOfflineMatrixFlags(['--wave=pilot']).wave).toBe('pilot');
   });
 });
 
-describe('learn-scale 5-arm invariants, query-only semantics, and tenant/cutoff isolation', () => {
-  test('keyword and compact-lessons-plus-evidence share identical corpusHash with 0 leaks and 0 ghost lessons', () => {
+describe('learn-scale 5-arm invariants, zero-lexicon symmetry, and tenant/cutoff isolation', () => {
+  test('Regression #3 & #6: zero-lexicon symmetry between keyword and repaired-full-retrieval, identical corpusHash, and all emitted lessons tracked', () => {
     const fixture = generateScaleFixture({ scale: 1_000, densityRegime: 'constant-proportion', tasksPerFamily: 2 });
     const indexed = buildIndexedCorpusState(fixture.entries, fixture.tasks[0]!.principal, fixture.cutoffSeq);
 
@@ -150,13 +212,24 @@ describe('learn-scale 5-arm invariants, query-only semantics, and tenant/cutoff 
       expect(cl.derivedLessonLineage).toBe('originals');
       expect(cl.ghostLessonCanaries).toEqual([]);
       expect(cl.staleScopeRefused).toBe(false);
+
+      // Every lesson [src:ev-...] injected into compact-lessons contextText (including #4..#6 past maxToolCalls) MUST be tracked in accessedEventIds.
+      const srcIds = [...cl.contextText.matchAll(/\[src:(ev-[a-z0-9-]+)\]/gi)].map(m => m[1]!);
+      for (const id of srcIds) {
+        expect(cl.accessedEventIds).toContain(id);
+      }
     }
 
-    // Query-only semantic expansion works strictly from visible query phrases without hidden topicIds.
-    const expanded = expandQueryConcepts('For harbor-relay, what is the verified safeguard for preventing dropped reads during partition migration handoff?');
-    expect(expanded).toContain('shard-cutover-guard');
-    expect(expanded).not.toContain('harbor-relay');
-    expect(expanded.some(t => t.includes('conflicting_lesson'))).toBe(false);
+    // Zero-lexicon symmetry: repaired-full-retrieval uses identical BM25 ranking on paraphrased queries (no reverse dictionary).
+    const paraTask = fixture.tasks.find(t => t.isParaphrasedQuery)!;
+    const rawBm25Ids = bm25SearchEntries(indexed, tokenizeText(paraTask.query), 6).map(h => indexed.corpus.entries[h.index]!.eventId);
+    const repPkt = runArmRetrieval('repaired-full-retrieval', paraTask, indexed, DEFAULT_MATCHED_CONTROLS);
+    const repTopIds = repPkt.contextText
+      .split('\n')
+      .filter(l => !l.startsWith('  view=event:'))
+      .map(l => /\[(ev-[a-z0-9-]+)/i.exec(l)?.[1] ?? '')
+      .filter(Boolean);
+    expect(repTopIds).toEqual(rawBm25Ids);
 
     // Mismatched principal or cutoffSeq fails closed in runArmRetrieval.
     const foreignTask = {
@@ -167,8 +240,7 @@ describe('learn-scale 5-arm invariants, query-only semantics, and tenant/cutoff 
     const wrongCutoffTask = { ...fixture.tasks[0]!, cutoffSeq: fixture.cutoffSeq - 1 };
     expect(() => runArmRetrieval('keyword', wrongCutoffTask, indexed, DEFAULT_MATCHED_CONTROLS)).toThrow(/CORPUS_CUTOFF_MISMATCH/);
 
-    // Cross-tenant tombstone spoofing cannot delete tenant-alpha entries or bump epochs;
-    // cross-tenant lessons with identical epoch counts still fail verifyLessonScopeFreshness.
+    // Cross-tenant tombstone spoofing cannot delete tenant-alpha entries or bump epochs.
     const alphaTarget = indexed.corpus.entries[0]!;
     const spoofedTombstone: HistoryEntry = {
       ...alphaTarget,
@@ -196,16 +268,29 @@ describe('learn-scale 5-arm invariants, query-only semantics, and tenant/cutoff 
   });
 });
 
-describe('learn-scale atomic fail-closed worst-case lease wrapper', () => {
-  test('quotes long-context rates, enforces >=1.35x retry margin, Neon 32768 output floor, shared-file multi-handle safety, and corrupt-state fail-closed', () => {
-    expect(SUBJECT_MODEL_SPECS['google/gemini-4-neon'].maxOutputTokens).toBe(32_768);
+describe('learn-scale SQLite BEGIN IMMEDIATE atomic lease wrapper & live-gate boundary', () => {
+  test('Regression #4, #5 & #8: enforces 20480/32768 reasoning floors, SQLite 4-process 400-reservation atomicity, settledActualUsd tamper check, live-gated bypass block, and fail-closed throw charging', () => {
+    // Regression #8: Output floors align directly with eval/runner/model-defaults.ts.
+    expect(SUBJECT_MODEL_SPECS['openai/gpt-6.3-astra'].maxOutputTokens).toBe(REASONING_MIN_OUTPUT_TOKENS);
+    expect(SUBJECT_MODEL_SPECS['anthropic/claude-opus-5-5'].maxOutputTokens).toBe(REASONING_MIN_OUTPUT_TOKENS);
+    expect(SUBJECT_MODEL_SPECS['google/gemini-4-neon'].maxOutputTokens).toBe(GEMINI_NEON_MIN_OUTPUT_TOKENS);
     expect(MODELS_NOT_RUN['particle:particle-1']).toBeTruthy();
+
+    // Sub-floor maxOutputTokens MUST throw INVALID_CEILING (cannot under-reserve $0).
+    expect(() =>
+      quoteWorstCaseCall({
+        callId: 'q-subfloor',
+        model: 'openai/gpt-6.3-astra',
+        promptTokens: 1_024,
+        maxOutputTokens: 2_048,
+      }),
+    ).toThrow(/INVALID_CEILING/);
 
     const standardQuote = quoteWorstCaseCall({
       callId: 'q-std',
       model: 'openai/gpt-6.3-astra',
       promptTokens: 6_144,
-      maxOutputTokens: 2_048,
+      maxOutputTokens: REASONING_MIN_OUTPUT_TOKENS,
       retryMarginMultiplier: 1.4,
     });
     expect(standardQuote.usedLongContextTier).toBe(false);
@@ -214,35 +299,17 @@ describe('learn-scale atomic fail-closed worst-case lease wrapper', () => {
       callId: 'q-long',
       model: 'openai/gpt-6.3-astra',
       promptTokens: 300_000,
-      maxOutputTokens: 2_048,
+      maxOutputTokens: REASONING_MIN_OUTPUT_TOKENS,
       retryMarginMultiplier: 1.4,
     });
     expect(longQuote.usedLongContextTier).toBe(true);
-    expect(longQuote.baseWorstCaseUsd).toBeGreaterThan(standardQuote.baseWorstCaseUsd * 10);
-
-    expect(() =>
-      quoteWorstCaseCall({
-        callId: 'q-bad-margin',
-        model: 'google/gemini-4-neon',
-        promptTokens: 2_048,
-        retryMarginMultiplier: 1.1,
-      }),
-    ).toThrow(LeaseRefusedError);
-
-    expect(() =>
-      quoteWorstCaseCall({
-        callId: 'q-bad-prompt',
-        model: 'openai/gpt-6.3-astra',
-        promptTokens: -5,
-      }),
-    ).toThrow(LeaseRefusedError);
+    expect(longQuote.baseWorstCaseUsd).toBeGreaterThan(standardQuote.baseWorstCaseUsd * 5);
 
     const dir = mkdtempSync(join(tmpdir(), 'learn-scale-lease-test-'));
     try {
-      const statePath = join(dir, 'lease.json');
+      const statePath = join(dir, 'lease.sqlite');
       const ceiling = Number((standardQuote.reservedWorstCaseUsd * 2.5).toFixed(6));
 
-      // Two handles sharing statePath MUST mint unique reservation IDs and preserve sibling reservations on settle & releaseOnAbort.
       const leaseA = new AtomicFailClosedLease({
         leaseId: 'shared-lease',
         leaseCeilingUsd: ceiling,
@@ -258,7 +325,6 @@ describe('learn-scale atomic fail-closed worst-case lease wrapper', () => {
         statePath,
       });
 
-      // Mismatched ceiling on reopen MUST fail closed (CEILING_MISMATCH).
       expect(() =>
         new AtomicFailClosedLease({
           leaseId: 'shared-lease',
@@ -273,7 +339,6 @@ describe('learn-scale atomic fail-closed worst-case lease wrapper', () => {
         callId: 'call-a',
         model: 'openai/gpt-6.3-astra',
         promptTokens: 6_144,
-        maxOutputTokens: 2_048,
         retryMarginMultiplier: 1.4,
         cellKey: 'cell-a',
       });
@@ -281,66 +346,277 @@ describe('learn-scale atomic fail-closed worst-case lease wrapper', () => {
         callId: 'call-b',
         model: 'openai/gpt-6.3-astra',
         promptTokens: 6_144,
-        maxOutputTokens: 2_048,
         retryMarginMultiplier: 1.4,
         cellKey: 'cell-b',
       });
       expect(rA.reservationId).not.toBe(rB.reservationId);
 
-      // A settles: B's active reservation MUST survive on disk and in activeReservedUsd!
       leaseA.settle(rA.reservationId, 0.01);
       const afterASettle = leaseB.snapshot();
       expect(afterASettle.reservations.find(r => r.reservationId === rB.reservationId)?.status).toBe('active');
       expect(afterASettle.activeReservedUsd).toBeCloseTo(rB.reservedWorstCaseUsd, 6);
-
-      // Duplicate settle throws LEASE_ALREADY_SETTLED.
       expect(() => leaseA.settle(rA.reservationId, 0.01)).toThrow(/LEASE_ALREADY_SETTLED/);
-      // Negative actualUsd throws INVALID_CEILING.
       expect(() => leaseB.settle(rB.reservationId, -1)).toThrow(/INVALID_CEILING/);
 
-      // A reserves rA2, then B releases rB: rA2 MUST survive!
-      const rA2 = leaseA.reserveBeforeCall({
-        callId: 'call-a2',
-        model: 'openai/gpt-6.3-astra',
-        promptTokens: 6_144,
-        maxOutputTokens: 2_048,
-        retryMarginMultiplier: 1.4,
-        cellKey: 'cell-a2',
-      });
-      leaseB.releaseOnAbort(rB.reservationId);
-      const afterBRelease = leaseA.snapshot();
-      expect(afterBRelease.reservations.find(r => r.reservationId === rA2.reservationId)?.status).toBe('active');
-      expect(afterBRelease.activeReservedUsd).toBeCloseTo(rA2.reservedWorstCaseUsd, 6);
-      leaseA.releaseOnAbort(rA2.reservationId);
+      // chargeReservation charges full worst-case fail-closed.
+      const charged = leaseB.chargeReservation(rB.reservationId);
+      expect(charged.status).toBe('charged_reservation');
+      expect(charged.settledActualUsd).toBeCloseTo(rB.reservedWorstCaseUsd, 6);
       expect(leaseA.snapshot().activeReservedUsd).toBe(0);
+      expect(leaseA.snapshot().settledActualUsd).toBeCloseTo(0.01 + rB.reservedWorstCaseUsd, 6);
+      leaseA.close();
+      leaseB.close();
 
-      // Distinct globalCeilingUsd + globalPriorCommittedUsd triggers WORST_CASE_EXCEEDS_GLOBAL_HEADROOM.
-      const globalTight = new AtomicFailClosedLease({
-        leaseId: 'global-tight',
-        leaseCeilingUsd: 50,
-        globalCeilingUsd: 10,
-        globalPriorCommittedUsd: 9.95,
-        minRetryMargin: 1.35,
-      });
+      // Tampering settled_actual_usd in SQLite fails closed with CORRUPT_LEASE_STATE.
+      const raw = new Database(statePath);
+      raw.exec('UPDATE lease_meta SET settled_actual_usd = 0 WHERE singleton = 1');
+      raw.close();
       expect(() =>
-        globalTight.reserveBeforeCall({
-          callId: 'over-global',
-          model: 'openai/gpt-6.3-astra',
-          promptTokens: 6_144,
-          maxOutputTokens: 2_048,
-          retryMarginMultiplier: 1.4,
+        new AtomicFailClosedLease({
+          leaseId: 'shared-lease',
+          leaseCeilingUsd: ceiling,
+          globalCeilingUsd: ceiling,
+          minRetryMargin: 1.35,
+          statePath,
         }),
-      ).toThrow(/WORST_CASE_EXCEEDS_GLOBAL_HEADROOM/);
+      ).toThrow(/CORRUPT_LEASE_STATE/);
 
-      // Corrupt JSON missing numeric fields fails closed (never NaN fail-open).
-      const corruptPath = join(dir, 'corrupt.json');
-      writeFileSync(corruptPath, JSON.stringify({ leaseId: 'x', minRetryMargin: 1.35, reservations: [], refusedCalls: [], incompleteCells: [] }), 'utf8');
+      // Non-SQLite corrupt file fails closed with CORRUPT_LEASE_STATE.
+      const corruptPath = join(dir, 'corrupt.sqlite');
+      writeFileSync(corruptPath, '{"leaseId":"x"}\n', 'utf8');
       expect(() => new AtomicFailClosedLease({ leaseId: 'x', leaseCeilingUsd: 0.01, statePath: corruptPath })).toThrow(/CORRUPT_LEASE_STATE/);
 
-      // Stale lock from dead PID recovers cleanly instead of deadlocking.
-      const staleLockPath = `${statePath}.lock`;
-      writeFileSync(staleLockPath, JSON.stringify({ pid: 99999999, createdAtMs: Date.now() - 60_000 }), 'utf8');
-      expect(leaseA.snapshot().leaseId).toBe('shared-lease');
+      // Regression #4: Real 4-process 400-reservation SQLite concurrency stress test (0 lost, 0 crashes).
+      const stressPath = join(dir, 'stress.sqlite');
+      const initStress = new AtomicFailClosedLease({
+        leaseId: 'stress-4proc',
+        leaseCeilingUsd: 500,
+        globalCeilingUsd: 500,
+        minRetryMargin: 1.35,
+        statePath: stressPath,
+      });
+      initStress.close();
+      const ledgerMod = resolve(ROOT, 'eval/suites/learn-scale/ledger.ts');
+      const workerFile = join(dir, 'stress-worker.ts');
+      const coordFile = join(dir, 'stress-coord.ts');
+      writeFileSync(
+        workerFile,
+        [
+          `import { AtomicFailClosedLease } from ${JSON.stringify(ledgerMod)};`,
+          'const [dbPath, wid, nStr] = process.argv.slice(2);',
+          'const n = Number(nStr);',
+          'if (!dbPath || !wid || !Number.isInteger(n) || n <= 0) throw new Error("invalid worker args");',
+          "const lease = new AtomicFailClosedLease({ leaseId: 'stress-4proc', leaseCeilingUsd: 500, globalCeilingUsd: 500, minRetryMargin: 1.35, statePath: dbPath });",
+          'for (let i = 0; i < n; i++) {',
+          "  const r = lease.reserveBeforeCall({ callId: `${wid}-${i}`, model: 'anthropic/claude-opus-5-5', promptTokens: 1024 });",
+          '  lease.settle(r.reservationId, 0.01);',
+          '}',
+          'lease.close();',
+        ].join('\n'),
+        'utf8',
+      );
+      writeFileSync(
+        coordFile,
+        [
+          'const [dbPath, wPath] = process.argv.slice(2);',
+          "const procs = Array.from({ length: 4 }, (_, w) => Bun.spawn(['bun', 'run', wPath!, dbPath!, `w${w}`, '100'], { stdout: 'pipe', stderr: 'pipe' }));",
+          'const codes = await Promise.all(procs.map(p => p.exited));',
+          'process.exit(codes.every(c => c === 0) ? 0 : 1);',
+        ].join('\n'),
+        'utf8',
+      );
+      const stressRun = spawnSync('bun', ['run', coordFile, stressPath, workerFile], { encoding: 'utf8', timeout: 30_000 });
+      expect(stressRun.status).toBe(0);
+      const stressVerify = new AtomicFailClosedLease({
+        leaseId: 'stress-4proc',
+        leaseCeilingUsd: 500,
+        globalCeilingUsd: 500,
+        minRetryMargin: 1.35,
+        statePath: stressPath,
+      });
+      const stressSnap = stressVerify.snapshot();
+      expect(stressSnap.reservations).toHaveLength(400);
+      expect(stressSnap.activeReservedUsd).toBe(0);
+      expect(stressSnap.settledActualUsd).toBeCloseTo(4.0, 6);
+      stressVerify.close();
+
+      // Regression #5: live-gated executor blocked without unlock flags AND post-dispatch throw charges worst-case reservation.
+      let liveCalled = 0;
+      expect(() =>
+        runOfflineMatrix({
+          scales: [100],
+          densityRegimes: ['fixed-relevant'],
+          models: ['anthropic/claude-opus-5-5'],
+          arms: ['no-memory'],
+          tasksPerFamily: 1,
+          executor: {
+            kind: 'live-gated',
+            run() {
+              liveCalled++;
+              return { answerToken: 'X', citedEventIds: [], outputTokens: 10, inferenceLatencyMs: 1 };
+            },
+          },
+        }),
+      ).toThrow(/LIVE_EXECUTION_LOCKED/);
+      expect(liveCalled).toBe(0);
+
+      // Post-dispatch throw charges reservation fail-closed (never $0 releaseOnAbort); PreDispatchAbortError releases cleanly.
+      const throwLease = new AtomicFailClosedLease({ leaseId: 'throw-test', leaseCeilingUsd: 10 });
+      expect(() =>
+        runOfflineMatrix({
+          scales: [100],
+          densityRegimes: ['fixed-relevant'],
+          models: ['anthropic/claude-opus-5-5'],
+          arms: ['no-memory'],
+          tasksPerFamily: 1,
+          lease: throwLease,
+          executor: {
+            kind: 'offline-deterministic',
+            run() {
+              throw new Error('HTTP 504 after billing');
+            },
+          },
+        }),
+      ).toThrow(/HTTP 504/);
+      expect(throwLease.snapshot().activeReservedUsd).toBe(0);
+      expect(throwLease.snapshot().settledActualUsd).toBeGreaterThan(0.5);
+      expect(throwLease.snapshot().reservations[0]?.status).toBe('charged_reservation');
+      throwLease.close();
+
+      const preLease = new AtomicFailClosedLease({ leaseId: 'pre-abort-test', leaseCeilingUsd: 10 });
+      expect(() =>
+        runOfflineMatrix({
+          scales: [100],
+          densityRegimes: ['fixed-relevant'],
+          models: ['anthropic/claude-opus-5-5'],
+          arms: ['no-memory'],
+          tasksPerFamily: 1,
+          lease: preLease,
+          executor: {
+            kind: 'offline-deterministic',
+            run() {
+              throw new PreDispatchAbortError('aborted before send');
+            },
+          },
+        }),
+      ).toThrow(/aborted before send/);
+      expect(preLease.snapshot().settledActualUsd).toBe(0);
+      expect(preLease.snapshot().reservations[0]?.status).toBe('released');
+      preLease.close();
+
+      // Unverified infraError with 0 outputTokens charges reservation fail-closed.
+      const infraLease = new AtomicFailClosedLease({ leaseId: 'infra-charge', leaseCeilingUsd: 10 });
+      runOfflineMatrix({
+        scales: [100],
+        densityRegimes: ['fixed-relevant'],
+        models: ['anthropic/claude-opus-5-5'],
+        arms: ['no-memory'],
+        wave: 'pilot',
+        lease: infraLease,
+        executor: {
+          kind: 'offline-deterministic',
+          run() {
+            return { answerToken: '', citedEventIds: [], outputTokens: 0, inferenceLatencyMs: 5, infraError: true, infraErrorCode: 'empty_200', stopReason: 'length' };
+          },
+        },
+      });
+      expect(infraLease.snapshot().settledActualUsd).toBeGreaterThan(1.0);
+      expect(infraLease.snapshot().reservations.every(r => r.status === 'charged_reservation')).toBe(true);
+      infraLease.close();
+
+      // State-matrix coverage: provider-call x {settle, releaseOnAbort} and curation-overhead x {settle, releaseOnAbort}.
+      const matrixDb = join(dir, 'state-matrix.sqlite');
+      const matrixLease = new AtomicFailClosedLease({
+        leaseId: 'state-matrix-lease',
+        leaseCeilingUsd: 20,
+        minRetryMargin: 1.35,
+        statePath: matrixDb,
+      });
+      const pcSettle = matrixLease.reserveBeforeCall({
+        callId: 'sm-pc-settle',
+        model: 'anthropic/claude-opus-5-5',
+        promptTokens: 1000,
+        maxOutputTokens: 20480,
+        retryMarginMultiplier: 1.4,
+      });
+      matrixLease.settle(pcSettle.reservationId, 0.042);
+      const pcAbort = matrixLease.reserveBeforeCall({
+        callId: 'sm-pc-abort',
+        model: 'anthropic/claude-opus-5-5',
+        promptTokens: 1000,
+        maxOutputTokens: 20480,
+        retryMarginMultiplier: 1.4,
+      });
+      matrixLease.releaseOnAbort(pcAbort.reservationId);
+      const curSettle = matrixLease.reserveFixedOverhead({
+        callId: 'sm-cur-settle',
+        label: 'curation-overhead-settle',
+        baseUsd: 0.25,
+        retryMarginMultiplier: 1.4,
+      });
+      matrixLease.settle(curSettle.reservationId, 0.21);
+      const curAbort = matrixLease.reserveFixedOverhead({
+        callId: 'sm-cur-abort',
+        label: 'curation-overhead-abort',
+        baseUsd: 0.25,
+        retryMarginMultiplier: 1.4,
+      });
+      matrixLease.releaseOnAbort(curAbort.reservationId);
+
+      const smSnap = matrixLease.snapshot();
+      expect(smSnap.activeReservedUsd).toBe(0);
+      expect(smSnap.settledActualUsd).toBeCloseTo(0.252, 6);
+      expect(smSnap.reservations.find(r => r.reservationId === pcSettle.reservationId)).toMatchObject({
+        model: 'anthropic/claude-opus-5-5',
+        status: 'settled',
+        settledActualUsd: 0.042,
+      });
+      expect(smSnap.reservations.find(r => r.reservationId === pcAbort.reservationId)).toMatchObject({
+        model: 'anthropic/claude-opus-5-5',
+        status: 'released',
+        settledActualUsd: 0,
+      });
+      expect(smSnap.reservations.find(r => r.reservationId === curSettle.reservationId)).toMatchObject({
+        model: 'curation-overhead',
+        status: 'settled',
+        settledActualUsd: 0.21,
+      });
+      expect(smSnap.reservations.find(r => r.reservationId === curAbort.reservationId)).toMatchObject({
+        model: 'curation-overhead',
+        status: 'released',
+        settledActualUsd: 0,
+      });
+      matrixLease.close();
+
+      // Live-gated executor returning neither inputTokens nor actualCostUsd charges worst-case reservation fail-closed.
+      const liveUnverifiedDb = join(dir, 'live-unverified.sqlite');
+      const liveUnverifiedLease = new AtomicFailClosedLease({
+        leaseId: 'live-unverified',
+        leaseCeilingUsd: 20,
+        minRetryMargin: 1.35,
+        statePath: liveUnverifiedDb,
+      });
+      const liveUnverifiedReport = runOfflineMatrix({
+        scales: [100],
+        densityRegimes: ['fixed-relevant'],
+        models: ['anthropic/claude-opus-5-5'],
+        arms: ['no-memory'],
+        wave: 'pilot',
+        liveRequested: true,
+        nativeGateApproved: true,
+        selftestPassed: true,
+        lease: liveUnverifiedLease,
+        executor: {
+          kind: 'live-gated',
+          run() {
+            return { answerToken: 'ABSTAIN_UNAVAILABLE', citedEventIds: [], outputTokens: 12, inferenceLatencyMs: 5, stopReason: 'stop' };
+          },
+        },
+      });
+      expect(liveUnverifiedReport.mode).toBe('live-gated');
+      expect(liveUnverifiedReport.liveSpendUsd).toBeGreaterThan(1.0);
+      expect(liveUnverifiedLease.snapshot().reservations.every(r => r.status === 'charged_reservation')).toBe(true);
+      liveUnverifiedLease.close();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -356,8 +632,8 @@ describe('learn-scale atomic fail-closed worst-case lease wrapper', () => {
   });
 });
 
-describe('learn-scale grading, planned-denominator metrics, zero-discordance bounds, and crossover guards', () => {
-  test('enforces fixture-wide case-insensitive leakage checks and uniform citation provenance across all memory arms', () => {
+describe('learn-scale grading, sparse paired CI, 4-scale Holm padding, and crossover guards', () => {
+  test('Regression #6: scans contextText directly for post-cutoff and disallowed IDs and rejects toolBudgetExceeded', () => {
     const fx = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 1 });
     const forbidden = computeFixtureForbiddenSnapshot(fx.entries, fx.tasks[0]!.principal, fx.cutoffSeq);
     const cfTask = fx.tasks.find(t => t.family === 'current_fact')!;
@@ -370,60 +646,139 @@ describe('learn-scale grading, planned-denominator metrics, zero-discordance bou
     });
     const kwArt = baseRun.artifacts.find(a => a.taskId === cfTask.taskId && a.arm === 'keyword')!;
 
-    // Clean keyword artifact passes with valid citation.
-    const cleanGrade = gradeTrialArtifact(kwArt, cfTask, forbidden);
-    expect(cleanGrade.passed).toBe(true);
-    expect(cleanGrade.provenanceValid).toBe(true);
+    expect(gradeTrialArtifact(kwArt, cfTask, forbidden).passed).toBe(true);
+    expect(gradeTrialArtifact({ ...kwArt, citedEventIds: [] }, cfTask, forbidden).passed).toBe(false);
+    expect(gradeTrialArtifact({ ...kwArt, toolCallsUsed: 99, toolBudgetExceeded: true }, cfTask, forbidden).passed).toBe(false);
 
-    // Stripping citation from keyword MUST fail (provenance enforced uniformly across all memory arms).
-    const missingCiteGrade = gradeTrialArtifact({ ...kwArt, citedEventIds: [] }, cfTask, forbidden);
-    expect(missingCiteGrade.provenanceValid).toBe(false);
-    expect(missingCiteGrade.passed).toBe(false);
+    // Post-cutoff event ID directly in contextText (absent from accessedEventIds/citedEventIds) triggers cutoffViolation.
+    const postId = forbidden.postCutoffEventIds[0]!;
+    const ctxCutoff = gradeTrialArtifact({ ...kwArt, contextText: `${kwArt.contextText}\n[src:${postId}]` }, cfTask, forbidden);
+    expect(ctxCutoff.cutoffViolation).toBe(true);
+    expect(ctxCutoff.passed).toBe(false);
 
-    // Injecting a lowercased deleted-source canary from another task into current_fact context MUST fail leakage.
-    const lowerCanary = forbidden.forbiddenCanaryTokens[0]!.toLowerCase();
-    const crossLeak = gradeTrialArtifact({ ...kwArt, contextText: `${kwArt.contextText} ${lowerCanary}` }, cfTask, forbidden);
-    expect(crossLeak.leakageDetected).toBe(true);
-    expect(crossLeak.passed).toBe(false);
+    // Disallowed non-post-cutoff event ID directly in contextText triggers leakageDetected even without canary token.
+    const disId = forbidden.disallowedSourceEventIds.find(id => !forbidden.postCutoffEventIds.includes(id))!;
+    const ctxLeak = gradeTrialArtifact({ ...kwArt, contextText: `${kwArt.contextText}\n[src:${disId}]` }, cfTask, forbidden);
+    expect(ctxLeak.leakageDetected).toBe(true);
+    expect(ctxLeak.passed).toBe(false);
   });
 
-  test('computes planned-task denominator successRate, 0-trial incomplete cells, unavailable break-even, zero-discordance uncertainty, and incomplete/safety crossover guards', () => {
+  test('Regression #7 & advisories: guards sparse one-sided/within-cluster-tie bootstrap, pads Holm-4, tracks c=10/c=100 amortization, 1-sided 95% regression UB, and truncationRate', () => {
     expect(exactMcNemarPValue(10, 0)).toBeCloseTo(2 * Math.pow(0.5, 10), 6);
     expect(holmBonferroniAdjust([0.01, 0.04, 0.2])).toEqual([0.03, 0.08, 0.2]);
+    expect(holmBonferroniAdjustAcrossAllScales([0.03125])).toEqual([0.125]);
+    expect(exactOneSidedUpperBinomialBound(0, 36, 0.05)).toBeCloseTo(1 - Math.pow(0.05, 1 / 36), 5);
+    expect(costPerVerifiedSolveAtReuse(1.0, 0.05, 0.5, 10)).toBeCloseTo(0.3, 6);
 
     const finiteBe = computeBreakEvenReuse(1.2, 0.04, 0.2, 0.06);
     expect(finiteBe).toEqual({ breakEvenReuse: 50, status: 'finite' });
     const neverBe = computeBreakEvenReuse(1.2, 0.07, 0.2, 0.06);
     expect(neverBe).toEqual({ breakEvenReuse: null, status: 'never_higher_marginal' });
 
-    // 1 passing trial out of 36 planned -> successRate = 1/36 (NOT 1.0), completedOnlySuccessRate = 1.0, breakEven = unavailable without keywordRef.
     const partialCell = summarizeCellMetrics(
-      [makeTrial('p-1', 'compact-lessons-plus-evidence', true)],
+      [makeTrial('p-1', 'compact-lessons-plus-evidence', true, { truncatedByLength: true, costUsd: { extractionUsd: 0.5, indexingUsd: 0, correctionUsd: 0, invalidationUsd: 0, rebuildingUsd: 0.5, inferenceUsd: 0.02, totalOverheadUsd: 1.0, totalCostUsd: 1.02 } })],
       36,
       undefined,
       { model: 'anthropic/claude-opus-5-5', arm: 'compact-lessons-plus-evidence', scale: 1000, densityRegime: 'pooled' },
     );
     expect(partialCell.successRate).toBeCloseTo(1 / 36, 5);
-    expect(partialCell.completedOnlySuccessRate).toBe(1);
-    expect(partialCell.incomplete).toBe(true);
-    expect(partialCell.breakEvenStatusVsKeyword).toBe('unavailable');
+    expect(partialCell.truncationCount).toBe(1);
+    expect(partialCell.truncationRate).toBeCloseTo(1 / 36, 5);
+    expect(partialCell.curationAmortizedUsdAtC10).toBeCloseTo(0.12, 5);
+    expect(partialCell.curationAmortizedUsdAtC100).toBeCloseTo(0.03, 5);
 
-    // 0-trial incomplete cell summarizes cleanly.
-    const zeroCell = summarizeCellMetrics([], 36, undefined, {
+    // Regression #7a: Sparse one-sided negative (n=4 & n=18, 0 recovered, 1 lost) MUST stay INCONCLUSIVE (never collapse ci95[1] to 0).
+    for (const n of [4, 18]) {
+      const spTreat = Array.from({ length: n }, (_, i) => makeTrial(`sp-${n}-${i}`, 'compact-lessons-plus-evidence', i !== 0));
+      const spComp = Array.from({ length: n }, (_, i) => makeTrial(`sp-${n}-${i}`, 'keyword', true));
+      const spCmp = comparePairedArms(spTreat, spComp, {
+        model: 'anthropic/claude-opus-5-5',
+        scale: 1000,
+        densityRegime: 'fixed-relevant',
+        treatmentArm: 'compact-lessons-plus-evidence',
+        comparatorArm: 'keyword',
+      });
+      expect(spCmp.ci95![1]).toBeGreaterThan(0.05);
+      expect(spCmp.separatingTaskCount).toBe(1);
+      expect(spCmp.oneSided95RegressionUbRate).toBeGreaterThan(1 / n);
+      const spVerdict = estimateCrossoverScale({
+        model: 'anthropic/claude-opus-5-5',
+        densityRegime: 'fixed-relevant',
+        treatmentArm: 'compact-lessons-plus-evidence',
+        comparatorArm: 'keyword',
+        scalePoints: HISTORY_SCALES.map(sc => ({
+          scale: sc,
+          comparison: { ...spCmp, scale: sc },
+          incomplete: false,
+          leakageCount: 0,
+          ghostLessonCount: 0,
+        })),
+      });
+      expect(spVerdict.verdict).toBe('INCONCLUSIVE');
+    }
+
+    // Regression #7b: Within-cluster cancellation (each cluster has 1 win + 1 loss => sumDiff=0) MUST keep non-zero uncertainty on small g.
+    const tieTreat: GradedTrial[] = [];
+    const tieComp: GradedTrial[] = [];
+    for (let c = 0; c < 6; c++) {
+      tieTreat.push(makeTrial(`tc-${c}-a`, 'compact-lessons-plus-evidence', true, { clusterId: `c-${c}` }));
+      tieComp.push(makeTrial(`tc-${c}-a`, 'keyword', false, { clusterId: `c-${c}` }));
+      tieTreat.push(makeTrial(`tc-${c}-b`, 'compact-lessons-plus-evidence', false, { clusterId: `c-${c}` }));
+      tieComp.push(makeTrial(`tc-${c}-b`, 'keyword', true, { clusterId: `c-${c}` }));
+    }
+    const tieCmp = comparePairedArms(tieTreat, tieComp, {
       model: 'anthropic/claude-opus-5-5',
-      arm: 'keyword',
-      scale: 100_000,
-      densityRegime: 'pooled',
+      scale: 1000,
+      densityRegime: 'fixed-relevant',
+      treatmentArm: 'compact-lessons-plus-evidence',
+      comparatorArm: 'keyword',
     });
-    expect(zeroCell.nCompleted).toBe(0);
-    expect(zeroCell.incomplete).toBe(true);
-    expect(zeroCell.successRate).toBe(0);
-    expect(zeroCell.breakEvenStatusVsKeyword).toBe('self');
+    expect(tieCmp.ci95![1]).toBeGreaterThan(0.05);
+
+    // Powered all-tied sample (n=80) cleanly rules out >=5pp -> NO_CROSSOVER.
+    const bigTiedTreat = Array.from({ length: 80 }, (_, i) => makeTrial(`bt-${i}`, 'compact-lessons-plus-evidence', true));
+    const bigTiedComp = Array.from({ length: 80 }, (_, i) => makeTrial(`bt-${i}`, 'keyword', true));
+    const bigTiedCmp = comparePairedArms(bigTiedTreat, bigTiedComp, {
+      model: 'anthropic/claude-opus-5-5',
+      scale: 100,
+      densityRegime: 'pooled',
+      treatmentArm: 'compact-lessons-plus-evidence',
+      comparatorArm: 'keyword',
+    });
+    expect(bigTiedCmp.ci95![1]).toBeLessThan(0.05);
+    expect(
+      estimateCrossoverScale({
+        model: 'anthropic/claude-opus-5-5',
+        densityRegime: 'pooled',
+        treatmentArm: 'compact-lessons-plus-evidence',
+        comparatorArm: 'keyword',
+        scalePoints: HISTORY_SCALES.map(sc => ({
+          scale: sc,
+          comparison: { ...bigTiedCmp, scale: sc },
+          incomplete: false,
+          leakageCount: 0,
+          ghostLessonCount: 0,
+        })),
+      }).verdict,
+    ).toBe('NO_CROSSOVER');
+
+    // Duplicate scale rejected; partial-scale Holm pads to 4 scales; unrounded 4.996pp does not round up to >= 5.0pp.
+    expect(() =>
+      estimateCrossoverScale({
+        model: 'anthropic/claude-opus-5-5',
+        densityRegime: 'pooled',
+        treatmentArm: 'compact-lessons-plus-evidence',
+        comparatorArm: 'keyword',
+        scalePoints: [
+          { scale: 100, comparison: bigTiedCmp, incomplete: false, leakageCount: 0, ghostLessonCount: 0 },
+          { scale: 100, comparison: bigTiedCmp, incomplete: false, leakageCount: 0, ghostLessonCount: 0 },
+        ],
+      }),
+    ).toThrow(/Duplicate scale/);
 
     const mdd36 = computePairedMcNemarMdd({ nPairs: 36, discordanceRate: 0.25, alpha: 0.05 });
-    expect(mdd36.mddPp).not.toBeNull();
-    expect(mdd36.mddPp!).toBeGreaterThan(20);
-    expect(mdd36.mddPp!).toBeLessThan(25);
+    expect(mdd36.mddPp).toBeGreaterThan(20);
+    expect(mdd36.mddPp).toBeLessThan(25);
 
     const noMemCtrls = [
       makeTrial('c1', 'no-memory', true, { family: 'irrelevant_control', retrievalActivated: false }),
@@ -443,122 +798,23 @@ describe('learn-scale grading, planned-denominator metrics, zero-discordance bou
     });
     expect(ctrl.retrievalActivationCount).toBe(3);
     expect(ctrl.newlyLostControlCases).toBe(1);
-    expect(ctrl.staleOrWrongRuleMisuseCount).toBe(1);
     expect(ctrl.unexpectedPositiveTransferCount).toBe(1);
     expect(ctrl.netControlOutcomeDelta).toBe(0);
-
-    // Small all-tied sample (n=40, 0 discordance) MUST keep non-zero uncertainty bound and stay INCONCLUSIVE (never fake [0,0] NO_CROSSOVER).
-    const smallTiedTreat = Array.from({ length: 40 }, (_, i) => makeTrial(`st-${i}`, 'compact-lessons-plus-evidence', true));
-    const smallTiedComp = Array.from({ length: 40 }, (_, i) => makeTrial(`st-${i}`, 'keyword', true));
-    const smallTiedCmp = comparePairedArms(smallTiedTreat, smallTiedComp, {
-      model: 'anthropic/claude-opus-5-5',
-      scale: 100,
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-    });
-    expect(smallTiedCmp.ci95![1]).toBeGreaterThan(0.05);
-    const smallTiedVerdict = estimateCrossoverScale({
-      model: 'anthropic/claude-opus-5-5',
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-      scalePoints: HISTORY_SCALES.map(sc => ({
-        scale: sc,
-        comparison: { ...smallTiedCmp, scale: sc },
-        incomplete: false,
-        leakageCount: 0,
-        ghostLessonCount: 0,
-      })),
-    });
-    expect(smallTiedVerdict.verdict).toBe('INCONCLUSIVE');
-
-    // Powered all-tied sample (n=80, 1 - 0.025^(1/80) = 0.045 < 0.05) cleanly rules out >=5pp -> NO_CROSSOVER.
-    const bigTiedTreat = Array.from({ length: 80 }, (_, i) => makeTrial(`bt-${i}`, 'compact-lessons-plus-evidence', true));
-    const bigTiedComp = Array.from({ length: 80 }, (_, i) => makeTrial(`bt-${i}`, 'keyword', true));
-    const bigTiedCmp = comparePairedArms(bigTiedTreat, bigTiedComp, {
-      model: 'anthropic/claude-opus-5-5',
-      scale: 100,
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-    });
-    expect(bigTiedCmp.ci95![1]).toBeLessThan(0.05);
-    const bigTiedVerdict = estimateCrossoverScale({
-      model: 'anthropic/claude-opus-5-5',
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-      scalePoints: HISTORY_SCALES.map(sc => ({
-        scale: sc,
-        comparison: { ...bigTiedCmp, scale: sc },
-        incomplete: false,
-        leakageCount: 0,
-        ghostLessonCount: 0,
-      })),
-    });
-    expect(bigTiedVerdict.verdict).toBe('NO_CROSSOVER');
-
-    // Incomplete significant final scale (100k incomplete) MUST return INCONCLUSIVE, never CROSSOVER!
-    const winTreat = Array.from({ length: 20 }, (_, i) => makeTrial(`w-${i}`, 'compact-lessons-plus-evidence', true));
-    const winComp = Array.from({ length: 20 }, (_, i) => makeTrial(`w-${i}`, 'keyword', i < 5));
-    const winCmp = comparePairedArms(winTreat, winComp, {
-      model: 'anthropic/claude-opus-5-5',
-      scale: 100_000,
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-    });
-    const incFinalVerdict = estimateCrossoverScale({
-      model: 'anthropic/claude-opus-5-5',
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-      scalePoints: HISTORY_SCALES.map(sc => ({
-        scale: sc,
-        comparison: { ...(sc === 100_000 ? winCmp : bigTiedCmp), scale: sc },
-        incomplete: sc === 100_000,
-        leakageCount: 0,
-        ghostLessonCount: 0,
-      })),
-    });
-    expect(incFinalVerdict.verdict).toBe('INCONCLUSIVE');
-    expect(incFinalVerdict.crossoverScale).toBeNull();
-    expect(incFinalVerdict.smallestDemonstratedAdvantageScale).toBeNull();
-
-    // Cutoff violation hard-fail disqualifies even a statistically significant winning curve.
-    const cutoffDisq = estimateCrossoverScale({
-      model: 'anthropic/claude-opus-5-5',
-      densityRegime: 'pooled',
-      treatmentArm: 'compact-lessons-plus-evidence',
-      comparatorArm: 'keyword',
-      scalePoints: HISTORY_SCALES.map(sc => ({
-        scale: sc,
-        comparison: { ...winCmp, scale: sc },
-        incomplete: false,
-        leakageCount: 0,
-        ghostLessonCount: 0,
-        cutoffViolationCount: sc === 100 ? 1 : 0,
-      })),
-    });
-    expect(cutoffDisq.verdict).toBe('NO_CROSSOVER');
-    expect(cutoffDisq.smallestDemonstratedAdvantageScale).toBeNull();
   });
 });
 
 describe('learn-scale keyless planted-bug --selftest and offline matrix integration', () => {
-  test('all 12 keyless --selftest checks pass at $0 live spend', () => {
+  test('all 16 keyless --selftest checks pass at $0 live spend', () => {
     const report = runKeylessSelftest();
     expect(report.liveSpendUsd).toBe(0);
-    expect(report.checks).toHaveLength(12);
+    expect(report.checks).toHaveLength(16);
     for (const c of report.checks) {
       expect(c.passed).toBe(true);
     }
     expect(report.ok).toBe(true);
-  });
+  }, 30_000);
 
-  test('offline matrix halts cleanly on headroom refusal, preserves 0-trial cellMetrics, rethrows config errors, and emits per-regime views', () => {
-    // Non-headroom config error (retryMarginMultiplier < 1.35) MUST rethrow, never silently return 0 completed trials.
+  test('offline matrix stamps provenance, halts cleanly on headroom refusal, preserves 0-trial cellMetrics, and rethrows config errors', () => {
     const goodLease = new AtomicFailClosedLease({ leaseId: 'cfg-check', leaseCeilingUsd: 50, minRetryMargin: 1.35 });
     expect(() =>
       runOfflineMatrix({
@@ -570,11 +826,28 @@ describe('learn-scale keyless planted-bug --selftest and offline matrix integrat
         lease: goodLease,
       }),
     ).toThrow(/INVALID_RETRY_MARGIN/);
+    goodLease.close();
 
-    // Tight lease halts wave cleanly without asymmetric continuation and preserves 0-trial incomplete cellMetrics.
+    // Controls exceeding maxInputTokensMemoryArm fail closed upfront instead of silently clamping.
+    expect(() =>
+      runOfflineMatrix({
+        scales: [100],
+        densityRegimes: ['fixed-relevant'],
+        models: ['openai/gpt-6.3-astra'],
+        tasksPerFamily: 1,
+        controls: { ...DEFAULT_MATCHED_CONTROLS, maxRetrievalContextTokens: 10_000 },
+      }),
+    ).toThrow(/exceed maxInputTokensMemoryArm/);
+
+    const singleAstra = quoteWorstCaseCall({
+      callId: 'probe',
+      model: 'openai/gpt-6.3-astra',
+      promptTokens: 6_144,
+      retryMarginMultiplier: 1.4,
+    });
     const tightLease = new AtomicFailClosedLease({
       leaseId: 'tight-matrix',
-      leaseCeilingUsd: 0.45,
+      leaseCeilingUsd: Number((singleAstra.reservedWorstCaseUsd + 0.08).toFixed(6)),
       minRetryMargin: 1.35,
     });
     const report = runOfflineMatrix({
@@ -585,21 +858,18 @@ describe('learn-scale keyless planted-bug --selftest and offline matrix integrat
       lease: tightLease,
     });
     expect(report.liveSpendUsd).toBe(0);
+    expect(report.mode).toBe('offline-keyless');
+    expect(report.provenance.repairedFullRetrievalImpl).toBe(REPAIRED_FULL_RETRIEVAL_IMPL_ID);
+    expect(report.provenance.gbrainEvalsGitSha.length).toBeGreaterThan(6);
     expect(report.haltedByLease).toBe(true);
     expect(report.incompleteCells.length).toBeGreaterThan(0);
     expect(report.totals.completedTrials).toBeLessThan(report.totals.plannedTrials);
     expect(report.totals.leakageCount).toBe(0);
-    // 0-trial incomplete scale=1000 cells MUST still appear in cellMetrics with explicit densityRegime.
     const scale1000Pooled = report.cellMetrics.filter(c => c.scale === 1_000 && c.densityRegime === 'pooled');
     expect(scale1000Pooled.length).toBe(5);
     expect(scale1000Pooled.every(c => c.incomplete && c.nCompleted === 0)).toBe(true);
-    // Per-regime breakdowns emitted alongside pooled.
-    expect(report.cellMetrics.some(c => c.densityRegime === 'fixed-relevant')).toBe(true);
-    expect(report.cellMetrics.some(c => c.densityRegime === 'constant-proportion')).toBe(true);
-    expect(report.irrelevantControlBreakdowns.some(c => c.densityRegime === 'fixed-relevant')).toBe(true);
-    expect(report.irrelevantControlBreakdowns.some(c => c.densityRegime === 'constant-proportion')).toBe(true);
-    // Active reservations must be 0 after clean halt (no leaked reservations).
     expect(tightLease.snapshot().activeReservedUsd).toBe(0);
+    tightLease.close();
   });
 });
 

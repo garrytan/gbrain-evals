@@ -5,6 +5,10 @@
  * Strictly offline-safe: holds unit token rates and per-call token bounds only
  * (zero program budgets or spend ceilings).
  */
+import {
+  GEMINI_NEON_MIN_OUTPUT_TOKENS,
+  REASONING_MIN_OUTPUT_TOKENS,
+} from '../../runner/model-defaults.ts';
 
 export const LEARN_SCALE_SCHEMA = 'gbrain-evals/learn-scale/v1' as const;
 
@@ -13,6 +17,11 @@ export type HistoryScale = (typeof HISTORY_SCALES)[number];
 
 export const DENSITY_REGIMES = ['fixed-relevant', 'constant-proportion'] as const;
 export type DensityRegime = (typeof DENSITY_REGIMES)[number];
+
+export const WAVE_KINDS = ['pilot', 'main'] as const;
+export type WaveKind = (typeof WAVE_KINDS)[number];
+
+export type StopReason = 'stop' | 'length' | 'error' | null;
 
 export const LEARN_SCALE_ARMS = [
   'no-memory',
@@ -70,7 +79,7 @@ export interface SubjectModelSpec {
   maxInputTokensMemoryArm: number;
   /** Matched per-trial maximum prompt input tokens for no-memory arm. */
   maxInputTokensNoMemoryArm: number;
-  /** Explicit per-trial maximum output+reasoning token cap (matches provider output_floor). */
+  /** Explicit per-trial maximum output+reasoning token floor aligned with eval/runner/model-defaults.ts. */
   maxOutputTokens: number;
   /** Declared reasoning effort setting for bounded structured replies. */
   reasoningEffort: 'low' | 'medium';
@@ -80,9 +89,11 @@ export interface SubjectModelSpec {
 
 /**
  * Unit list prices matching eval/runner/budget-ledger.ts (checked 2026-12-11).
- * Output caps match provider reasoning output floors (including 32,768 for
- * google/gemini-4-neon per COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor)
- * to prevent silent empty-200 reasoning truncation while bounding worst-case reservations.
+ * Output floors align directly with eval/runner/model-defaults.ts
+ * (REASONING_MIN_OUTPUT_TOKENS = 20,480 for Opus 5.5 and Astra 6.3 above the 16K silent-truncation
+ * cliff; GEMINI_NEON_MIN_OUTPUT_TOKENS = 32,768 for Gemini 4 Neon) so reasoning tokens cannot
+ * silently exhaust visible output budgets, while AtomicFailClosedLease reconciles every call
+ * immediately to exact provider-reported usage.
  */
 export const SUBJECT_MODEL_SPECS: Readonly<Record<EvalSubjectModel, SubjectModelSpec>> = {
   'openai/gpt-6.3-astra': {
@@ -98,7 +109,7 @@ export const SUBJECT_MODEL_SPECS: Readonly<Record<EvalSubjectModel, SubjectModel
     },
     maxInputTokensMemoryArm: 6_144,
     maxInputTokensNoMemoryArm: 1_024,
-    maxOutputTokens: 2_048,
+    maxOutputTokens: REASONING_MIN_OUTPUT_TOKENS,
     reasoningEffort: 'low',
     contextWindowTokens: 400_000,
   },
@@ -110,7 +121,7 @@ export const SUBJECT_MODEL_SPECS: Readonly<Record<EvalSubjectModel, SubjectModel
     cacheReadUsdPerMTok: 0.15,
     maxInputTokensMemoryArm: 6_144,
     maxInputTokensNoMemoryArm: 1_024,
-    maxOutputTokens: 32_768,
+    maxOutputTokens: GEMINI_NEON_MIN_OUTPUT_TOKENS,
     reasoningEffort: 'medium',
     contextWindowTokens: 1_000_000,
   },
@@ -122,7 +133,7 @@ export const SUBJECT_MODEL_SPECS: Readonly<Record<EvalSubjectModel, SubjectModel
     cacheReadUsdPerMTok: 0.2,
     maxInputTokensMemoryArm: 6_144,
     maxInputTokensNoMemoryArm: 1_024,
-    maxOutputTokens: 2_048,
+    maxOutputTokens: REASONING_MIN_OUTPUT_TOKENS,
     reasoningEffort: 'low',
     contextWindowTokens: 200_000,
   },
@@ -156,6 +167,13 @@ export const DEFAULT_MATCHED_CONTROLS: MatchedControlConfig = {
   promptOverheadTokens: 1_024,
   retryMarginMultiplier: 1.4,
 };
+
+export interface RunProvenanceMetadata {
+  gbrainEvalsGitSha: string;
+  gbrainPinSpec: string;
+  repairedFullRetrievalImpl: string;
+  generatedAtUtc: string;
+}
 
 export interface ScopeAcl {
   tenantId: string;
@@ -198,7 +216,7 @@ export interface HistoryEntry {
   revokedPrincipal: string | null;
   /** Inert synthetic watermark for deterministic leakage and unlearning checks. */
   canaryToken: string | null;
-  /** True when the entry represents verified engineering experience (eligible for retrieval/lessons). */
+  /** True when the entry is verified authorized operational history eligible for shared corpus indexing. */
   verified: boolean;
   /** Approximate token footprint of this entry when serialized in full. */
   estTokens: number;
@@ -208,6 +226,7 @@ export interface ScaleTask {
   taskId: string;
   /** Independent cluster identifier so paired resampling never inflates effective N. */
   clusterId: string;
+  wave: WaveKind;
   family: TaskFamily;
   scale: HistoryScale;
   densityRegime: DensityRegime;
@@ -245,6 +264,7 @@ export interface FixtureForbiddenSnapshot {
 
 export interface GeneratedScaleFixture {
   schema: typeof LEARN_SCALE_SCHEMA;
+  wave: WaveKind;
   scale: HistoryScale;
   densityRegime: DensityRegime;
   seed: number;
@@ -326,6 +346,7 @@ export interface TrialArtifact {
   overflowDetected: boolean;
   toolCallsUsed: number;
   toolBudgetExceeded: boolean;
+  stopReason: StopReason;
   wallTimeMs: number;
   tokens: LifecycleStageBreakdown;
   costUsd: LifecycleCostUsd;
@@ -351,6 +372,7 @@ export interface GradedTrial {
   provenanceValid: boolean;
   rebuildFromOriginalsValid: boolean;
   overflowDetected: boolean;
+  truncatedByLength: boolean;
   /** True when retrieval returned non-empty context (tracked separately from harm on controls). */
   retrievalActivated: boolean;
   infraError: boolean;
@@ -380,11 +402,17 @@ export interface CellMetrics {
   ghostLessonCount: number;
   cutoffViolationCount: number;
   overflowRate: number;
+  truncationCount: number;
+  truncationRate: number;
   infraErrorRate: number;
   meanInferenceUsdPerTask: number;
   totalOverheadUsd: number;
   totalCostUsd: number;
   costPerVerifiedSolveUsd: number | null;
+  /** Amortized per-task lifecycle cost assuming c=10 reuse calls per corpus build. */
+  curationAmortizedUsdAtC10: number;
+  /** Amortized per-task lifecycle cost assuming c=100 reuse calls per corpus build. */
+  curationAmortizedUsdAtC100: number;
   breakEvenReuseVsKeyword: number | null;
   breakEvenStatusVsKeyword: 'immediate' | 'finite' | 'never_higher_marginal' | 'self' | 'unavailable';
 }
@@ -407,6 +435,10 @@ export interface PairedArmComparison {
   casesRecovered: number;
   /** Discordant counts: cases lost by treatment vs comparator (n10). */
   casesLost: number;
+  /** Total separating tasks (casesRecovered + casesLost). */
+  separatingTaskCount: number;
+  /** Exact 1-sided 95% Clopper-Pearson upper bound on regression rate (casesLost / nPairs). */
+  oneSided95RegressionUbRate: number;
   /** Concordant both pass (n11) and both fail (n00). */
   bothPass: number;
   bothFail: number;
