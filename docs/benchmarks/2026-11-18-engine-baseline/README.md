@@ -7,6 +7,58 @@
 
 This is the first baseline that runs one gbrain build on three storage engines with the same corpus, probes, gold, vectors and machine. It is a descriptive baseline, not a claim that one engine is better.
 
+## Week of Dec 7 (nights 17 to 23, 2026-12-05 to 2026-12-11)
+
+**Observed.** cat13 did not move. On every measured night, the Rust diagnostic arm, PGLite and Postgres returned the same four numbers as the first-build baseline (gbrain 6ad51d6b). No ordered top-5 list changed (0 of 548 on every run), and the gate tied Rust with each SQL engine on all 548 probes with a lower bound of 0. Night 19 (2026-12-07) did not run cat13, so it is not in the table. Nights 17 and 18 also appear in the week of Nov 30; they are repeated here so the week reads on its own.
+
+The corpus is 240 pages and 548 probes. "Rust diag" is the Rust engine built from the rust-engine/main branch. It is a diagnostic row, not an official Rust result: the Rust engine on gbrain master cannot run cat13 yet (see below).
+
+| Night (date) | Runs per engine | Rust diag nDCG@5 / P@5 / R@5 / MRR@5 | PGLite nDCG@5 / P@5 / R@5 / MRR@5 | Postgres nDCG@5 / P@5 / R@5 / MRR@5 | Top-5 lists changed against 6ad51d6b | Gate (ties, lower bound) |
+|---|---|---|---|---|---|---|
+| 17 (12-05) | 1 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 0 / 548 | 548/548, 0 |
+| 18 (12-06) | 1 (Postgres 2) | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 0 / 548 | 548/548, 0 |
+| 20 (12-08) | 3 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 0 / 548 | 548/548, 0 |
+| 21 (12-09) | 3 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 0 / 548 | 548/548, 0 |
+| 22 (12-10) | 3 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 0 / 548 | 548/548, 0 |
+| 23 (12-11) | 3 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 55.67 / 27.41 / 79.49 / 67.54 | 0 / 548 | 548/548, 0 |
+
+All values are percentages. nDCG@5 and P@5 (graded) are the per-probe values that cat13 stores in its report (`ndcg5`, `p5_graded`). R@5 and MRR@5 are not report fields: they are computed from each probe's saved top 5 and graded gold with the definitions in [Metrics](#metrics), the same as [harness/summarize.py](harness/summarize.py). Every run of a night gave the same values, so one cell stands for all of them. The gate is the one from the week of Nov 30 (`clusteredPairedDelta`, cluster = query, 10,000 resamples, seed 20261117, pass at a lower 95% bound of -0.018 or more). As before, these numbers come from the nightly reports and their receipts are not committed in this folder.
+
+Builds per night (full SHAs):
+
+| Night | gbrain master | rust-engine/main (Rust diag) | gbrain-evals main |
+|---|---|---|---|
+| 17 | c880fe22b1d0d6b47925e1b9695d1d14b746bd6f | 6c3983265bbbfdfb6d05a411e030c2c6667ebc01 | 2dfd01add371cb95543154d7e87ee4fed392b57e |
+| 18 | af096d47f4e93cebd622a8d2aca139ccc058caca | d840700ca271bf4e9b56fedba98a78f9f70e1520 | bb66c4c24256c6854beba0aeb6dc149a083fdae1 |
+| 20 | 4bdb34ab66be105ab189eb5a9f1a45fb80d1155a | af5f964b4bea5d2c09d42f42a82a33954c1b222a | a2c1ac826d045f2e6f761b13e6321e9634c9e050 |
+| 21 | 427f5b2504e7c12a0ff6f9db759f4d315a5ad960 | 31dafce26a6cf95d8b9239a748a4034e82b1e449 | 7deaba3d0a38b5b95310517756fcfe1de40af7cc |
+| 22 | 82880f1051eee67e32ac2e24ea263acbba61028f | 31dafce26a6cf95d8b9239a748a4034e82b1e449 | 7fefe7954040eaddd8157f5981ceb0ab290d411e |
+| 23 | 38f21251904deda2fa9d2cabb4642a1eaad5ad8d | 31dafce26a6cf95d8b9239a748a4034e82b1e449 | 2696a3a644e308c88037b9c2b1d716a52a0fe413 |
+
+**Why there is still no official Rust row.** The Rust engine on gbrain master stops before it scores a probe, in two places. The cat13 Rust arm exits at setup with `EvalEngineEmbeddingMismatch`: the brain does not record its embedding width, so the run cannot show that the brain accepts its 1536-dimension vectors and stops before it writes any. A plain `gbrain import` on that engine refuses at `replaceDerivedAliases`, which needs the pages capability.
+
+**Rust parity on gbrain master.** The engine-parity suite runs each check on PGLite, Postgres and Rust. Each Rust check either matches the SQL engines (equal), refuses with a typed error that names the missing capability (refused), or gives a different answer (wrong). Refusals are gaps the Rust engine reports honestly; a wrong answer would be a real defect.
+
+| gbrain master build | Equal | Refused | Wrong |
+|---|---|---|---|
+| dfb7117222d8e4fd86a1e47c0a6159e3587fa143 | 824 | 186 | 0 |
+| 2531bb3227a8228701f9a8b041fc4d824732cb0f | 893 | 186 | 0 |
+| dc7d00abb86fd1bc3ec662dd8f329117721feddb | 931 | 189 | 0 |
+| 82880f1051eee67e32ac2e24ea263acbba61028f (night 22) | 931 | 189 | 0 |
+| 38f21251904deda2fa9d2cabb4642a1eaad5ad8d (night 23) | 1019 | 191 | 0 |
+
+The count of matching checks grew by 195 over the week, and no check gave a wrong answer.
+
+**10,000-page slice.** Rust diag scored nDCG@5 55.1% and stayed the same from run to run. PGLite and Postgres use an approximate vector index (HNSW) at this size, so their 10k numbers change between runs on the same build: Postgres ranged from 29.4% to 47.2% nDCG@5 over 6 runs. Those two rows are report-only and are not used to call a change.
+
+**Harness and method changes this week:**
+
+- The approved minimum scores for the Rust engine gates (E1 to E3) landed on main ([PR 774](https://github.com/garrytan/gbrain-evals/pull/774), a3873eafcb019eea32c03f8572f0bae0a5a1a620). They move no cat13 number; they set the floor a future official Rust row must clear.
+- Draft: five free checks that fail if recent gbrain fixes for duplicates, document import, attendee links, mention links and fact dedup come back ([PR 798](https://github.com/garrytan/gbrain-evals/pull/798), head 9105ddc6622ef86ffa18a1032e6bf11aded8f9c1, which includes [PR 792](https://github.com/garrytan/gbrain-evals/pull/792)).
+- Draft: a judge run stops when the provider reports that a different model answered ([PR 765](https://github.com/garrytan/gbrain-evals/pull/765)).
+- New nightly probes, all free and outside the cat13 numbers: a forget and embedding check for gbrain [PR 11419](https://github.com/garrytan/gbrain/pull/11419) (a forgotten claim must leave the embedding queue and must not be sent or recalled); a fingerprint check under different Postgres locales and over the Postgres-to-Rust copy path; a fact that is withdrawn and then purged; Cat 22 with an empty source list; and timeline dates across time zones.
+- Setup: Postgres runs with `max_parallel_maintenance_workers=0` and 1 GB of shared memory, and each parity batch gets its own Postgres server. The goal is that a failure from the test machine does not read as a gbrain failure.
+
 ## Week of Nov 30 (2026-11-30 to 2026-12-06)
 
 **Observed.** On every nightly cat13 run this week, PGLite, Postgres and the Rust engine returned the same quality numbers as the first-build baseline (gbrain 6ad51d6b). No ordered top-5 list changed (0 of 548), and Rust and each SQL engine tied on all 548 probes. The Rust diagnostic gate passed each night. Night 18 (2026-12-06) is the newest night; there are no later nights yet.
