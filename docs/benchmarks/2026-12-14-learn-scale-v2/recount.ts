@@ -329,12 +329,60 @@ if (JSON.stringify(recomputedPooledSlices) !== JSON.stringify(report.pooledSlice
   throw new Error('pooledSliceComparisons mismatch between offline recount and report.json');
 }
 
-// 4c. Recompute perModelSummary (all 15 model x arm headline rows) and assert exact parity
+// 4c. Recompute perModelSummary (top-level model metrics + all 15 model x arm rows) and assert exact parity
 const HIST_FAMILIES = new Set(['current_fact', 'conflicting_lesson', 'procedural_transfer']);
 const ABSTAIN_FAMILIES = new Set(['deleted_source', 'revoked_access', 'irrelevant_control']);
+const MODEL_OUTPUT_FLOOR: Record<string, number> = {
+  'openai/gpt-6.3-astra': 20480,
+  'google/gemini-4-neon': 32768,
+  'anthropic/claude-opus-5-5': 20480,
+};
 for (const model of EVAL_SUBJECT_MODELS) {
-  const expectedByArm = report.perModelSummary[model]?.byArm;
-  if (!expectedByArm) throw new Error(`Missing perModelSummary for ${model}`);
+  const expectedModel = report.perModelSummary[model];
+  const expectedByArm = expectedModel?.byArm;
+  if (!expectedModel || !expectedByArm) throw new Error(`Missing perModelSummary for ${model}`);
+  const modelRows = rows.filter(r => r.artifact.model === model);
+  const modelHistRows = modelRows.filter(r => HIST_FAMILIES.has(r.artifact.family));
+  const modelAbstainRows = modelRows.filter(r => ABSTAIN_FAMILIES.has(r.artifact.family));
+  const modelNbRows = modelRows.filter(r => r.artifact.arm === 'notebook');
+  const modelNbIn = modelNbRows.map(r => r.artifact.tokens.inferenceInputTokens);
+  const modelPassedAll = modelRows.filter(r => r.graded.passed).length;
+  const recomputedModelTop = {
+    responseModels: [...new Set(modelRows.map(r => r.responseModel).filter(Boolean))],
+    passedAll: modelPassedAll,
+    totalAll: modelRows.length,
+    rateAllPct: r2((100 * modelPassedAll) / modelRows.length),
+    passedHist: modelHistRows.filter(r => r.graded.passed).length,
+    totalHist: modelHistRows.length,
+    passedAbstain: modelAbstainRows.filter(r => r.graded.passed).length,
+    totalAbstain: modelAbstainRows.length,
+    retries: modelRows.reduce((s, r) => s + r.retries, 0),
+    notebookRealBpe: {
+      trialsChecked: modelNbRows.length,
+      min: Math.min(...modelNbIn),
+      mean: r1(mean(modelNbIn)),
+      max: Math.max(...modelNbIn),
+      promptLimit: 6144,
+      breachesOver6144: modelNbIn.filter(v => v > 6144).length,
+    },
+    outputTokens: {
+      mean: r1(mean(modelRows.map(r => r.artifact.tokens.inferenceOutputTokens))),
+      p95: Math.round(percentile(modelRows.map(r => r.artifact.tokens.inferenceOutputTokens), 95)),
+      max: Math.max(...modelRows.map(r => r.artifact.tokens.inferenceOutputTokens)),
+      floor: MODEL_OUTPUT_FLOOR[model] ?? 20480,
+    },
+    reasoningTokens: {
+      mean: r1(mean(modelRows.map(r => r.reasoningTokens))),
+      p95: Math.round(percentile(modelRows.map(r => r.reasoningTokens), 95)),
+      max: Math.max(...modelRows.map(r => r.reasoningTokens)),
+    },
+    wallTimeP50Ms: r3(percentile(modelRows.map(r => r.artifact.wallTimeMs), 50)),
+    wallTimeP95Ms: r3(percentile(modelRows.map(r => r.artifact.wallTimeMs), 95)),
+  };
+  const { byArm: _omit, ...expectedModelTop } = expectedModel;
+  if (JSON.stringify(recomputedModelTop) !== JSON.stringify(expectedModelTop)) {
+    throw new Error(`perModelSummary top-level mismatch for ${model}`);
+  }
   for (const arm of LEARN_SCALE_ARMS) {
     const armRows = rows.filter(r => r.artifact.model === model && r.artifact.arm === arm);
     const histRows = armRows.filter(r => HIST_FAMILIES.has(r.artifact.family));
@@ -491,6 +539,37 @@ if (JSON.stringify(recomputedIrrelTotals) !== JSON.stringify(report.irrelevantCo
   throw new Error('irrelevantControlTotals mismatch between offline recount and report.json');
 }
 
+// 5b. Recompute compactLessonsVsRepairedFullDiscordantCases and assert exact parity
+const recomputedDiscordant = [];
+for (const model of EVAL_SUBJECT_MODELS) {
+  const clByTask = new Map(
+    rows.filter(r => r.artifact.model === model && r.artifact.arm === 'compact-lessons-plus-evidence').map(r => [r.artifact.taskId, r]),
+  );
+  const rfByTask = new Map(
+    rows.filter(r => r.artifact.model === model && r.artifact.arm === 'repaired-full-retrieval').map(r => [r.artifact.taskId, r]),
+  );
+  for (const [taskId, clRow] of clByTask) {
+    const rfRow = rfByTask.get(taskId);
+    if (!rfRow || clRow.graded.passed === rfRow.graded.passed) continue;
+    recomputedDiscordant.push({
+      model,
+      taskId,
+      scenarioId: clRow.problemScenarioId,
+      scale: clRow.artifact.scale,
+      densityRegime: clRow.artifact.densityRegime,
+      family: clRow.artifact.family,
+      direction: clRow.graded.passed ? 'CL_WIN' : 'CL_REGRESSION',
+      clAns: clRow.artifact.answerToken,
+      rfAns: rfRow.artifact.answerToken,
+      clFail: clRow.graded.failureReasons,
+      rfFail: rfRow.graded.failureReasons,
+    });
+  }
+}
+if (JSON.stringify(recomputedDiscordant) !== JSON.stringify(report.compactLessonsVsRepairedFullDiscordantCases)) {
+  throw new Error('compactLessonsVsRepairedFullDiscordantCases mismatch between offline recount and report.json');
+}
+
 // 6. Verify notebook real BPE bounds <= 6144 across all 432 notebook trials
 const nbOver = rows.filter(r => r.artifact.arm === 'notebook' && r.artifact.tokens.inferenceInputTokens > 6144);
 if (nbOver.length !== 0) {
@@ -499,5 +578,5 @@ if (nbOver.length !== 0) {
 
 const passedCount = regraded.filter(t => t.passed).length;
 console.log(
-  `recount PASS: 2160/2160 unique trials regraded (passed=${passedCount}/2160), 8/8 fixture SHAs verified, 144/144 unique scenarios, ${parityViolationsByModelTask.size} corpusHash parity violations, totals + 15/15 perModelSummary + ${recomputedCells.length} cells + ${recomputedPaired.length} paired comparisons + ${recomputedPooledSlices.length} pooled slices + ${recomputedVerdicts.length} crossover verdicts + neonThinking + ${recomputedIrrel.length}/${recomputedIrrelTotals.length} irrelevant-control exact match, 0/432 notebook BPE breaches, recordsSha256=${actualRecordsSha256.slice(0, 16)}`,
+  `recount PASS: 2160/2160 unique trials regraded (passed=${passedCount}/2160), 8/8 fixture SHAs verified, 144/144 unique scenarios, ${parityViolationsByModelTask.size} corpusHash parity violations, totals + 15/15 perModelSummary + ${recomputedCells.length} cells + ${recomputedPaired.length} paired comparisons + ${recomputedPooledSlices.length} pooled slices + ${recomputedVerdicts.length} crossover verdicts + neonThinking + ${recomputedDiscordant.length} discordant cases + ${recomputedIrrel.length}/${recomputedIrrelTotals.length} irrelevant-control exact match, 0/432 notebook BPE breaches, recordsSha256=${actualRecordsSha256.slice(0, 16)}`,
 );
