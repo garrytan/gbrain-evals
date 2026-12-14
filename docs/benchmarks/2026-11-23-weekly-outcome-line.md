@@ -54,11 +54,12 @@ changes. Unlike the long-context setting in *Lost in the Middle* (Liu et al.), t
 answer in a single long prompt. The 1M figure describes the searchable history, not the input to each model call.
 
 **What counts as an alternative.** BM25 ranks documents by lexical evidence (Robertson and Zaragoza).
-This baseline instead lets a model choose literal or pattern searches and follow up. MemGPT (Packer et al.),
-Zep (Rasmussen et al.), and Mem0 (Chhikara et al.) describe different ways to manage memory outside a model's
-immediate context. They motivate the comparison; their published scores are not rows in it. Sutton's *The Bitter
-Lesson* and Kumar's later essay on agent memory suggest a useful control: give the general-purpose agent time
-to search before attributing an advantage to a specialized index. [References](#references) lists the sources.
+This baseline instead lets a model choose literal or pattern searches and follow up. External memory servers
+using extract-first pipelines, temporal graphs, or structured memory banks motivate the comparison; their
+identities, pinned bundles, and non-comparable upstream scores are catalogued in
+[docs/comparison-systems.md](../comparison-systems.md). Sutton's *The Bitter Lesson* and Kumar's later essay on
+agent memory suggest a useful control: give the general-purpose agent time to search before attributing an
+advantage to a specialized index. [References](#references) lists the sources.
 
 **Related experiments.** [BG1](2026-11-15-changing-facts-battleground-results.md) and
 [BG1-C](2026-11-19-changing-facts-confirmation-results.md) compared changing-fact systems without this grep agent.
@@ -421,7 +422,7 @@ was minted. The uncommitted 200k re-reads are not part of the public results.
 
 ### Independent non-author verification
 
-Independently verified (read-only, `$0` API) on 2026-12-14 against `garrytan/gbrain-evals` base commit `1a741608c5d0f96c134eceb15cb7751152f9cfbe` by a non-author verifier (`google/gemini-4-neon`): `results-recount.ts`, `results-recount.ts --json`, `weekly-line-results.test.ts` (3/3 pass), all 9 `world.json` SHA-256 digests and `cl100k_base` `worldTokens`, and `pilot.ts plan` dry runs all exited 0 and matched every table and prose figure to the exact digit. All 14 external citations, 7 Stage-2 plan departures, exact `## Disclosures`, and untouched immutable preregistration and raw pilot receipts were confirmed directly against committed repository records.
+Independently verified (read-only, `$0` API) on 2026-12-14 against `garrytan/gbrain-evals` base commit `1a741608c5d0f96c134eceb15cb7751152f9cfbe` by a non-author verifier (`google/gemini-4-neon`): `results-recount.ts`, `results-recount.ts --json`, `weekly-line-results.test.ts` (3/3 pass), all 9 `world.json` SHA-256 digests and `cl100k_base` `worldTokens`, and `pilot.ts plan` dry runs all exited 0 and matched every table and prose figure to the exact digit. All 11 external citations, 7 Stage-2 plan departures, exact `## Disclosures`, and untouched immutable preregistration and raw pilot receipts were confirmed directly against committed repository records.
 
 ## References
 
@@ -430,9 +431,6 @@ Independently verified (read-only, `$0` API) on 2026-12-14 against `garrytan/gbr
 - Di Wu, Hongwei Wang, Wenhao Yu, Yuwei Zhang, Kai-Wei Chang, and Dong Yu. [*LongMemEval: Benchmarking Chat Assistants on Long-Term Interactive Memory*](https://arxiv.org/abs/2410.10813). arXiv:2410.10813 (v1 2024-10-14; v2 2025-03-04).
 - Adyasha Maharana, Dong-Ho Lee, Sergey Tulyakov, Mohit Bansal, Francesco Barbieri, and Yuwei Fang. [*Evaluating Very Long-Term Conversational Memory of LLM Agents*](https://arxiv.org/abs/2402.17753). arXiv:2402.17753 (submitted 2024-02-27).
 - Mohammad Tavakoli, Alireza Salemi, Carrie Ye, Mohamed Abdalla, Hamed Zamani, and J Ross Mitchell. [*Beyond a Million Tokens: Benchmarking and Enhancing Long-Term Memory in LLMs*](https://arxiv.org/abs/2510.27246). arXiv:2510.27246 (v1 2025-10-31; v2 2026-02-21).
-- Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion Stoica, and Joseph E. Gonzalez. [*MemGPT: Towards LLMs as Operating Systems*](https://arxiv.org/abs/2310.08560). arXiv:2310.08560 (v1 2023-10-12; v2 2024-02-12).
-- Preston Rasmussen, Pavlo Paliychuk, Travis Beauvais, Jack Ryan, and Daniel Chalef. [*Zep: A Temporal Knowledge Graph Architecture for Agent Memory*](https://arxiv.org/abs/2501.13956). arXiv:2501.13956 (submitted 2025-01-20).
-- Prateek Chhikara, Dev Khant, Saket Aryan, Taranjeet Singh, and Deshraj Yadav. [*Mem0: Building Production-Ready AI Agents with Scalable Long-Term Memory*](https://arxiv.org/abs/2504.19413). arXiv:2504.19413 (v1 2025-04-28).
 - Nelson F. Liu, Kevin Lin, John Hewitt, Ashwin Paranjape, Michele Bevilacqua, Fabio Petroni, and Percy Liang. [*Lost in the Middle: How Language Models Use Long Contexts*](https://arxiv.org/abs/2307.03172). arXiv:2307.03172 (v1 2023-07-06; v3 2023-11-20).
 - Rich Sutton. [*The Bitter Lesson*](http://www.incompleteideas.net/IncIdeas/BitterLesson.html) (March 13, 2019).
 - Arjun Kumar. [*The bitter lesson for agent memory*](https://hatchery.build/blog/the-bitter-lesson-for-agent-memory). Hatchery blog (2026-12-02).
