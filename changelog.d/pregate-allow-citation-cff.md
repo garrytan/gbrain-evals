@@ -1,0 +1,1 @@
+- **Allow the root citation file during pre-push checks.** The repository root file `CITATION.cff` is now listed under `strays.allow` in [.gstack/pregate.json](.gstack/pregate.json), so pull requests that add standard software citation metadata pass the stray-file check cleanly.
