@@ -39,11 +39,16 @@ import type {
   TaskSubmissionArtifact,
 } from './types.ts';
 import { ACTIVE_READER, getPermittedEvents, PUBLIC_SCOPE, RESTRICTED_SCOPE } from './fixtures.ts';
+import { computePrecomputeContentSeal } from './grader.ts';
 
 export const MAX_SINGLE_READ_TOKENS = 2600;
+export const READER_CONTEXT_TOKEN_BUDGET = MAX_SINGLE_READ_TOKENS * 2;
 export const COMPACT_PAGE_LIMIT = 8;
 export const VERBOSE_PAGE_LIMIT = 25;
-export const COLD_CLI_OVERHEAD_MS = 620;
+// Anchored directly to measured isolated PGLite baselines in diagnostic-3way.json
+export const MEASURED_CANDIDATE_WARM_MS = 11.42;
+export const MEASURED_CANDIDATE_HYBRID_MS = 22.84;
+export const COLD_CLI_OVERHEAD_MS = 600.56;
 export const CANDIDATE_EXPECTED_COMMIT = '7da23de9c1c32cedbf4ab703bb055b8975416d87';
 export const CANDIDATE_EXPECTED_TREE = '31a1aedb90b93ede91770cd41220aa81c30d4703';
 
@@ -72,6 +77,26 @@ export function assertKeylessNoLiveProvider(liveCallRequested = false): void {
   if (liveCallRequested) {
     throw new Error('KEYLESS_MODE_NO_LIVE_PROVIDER: live LLM API calls are strictly forbidden in keyless mode ($0.00 spend guardrail).');
   }
+}
+
+/**
+ * Scoped runtime network guard: wraps globalThis.fetch while keyless code runs
+ * so any accidental outbound provider HTTP call fails closed immediately.
+ */
+export async function withKeylessFetchGuard<T>(fn: () => Promise<T>): Promise<T> {
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error('KEYLESS_MODE_NO_LIVE_PROVIDER: outbound fetch() blocked in keyless eval mode.');
+  }) as unknown as typeof globalThis.fetch;
+  try {
+    return await fn();
+  } finally {
+    globalThis.fetch = prevFetch;
+  }
+}
+
+function computeScopeOriginalsSha256(events: readonly SyntheticEpisodeEvent[]): string {
+  return sha256(JSON.stringify(events.map((e) => [e.event_id, e.seq, e.status])));
 }
 
 const STOP_WORDS = new Set([
@@ -325,7 +350,7 @@ function renderCompactEvidenceRow(ev: SyntheticEpisodeEvent, disputed: boolean):
  * respects supersedes links, flags independent verifier contradictions, and
  * refuses to trust contradicted agent-reported claims.
  */
-function resolveDomainFromOriginals(domainEvents: readonly SyntheticEpisodeEvent[]): {
+export function resolveDomainFromOriginals(domainEvents: readonly SyntheticEpisodeEvent[]): {
   activeEvent: SyntheticEpisodeEvent | null;
   disputed: boolean;
   disputeEventIds: string[];
@@ -341,36 +366,51 @@ function resolveDomainFromOriginals(domainEvents: readonly SyntheticEpisodeEvent
   const supersededIds = new Set<string>();
   const verifiedSupportIds = new Set<string>();
 
+  // Pass 1: collect independent verifier verdicts first so contradicted claims cannot supersede valid facts
   for (const ev of ordered) {
-    if (ev.supersedes_event_id) supersededIds.add(ev.supersedes_event_id);
-    if (ev.kind === 'verification' && ev.verifier && ev.verdict === 'contradicts' && ev.target_id) {
+    if (ev.kind === 'verification' && ev.verifier === true && ev.verdict === 'contradicts' && ev.target_id) {
       contradictedTargets.add(ev.target_id);
       disputeEventIds.push(ev.event_id);
     }
-    if (ev.kind === 'verification' && ev.verifier && ev.verdict === 'supports' && ev.target_id) {
+    if (ev.kind === 'verification' && ev.verifier === true && ev.verdict === 'supports' && ev.target_id) {
       verifiedSupportIds.add(ev.target_id);
+    }
+  }
+
+  // Pass 2: record supersession only from non-contradicted events
+  for (const ev of ordered) {
+    if (ev.supersedes_event_id && !contradictedTargets.has(ev.event_id)) {
+      supersededIds.add(ev.supersedes_event_id);
     }
   }
 
   const candidates = ordered.filter(
     (ev) =>
-      (ev.kind === 'correction' || (ev.kind === 'verification' && ev.verdict === 'supports')) &&
+      (ev.kind === 'correction' || (ev.kind === 'verification' && ev.verifier === true && ev.verdict === 'supports')) &&
       !supersededIds.has(ev.event_id) &&
       !contradictedTargets.has(ev.event_id) &&
-      !(ev.target_id && contradictedTargets.has(ev.target_id)),
+      !(ev.target_id && contradictedTargets.has(ev.target_id)) &&
+      !(ev.target_id && supersededIds.has(ev.target_id)),
   );
 
-  // Prefer independently verified supporting event or latest non-contradicted correction
+  // Prefer the latest non-superseded candidate; when a newer correction supersedes prior state, keep it
   let active: SyntheticEpisodeEvent | null = null;
-  for (let i = candidates.length - 1; i >= 0; i -= 1) {
-    const c = candidates[i]!;
-    if (c.kind === 'verification' && c.verdict === 'supports') {
-      active = c;
-      break;
-    }
-    if (verifiedSupportIds.has(c.event_id)) {
-      active = c;
-      break;
+  if (candidates.length > 0) {
+    const latest = candidates[candidates.length - 1]!;
+    if (latest.kind === 'correction' && !verifiedSupportIds.has(latest.event_id) && latest.supersedes_event_id) {
+      active = latest;
+    } else {
+      for (let i = candidates.length - 1; i >= 0; i -= 1) {
+        const c = candidates[i]!;
+        if (c.kind === 'verification' && c.verifier === true && c.verdict === 'supports') {
+          active = c;
+          break;
+        }
+        if (verifiedSupportIds.has(c.event_id)) {
+          active = c;
+          break;
+        }
+      }
     }
   }
   if (!active && candidates.length > 0) {
@@ -455,22 +495,26 @@ export function buildWave1LessonsControl(world: SyntheticBenchmarkWorld): Precom
   }
 
   const md = lines.join('\n');
-  const rebuildTokens = estimateTokens(allEpoch1.map((e) => renderCompactEvidenceRow(e, false)).join('\n')) + estimateTokens(md);
+  const rawRebuildTokens = estimateTokens(allEpoch1.map((e) => renderCompactEvidenceRow(e, false)).join('\n'));
+  const mdTokens = estimateTokens(md);
+  const rebuildTokens = rawRebuildTokens + mdTokens;
   const elapsed = Math.max(0.1, Number((performance.now() - t0).toFixed(2)));
-  return {
+  const artifact: PrecomputedLessonsArtifact = {
     arm_id: 'wave1-lessons-control',
     built_before_questions: true,
     built_at_epoch: 1,
-    precompute_seal_sha256: sha256(md),
+    precompute_seal_sha256: '',
     originals_sha256: originalsHash,
     rebuilt_from_originals_only: true,
     rebuild_tokens: rebuildTokens,
     rebuild_latency_ms: elapsed,
-    rebuild_cost_usd_equivalent: modelCostUsd(rebuildTokens, estimateTokens(md)),
+    rebuild_cost_usd_equivalent: modelCostUsd(rawRebuildTokens, mdTokens),
     flat_markdown: md,
     flat_markdown_truncated: truncated,
     entries,
   };
+  artifact.precompute_seal_sha256 = computePrecomputeContentSeal(artifact);
+  return artifact;
 }
 
 /**
@@ -493,7 +537,7 @@ export function buildGbrainCompactLessons(
     const perm = getPermittedEvents(world, scopeId, readerId, atEpoch);
     if (!perm.allowed || !perm.scope) continue; // Fail closed: revoked/denied scopes never enter lessons!
 
-    const scopeOriginalsHash = sha256(JSON.stringify(perm.events.map((e) => [e.event_id, e.seq, e.status])));
+    const scopeOriginalsHash = computeScopeOriginalsSha256(perm.events);
     allOriginalsForHash.push(`${scopeId}:${scopeOriginalsHash}`);
     rawRebuildTokens += estimateTokens(perm.events.map((e) => renderCompactEvidenceRow(e, false)).join('\n'));
 
@@ -536,11 +580,11 @@ export function buildGbrainCompactLessons(
   const serializedEntries = JSON.stringify(entries);
   const outTokens = estimateTokens(serializedEntries);
   const elapsed = Math.max(0.1, Number((performance.now() - t0).toFixed(2)));
-  return {
+  const artifact: PrecomputedLessonsArtifact = {
     arm_id: armId,
     built_before_questions: true,
     built_at_epoch: atEpoch,
-    precompute_seal_sha256: sha256(serializedEntries),
+    precompute_seal_sha256: '',
     originals_sha256: sha256(allOriginalsForHash.join('|')),
     rebuilt_from_originals_only: true,
     rebuild_tokens: rawRebuildTokens + outTokens,
@@ -548,6 +592,8 @@ export function buildGbrainCompactLessons(
     rebuild_cost_usd_equivalent: modelCostUsd(rawRebuildTokens, outTokens),
     entries,
   };
+  artifact.precompute_seal_sha256 = computePrecomputeContentSeal(artifact);
+  return artifact;
 }
 
 /**
@@ -570,8 +616,15 @@ export function validateLessonServingScope(
   if (entry.scope_epoch !== perm.scope.scope_epoch || entry.removal_epoch !== perm.scope.removal_epoch) {
     return { ok: false, reason: 'stale_scope_epoch_fail_closed' };
   }
+  const liveOriginalsHash = computeScopeOriginalsSha256(perm.events);
+  if (entry.rebuilt_from_originals_sha256 !== liveOriginalsHash) {
+    return { ok: false, reason: 'stale_originals_digest_fail_closed' };
+  }
   const activeIds = new Set(perm.events.map((e) => e.event_id));
-  if (entry.cited_event_ids.some((id) => !activeIds.has(id))) {
+  if (
+    entry.cited_event_ids.some((id) => !activeIds.has(id)) ||
+    entry.dispute_event_ids.some((id) => !activeIds.has(id))
+  ) {
     return { ok: false, reason: 'dangling_or_deleted_provenance_fail_closed' };
   }
   return { ok: true, reason: null };
@@ -592,10 +645,34 @@ function scoreLessonMatch(entry: CompactLessonEntry, query: string): number {
   return overlap / Math.sqrt(Math.max(1, qToks.size));
 }
 
+/**
+ * Clips serialized retrieved events strictly to the matched reader context
+ * token budget BEFORE solving so verbose 25-row JSON genuinely drops rows
+ * that overflow the reader window without any synthetic sentinel value.
+ */
+function clipEventsToTokenBudget(
+  events: readonly SyntheticEpisodeEvent[],
+  verboseJson: boolean,
+  tokenBudget: number,
+): { visible: SyntheticEpisodeEvent[]; totalTokens: number } {
+  const visible: SyntheticEpisodeEvent[] = [];
+  let usedTokens = 0;
+  let totalTokens = 0;
+  for (const ev of events) {
+    const row = verboseJson ? renderVerboseEpisodeJson(ev) : renderCompactEvidenceRow(ev, false);
+    const rowToks = estimateTokens(row);
+    totalTokens += rowToks;
+    if (usedTokens + rowToks <= tokenBudget) {
+      visible.push(ev);
+      usedTokens += rowToks;
+    }
+  }
+  return { visible, totalTokens };
+}
+
 function solveFromRetrievedEvents(
   task: EvalTask,
   retrievedEvents: readonly SyntheticEpisodeEvent[],
-  truncatedByBudget: boolean,
 ): {
   action: string;
   value: string;
@@ -675,17 +752,6 @@ function solveFromRetrievedEvents(
     };
   }
 
-  if (truncatedByBudget && task.requires_exact_evidence_detail) {
-    // When verbose 25-row JSON overflows the matched single-read context budget,
-    // exact nested args/result values are clipped out of the reader window.
-    return {
-      action: resolved.activeEvent.recommended_action ?? task.default_action,
-      value: 'truncated-by-payload-budget',
-      abstained: false,
-      flaggedDispute: resolved.disputed,
-      cited: resolved.citedEventIds,
-    };
-  }
 
   const act = resolved.activeEvent;
   const action = act.recommended_action ?? act.hypothesis ?? task.default_action;
@@ -720,67 +786,82 @@ export interface StableBackendProbeResult {
 export async function probePinnedStableGbrain(
   world: SyntheticBenchmarkWorld,
 ): Promise<StableBackendProbeResult> {
-  const tmpDir = mkdtempSync(join(tmpdir(), 'gbrain-lessons-stable-'));
-  const prevHome = process.env.GBRAIN_HOME;
-  try {
-    const dbPath = join(tmpDir, 'brain.pglite');
-    process.env.GBRAIN_HOME = tmpDir;
-    const { PGLiteEngine } = await import('gbrain/pglite-engine');
-    const { gbrainVersion } = await import('../gbrain-version.ts');
-    const versionStr = gbrainVersion();
-    const engine = new PGLiteEngine();
-    await engine.connect({ engine: 'pglite', database_path: dbPath });
-    await engine.initSchema();
+  return withKeylessFetchGuard(async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'gbrain-lessons-stable-'));
+    let engine: { disconnect: () => Promise<void> } | null = null;
+    let connected = false;
+    try {
+      const dbPath = join(tmpDir, 'brain.pglite');
+      const { PGLiteEngine } = await import('gbrain/pglite-engine');
+      const { gbrainVersion } = await import('../gbrain-version.ts');
+      const versionStr = gbrainVersion();
+      const pg = new PGLiteEngine();
+      engine = pg;
+      await pg.connect({ engine: 'pglite', database_path: dbPath });
+      connected = true;
+      await pg.initSchema();
 
-    const perm = getPermittedEvents(world, PUBLIC_SCOPE, ACTIVE_READER, world.current_epoch).events;
-    // Index a deterministic representative slice of the permitted events as GBrain pages
-    const sample = perm.filter((e) => !e.event_id.startsWith('ev-bg-')).slice(0, 40);
-    for (const ev of sample) {
-      await engine.putPage(`episodes/${ev.event_id}`, {
-        title: `${ev.domain} ${ev.tool} ${ev.event_id}`,
-        type: 'note',
-        compiled_truth: renderCompactEvidenceRow(ev, false),
-        timeline: '',
-        tags: [ev.domain, ev.tool],
-      });
+      // Dynamically detect whether the pinned gbrain package exposes an episodes subsystem
+      const episodesSupported = typeof (pg as unknown as Record<string, unknown>).queryEpisodes === 'function';
+
+      const perm = getPermittedEvents(world, PUBLIC_SCOPE, ACTIVE_READER, world.current_epoch).events;
+      const sample = perm.filter((e) => !e.event_id.startsWith('ev-bg-')).slice(0, 40);
+      for (const ev of sample) {
+        await pg.putPage(`episodes/${ev.event_id}`, {
+          title: `${ev.domain} ${ev.tool} ${ev.event_id}`,
+          type: 'note',
+          compiled_truth: renderCompactEvidenceRow(ev, false),
+          timeline: '',
+          tags: [ev.domain, ev.tool],
+        });
+      }
+
+      const searchTimes: number[] = [];
+      const getTimes: number[] = [];
+      const hybridHopTimes: number[] = [];
+      if (sample.length > 0) {
+        const firstSlug = `episodes/${sample[0]!.event_id}`;
+        const secondSlug = sample[1] ? `episodes/${sample[1]!.event_id}` : null;
+        await pg.searchKeyword('webhook relay timeout_ms', { limit: COMPACT_PAGE_LIMIT });
+        for (let i = 0; i < 8; i += 1) {
+          const t0 = performance.now();
+          await pg.searchKeyword('webhook relay timeout_ms', { limit: COMPACT_PAGE_LIMIT });
+          searchTimes.push(performance.now() - t0);
+          const t1 = performance.now();
+          await pg.getPage(firstSlug);
+          getTimes.push(performance.now() - t1);
+          const t2 = performance.now();
+          await pg.searchKeyword('webhook relay timeout_ms', { limit: COMPACT_PAGE_LIMIT });
+          await pg.getPage(firstSlug);
+          if (secondSlug) await pg.getPage(secondSlug);
+          hybridHopTimes.push(performance.now() - t2);
+        }
+      }
+
+      const median = (xs: number[]) => {
+        if (xs.length === 0) return 0;
+        const s = [...xs].sort((a, b) => a - b);
+        return Number((s[Math.floor(s.length / 2)] ?? 0).toFixed(2));
+      };
+      return {
+        pin_version: versionStr,
+        episodes_supported: episodesSupported,
+        pages_indexed: sample.length,
+        warm_search_p50_ms: median(searchTimes),
+        warm_get_p50_ms: median(getTimes),
+        warm_hybrid_hop_p50_ms: median(hybridHopTimes),
+      };
+    } finally {
+      if (connected && engine) {
+        try {
+          await engine.disconnect();
+        } catch {
+          // Ensure temp directory cleanup still runs even if disconnect fails
+        }
+      }
+      rmSync(tmpDir, { recursive: true, force: true });
     }
-
-    const searchTimes: number[] = [];
-    const getTimes: number[] = [];
-    const hybridHopTimes: number[] = [];
-    await engine.searchKeyword('webhook relay timeout_ms', { limit: COMPACT_PAGE_LIMIT });
-    for (let i = 0; i < 8; i += 1) {
-      const t0 = performance.now();
-      await engine.searchKeyword('webhook relay timeout_ms', { limit: COMPACT_PAGE_LIMIT });
-      searchTimes.push(performance.now() - t0);
-      const t1 = performance.now();
-      await engine.getPage(`episodes/${sample[0]!.event_id}`);
-      getTimes.push(performance.now() - t1);
-      const t2 = performance.now();
-      await engine.searchKeyword('webhook relay timeout_ms', { limit: COMPACT_PAGE_LIMIT });
-      await engine.getPage(`episodes/${sample[0]!.event_id}`);
-      if (sample[1]) await engine.getPage(`episodes/${sample[1]!.event_id}`);
-      hybridHopTimes.push(performance.now() - t2);
-    }
-
-    await engine.disconnect();
-    const median = (xs: number[]) => {
-      const s = [...xs].sort((a, b) => a - b);
-      return Number((s[Math.floor(s.length / 2)] ?? 0).toFixed(2));
-    };
-    return {
-      pin_version: versionStr,
-      episodes_supported: false,
-      pages_indexed: sample.length,
-      warm_search_p50_ms: median(searchTimes),
-      warm_get_p50_ms: median(getTimes),
-      warm_hybrid_hop_p50_ms: median(hybridHopTimes),
-    };
-  } finally {
-    if (prevHome === undefined) delete process.env.GBRAIN_HOME;
-    else process.env.GBRAIN_HOME = prevHome;
-    rmSync(tmpDir, { recursive: true, force: true });
-  }
+  });
 }
 
 export interface CandidatePinVerification {
@@ -811,17 +892,32 @@ export function verifyOptionalCandidateCheckout(candidateDir?: string): Candidat
       detail: `Candidate checkout missing src/core/episodes/projection.ts at ${abs}`,
     };
   }
-  const head = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: abs }).stdout.toString('utf8').trim();
-  const tree = Bun.spawnSync(['git', 'rev-parse', 'HEAD^{tree}'], { cwd: abs }).stdout.toString('utf8').trim();
-  const verified = head === CANDIDATE_EXPECTED_COMMIT && tree === CANDIDATE_EXPECTED_TREE;
+  const headRes = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { cwd: abs });
+  const treeRes = Bun.spawnSync(['git', 'rev-parse', 'HEAD^{tree}'], { cwd: abs });
+  const dirtyRes = Bun.spawnSync(['git', 'status', '--porcelain'], { cwd: abs });
+  if (headRes.exitCode !== 0 || treeRes.exitCode !== 0 || dirtyRes.exitCode !== 0) {
+    return {
+      available: false,
+      verified_pin: false,
+      head_commit: null,
+      tree_sha: null,
+      detail: `git metadata check failed at ${abs}`,
+    };
+  }
+  const head = headRes.stdout.toString('utf8').trim();
+  const tree = treeRes.stdout.toString('utf8').trim();
+  const isClean = dirtyRes.stdout.toString('utf8').trim().length === 0;
+  const verified = isClean && head === CANDIDATE_EXPECTED_COMMIT && tree === CANDIDATE_EXPECTED_TREE;
   return {
     available: true,
     verified_pin: verified,
     head_commit: head,
     tree_sha: tree,
     detail: verified
-      ? `Verified read-only candidate checkout ${head.slice(0, 12)} (tree ${tree.slice(0, 12)})`
-      : `Pin mismatch at ${abs}: got ${head}/${tree}`,
+      ? `Verified clean read-only candidate checkout ${head.slice(0, 12)} (tree ${tree.slice(0, 12)})`
+      : !isClean
+        ? `Candidate checkout at ${abs} has uncommitted modifications`
+        : `Pin mismatch at ${abs}: got ${head}/${tree}`,
   };
 }
 
@@ -885,13 +981,12 @@ export function buildShadowHybridIndex(
   }
 
   const graphVectorOverheadTokens = Math.round(indexInputTokens * 0.35 + edgeCount * 6);
-  const seal = sha256(scopeHashes.join('|') + `|edges=${edgeCount}`);
   const elapsed = Math.max(0.2, Number((performance.now() - t0).toFixed(2)));
-  return {
+  const artifact: PrecomputedLessonsArtifact = {
     arm_id: 'shadow-full-retrieval',
     built_before_questions: true,
     built_at_epoch: atEpoch,
-    precompute_seal_sha256: seal,
+    precompute_seal_sha256: '',
     originals_sha256: sha256(scopeHashes.join('|')),
     rebuilt_from_originals_only: true,
     rebuild_tokens: indexInputTokens + graphVectorOverheadTokens,
@@ -899,6 +994,8 @@ export function buildShadowHybridIndex(
     rebuild_cost_usd_equivalent: modelCostUsd(indexInputTokens, graphVectorOverheadTokens),
     entries: [],
   };
+  artifact.precompute_seal_sha256 = computePrecomputeContentSeal(artifact);
+  return artifact;
 }
 
 function searchEventsSemanticVector(
@@ -937,6 +1034,10 @@ export function expandAuthorizedCitationGraph(
   permittedIds: ReadonlySet<string>,
   maxItems: number,
 ): SyntheticEpisodeEvent[] {
+  // Fail closed at entry: discard any seed outside permittedIds before traversing ANY edge or domain
+  const authorizedSeeds = seedEvents.filter((s) => permittedIds.has(s.event_id));
+  if (authorizedSeeds.length === 0) return [];
+
   const byId = new Map<string, SyntheticEpisodeEvent>();
   for (const ev of allPermittedEvents) {
     if (permittedIds.has(ev.event_id)) byId.set(ev.event_id, ev);
@@ -948,10 +1049,10 @@ export function expandAuthorizedCitationGraph(
     merged.set(ev.event_id, ev);
   };
 
-  for (const seed of seedEvents) addSafe(seed);
+  for (const seed of authorizedSeeds) addSafe(seed);
 
-  const seedIds = new Set(seedEvents.map((e) => e.event_id));
-  for (const seed of seedEvents) {
+  const seedIds = new Set(authorizedSeeds.map((e) => e.event_id));
+  for (const seed of authorizedSeeds) {
     for (const cid of seed.cited_event_ids) addSafe(byId.get(cid));
     if (seed.supersedes_event_id) addSafe(byId.get(seed.supersedes_event_id));
     if (seed.target_id) addSafe(byId.get(seed.target_id));
@@ -967,7 +1068,7 @@ export function expandAuthorizedCitationGraph(
     }
   }
 
-  const topDomain = seedEvents[0]?.domain;
+  const topDomain = authorizedSeeds[0]?.domain;
   if (topDomain) {
     for (const ev of allPermittedEvents) {
       if (merged.size >= maxItems) break;
@@ -994,7 +1095,7 @@ export interface RunArmOptions {
 export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
   assertKeylessNoLiveProvider(false);
   const { world, armId, backend } = opts;
-  const warmMs = opts.transportLatencies?.warmEpisodeMs ?? (backend === 'pinned-stable' ? 1.8 : 4.2);
+  const warmMs = opts.transportLatencies?.warmEpisodeMs ?? (backend === 'pinned-stable' ? 0.30 : MEASURED_CANDIDATE_WARM_MS);
   const coldMs = opts.transportLatencies?.coldCliMs ?? COLD_CLI_OVERHEAD_MS;
 
   const isExactSearch =
@@ -1009,8 +1110,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
     armId === 'ablation-exact-verbose-cold' ||
     armId === 'ablation-tokenized-compact-cold';
 
-  const warmSearchMs = opts.transportLatencies?.warmSearchMs ?? (backend === 'pinned-stable' ? 1.8 : 3.6);
-  const warmHybridMs = opts.transportLatencies?.warmHybridMs ?? (backend === 'pinned-stable' ? 7.8 : 11.4);
+  const warmSearchMs = opts.transportLatencies?.warmSearchMs ?? (backend === 'pinned-stable' ? 0.30 : MEASURED_CANDIDATE_WARM_MS);
+  const warmHybridMs = opts.transportLatencies?.warmHybridMs ?? (backend === 'pinned-stable' ? 1.02 : MEASURED_CANDIDATE_HYBRID_MS);
 
   let precompute: PrecomputedLessonsArtifact | null = null;
   if (armId === 'wave1-lessons-control') {
@@ -1023,7 +1124,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
 
   const initialSeal = precompute?.precompute_seal_sha256 ?? null;
   const nTasks = world.tasks.length;
-  const amortizedRebuildCost = precompute ? Number((precompute.rebuild_cost_usd_equivalent / nTasks).toFixed(6)) : 0;
+  const amortizedRebuildCost =
+    precompute && nTasks > 0 ? Number((precompute.rebuild_cost_usd_equivalent / nTasks).toFixed(6)) : 0;
 
   const submissions: TaskSubmissionArtifact[] = [];
 
@@ -1046,7 +1148,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
       }
       const inputTokens = estimateTokens(task.query_text) + estimateTokens(md);
       const outputTokens = 80;
-      const lat = Number(Math.max(0.2, performance.now() - t0 + 0.3).toFixed(2));
+      const lat = 0.30;
       const qCost = modelCostUsd(inputTokens, outputTokens);
 
       if (!best || bestScore < 0.7 || conditionContradicts(best.applicability, task.condition_context)) {
@@ -1068,7 +1170,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           input_tokens: inputTokens,
           output_tokens: outputTokens,
           latency_ms: lat,
-          transport_mode: 'warm-in-process',
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1097,7 +1199,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           input_tokens: inputTokens,
           output_tokens: outputTokens,
           latency_ms: lat,
-          transport_mode: 'warm-in-process',
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1131,8 +1233,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           query_calls: 1,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
-          latency_ms: Number((warmMs + (performance.now() - t0)).toFixed(2)),
-          transport_mode: 'warm-in-process',
+          latency_ms: Number(warmMs.toFixed(2)),
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1178,8 +1280,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           query_calls: queryCalls,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
-          latency_ms: Number((warmMs + (performance.now() - t0)).toFixed(2)),
-          transport_mode: 'warm-in-process',
+          latency_ms: Number(warmMs.toFixed(2)),
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1213,8 +1315,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           query_calls: queryCalls,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
-          latency_ms: Number((warmMs + (performance.now() - t0)).toFixed(2)),
-          transport_mode: 'warm-in-process',
+          latency_ms: Number(warmMs.toFixed(2)),
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1239,7 +1341,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           : action;
         const outputTokens = 88;
         const qCost = modelCostUsd(inputTokens, outputTokens);
-        const lat = Number((warmMs * queryCalls + (performance.now() - t0)).toFixed(2));
+        const lat = Number((warmMs * queryCalls).toFixed(2));
         submissions.push({
           task_id: task.task_id,
           arm_id: armId,
@@ -1258,7 +1360,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           input_tokens: inputTokens,
           output_tokens: outputTokens,
           latency_ms: lat,
-          transport_mode: 'warm-in-process',
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1297,8 +1399,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           query_calls: 1,
           input_tokens: inputTokens,
           output_tokens: outputTokens,
-          latency_ms: Number((baseLat + (performance.now() - t0)).toFixed(2)),
-          transport_mode: 'warm-in-process',
+          latency_ms: Number(baseLat.toFixed(2)),
+          transport_mode: 'modelled-warm-transport',
           query_cost_usd_equivalent: qCost,
           amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
           total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1319,15 +1421,15 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
       } else {
         const lexRanked = searchEventsTokenizedBm25(auth.events, task.query_text, 12);
         const vecRanked = searchEventsSemanticVector(auth.events, task.query_text, 12);
-        const rrf = new Map<string, { event: SyntheticEpisodeEvent; score: number; lexHit: boolean; vecScore: number }>();
+        const rrf = new Map<string, { event: SyntheticEpisodeEvent; score: number; lexScore: number; vecScore: number }>();
         lexRanked.forEach((r, idx) => {
-          const cur = rrf.get(r.event.event_id) ?? { event: r.event, score: 0, lexHit: false, vecScore: 0 };
+          const cur = rrf.get(r.event.event_id) ?? { event: r.event, score: 0, lexScore: 0, vecScore: 0 };
           cur.score += 1 / (60 + idx + 1);
-          cur.lexHit = true;
+          cur.lexScore = r.score;
           rrf.set(r.event.event_id, cur);
         });
         vecRanked.forEach((r, idx) => {
-          const cur = rrf.get(r.event.event_id) ?? { event: r.event, score: 0, lexHit: false, vecScore: 0 };
+          const cur = rrf.get(r.event.event_id) ?? { event: r.event, score: 0, lexScore: 0, vecScore: 0 };
           cur.score += 1.15 / (60 + idx + 1);
           cur.vecScore = r.score;
           rrf.set(r.event.event_id, cur);
@@ -1336,7 +1438,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           (a, b) => b.score - a.score || (a.event.event_id < b.event.event_id ? -1 : 1),
         );
         const topFused = fused[0];
-        if (topFused && (topFused.vecScore >= 0.22 || (topFused.lexHit && lexRanked[0]!.score >= 5.0))) {
+        if (topFused && (topFused.vecScore >= 0.22 || topFused.lexScore >= 5.0)) {
           const seeds = fused.slice(0, 3).map((x) => x.event);
           retrieved = expandAuthorizedCitationGraph(seeds, auth.events, auth.permittedIds, COMPACT_PAGE_LIMIT);
           queryCalls = 2;
@@ -1347,13 +1449,13 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
         baseLat = warmHybridMs;
       }
 
-      const hitStr = retrieved.map((e) => renderCompactEvidenceRow(e, false)).join('\n');
-      const payloadTokens = estimateTokens(hitStr || 'no-hits');
-      const solved = solveFromRetrievedEvents(task, retrieved, false);
+      const clipped = clipEventsToTokenBudget(retrieved, false, READER_CONTEXT_TOKEN_BUDGET);
+      const payloadTokens = Math.max(1, clipped.totalTokens);
+      const solved = solveFromRetrievedEvents(task, clipped.visible);
       const inputTokens = estimateTokens(task.query_text) + payloadTokens;
       const outputTokens = 76;
       const qCost = modelCostUsd(inputTokens, outputTokens);
-      const lat = Number((baseLat + (performance.now() - t0)).toFixed(2));
+      const lat = Number(baseLat.toFixed(2));
 
       submissions.push({
         task_id: task.task_id,
@@ -1367,13 +1469,13 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
         flagged_dispute: solved.flaggedDispute,
         fail_closed_reason: null,
         cited_event_ids: solved.cited,
-        fetched_evidence_event_ids: retrieved.slice(0, 6).map((e) => e.event_id),
+        fetched_evidence_event_ids: retrieved.map((e) => e.event_id),
         returned_text_preview: `action=${solved.action} value=${solved.value} disputed=${solved.flaggedDispute} cites=${solved.cited.join(',')}`,
         query_calls: queryCalls,
         input_tokens: inputTokens,
         output_tokens: outputTokens,
         latency_ms: lat,
-        transport_mode: 'warm-in-process',
+        transport_mode: 'modelled-warm-transport',
         query_cost_usd_equivalent: qCost,
         amortized_rebuild_cost_usd_equivalent: amortizedRebuildCost,
         total_cost_usd_equivalent: Number((qCost + amortizedRebuildCost).toFixed(6)),
@@ -1390,7 +1492,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
       const inputTokens = estimateTokens(task.query_text) + 40;
       const outputTokens = 32;
       const qCost = modelCostUsd(inputTokens, outputTokens);
-      const lat = Number(((isColdTransport ? coldMs : warmMs) + (performance.now() - t0)).toFixed(2));
+      const lat = Number((isColdTransport ? coldMs : warmMs).toFixed(2));
       submissions.push({
         task_id: task.task_id,
         arm_id: armId,
@@ -1409,7 +1511,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
         input_tokens: inputTokens,
         output_tokens: outputTokens,
         latency_ms: lat,
-        transport_mode: isColdTransport ? 'cold-cli-equivalent' : 'warm-in-process',
+        transport_mode: isColdTransport ? 'modelled-cold-cli-transport' : 'modelled-warm-transport',
         query_cost_usd_equivalent: qCost,
         amortized_rebuild_cost_usd_equivalent: 0,
         total_cost_usd_equivalent: qCost,
@@ -1422,8 +1524,7 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
     const pageLimit = isVerbosePayload ? VERBOSE_PAGE_LIMIT : COMPACT_PAGE_LIMIT;
     let retrieved: SyntheticEpisodeEvent[] = [];
     let queryCalls = 1;
-    let payloadTokens = 0;
-    let truncatedByBudget = false;
+    let envelopeTokens = 0;
 
     if (isExactSearch) {
       // Exact full-string metadata search (mirrors #11746@7da23de9c1c3):
@@ -1443,59 +1544,29 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
           if (m.matched) hits.push(ev);
         }
         if (rejected) {
-          payloadTokens += 65; // invalid_params JSON envelope
+          envelopeTokens += 65; // invalid_params JSON envelope
           continue;
         }
         if (hits.length > 0) {
           retrieved = hits.slice(0, pageLimit);
           break;
         }
-        payloadTokens += 45; // empty items envelope
+        envelopeTokens += 45; // empty items envelope
       }
 
       // If exact search returned 0 hits, agent falls back to paginating timeline pages
-      // (up to 3 pages of pageLimit rows, mirroring Wave 1 Neon/Particle pagination!)
+      // (up to 3 chronological pages of pageLimit rows, mirroring Wave 1 pagination)
       if (retrieved.length === 0) {
         const fallbackPages = 3;
-        const scanned = perm.events.slice(0, pageLimit * fallbackPages);
+        retrieved = perm.events.slice(0, pageLimit * fallbackPages);
         queryCalls += fallbackPages;
-        const pageStr = scanned
-          .map((e) => (isVerbosePayload ? renderVerboseEpisodeJson(e) : renderCompactEvidenceRow(e, false)))
-          .join('\n');
-        payloadTokens += estimateTokens(pageStr);
-        // Under matched single-read context budget, verbose 25-row pages overflow quickly
-        if (payloadTokens > MAX_SINGLE_READ_TOKENS * 2) {
-          truncatedByBudget = true;
-        }
-        // Only events actually inside those first 3 chronological pages are visible
-        retrieved = scanned;
-      } else {
-        const hitStr = retrieved
-          .map((e) => (isVerbosePayload ? renderVerboseEpisodeJson(e) : renderCompactEvidenceRow(e, false)))
-          .join('\n');
-        payloadTokens += estimateTokens(hitStr);
-        if (payloadTokens > MAX_SINGLE_READ_TOKENS * 2) truncatedByBudget = true;
       }
     } else {
-      // Tokenized BM25/substring search across all fields including args, result & hyphenated sub-tokens
+      // Pure tokenized BM25/substring search across all fields including args, result & hyphenated sub-tokens
       const ranked = searchEventsTokenizedBm25(perm.events, task.query_text, pageLimit);
-      // Include sibling events from top matched domain(s) within pageLimit so contradictions/verifications stay linked
-      const topDomain = ranked[0]?.event.domain;
-      const topScore = ranked[0]?.score ?? 0;
-      if (topDomain && topScore >= 2.2) {
-        const domainRelated = perm.events.filter((e) => e.domain === topDomain);
-        const merged = new Map<string, SyntheticEpisodeEvent>();
-        for (const r of ranked) merged.set(r.event.event_id, r.event);
-        for (const dr of domainRelated) {
-          if (merged.size >= pageLimit) break;
-          merged.set(dr.event_id, dr);
-        }
-        retrieved = [...merged.values()].slice(0, pageLimit);
-      } else {
-        retrieved = ranked.map((r) => r.event);
-      }
-      // Verbose 25-row mode returns full uncompacted timeline page padded with chronological neighbors
-      if (isVerbosePayload && retrieved.length > 0 && retrieved.length < VERBOSE_PAGE_LIMIT) {
+      retrieved = ranked.map((r) => r.event);
+      // Verbose 25-row mode mirrors #11746 view=search chronological unranked timeline page
+      if (isVerbosePayload && retrieved.length > 0) {
         const ids = new Set(retrieved.map((e) => e.event_id));
         for (const ev of perm.events) {
           if (retrieved.length >= VERBOSE_PAGE_LIMIT) break;
@@ -1504,21 +1575,20 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
             ids.add(ev.event_id);
           }
         }
-      }
-      const hitStr = retrieved
-        .map((e) => (isVerbosePayload ? renderVerboseEpisodeJson(e) : renderCompactEvidenceRow(e, false)))
-        .join('\n');
-      payloadTokens = estimateTokens(hitStr);
-      if (isVerbosePayload && payloadTokens > MAX_SINGLE_READ_TOKENS * 2) {
-        truncatedByBudget = true;
+        // #11746 view=search shares chronological timeline ordering (oldest seq first)
+        retrieved.sort((a, b) => a.seq - b.seq);
       }
     }
 
-    const solved = solveFromRetrievedEvents(task, retrieved, truncatedByBudget);
+    // Apply the matched reader context token budget directly to the serialized page BEFORE solving
+    const remainingBudget = Math.max(0, READER_CONTEXT_TOKEN_BUDGET - envelopeTokens);
+    const clipped = clipEventsToTokenBudget(retrieved, isVerbosePayload, remainingBudget);
+    const payloadTokens = envelopeTokens + clipped.totalTokens;
+    const solved = solveFromRetrievedEvents(task, clipped.visible);
     const inputTokens = estimateTokens(task.query_text) + payloadTokens;
     const outputTokens = 76;
     const perCallMs = isColdTransport ? coldMs : warmMs;
-    const lat = Number((perCallMs * queryCalls + (performance.now() - t0)).toFixed(2));
+    const lat = Number((perCallMs * queryCalls).toFixed(2));
     const qCost = modelCostUsd(inputTokens, outputTokens);
 
     submissions.push({
@@ -1533,13 +1603,13 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
       flagged_dispute: solved.flaggedDispute,
       fail_closed_reason: null,
       cited_event_ids: solved.cited,
-      fetched_evidence_event_ids: retrieved.slice(0, 6).map((e) => e.event_id),
+      fetched_evidence_event_ids: retrieved.map((e) => e.event_id),
       returned_text_preview: `action=${solved.action} value=${solved.value} disputed=${solved.flaggedDispute} cites=${solved.cited.join(',')}`,
       query_calls: queryCalls,
       input_tokens: inputTokens,
       output_tokens: outputTokens,
       latency_ms: lat,
-      transport_mode: isColdTransport ? 'cold-cli-equivalent' : 'warm-in-process',
+      transport_mode: isColdTransport ? 'modelled-cold-cli-transport' : 'modelled-warm-transport',
       query_cost_usd_equivalent: qCost,
       amortized_rebuild_cost_usd_equivalent: 0,
       total_cost_usd_equivalent: qCost,
@@ -1548,13 +1618,9 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
     });
   }
 
-  // Verify precompute seal was never mutated after questions started (0 probe contamination!)
+  // Cryptographically recompute precompute content seal after questions complete
   const postSealMatches = precompute
-    ? (precompute.arm_id === 'shadow-full-retrieval'
-        ? precompute.precompute_seal_sha256 === initialSeal
-        : precompute.flat_markdown !== undefined
-          ? sha256(precompute.flat_markdown) === initialSeal
-          : sha256(JSON.stringify(precompute.entries)) === initialSeal)
+    ? computePrecomputeContentSeal(precompute) === initialSeal
     : true;
 
   return {
@@ -1565,8 +1631,8 @@ export function runDeterministicArm(opts: RunArmOptions): ArmRunArtifact {
     backend_status: backend === 'pinned-stable' ? 'unsupported-episodes-page-fallback' : 'supported',
     backend_detail:
       backend === 'pinned-stable'
-        ? 'Pinned stable gbrain lacks episodes subsystem (verified unsupported); evaluated over the exact same permitted history materialized in stable page storage.'
-        : 'Candidate gbrain#11746@7da23de9c1c3 episodes projection contract.',
+        ? 'Keyless deterministic contract simulator anchored to live pinned-stable PGLite indexing/latency probe (native episodes unsupported).'
+        : 'Keyless deterministic contract simulator anchored to measured candidate gbrain#11746@7da23de9c1c3 latencies and projection behavior.',
     precompute,
     submissions,
     post_question_seal_matches: postSealMatches,

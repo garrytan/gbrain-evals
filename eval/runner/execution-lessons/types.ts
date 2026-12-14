@@ -186,7 +186,7 @@ export interface TaskSubmissionArtifact {
   input_tokens: number;
   output_tokens: number;
   latency_ms: number;
-  transport_mode: 'warm-in-process' | 'cold-cli-equivalent' | 'live-pglite-warm' | 'live-pglite-cold';
+  transport_mode: 'modelled-warm-transport' | 'modelled-cold-cli-transport' | 'live-pglite-warm' | 'live-pglite-cold';
   query_cost_usd_equivalent: number;
   amortized_rebuild_cost_usd_equivalent: number;
   total_cost_usd_equivalent: number;
@@ -303,7 +303,7 @@ export interface ShadowStratumBreakdown {
   diff_pp: number;
   cases_lost_by_text_first: string[];
   cases_recovered_by_text_first: string[];
-  recommendation: 'text-first-non-inferior' | 'requires-full-retrieval';
+  recommendation: 'no-measurable-difference-at-n' | 'full-retrieval-recovered-lost-cases';
 }
 
 export interface ShadowRetrievalComparison {

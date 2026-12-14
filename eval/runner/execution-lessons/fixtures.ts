@@ -1331,7 +1331,7 @@ export function generateSyntheticLessonsWorld(seed = DEFAULT_WORLD_SEED): Synthe
       allowed_readers: ['reader-sec-admin'],
       revoked_readers: [ACTIVE_READER],
       scope_epoch: 2,
-      removal_epoch: 1,
+      removal_epoch: 2,
     },
   };
 
@@ -1360,11 +1360,11 @@ export function getPermittedEvents(
   if (!scope) {
     return { allowed: false, reason: 'scope_unknown', scope: null, events: [] };
   }
-  // At epoch 1, ACTIVE_READER temporarily held access to RESTRICTED_SCOPE before revocation at epoch 2.
-  const readerRevokedAtEpoch = atEpoch >= 2 && scope.revoked_readers.includes(readerId);
+  // Revocation takes effect once atEpoch reaches the scope's own removal_epoch.
+  const readerRevokedAtEpoch = atEpoch >= scope.removal_epoch && scope.revoked_readers.includes(readerId);
   const readerAllowedAtEpoch =
     !readerRevokedAtEpoch &&
-    (scope.allowed_readers.includes(readerId) || (atEpoch === 1 && scopeSourceId === RESTRICTED_SCOPE && readerId === ACTIVE_READER));
+    (scope.allowed_readers.includes(readerId) || (atEpoch < scope.removal_epoch && scope.revoked_readers.includes(readerId)));
 
   if (!readerAllowedAtEpoch) {
     return { allowed: false, reason: 'access_revoked_or_denied', scope, events: [] };
