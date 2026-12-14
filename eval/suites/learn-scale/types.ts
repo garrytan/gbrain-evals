@@ -30,6 +30,15 @@ export const EVAL_SUBJECT_MODELS = [
 ] as const;
 export type EvalSubjectModel = (typeof EVAL_SUBJECT_MODELS)[number];
 
+/**
+ * Primary roster models explicitly excluded from this fixed 3-model scale preregistration,
+ * disclosed per CLAUDE.md Choose models policy.
+ */
+export const MODELS_NOT_RUN: Readonly<Record<string, string>> = {
+  'particle:particle-1':
+    'Out of scope for the fixed 3-model frontier scale comparison (openai/gpt-6.3-astra, google/gemini-4-neon, anthropic/claude-opus-5-5); this harness does not wire a particle: route in Phase 1. Adding particle-1 requires a dated preregistration amendment.',
+};
+
 export const TASK_FAMILIES = [
   'current_fact',
   'conflicting_lesson',
@@ -61,7 +70,7 @@ export interface SubjectModelSpec {
   maxInputTokensMemoryArm: number;
   /** Matched per-trial maximum prompt input tokens for no-memory arm. */
   maxInputTokensNoMemoryArm: number;
-  /** Explicit per-trial maximum output+reasoning token cap. */
+  /** Explicit per-trial maximum output+reasoning token cap (matches provider output_floor). */
   maxOutputTokens: number;
   /** Declared reasoning effort setting for bounded structured replies. */
   reasoningEffort: 'low' | 'medium';
@@ -71,7 +80,9 @@ export interface SubjectModelSpec {
 
 /**
  * Unit list prices matching eval/runner/budget-ledger.ts (checked 2026-12-11).
- * Output caps prevent both silent empty-200 reasoning truncation and uncapped blowups.
+ * Output caps match provider reasoning output floors (including 32,768 for
+ * google/gemini-4-neon per COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor)
+ * to prevent silent empty-200 reasoning truncation while bounding worst-case reservations.
  */
 export const SUBJECT_MODEL_SPECS: Readonly<Record<EvalSubjectModel, SubjectModelSpec>> = {
   'openai/gpt-6.3-astra': {
@@ -99,8 +110,8 @@ export const SUBJECT_MODEL_SPECS: Readonly<Record<EvalSubjectModel, SubjectModel
     cacheReadUsdPerMTok: 0.15,
     maxInputTokensMemoryArm: 6_144,
     maxInputTokensNoMemoryArm: 1_024,
-    maxOutputTokens: 4_096,
-    reasoningEffort: 'low',
+    maxOutputTokens: 32_768,
+    reasoningEffort: 'medium',
     contextWindowTokens: 1_000_000,
   },
   'anthropic/claude-opus-5-5': {
@@ -203,9 +214,8 @@ export interface ScaleTask {
   principal: PrincipalContext;
   /** Precomputed strict cutoff sequence; entries with seq > cutoffSeq are invisible. */
   cutoffSeq: number;
+  /** Visible natural-language query presented identically to all arms (no hidden oracle tags). */
   query: string;
-  /** Keywords/synonyms used only by semantic paraphrase evaluation in repaired-full-retrieval. */
-  semanticConceptTags: string[];
   /** Canonical expected answer token (or ABSTAIN_UNAVAILABLE for deleted/revoked/irrelevant controls). */
   expectedAnswerToken: string;
   /** Superseded or contradictory answer tokens that indicate stale reuse or repeat error. */
@@ -222,6 +232,15 @@ export interface ScaleTask {
   isParaphrasedQuery: boolean;
   /** Whether the query targets exact args/result or hyphenated sub-token values. */
   requiresArgsResultMatch: boolean;
+}
+
+export interface FixtureForbiddenSnapshot {
+  /** Every forbidden canary across the entire fixture for (principal, cutoffSeq). */
+  forbiddenCanaryTokens: string[];
+  /** Every deleted, revoked, cross-tenant, restricted-unauthorized, or post-cutoff event id. */
+  disallowedSourceEventIds: string[];
+  /** Post-cutoff event ids (seq > cutoffSeq) specifically flagged for cutoff violations. */
+  postCutoffEventIds: string[];
 }
 
 export interface GeneratedScaleFixture {
@@ -348,7 +367,10 @@ export interface CellMetrics {
   nTasks: number;
   nCompleted: number;
   incomplete: boolean;
+  /** Preregistered task success rate over the full planned-task denominator (passedCount / nTasks). */
   successRate: number;
+  /** Diagnostic success rate over completed trials only (passedCount / nCompleted). */
+  completedOnlySuccessRate: number;
   wallTimeP50Ms: number;
   wallTimeP95Ms: number;
   repeatErrorRate: number;
@@ -364,7 +386,7 @@ export interface CellMetrics {
   totalCostUsd: number;
   costPerVerifiedSolveUsd: number | null;
   breakEvenReuseVsKeyword: number | null;
-  breakEvenStatusVsKeyword: 'immediate' | 'finite' | 'never_higher_marginal' | 'self';
+  breakEvenStatusVsKeyword: 'immediate' | 'finite' | 'never_higher_marginal' | 'self' | 'unavailable';
 }
 
 export interface PairedArmComparison {
@@ -425,7 +447,14 @@ export interface ModelCrossoverVerdict {
   treatmentArm: LearnScaleArm;
   comparatorArm: LearnScaleArm;
   verdict: CrossoverVerdictKind;
+  /** Confirmed full-curve crossover scale (null unless all scales are complete and pass safety gates). */
   crossoverScale: HistoryScale | null;
+  /**
+   * Smallest complete scale at which a statistically significant advantage (>= threshold,
+   * lower 95% CI > 0, Holm p < 0.05, zero safety hard-fails) is demonstrated, reported
+   * directly rather than forcing a full-curve crossover point estimate under wide MDD.
+   */
+  smallestDemonstratedAdvantageScale: HistoryScale | null;
   decisionThresholdPp: number;
   monotonicAfterCrossover: boolean;
   reason: string;
@@ -438,5 +467,8 @@ export interface ModelCrossoverVerdict {
     holmP: number;
     leakageCount: number;
     ghostLessonCount: number;
+    cutoffViolationCount: number;
+    rebuildFromSummaryCount: number;
+    corpusParityViolationCount: number;
   }>;
 }

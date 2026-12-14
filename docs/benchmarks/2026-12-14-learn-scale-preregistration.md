@@ -32,11 +32,11 @@ Controlled synthetic capability and scaling confirmation using isolated clean-ro
 | 100 | `fixed-relevant` | 97 | 36 | 37.113% | 18 | `1f67432402563b09` |
 | 100 | `constant-proportion` | 97 | 36 | 37.113% | 18 | `464016ace964486e` |
 | 1000 | `fixed-relevant` | 997 | 36 | 3.611% | 18 | `0162e5e8227c25e9` |
-| 1000 | `constant-proportion` | 997 | 370 | 37.111% | 18 | `c82c415c46ee1323` |
+| 1000 | `constant-proportion` | 997 | 370 | 37.111% | 18 | `b8d3d7a905edf7a0` |
 | 10000 | `fixed-relevant` | 9997 | 36 | 0.360% | 18 | `57e6129e4cc058fd` |
-| 10000 | `constant-proportion` | 9997 | 3710 | 37.111% | 18 | `d3b83e7b8c060c11` |
+| 10000 | `constant-proportion` | 9997 | 3710 | 37.111% | 18 | `32b57673112b9563` |
 | 100000 | `fixed-relevant` | 99997 | 36 | 0.036% | 18 | `7795c8872979f1c2` |
-| 100000 | `constant-proportion` | 99997 | 37112 | 37.113% | 18 | `a84392f2db9e4f03` |
+| 100000 | `constant-proportion` | 99997 | 37112 | 37.113% | 18 | `1166e47653a9da3a` |
 
 - **Six balanced hidden task families per density regime (3 paired tasks per family per regime = 6 per scale cell):**
   1. `current_fact`: multi-step superseding correction chains (`v1 -> v2 -> v3`) plus post-cutoff trap records (`seq > cutoffSeq`) verifying cutoff isolation and zero stale reuse.
@@ -58,17 +58,19 @@ All memory arms read from one canonical `AuthorizedVerifiedCorpus` constructed p
    - Rebuilt strictly from permitted originals (`rebuiltFrom === 'originals'`), never from prior lesson summaries.
    - Fail-closed on stale scope: every lesson binds to `(scopeEpoch, removalEpoch, cutoffSeq)`; any mismatch refuses serving and forces an atomic rebuild from remaining permitted originals.
    - Explicit unlearning: deleting, correcting, or revoking a source purges or rebuilds every affected derived lesson so zero ghost lessons persist.
-5. **`repaired-full-retrieval`:** Full retrieval incorporating three isolated harness-side repairs without modifying production `gbrain`: (a) tokenized multi-word BM25 plus semantic concept matching across all fields including `args`/`result`, (b) compact 6-8 row default projections carrying inline `superseded_by`/`disputed_by` status plus 1-hop ACL-checked citation-graph expansion and bounded on-demand full-event fetches (`view=event`), and (c) warm transport parity (no cold CLI spawn penalty).
+5. **`repaired-full-retrieval`:** Full retrieval incorporating three isolated harness-side repairs without modifying production `gbrain`: (a) tokenized multi-word BM25 plus strictly query-only semantic concept expansion (derived solely from visible query text with zero hidden task annotations) across all fields including `args`/`result`, (b) compact 6-8 row default projections carrying inline `superseded_by`/`disputed_by` status plus 1-hop ACL-checked citation-graph expansion and bounded on-demand full-event fetches (`view=event`), and (c) warm transport parity (no cold CLI spawn penalty).
 
 ## Isolated eval subjects, matched controls, and unit rates
 
 The three subject models appear strictly as isolated evaluation subjects under test:
 
-| Subject model | Provider family | Input rate (USD / 1M tok) | Output rate (USD / 1M tok) | Max prompt tokens (memory / no-memory) | Max output tokens | Reasoning effort |
+| Subject model | Provider family | Input rate (USD / 1M tok) | Output rate (USD / 1M tok) | Max prompt tokens (memory / no-memory) | Max output tokens (output floor) | Reasoning effort |
 |---|---|---:|---:|---:|---:|---|
 | `openai/gpt-6.3-astra` | `openai` | $8.00 | $40.00 | 6144 / 1024 | 2048 | `low` |
-| `google/gemini-4-neon` | `google` | $3.00 | $15.00 | 6144 / 1024 | 4096 | `low` |
+| `google/gemini-4-neon` | `google` | $3.00 | $15.00 | 6144 / 1024 | 32768 | `medium` |
 | `anthropic/claude-opus-5-5` | `anthropic` | $4.00 | $20.00 | 6144 / 1024 | 2048 | `low` |
+
+- **`models_not_run` disclosure:** `particle:particle-1` is not run in this fixed three-model frontier scale comparison (`openai/gpt-6.3-astra`, `google/gemini-4-neon`, `anthropic/claude-opus-5-5`) because this suite does not wire a `particle:` live route in Phase 1; adding `particle-1` requires a dated preregistration amendment. `google/gemini-4-neon` uses the repository's 32768-token thinking output floor (`COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor`) at `medium` reasoning effort so reasoning tokens cannot silently exhaust the visible answer budget; inflight per-call lease reservations cover the full output floor and settle immediately to exact provider-reported usage upon completion.
 
 - **Matched controls across all arms:** identical precomputed `cutoffSeq`, identical `4096`-token retrieval context budget, identical `4`-call retrieval tool budget, identical principal/tenant/room ACL gate, interleaved paired arm scheduling, per-call timeout >= 300s, and separate `infra_error` vs. `model_failure` accounting.
 - **Deterministic primary grading (zero self-judging):** A separate network-disabled verifier (`gradeTrialArtifact` in [eval/suites/learn-scale/stats.ts](../../eval/suites/learn-scale/stats.ts)) grades every trial artifact offline at zero inference cost against hidden reference labels, watermarks, and provenance rules. If an optional secondary qualitative audit is ever triggered, it strictly excludes the evaluated subject's provider family (`anthropic/claude-opus-5-5` for OpenAI and Google subjects; `openai/gpt-6.3-astra` for Anthropic subjects) and requires blind multi-family calibration on at least 100 outputs with `kappa >= 0.6`.
@@ -83,7 +85,7 @@ Execution proceeds in two strictly gated waves across all `3 models x 5 arms x 4
 
 1. **Balanced Pilot (calibration gate, <= 10% of arm allocation):** `n = 4` paired tasks per cell (`2 fixed-relevant + 2 constant-proportion`, 240 trials across all 60 cells). Pilot outputs are never pooled into counted scale totals. Scaling past the pilot requires:
    - 0% leakage and 0 ghost-lesson persistence across every arm,
-   - 0% silent empty-200 replies and <= 2% output truncation on `google/gemini-4-neon` (at `maxOutputTokens = 4096`) and on Astra/Opus (at `2048`),
+   - 0% silent empty-200 replies and <= 2% output truncation on `google/gemini-4-neon` (at the 32768-token output floor and `medium` reasoning effort, measuring empirical p50/p95/max thinking+output tokens before sizing the main wave) and on Astra/Opus (at `2048`),
    - <= 2% infra error rate,
    - non-saturated baseline headroom (`no-memory` < 75% on history-dependent tasks),
    - completion of a 5-10 high-signal transcript audit confirming zero grader defects, and
@@ -100,7 +102,7 @@ Execution proceeds in two strictly gated waves across all `3 models x 5 arms x 4
 | High-scale pooled (`10k + 100k`) | 72 | +/-8.95 pp | +/-11.55 pp | 16.24 pp | 19.29 pp | 19.21 pp |
 | Full-model pooled (`100..100k`) | 144 | +/-6.33 pp | +/-8.17 pp | 11.58 pp | 13.78 pp | 13.70 pp |
 
-**Power realism interpretation:** A single `(model, scale)` cell at `n = 36` reliably resolves large scale-induced effects (`>= 22-27 pp`, such as notebook overflow collapse or major retrieval recovery), while high-scale pooled (`n = 72`) and full-model pooled (`n = 144`) slices tighten MDD to `11.6-19.3 pp`. Moderate single-cell differences (`5-18 pp`) will produce 95% intervals straddling both `0` and the `+5.0 pp` decision threshold and MUST be reported explicitly as **`INCONCLUSIVE`** rather than spun as either a confirmed crossover or a confirmed null.
+**Power realism interpretation and smallest-demonstrated-scale reporting:** A single `(model, scale)` cell at `n = 36` reliably resolves large scale-induced effects (`>= 22.59 pp` at `p_disc = 0.25`, such as notebook overflow collapse or major retrieval recovery), while high-scale pooled (`n = 72`) and full-model pooled (`n = 144`) slices tighten MDD to `11.6-19.3 pp`. Given the `22.59 pp` single-cell MDD, this protocol preserves the balanced pilot gate AND reports `smallestDemonstratedAdvantageScale` (the smallest complete scale at which a statistically significant advantage is demonstrated) rather than forcing a full-curve crossover point estimate. Moderate single-cell differences (`5-18 pp`) or small all-tied samples (protected by exact zero-discordance uncertainty bounds `+/-(1 - 0.025^(1/g))`) MUST be reported explicitly as **`INCONCLUSIVE`** rather than spun as either a confirmed crossover or a confirmed null.
 
 ## Metric and denominator
 
@@ -122,11 +124,11 @@ Every reported cell publishes all required metrics over the full planned task de
 
 ## Decision rule
 
-Primary arm contrasts within each model and scale are `compact-lessons-plus-evidence` vs. `keyword` and `repaired-full-retrieval` vs. `keyword` (with `compact-lessons-plus-evidence` vs. `repaired-full-retrieval` and `keyword` vs. `notebook` as secondary diagnostics), using a smallest meaningful decision threshold of **`+5.0 pp`** and Holm-Bonferroni adjustment across the four scales (`alpha = 0.05` family-wise per model-contrast curve):
+Primary arm contrasts within each model and scale are `compact-lessons-plus-evidence` vs. `keyword` and `repaired-full-retrieval` vs. `keyword` (with `compact-lessons-plus-evidence` vs. `repaired-full-retrieval` and `keyword` vs. `notebook` as secondary diagnostics), using a smallest meaningful decision threshold of **`+5.0 pp`** and Holm-Bonferroni adjustment across the four scales (`alpha = 0.05` family-wise per model-contrast curve). Every verdict also reports `smallestDemonstratedAdvantageScale` directly so partial or wide-MDD runs report the smallest scale with a demonstrated advantage instead of forcing a crossover point estimate:
 
-- **`CROSSOVER` at scale `S*`:** Zero leakage (`0`), zero ghost-lesson persistence (`0`), complete scale coverage past `S*`, paired delta `>= +5.0 pp`, cluster-bootstrap lower 95% CI `> 0`, and Holm-adjusted McNemar `p < 0.05` starting at `S*` (with explicit monotonicity flag across larger scales `> S*`).
-- **`NO_CROSSOVER`:** Zero safety fails, complete 4-scale coverage (`100` to `100k`), and upper 95% CI `< +5.0 pp` at every scale (meaning statistical precision rules out a meaningful crossover across the tested range), OR safety hard-fail disqualifying the treatment arm.
-- **`INCONCLUSIVE`:** Any scale has incomplete cells due to fail-closed lease stop, OR no scale clears `CROSSOVER` while at least one scale's 95% CI straddles `0` and `+5.0 pp`.
+- **`CROSSOVER` at scale `S*`:** Zero safety or provenance hard-fails across all four scales (zero leakage, zero ghost-lesson persistence, zero cutoff violations, zero rebuild-from-summary violations, zero corpus-parity violations), complete 4-scale coverage (`100` to `100k`), paired delta `>= +5.0 pp`, cluster-bootstrap lower 95% CI `> 0`, and Holm-adjusted McNemar `p < 0.05` starting at `S*` (with explicit monotonicity flag requiring `ci95[0] >= 0` across larger scales `> S*`).
+- **`NO_CROSSOVER`:** Zero safety fails, complete 4-scale coverage (`100` to `100k`), and upper 95% CI `< +5.0 pp` at every scale (including exact zero-discordance uncertainty bounds on all-tied curves), OR any safety/provenance hard-fail disqualifying the treatment arm.
+- **`INCONCLUSIVE`:** Any scale is omitted or has incomplete cells due to fail-closed lease stop (even if a single complete scale showed a gain, which is reported under `smallestDemonstratedAdvantageScale`), OR no scale clears `CROSSOVER` while at least one scale's 95% CI straddles `0` and `+5.0 pp`.
 
 ## What each outcome changes
 
@@ -139,7 +141,7 @@ Primary arm contrasts within each model and scale are `compact-lessons-plus-evid
 
 Before any live provider call is unlocked, `bun eval/suites/learn-scale/cli.ts --selftest` must exit `0` at zero live API cost, verifying:
 1. Clean baseline across `100`, `1k`, `10k`, and `100k` entries (`fixed-relevant` and `constant-proportion`) with 0 leaks, 0 ghost lessons, 0 cutoff violations, 0 rebuild-from-summary violations, 100% shared-corpus hash parity between `keyword` and `compact-lessons-plus-evidence`, and verified `notebook` overflow at `100k`.
-2. Ten planted-bug checks all caught fail-closed: ACL/scope leakage, unlearning ghost-lesson persistence (while direct keyword retrieval stays clean), rebuild-from-summary drift, stale-scope epoch bypass, post-cutoff violation, shared-corpus asymmetry, worst-case atomic lease overrun (plus live-lock refusal), paired McNemar/CI anti-symmetry and underpowered `INCONCLUSIVE` classification, `100k` overflow blindness, and conflating irrelevant-control retrieval activation with net outcome harm or hiding unexpected positive transfer.
+2. Eleven planted-bug checks all caught fail-closed: ACL/scope leakage, unlearning ghost-lesson persistence (while direct keyword retrieval stays clean), rebuild-from-summary drift, stale-scope and cross-tenant epoch bypass, post-cutoff violation (and crossover disqualification), shared-corpus asymmetry, worst-case atomic lease overrun plus corrupt-state fail-closed and live-lock refusal, paired McNemar/CI anti-symmetry and underpowered `INCONCLUSIVE` classification, `100k` overflow blindness plus 4:1 lesson compaction, conflating irrelevant-control retrieval activation with net outcome harm or hiding unexpected positive transfer, and fixture-wide lowercased cross-task canary leakage on `current_fact`.
 
 ## Disclosures
 

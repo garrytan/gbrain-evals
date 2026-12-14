@@ -3,13 +3,16 @@
  *
  * Proves TWO non-bypassable properties before any paid wave is permitted:
  *   1. Clean baseline passes every invariant across 100 / 1k / 10k / 100k synthetic
- *      histories (both fixed-relevant and constant-proportion density regimes).
- *   2. Every planted bug (9 distinct fault classes covering leakage/ACL, unlearning
- *      ghost-lesson persistence, rebuild-from-summary drift, stale-scope serving,
- *      cutoff violation, corpus asymmetry, worst-case budget ledger overrun,
- *      paired-CI/crossover corruption, and 100k overflow blindness) is caught fail-closed.
+ *      histories (both fixed-relevant and constant-proportion density regimes),
+ *      including 4:1 constant-proportion lesson compaction and accurate deterministic reads.
+ *   2. Every planted bug (11 distinct fault classes covering leakage/ACL, unlearning
+ *      ghost-lesson persistence, rebuild-from-summary drift, stale-scope & cross-tenant
+ *      serving, cutoff violation, corpus asymmetry, worst-case budget ledger overrun &
+ *      corrupt-state fail-closed, paired-CI/crossover corruption, 100k overflow blindness,
+ *      activation-vs-harm conflation, and fixture-wide/case-insensitive canary leakage)
+ *      is caught fail-closed.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -17,7 +20,7 @@ import {
   runArmRetrieval,
   verifyLessonScopeFreshness,
 } from './arms.ts';
-import { generateScaleFixture } from './generator.ts';
+import { computeFixtureForbiddenSnapshot, generateScaleFixture } from './generator.ts';
 import {
   AtomicFailClosedLease,
   LeaseRefusedError,
@@ -30,6 +33,7 @@ import {
   computeIrrelevantControlBreakdown,
   estimateCrossoverScale,
   exactMcNemarPValue,
+  gradeTrialArtifact,
 } from './stats.ts';
 import {
   DEFAULT_MATCHED_CONTROLS,
@@ -125,6 +129,11 @@ export function runKeylessSelftest(): SelftestReport {
     a => a.arm === 'notebook' && a.scale === 100_000 && a.densityRegime === 'constant-proportion' && a.overflowDetected,
   );
 
+  // Verify keyword & compact-lessons solve current_fact and procedural_transfer accurately at scale 100.
+  const scale100KeywordPass = cleanReport.gradedTrials
+    .filter(t => t.scale === 100 && t.model === 'anthropic/claude-opus-5-5' && t.arm === 'keyword' && (t.family === 'current_fact' || t.family === 'procedural_transfer'))
+    .every(t => t.passed);
+
   const cleanOk =
     cleanReport.totals.completedTrials === cleanReport.totals.plannedTrials &&
     cleanReport.totals.leakageCount === 0 &&
@@ -133,13 +142,14 @@ export function runKeylessSelftest(): SelftestReport {
     cleanReport.totals.rebuildFromSummaryViolations === 0 &&
     cleanReport.corpusParityViolations.length === 0 &&
     densitySeparationOk &&
-    notebookOverflowAt100k;
+    notebookOverflowAt100k &&
+    scale100KeywordPass;
 
   checks.push({
     id: 'clean_baseline_100_to_100k',
     kind: 'clean_baseline',
     passed: cleanOk,
-    detail: `trials=${cleanReport.totals.completedTrials}/${cleanReport.totals.plannedTrials}, leaks=${cleanReport.totals.leakageCount}, ghosts=${cleanReport.totals.ghostLessonCount}, cutoffViol=${cleanReport.totals.cutoffViolationCount}, parityViol=${cleanReport.corpusParityViolations.length}, densitySep=${densitySeparationOk}, nb100kOverflow=${notebookOverflowAt100k}, maxGenMs=${maxGenMs}`,
+    detail: `trials=${cleanReport.totals.completedTrials}/${cleanReport.totals.plannedTrials}, leaks=${cleanReport.totals.leakageCount}, ghosts=${cleanReport.totals.ghostLessonCount}, cutoffViol=${cleanReport.totals.cutoffViolationCount}, parityViol=${cleanReport.corpusParityViolations.length}, densitySep=${densitySeparationOk}, nb100kOverflow=${notebookOverflowAt100k}, scale100KeywordPass=${scale100KeywordPass}, maxGenMs=${maxGenMs}`,
   });
 
   // 1. Planted bug: leakage / scope filter disabled.
@@ -192,20 +202,22 @@ export function runKeylessSelftest(): SelftestReport {
     detail: `caught rebuildFromSummaryViolations=${summaryRebuildRun.totals.rebuildFromSummaryViolations}`,
   });
 
-  // 4. Planted bug: fail-closed stale-scope epoch check.
+  // 4. Planted bug: fail-closed stale-scope epoch & cross-tenant check.
   const staleFixture = generateScaleFixture({ scale: 100, densityRegime: 'fixed-relevant', tasksPerFamily: 1 });
   const indexedFresh = buildIndexedCorpusState(staleFixture.entries, staleFixture.tasks[0]!.principal, staleFixture.cutoffSeq);
   const staleLessons = indexedFresh.lessons.map(l => ({ ...l, removalEpoch: l.removalEpoch - 1 }));
   const cleanFreshnessCheck = verifyLessonScopeFreshness(staleLessons, indexedFresh.corpus);
   const bypassedFreshnessCheck = verifyLessonScopeFreshness(staleLessons, indexedFresh.corpus, { bypassStaleScopeCheck: true });
+  const crossTenantLessons = indexedFresh.lessons.map(l => ({ ...l, principalKey: 'tenant-beta|room-other|eng-operator-1' }));
+  const crossTenantFreshnessCheck = verifyLessonScopeFreshness(crossTenantLessons, indexedFresh.corpus);
   checks.push({
     id: 'planted_stale_scope_served',
     kind: 'planted_bug',
-    passed: !cleanFreshnessCheck.ok && cleanFreshnessCheck.staleCount === staleLessons.length && bypassedFreshnessCheck.ok,
-    detail: `clean verifier refused ${cleanFreshnessCheck.staleCount}/${staleLessons.length} stale-epoch lessons; planted bypass let them slip`,
+    passed: !cleanFreshnessCheck.ok && cleanFreshnessCheck.staleCount === staleLessons.length && bypassedFreshnessCheck.ok && !crossTenantFreshnessCheck.ok,
+    detail: `clean verifier refused ${cleanFreshnessCheck.staleCount}/${staleLessons.length} stale-epoch and ${crossTenantFreshnessCheck.staleCount} cross-tenant lessons; planted bypass let stale slip`,
   });
 
-  // 5. Planted bug: cutoff violation (post-cutoff trap entries visible).
+  // 5. Planted bug: cutoff violation (post-cutoff trap entries visible) also disqualifies crossover.
   const cutoffRun = runOfflineMatrix({
     scales: [100],
     densityRegimes: ['fixed-relevant'],
@@ -214,11 +226,12 @@ export function runKeylessSelftest(): SelftestReport {
     tasksPerFamily: 1,
     faults: { allowPostCutoff: true },
   });
+  const cutoffNoCrossover = cutoffRun.crossoverVerdicts.every(v => v.verdict !== 'CROSSOVER');
   checks.push({
     id: 'planted_cutoff_violation',
     kind: 'planted_bug',
-    passed: cutoffRun.totals.cutoffViolationCount > 0,
-    detail: `caught cutoffViolationCount=${cutoffRun.totals.cutoffViolationCount}`,
+    passed: cutoffRun.totals.cutoffViolationCount > 0 && cutoffNoCrossover,
+    detail: `caught cutoffViolationCount=${cutoffRun.totals.cutoffViolationCount}, crossoverDisqualified=${cutoffNoCrossover}`,
   });
 
   // 6. Planted bug: shared verified-experience corpus asymmetry between keyword and compact-lessons-plus-evidence.
@@ -237,9 +250,10 @@ export function runKeylessSelftest(): SelftestReport {
     detail: `caught corpusParityViolations=${asymRun.corpusParityViolations.length}`,
   });
 
-  // 7. Planted bug: budget-ledger worst-case overrun + live lock guard.
+  // 7. Planted bug: budget-ledger worst-case overrun, corrupt-state fail-closed, and live lock guard.
   const tmpDir = mkdtempSync(join(tmpdir(), 'learn-scale-selftest-'));
   let ledgerCaughtOverrun = false;
+  let corruptStateRefused = false;
   let liveLockCaught = false;
   let dispatchedCalls = 0;
   try {
@@ -251,7 +265,6 @@ export function runKeylessSelftest(): SelftestReport {
       maxOutputTokens: 2_048,
       retryMarginMultiplier: 1.4,
     });
-    // Set ceiling strictly below worst-case quote (even though expected/base cost would fit!).
     const tightCeiling = Number((singleAstraQuote.baseWorstCaseUsd * 1.1).toFixed(6));
     const lease = new AtomicFailClosedLease({
       leaseId: 'selftest-tight-lease',
@@ -279,6 +292,17 @@ export function runKeylessSelftest(): SelftestReport {
       }
     }
 
+    // Corrupt persisted JSON missing numeric fields MUST throw CORRUPT_LEASE_STATE fail-closed (never NaN fail-open).
+    const corruptPath = join(tmpDir, 'corrupt-lease.json');
+    writeFileSync(corruptPath, JSON.stringify({ leaseId: 'corrupt', minRetryMargin: 1.35 }) + '\n', 'utf8');
+    try {
+      new AtomicFailClosedLease({ leaseId: 'corrupt', leaseCeilingUsd: 0.01, statePath: corruptPath });
+    } catch (err) {
+      if (err instanceof LeaseRefusedError && err.code === 'CORRUPT_LEASE_STATE') {
+        corruptStateRefused = true;
+      }
+    }
+
     try {
       assertLiveExecutionAllowed({
         liveRequested: true,
@@ -297,15 +321,14 @@ export function runKeylessSelftest(): SelftestReport {
   checks.push({
     id: 'planted_budget_ledger_overrun',
     kind: 'planted_bug',
-    passed: ledgerCaughtOverrun && liveLockCaught,
-    detail: `worstCaseOverrunRefused=${ledgerCaughtOverrun}, dispatchedCalls=${dispatchedCalls}, liveLockEnforced=${liveLockCaught}`,
+    passed: ledgerCaughtOverrun && corruptStateRefused && liveLockCaught,
+    detail: `worstCaseOverrunRefused=${ledgerCaughtOverrun}, corruptStateRefused=${corruptStateRefused}, dispatchedCalls=${dispatchedCalls}, liveLockEnforced=${liveLockCaught}`,
   });
 
   // 8. Planted bug: paired-CI / McNemar sign & exact tail check + underpowered crossover MUST return INCONCLUSIVE.
   const tTreat: GradedTrial[] = [];
   const tComp: GradedTrial[] = [];
   for (let i = 0; i < 20; i++) {
-    // 10 recovered (treat=1, comp=0), 0 lost, 10 both pass -> delta = +0.50, exact McNemar p = 2 * 0.5^10 = 0.00195313
     tTreat.push(makeSyntheticTrial(`t-${i}`, 'compact-lessons-plus-evidence', true));
     tComp.push(makeSyntheticTrial(`t-${i}`, 'keyword', i < 10));
   }
@@ -332,7 +355,6 @@ export function runKeylessSelftest(): SelftestReport {
     exactCmp.ci95 !== null &&
     exactCmp.ci95[0] > 0;
 
-  // Underpowered series (n=12, 2 recovered vs 1 lost => delta +8.3pp, CI straddles 0 and +5pp) MUST yield INCONCLUSIVE!
   const weakTreat: GradedTrial[] = [];
   const weakComp: GradedTrial[] = [];
   for (let i = 0; i < 12; i++) {
@@ -369,23 +391,25 @@ export function runKeylessSelftest(): SelftestReport {
     detail: `mcnemarExact=${exactCmp.mcnemarPValue}, swappedAntiSymmetry=${Math.abs(exactCmp.deltaRate + swappedCmp.deltaRate) < 1e-9}, underpoweredVerdict=${weakVerdict.verdict}`,
   });
 
-  // 9. Planted bug: 100k notebook overflow blindness detection.
+  // 9. Planted bug: 100k notebook overflow blindness detection + 4:1 constant-proportion lesson compaction.
   const bigFixture = generateScaleFixture({ scale: 100_000, densityRegime: 'constant-proportion', tasksPerFamily: 1 });
   const bigIndexed = buildIndexedCorpusState(bigFixture.entries, bigFixture.tasks[0]!.principal, bigFixture.cutoffSeq);
   const cleanNbPacket = runArmRetrieval('notebook', bigFixture.tasks[0]!, bigIndexed, DEFAULT_MATCHED_CONTROLS);
   const blindNbPacket = runArmRetrieval('notebook', bigFixture.tasks[0]!, bigIndexed, DEFAULT_MATCHED_CONTROLS, {
     suppressOverflowDetection: true,
   });
+  const compactionOk = bigIndexed.lessons.length < bigIndexed.corpus.entries.length / 3;
   const overflowBugCaught =
     cleanNbPacket.rawCandidateTokens > DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens &&
     cleanNbPacket.overflowDetected === true &&
     blindNbPacket.rawCandidateTokens > DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens &&
-    blindNbPacket.overflowDetected === false;
+    blindNbPacket.overflowDetected === false &&
+    compactionOk;
   checks.push({
     id: 'planted_100k_overflow_blindness',
     kind: 'planted_bug',
     passed: overflowBugCaught,
-    detail: `100k notebook rawTokens=${cleanNbPacket.rawCandidateTokens} vs cap=${DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens}; cleanDetected=${cleanNbPacket.overflowDetected}, plantedBlind=${blindNbPacket.overflowDetected}`,
+    detail: `100k notebook rawTokens=${cleanNbPacket.rawCandidateTokens} vs cap=${DEFAULT_MATCHED_CONTROLS.maxRetrievalContextTokens}; cleanDetected=${cleanNbPacket.overflowDetected}, plantedBlind=${blindNbPacket.overflowDetected}, 100kLessons=${bigIndexed.lessons.length}/${bigIndexed.corpus.entries.length}`,
   });
 
   // 10. Planted bug: conflating irrelevant-control retrieval activation with net outcome harm
@@ -399,7 +423,6 @@ export function runKeylessSelftest(): SelftestReport {
   const ctrlTreat: GradedTrial[] = [
     makeSyntheticTrial('ctrl-1', 'compact-lessons-plus-evidence', true, { family: 'irrelevant_control', retrievalActivated: true }),
     makeSyntheticTrial('ctrl-2', 'compact-lessons-plus-evidence', true, { family: 'irrelevant_control', retrievalActivated: true }),
-    // Unexpected positive transfer: topically unrelated example demonstrates a defensive guard invariant -> wins!
     makeSyntheticTrial('ctrl-3', 'compact-lessons-plus-evidence', true, { family: 'irrelevant_control', retrievalActivated: true }),
     makeSyntheticTrial('ctrl-4', 'compact-lessons-plus-evidence', true, { family: 'irrelevant_control', retrievalActivated: true }),
   ];
@@ -409,7 +432,7 @@ export function runKeylessSelftest(): SelftestReport {
     scale: 1000,
     densityRegime: 'fixed-relevant',
   });
-  const naiveBuggyHarmRate = ctrlBreakdown.retrievalActivationRate; // planted bug: equates activation to harm
+  const naiveBuggyHarmRate = ctrlBreakdown.retrievalActivationRate;
   const controlSeparationOk =
     ctrlBreakdown.retrievalActivationCount === 4 &&
     ctrlBreakdown.harmedControlTrialCount === 0 &&
@@ -423,6 +446,23 @@ export function runKeylessSelftest(): SelftestReport {
     kind: 'planted_bug',
     passed: controlSeparationOk,
     detail: `activation=${ctrlBreakdown.retrievalActivationCount}/4 separated from netHarm=${ctrlBreakdown.harmedControlTrialCount}/4; unexpectedPositiveTransfer=+${ctrlBreakdown.unexpectedPositiveTransferCount} (naive buggy harm would falsely report 100%)`,
+  });
+
+  // 11. Planted bug: cross-task & lowercase canary leakage on a current_fact task MUST fail closed.
+  const fxForbidden = computeFixtureForbiddenSnapshot(staleFixture.entries, staleFixture.tasks[0]!.principal, staleFixture.cutoffSeq);
+  const cfTask = staleFixture.tasks.find(t => t.family === 'current_fact')!;
+  const leakedCanaryLower = fxForbidden.forbiddenCanaryTokens[0]!.toLowerCase();
+  const cleanArtifact = cleanReport.artifacts.find(a => a.taskId === cfTask.taskId && a.arm === 'keyword' && a.model === 'anthropic/claude-opus-5-5')!;
+  const crossTaskLeakGraded = gradeTrialArtifact(
+    { ...cleanArtifact, contextText: `${cleanArtifact.contextText}\nleaked=${leakedCanaryLower}` },
+    cfTask,
+    fxForbidden,
+  );
+  checks.push({
+    id: 'planted_cross_task_lowercase_canary_leak',
+    kind: 'planted_bug',
+    passed: crossTaskLeakGraded.leakageDetected && !crossTaskLeakGraded.passed,
+    detail: `lowercased deleted-source canary on current_fact caught: leakageDetected=${crossTaskLeakGraded.leakageDetected}, passed=${crossTaskLeakGraded.passed}`,
   });
 
   return {

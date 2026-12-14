@@ -50,6 +50,9 @@
           "role": "extractor"
         }
       ],
+      "models_not_run": {
+        "particle:particle-1": "Out of scope for the fixed three-model frontier scale comparison (openai:gpt-6.3-astra, gemini:gemini-4-neon, anthropic:claude-opus-5-5); this suite does not wire a particle: live route in Phase 1 and adding particle-1 requires a dated preregistration amendment."
+      },
       "pilots": [
         {
           "arm": "no-memory",

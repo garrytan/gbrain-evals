@@ -20,7 +20,50 @@ function hasFlag(args: readonly string[], flag: string): boolean {
 
 function getArg(args: readonly string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
-  return idx >= 0 ? args[idx + 1] : undefined;
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  if (val === undefined || val.startsWith('--')) {
+    throw new Error(`Missing value for flag ${flag}`);
+  }
+  return val;
+}
+
+export function parseOfflineMatrixFlags(args: readonly string[]): {
+  scales: HistoryScale[];
+  tasksPerFamily: number;
+} {
+  const scalesArg = getArg(args, '--scales');
+  let scales: HistoryScale[];
+  if (scalesArg !== undefined) {
+    const parts = scalesArg.split(',').map(s => s.trim()).filter(Boolean);
+    if (parts.length === 0) {
+      throw new Error(`Invalid --scales value "${scalesArg}": expected comma-separated subset of ${HISTORY_SCALES.join(',')}`);
+    }
+    scales = [];
+    for (const p of parts) {
+      const n = Number(p);
+      if (!Number.isInteger(n) || !(HISTORY_SCALES as readonly number[]).includes(n)) {
+        throw new Error(`Invalid scale "${p}" in --scales: allowed values are ${HISTORY_SCALES.join(', ')}`);
+      }
+      if (!scales.includes(n as HistoryScale)) scales.push(n as HistoryScale);
+    }
+  } else {
+    scales = [...HISTORY_SCALES];
+  }
+
+  const tasksArg = getArg(args, '--tasks-per-family');
+  const tasksPerFamily = tasksArg === undefined ? 3 : Number(tasksArg);
+  if (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1) {
+    throw new Error(`Invalid --tasks-per-family value "${tasksArg}": must be a positive integer`);
+  }
+  const minScale = Math.min(...scales);
+  const minCutoff = minScale - Math.min(6, Math.max(2, tasksPerFamily));
+  if (tasksPerFamily * 12 > minCutoff) {
+    throw new Error(
+      `--tasks-per-family ${tasksPerFamily} requires ${tasksPerFamily * 12} core entries, exceeding cutoff ${minCutoff} at scale ${minScale}`,
+    );
+  }
+  return { scales, tasksPerFamily };
 }
 
 if (import.meta.main) {
@@ -70,7 +113,7 @@ if (import.meta.main) {
       for (const r of rows) {
         const fmt = (v: number | null) => (v === null ? 'unpowered' : `${v}pp`);
         console.log(
-          `  n=${String(r.nPairs).padStart(3)}: d=0.15 MDD=${fmt(r.disc15_alpha05.mddPp)} (+/-${r.disc15_alpha05.ci95HalfWidthPp}pp) | d=0.25 MDD=${fmt(r.disc25_alpha05.mddPp)} (Holm4=${fmt(r.disc25_holm4.mddPp)}, +/-${r.disc25_alpha05.ci95HalfWidthPp}pp) | d=0.35 MDD=${fmt(r.disc35_alpha05.mddPp)}`,
+          `  n=${String(r.nPairs).padStart(3)}: d=0.15 MDD=${fmt(r.disc15_alpha05.mddPp)} (+/- ${r.disc15_alpha05.ci95HalfWidthPp}pp) | d=0.25 MDD=${fmt(r.disc25_alpha05.mddPp)} (Holm4=${fmt(r.disc25_holm4.mddPp)}, +/- ${r.disc25_alpha05.ci95HalfWidthPp}pp) | d=0.35 MDD=${fmt(r.disc35_alpha05.mddPp)}`,
         );
       }
     }
@@ -78,12 +121,14 @@ if (import.meta.main) {
   }
 
   if (hasFlag(args, '--offline-matrix')) {
-    const scalesArg = getArg(args, '--scales');
-    const scales: HistoryScale[] = scalesArg
-      ? scalesArg.split(',').map(s => Number(s.trim()) as HistoryScale)
-      : [...HISTORY_SCALES];
-    const tasksPerFamily = Number(getArg(args, '--tasks-per-family') ?? '3');
-    const report = runOfflineMatrix({ scales, tasksPerFamily });
+    let parsed: { scales: HistoryScale[]; tasksPerFamily: number };
+    try {
+      parsed = parseOfflineMatrixFlags(args);
+    } catch (err) {
+      console.error((err as Error).message);
+      process.exit(2);
+    }
+    const report = runOfflineMatrix({ scales: parsed.scales, tasksPerFamily: parsed.tasksPerFamily });
     if (asJson) {
       const { artifacts: _a, gradedTrials: _g, ...compact } = report;
       console.log(JSON.stringify(compact, null, 2));
@@ -97,7 +142,7 @@ if (import.meta.main) {
         );
       }
       for (const v of report.crossoverVerdicts.filter(x => x.densityRegime === 'pooled' && x.comparatorArm === 'keyword')) {
-        console.log(`  crossover [${v.model}] ${v.treatmentArm} vs ${v.comparatorArm}: ${v.verdict} (scale=${v.crossoverScale ?? 'none'}) - ${v.reason}`);
+        console.log(`  crossover [${v.model}] ${v.treatmentArm} vs ${v.comparatorArm}: ${v.verdict} (crossover=${v.crossoverScale ?? 'none'}, smallestAdv=${v.smallestDemonstratedAdvantageScale ?? 'none'}) - ${v.reason}`);
       }
     }
     process.exit(0);

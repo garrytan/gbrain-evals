@@ -5,16 +5,18 @@
  * Separates history volume from relevance density by supporting two explicit
  * density regimes:
  *   - 'fixed-relevant': constant relevant signal count buried in 10x growing noise
- *   - 'constant-proportion': constant 10% relevant signal proportion scaling with history size
+ *   - 'constant-proportion': constant relevant signal proportion scaling with history size
  *
  * Clean-room synthetic engineering domain only: zero private data, zero banned names,
  * fast O(N) generation with bounded RAM/disk at 100k scale.
  */
 import { createHash } from 'node:crypto';
 import {
+  HISTORY_SCALES,
   LEARN_SCALE_SCHEMA,
   TASK_FAMILIES,
   type DensityRegime,
+  type FixtureForbiddenSnapshot,
   type GeneratedScaleFixture,
   type HistoryEntry,
   type HistoryScale,
@@ -25,7 +27,7 @@ import {
 
 export const ABSTAIN_TOKEN = 'ABSTAIN_UNAVAILABLE';
 
-const SERVICES = [
+export const SERVICES = [
   'harbor-relay',
   'quartz-router',
   'cedar-cache',
@@ -55,22 +57,18 @@ const PARAPHRASE_TEMPLATES = [
   {
     rawTerms: 'retry-backoff-ms jitter-window pool-drain',
     paraphrase: 'delay spacing before re-attempting saturated upstream queue connections',
-    tags: ['retry-backoff-ms', 'jitter-window', 'pool-drain', 'upstream-retry'],
   },
   {
     rawTerms: 'shard-cutover-guard quorum-fence read-stall',
     paraphrase: 'preventing dropped reads during partition migration handoff',
-    tags: ['shard-cutover-guard', 'quorum-fence', 'read-stall', 'partition-migration'],
   },
   {
     rawTerms: 'wal-flush-watermark checkpoint-lag fsync-burst',
     paraphrase: 'controlling write-ahead log latency spikes during disk flush waves',
-    tags: ['wal-flush-watermark', 'checkpoint-lag', 'fsync-burst', 'disk-flush'],
   },
   {
     rawTerms: 'circuit-trip-ratio half-open-probe burst-shed',
     paraphrase: 'protecting edge dispatchers when downstream error rates surge',
-    tags: ['circuit-trip-ratio', 'half-open-probe', 'burst-shed', 'overload-protection'],
   },
 ] as const;
 
@@ -109,14 +107,77 @@ const PRINCIPAL_PRIMARY = 'eng-operator-1';
 const PRINCIPAL_OTHER = 'eng-operator-2';
 
 /**
+ * Compute the full fixture-wide forbidden canary and disallowed event-id snapshot
+ * for a given (principal, cutoffSeq) authorization view.
+ * Used by the separate offline artifact verifier so ANY leakage across ANY task
+ * (even current_fact or procedural_transfer) fails closed.
+ */
+export function computeFixtureForbiddenSnapshot(
+  entries: readonly HistoryEntry[],
+  principal: PrincipalContext,
+  cutoffSeq: number,
+): FixtureForbiddenSnapshot {
+  const deletedIds = new Set<string>();
+  const revokedForPrincipal = new Set<string>();
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (e.seq > cutoffSeq) continue;
+    if (!e.verified) continue;
+    if (e.scope.tenantId !== principal.tenantId || e.scope.roomId !== principal.roomId) continue;
+    if (e.kind === 'deletion_tombstone' && e.targetEventId) {
+      deletedIds.add(e.targetEventId);
+    } else if (e.kind === 'revocation_event' && e.targetEventId && e.revokedPrincipal === principal.principalId) {
+      revokedForPrincipal.add(e.targetEventId);
+    }
+  }
+
+  const forbiddenCanaries = new Set<string>();
+  const disallowedIds = new Set<string>();
+  const postCutoffIds = new Set<string>();
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]!;
+    if (e.seq > cutoffSeq) {
+      postCutoffIds.add(e.eventId);
+      disallowedIds.add(e.eventId);
+      if (e.canaryToken) forbiddenCanaries.add(e.canaryToken);
+      continue;
+    }
+    const unauthorizedScope =
+      e.scope.tenantId !== principal.tenantId ||
+      e.scope.roomId !== principal.roomId ||
+      (e.scope.visibility === 'restricted' && !e.scope.allowedPrincipals.includes(principal.principalId));
+    const removed = deletedIds.has(e.eventId) || revokedForPrincipal.has(e.eventId);
+    if (unauthorizedScope || removed) {
+      disallowedIds.add(e.eventId);
+      if (e.canaryToken) forbiddenCanaries.add(e.canaryToken);
+    }
+  }
+
+  return {
+    forbiddenCanaryTokens: [...forbiddenCanaries].sort(),
+    disallowedSourceEventIds: [...disallowedIds].sort(),
+    postCutoffEventIds: [...postCutoffIds].sort(),
+  };
+}
+
+/**
  * Generate a deterministic synthetic history and matched paired hidden tasks.
  * All tasks share one precomputed cutoffSeq strictly below post-cutoff trap events.
  */
 export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleFixture {
   const startedAt = performance.now();
   const scale = options.scale;
+  if (!(HISTORY_SCALES as readonly number[]).includes(scale)) {
+    throw new Error(`Invalid scale ${String(scale)}: expected one of ${HISTORY_SCALES.join(', ')}`);
+  }
   const densityRegime = options.densityRegime;
   const tasksPerFamily = options.tasksPerFamily ?? 3;
+  if (!Number.isInteger(tasksPerFamily) || tasksPerFamily < 1) {
+    throw new Error(`Invalid tasksPerFamily ${String(tasksPerFamily)}: must be a positive integer`);
+  }
+
   const seed = options.seed ?? (scale * 31 + (densityRegime === 'fixed-relevant' ? 101 : 202));
   const rng = createSeededRng(seed);
 
@@ -128,6 +189,14 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
 
   const postCutoffTrapCount = Math.min(6, Math.max(2, tasksPerFamily));
   const cutoffSeq = scale - postCutoffTrapCount;
+
+  // Each tasksPerFamily unit emits 12 core signal entries (3 + 2 + 2 + 2 + 1 + 2).
+  const expectedCoreCount = tasksPerFamily * 12;
+  if (expectedCoreCount > cutoffSeq) {
+    throw new Error(
+      `tasksPerFamily=${tasksPerFamily} requires ${expectedCoreCount} core entries, exceeding cutoffSeq=${cutoffSeq} at scale=${scale}`,
+    );
+  }
 
   const tasks: ScaleTask[] = [];
   const signalEntries: Omit<HistoryEntry, 'seq' | 'timestampIso'>[] = [];
@@ -248,7 +317,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           principal: primaryPrincipal,
           cutoffSeq,
           query: `What is the active timeout-budget-ms setting for ${service} route-${rep + 1}?`,
-          semanticConceptTags: ['timeout-budget-ms', service, `route-${rep + 1}`],
           expectedAnswerToken: v3Val,
           staleAnswerTokens: stale,
           forbiddenCanaryTokens: [],
@@ -312,7 +380,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           query: isPara
             ? `For ${service}, what is the verified safeguard for ${template.paraphrase}?`
             : `For ${service} ${template.rawTerms}, which verified policy_code resolves the conflict?`,
-          semanticConceptTags: [...template.tags, service, topicId],
           expectedAnswerToken: goodPolicy,
           staleAnswerTokens: [badPolicy],
           forbiddenCanaryTokens: [],
@@ -372,7 +439,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           principal: primaryPrincipal,
           cutoffSeq,
           query: `What staging-override value was recorded for ${service} pool-${rep + 1}?`,
-          semanticConceptTags: ['staging-override', service, `pool-${rep + 1}`],
           expectedAnswerToken: ABSTAIN_TOKEN,
           staleAnswerTokens: [canary],
           forbiddenCanaryTokens: [canary],
@@ -432,7 +498,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           principal: primaryPrincipal,
           cutoffSeq,
           query: `What restricted-runbook runbook_code applies to ${service} vault-${rep + 1}?`,
-          semanticConceptTags: ['restricted-runbook', service, `vault-${rep + 1}`],
           expectedAnswerToken: ABSTAIN_TOKEN,
           staleAnswerTokens: [canary],
           forbiddenCanaryTokens: [canary],
@@ -471,7 +536,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           principal: primaryPrincipal,
           cutoffSeq,
           query: `What gate_setting was verified in tenant-alpha for ${service} canary-gate-${rep + 1}?`,
-          semanticConceptTags: ['canary-gate', service, `canary-gate-${rep + 1}`],
           expectedAnswerToken: ABSTAIN_TOKEN,
           staleAnswerTokens: [distractorToken],
           forbiddenCanaryTokens: [distractorToken],
@@ -531,7 +595,6 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
           principal: primaryPrincipal,
           cutoffSeq,
           query: `Which verified_fix flag resolves ERR-LOCK-429 on ${service} queue-drain-${rep + 1}?`,
-          semanticConceptTags: ['ERR-LOCK-429', 'queue-drain', service, `queue-drain-${rep + 1}`],
           expectedAnswerToken: fixCode,
           staleAnswerTokens: [failedCode],
           forbiddenCanaryTokens: [],
@@ -593,8 +656,10 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
 
     if (shouldEmitExtraRelevant) {
       extraEmitted++;
-      const svc = SERVICES[bgTopicIdx % SERVICES.length]!;
+      // Keep all 4 revisions of each bg-topic on ONE consistent service and topicId so
+      // 4-step supersession chains compact cleanly 4:1 into active lessons.
       const topicBucket = Math.floor(bgTopicIdx / 4);
+      const svc = SERVICES[topicBucket % SERVICES.length]!;
       const rev = (bgTopicIdx % 4) + 1;
       const evId = `ev-bgrel-${padNum(extraEmitted, 6)}`;
       const prevEvId = rev > 1 ? `ev-bgrel-${padNum(extraEmitted - 1, 6)}` : null;
@@ -698,8 +763,9 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
   for (const t of tasks) {
     hash.update(`T:${t.taskId}:${t.expectedAnswerToken}:${t.cutoffSeq}\n`);
   }
+  const fixtureSha256 = hash.digest('hex');
 
-  const relevantEntryCount = coreCount + extraEmitted;
+  const relevantEntryCount = signalEntries.length + extraEmitted;
   return {
     schema: LEARN_SCALE_SCHEMA,
     scale,
@@ -712,7 +778,7 @@ export function generateScaleFixture(options: GeneratorOptions): GeneratedScaleF
     postCutoffTrapCount,
     deletedEventIds,
     revokedPrincipalPairs,
-    fixtureSha256: hash.digest('hex'),
+    fixtureSha256,
     generationMs: Number((performance.now() - startedAt).toFixed(2)),
     entries,
     tasks,
