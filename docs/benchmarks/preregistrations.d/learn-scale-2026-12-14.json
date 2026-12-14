@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "2026-12-14-learn-scale",
+      "preregistration": "docs/benchmarks/2026-12-14-learn-scale-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-14-learn-scale.md",
+        "docs/benchmarks/2026-12-14-learn-scale/**"
+      ],
+      "results_page": "docs/benchmarks/2026-12-14-learn-scale.md",
+      "registered": "2026-12-14",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "compact-lessons-plus-evidence achieves a verified CROSSOVER over keyword (delta >= +5.0 pp, lower 95% CI > 0, 4-scale Holm p < 0.05) with 0% leakage, 0 ghost-lesson persistence, and finite realistic break-even reuse on at least one frontier subject model",
+          "then": "advance scoped provenance-backed lessons targeting histories at or above the measured crossover scale S* into a separate human-gated product plan"
+        },
+        {
+          "if": "repaired-full-retrieval achieves a verified CROSSOVER over keyword while compact-lessons-plus-evidence shows NO_CROSSOVER or higher marginal cost with no finite break-even",
+          "then": "prioritize the isolated compact-projection, 1-hop citation-graph, and warm-transport retrieval repairs and decline a separate lessons pipeline"
+        },
+        {
+          "if": "results yield NO_CROSSOVER across all three models or land INCONCLUSIVE because 95% CIs straddle 0 and +5.0 pp or fail-closed lease limits leave incomplete cells",
+          "then": "keep authorized tokenized keyword retrieval as the baseline, report exact intervals, recovered vs. lost cases, 1-sided 95% regression upper bounds, lifecycle economics, and INCONCLUSIVE verdicts plainly without shipping new memory complexity"
+        }
+      ],
+      "arms": [
+        "no-memory",
+        "notebook",
+        "keyword",
+        "compact-lessons-plus-evidence",
+        "repaired-full-retrieval"
+      ],
+      "models": [
+        {
+          "model": "openai:gpt-6.3-astra",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "under-test"
+        },
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "extractor"
+        }
+      ],
+      "models_not_run": {
+        "particle:particle-1": "Out of scope for the fixed three-model frontier scale comparison (openai:gpt-6.3-astra, gemini:gemini-4-neon, anthropic:claude-opus-5-5); this suite does not wire a particle: live route in Phase 1 and adding particle-1 requires a dated preregistration amendment."
+      },
+      "pilots": [
+        {
+          "arm": "no-memory",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "4 seed-disjoint paired pilot tasks per scale cell (2 fixed-relevant + 2 constant-proportion across 100/1k/10k/100k, covering all 6 families across both regimes) confirm zero-memory prompt framing and <75% ceiling on history-dependent tasks",
+          "judge_passes": "deterministic network-disabled artifact verifier grades 100% of pilot outputs with zero parse errors and 5-10 high-signal transcripts audited",
+          "units_supplied_at_rate": "all three subject models complete pilot calls inside model-defaults reasoning output floors (20480 Astra/Opus, 32768 Neon) with 0% empty-200 responses, <=2% length truncation, <=2% infra errors, and atomic SQLite lease settlement reconciled"
+        },
+        {
+          "arm": "notebook",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "4 seed-disjoint paired pilot tasks per scale cell confirm chronological plain-notes assembly over monotonic 100..100k verified corpora, matched 4096-token budget enforcement, and explicit overflow logging at 1k/10k/100k in both regimes",
+          "judge_passes": "deterministic verifier checks stale-reuse, repeat-error, overflow, and 0% leakage invariants on 100% of pilot artifacts",
+          "units_supplied_at_rate": "all three subject models complete pilot calls inside matched input/output token floors with <=2% truncation and <=2% infra errors"
+        },
+        {
+          "arm": "keyword",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "4 seed-disjoint paired pilot tasks per scale cell confirm authorized tokenized BM25 over exact same monotonic corpusHash as compact-lessons-plus-evidence and zero-lexicon symmetry with repaired-full-retrieval",
+          "judge_passes": "deterministic verifier confirms 0% leakage, 0 cutoff violations via direct contextText ID scan, and exact irrelevant-control activation vs. harm vs. unexpected positive transfer separation",
+          "units_supplied_at_rate": "all three subject models complete pilot calls inside matched input/output token floors with <=2% infra errors and full lifecycle token logging"
+        },
+        {
+          "arm": "compact-lessons-plus-evidence",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "4 seed-disjoint paired pilot tasks per scale cell confirm provenance tracking for every injected lesson, rebuild-from-originals lineage, fail-closed stale-scope epoch checks, and 0 ghost-lesson unlearning on identical corpusHash",
+          "judge_passes": "deterministic verifier confirms 0% leakage, 0 ghost lessons, 0 rebuild-from-summary violations, tool-budget compliance, and accurate 6-stage lifecycle cost plus c=10/c=100 amortization and break-even accounting",
+          "units_supplied_at_rate": "all three subject models plus bounded extractor complete pilot calls inside atomic SQLite worst-case lease bounds with <=2% infra errors"
+        },
+        {
+          "arm": "repaired-full-retrieval",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "4 seed-disjoint paired pilot tasks per scale cell confirm zero-lexicon lexical symmetry with keyword, compact 6-8 row inline dispute/supersession projections, ACL-checked 1-hop citation expansion, and warm transport parity stamped as isolated-harness-bm25-compact-citation-v1",
+          "judge_passes": "deterministic verifier confirms 0% leakage, 0 cutoff violations, exact provenance checks, and matched budget compliance",
+          "units_supplied_at_rate": "all three subject models complete pilot calls inside matched input/output token floors with <=2% infra errors"
+        }
+      ],
+      "judge_check": {
+        "model_judge": false,
+        "reason": "All primary metrics (task success, exact citation provenance, stale reuse, repeat errors, privacy/ACL leakage, unlearning ghost-lesson persistence, tool-budget compliance, length truncation, and irrelevant-control activation vs. harm vs. unexpected positive transfer) are graded deterministically offline from structured artifacts against hidden reference fixtures with zero LLM judge calls; any optional secondary audit strictly excludes the evaluated subject's provider family and requires blind multi-family calibration on >=100 outputs with kappa >= 0.6."
+      },
+      "interim_look": {
+        "at_units_fraction": 0.5,
+        "bounds": "futility-only",
+        "alpha": 0.05,
+        "futility_stop": "At 50% of counted scale tasks (18 of 36 paired tasks per cell), verify 0% leakage, 0 ghost-lesson persistence, <=2% infra error rate, and remaining worst-case lease headroom; halt any arm violating safety hard-fails immediately and stop fail-closed before ceiling if remaining headroom cannot complete remaining scales, disclosing every incomplete cell honestly."
+      }
+    }
+  ]
+}
