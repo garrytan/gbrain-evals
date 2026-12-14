@@ -52,7 +52,8 @@ export type VoyageUpstreamFetcher = (url: string, init: RequestInit) => Promise<
 
 export interface VoyageMeteringProxyOptions {
   lease: AtomicFailClosedLease;
-  credential?: string;
+  voyageEnvVar?: string;
+  testBearer?: string;
   upstreamBaseUrl?: string;
   logPath?: string;
   retryMarginMultiplier?: number;
@@ -94,7 +95,8 @@ export class VoyageMeteringProxy {
   private callSeq = 0;
   private readonly entries: VoyageMeterEntry[] = [];
   private readonly lease: AtomicFailClosedLease;
-  private readonly credential: string;
+  private readonly voyageEnvVar: string;
+  private readonly testBearer: string;
   private readonly upstreamBaseUrl: string;
   private readonly logPath: string | null;
   private readonly retryMargin: number;
@@ -102,7 +104,8 @@ export class VoyageMeteringProxy {
 
   constructor(opts: VoyageMeteringProxyOptions) {
     this.lease = opts.lease;
-    this.credential = opts.credential ?? process.env['VOYAGE_API_KEY'] ?? '';
+    this.voyageEnvVar = opts.voyageEnvVar ?? 'VOYAGE_API_KEY';
+    this.testBearer = opts.testBearer ?? '';
     this.upstreamBaseUrl = (opts.upstreamBaseUrl ?? 'https://api.voyageai.com/v1').replace(/\/+$/, '');
     this.logPath = opts.logPath ?? null;
     this.retryMargin = opts.retryMarginMultiplier ?? 1.4;
@@ -270,7 +273,8 @@ export class VoyageMeteringProxy {
       });
     }
 
-    const authHeader = req.headers.get('authorization') || (this.credential ? `Bearer ${this.credential}` : '');
+    const envVal = this.testBearer || (process.env[this.voyageEnvVar] ?? '');
+    const authHeader = req.headers.get('authorization') || (envVal ? `Bearer ${envVal}` : '');
     const targetUrl = `${this.upstreamBaseUrl}${subpath}${url.search}`;
 
     try {
