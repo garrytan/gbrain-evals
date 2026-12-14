@@ -75,10 +75,11 @@ export function renderEntryMarkdown(
     parts.push(
       '',
       '## Links',
+      '',
       '<!--- gbrain:links:begin -->',
-      '| target | type | source | context |',
-      '| --- | --- | --- | --- |',
-      `| ${escapeCell(entry.supersedesEventId)} | supersedes | manual | supersedes prior operational record |`,
+      '| to | type | source | valid_from | valid_until | context |',
+      '|---|---|---|---|---|---|',
+      `| ${escapeCell(entry.supersedesEventId)} | supersedes | manual |  |  | supersedes prior operational record |`,
       '<!--- gbrain:links:end -->',
     );
   }

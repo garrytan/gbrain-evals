@@ -152,16 +152,27 @@ export function parseTrailingJson<T = unknown>(raw: string): T {
  * Parse raw MCP JSON payload returned by real GBrain `query` or `search` into structured hits + _meta.
  * Zero re-ranking or filtering — preserves GBrain's exact order, scores, snippets, and superseded_by tags.
  */
-export function parseGbrainSearchPayload(rawText: string): {
+export function parseGbrainSearchPayload(rawText: string, rpcMeta?: Record<string, unknown> | null): {
   hits: GbrainRawHit[];
   meta: GbrainQueryMeta;
   rawSha256: string;
 } {
   const rawSha256 = createHash('sha256').update(rawText, 'utf8').digest('hex');
-  const parsed = JSON.parse(rawText) as unknown;
+  // GBrain MCP content[0].text holds the JSON payload; fallback to first line if notices were concatenated.
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    const firstLine = rawText.split('\n').find(l => l.trim().startsWith('[') || l.trim().startsWith('{')) ?? rawText;
+    parsed = JSON.parse(firstLine);
+  }
 
   let rows: unknown[] = [];
   let rawMeta: Record<string, unknown> | null = null;
+  if (rpcMeta && typeof rpcMeta === 'object') {
+    const retrieval = (rpcMeta as Record<string, unknown>).retrieval;
+    rawMeta = retrieval && typeof retrieval === 'object' ? (retrieval as Record<string, unknown>) : rpcMeta;
+  }
   if (Array.isArray(parsed)) {
     rows = parsed;
   } else if (parsed && typeof parsed === 'object') {
@@ -172,10 +183,12 @@ export function parseGbrainSearchPayload(rawText: string): {
     if (Array.isArray(obj.results)) rows = obj.results;
     else if (Array.isArray(obj.rows)) rows = obj.rows;
     else if (Array.isArray(obj.hits)) rows = obj.hits;
-    if (obj._meta && typeof obj._meta === 'object') {
-      rawMeta = obj._meta as Record<string, unknown>;
-    } else if (obj.meta && typeof obj.meta === 'object') {
-      rawMeta = obj.meta as Record<string, unknown>;
+    if (!rawMeta) {
+      if (obj._meta && typeof obj._meta === 'object') {
+        rawMeta = obj._meta as Record<string, unknown>;
+      } else if (obj.meta && typeof obj.meta === 'object') {
+        rawMeta = obj.meta as Record<string, unknown>;
+      }
     }
   }
 
@@ -364,14 +377,23 @@ export class WarmGbrainMcpClient {
     });
   }
 
-  async callTool(name: string, args: Record<string, unknown>, timeoutMs = 120_000): Promise<{ text: string; isError: boolean; latencyMs: number }> {
+  async callTool(name: string, args: Record<string, unknown>, timeoutMs = 120_000): Promise<{
+    text: string;
+    notices: string[];
+    rpcMeta: Record<string, unknown> | null;
+    isError: boolean;
+    latencyMs: number;
+  }> {
     const started = performance.now();
     const res = await this.request('tools/call', { name, arguments: args }, timeoutMs);
     const latencyMs = Number((performance.now() - started).toFixed(2));
-    const text = Array.isArray(res?.content)
-      ? res.content.map((c: any) => (typeof c?.text === 'string' ? c.text : '')).join('\n')
-      : JSON.stringify(res ?? {});
-    return { text, isError: Boolean(res?.isError), latencyMs };
+    const contentItems: string[] = Array.isArray(res?.content)
+      ? res.content.map((c: any) => (typeof c?.text === 'string' ? c.text : ''))
+      : [JSON.stringify(res ?? {})];
+    const text = contentItems[0] ?? '';
+    const notices = contentItems.slice(1).filter(Boolean);
+    const rpcMeta = res?._meta && typeof res._meta === 'object' ? (res._meta as Record<string, unknown>) : null;
+    return { text, notices, rpcMeta, isError: Boolean(res?.isError), latencyMs };
   }
 
   async close(): Promise<void> {

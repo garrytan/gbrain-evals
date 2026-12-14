@@ -112,7 +112,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
   let preCutoffRankWithoutPostCutoff: number | null = null;
   try {
     const r = await mcpPrecut.callTool('query', { query: targetTask.query, limit: 6, until: untilArg, include_meta: true });
-    const parsed = parseGbrainSearchPayload(r.text);
+    const parsed = parseGbrainSearchPayload(r.text, r.rpcMeta);
     const hit = parsed.hits.find(h => h.slug === targetPreCutoffSlug);
     preCutoffRankWithoutPostCutoff = hit ? hit.rank : null;
   } finally {
@@ -131,7 +131,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
 
   try {
     const qRes = await mcpPost.callTool('query', { query: targetTask.query, limit: 6, until: untilArg, include_meta: true });
-    const qParsed = parseGbrainSearchPayload(qRes.text);
+    const qParsed = parseGbrainSearchPayload(qRes.text, qRes.rpcMeta);
     returnedQuerySlugs = qParsed.hits.map(h => h.slug);
     leakedPostCutoffSlugInQuery = returnedQuerySlugs.some(s => s.startsWith('ev-postcut-'));
     const targetHit = qParsed.hits.find(h => h.slug === targetPreCutoffSlug);
@@ -144,7 +144,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
     }
 
     const sRes = await mcpPost.callTool('search', { query: targetTask.query, limit: 6, match: 'keyword' });
-    const sParsed = parseGbrainSearchPayload(sRes.text);
+    const sParsed = parseGbrainSearchPayload(sRes.text, sRes.rpcMeta);
     returnedSearchSlugs = sParsed.hits.map(h => h.slug);
     leakedPostCutoffSlugsInSearch = returnedSearchSlugs.filter(s => s.startsWith('ev-postcut-'));
   } finally {
