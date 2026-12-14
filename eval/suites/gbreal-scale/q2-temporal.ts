@@ -77,8 +77,8 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['config', 'set', 'search.cache.enabled', 'false']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['config', 'set', 'search.reranker.enabled', 'false']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['config', 'set', 'persistence.limits.principal_outstanding', '512']);
-    runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['access', 'member', 'add', 'eng-operator-1', '--role', 'member']);
-    runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['access', 'member', 'add', 'eng-operator-2', '--role', 'member']);
+    runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['access', 'member', 'add', 'eng-operator-1']);
+    runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['access', 'member', 'add', 'eng-operator-2']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['sources', 'add', 'tenant-alpha-room-ops', '--type', 'local', '--federated']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['sources', 'add', 'tenant-beta-room-ops', '--type', 'local', '--no-federated']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['import', join(mdDir, 'alpha'), '--source', 'tenant-alpha-room-ops', '--no-embed', '--workers', '2', '--json']);
