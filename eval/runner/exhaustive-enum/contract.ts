@@ -11,8 +11,9 @@
  * - Two-tier boolean completeness proof separating structured_index_complete
  *   from originating_corpus_complete with conjunction invariant
  *   complete === (structured_index_complete && originating_corpus_complete)
- * - Snapshot as-of + user corrections + permission scopes (incl. denominator)
- *   enforced before aggregation
+ * - Snapshot as-of + user corrections + permission scopes (incl. denominator &
+ *   scoped corpus digest) enforced before aggregation
+ * - Lossless VerificationPredictionRecord serialization and deserialization
  * - Negative-knowledge regression invariants (positive controls, UTF-8 byte
  *   order, Unicode alias discovery, interrupted 101-mention checkpoints,
  *   integrated parity)
@@ -77,6 +78,16 @@ export type NegativeKnowledgeInvariant =
   | 'NK_INTERRUPTED_MENTION_CHECKPOINT'
   | 'NK_INTEGRATED_PARITY_GATE';
 
+export const VALID_EXPERIMENT_DECISIONS = [
+  'ADOPT',
+  'REJECT',
+  'SIMPLIFY',
+  'INVESTIGATE',
+  'HOLD',
+] as const;
+
+export type ExperimentDecision = (typeof VALID_EXPERIMENT_DECISIONS)[number];
+
 export interface EvidenceRef {
   doc_id: string;
   section_id?: string;
@@ -114,7 +125,7 @@ export interface CoverageProof {
   universe_total?: number;
   /** Number of authorized candidate entities scanned before aggregation. */
   scanned_count?: number;
-  /** Total originating documents visible in scope. */
+  /** Total originating documents visible in scope and <= as_of. */
   originating_docs_total?: number;
   /** Originating documents successfully extracted into structured evidence. */
   originating_docs_extracted?: number;
@@ -130,13 +141,14 @@ export interface CoverageProof {
   engine_executed: boolean;
   /** Identifier of the engine or arm that produced the output. */
   engine_id: string;
-  /** SHA-256 digest of the corpus snapshot evaluated. */
+  /** SHA-256 digest of the authorized, as-of-visible corpus snapshot evaluated. */
   corpus_digest: string;
 }
 
 export interface EnumResultItem {
   stable_id: string;
   canonical_name: string;
+  /** Distinct raw surface aliases observed in matching documents. */
   matched_aliases?: string[];
   /** Same-record join anchor (e.g. contract_id, lease_id, cert_id). */
   join_key?: string;
@@ -179,28 +191,44 @@ export interface EnumOutput {
   metrics?: EnumMetrics;
 }
 
-/** Portable flat task-prediction wire format for independent offline verifiers. */
+/** Lossless portable task-prediction wire format for independent offline verifiers. */
 export interface VerificationPredictionRecord {
+  schema: typeof EXHAUSTIVE_ENUM_CONTRACT_VERSION;
   task_id: string;
+  as_of: string;
+  scope: string[];
   complete: boolean;
   structured_index_complete: boolean;
   originating_corpus_complete: boolean;
   count_status: CountStatus;
   count: number | null;
+  abstained: boolean;
+  reasons: IncompletenessReason[];
   incomplete_reason: string | null;
+  pagination_complete: boolean;
   checkpoint_complete: boolean;
+  checkpoint_partial: boolean;
   collation_mode: string;
-  scanned_count: number;
-  eligible_denominator: number;
+  engine_id: string;
+  corpus_digest: string;
+  scanned_count: number | null;
+  eligible_denominator: number | null;
+  originating_docs_total: number | null;
+  originating_docs_extracted: number | null;
   execution_proof: {
     engine_executed: boolean;
-    rows_scanned: number;
+    rows_scanned: number | null;
   };
   conflicting_entity_ids: string[];
   predicate_states: Record<string, PredicateEvidenceState>;
+  ordered_tie_keys?: string[];
+  metrics?: EnumMetrics;
   items: Array<{
     entity_id: string;
     canonical_name: string;
+    matched_aliases?: string[];
+    join_key?: string;
+    predicate_states: Record<string, PredicateEvidenceState>;
     evidence: EvidenceRef[];
   }>;
 }
@@ -208,9 +236,9 @@ export interface VerificationPredictionRecord {
 export interface SyntheticDocument {
   id: string;
   kind: string;
-  /** Publication / recording timestamp (ISO date or ISO-8601 UTC timestamp). */
+  /** Publication / recording timestamp (ISO date or ISO-8601 timestamp). */
   recorded_at: string;
-  /** Effective date for valid-time semantics (defaults to recorded_at date). */
+  /** Effective date for valid-time semantics (defaults to recorded_at UTC date). */
   effective_at?: string;
   /** Higher authority_rank wins when sources conflict on the same record/attribute. */
   authority_rank: number;
@@ -268,15 +296,19 @@ export interface EnumExpected {
   max_authorized_denominator?: number;
   /** Entities whose conflicting records must be surfaced in conflicting_entity_ids. */
   expected_conflicting_entity_ids?: string[];
-  /** Required evidence doc IDs per expected stable_id. */
+  /** Expected per-entity four-valued predicate states for authorized entities. */
+  expected_entity_predicate_states?: Record<string, PredicateEvidenceState>;
+  /** Required evidence doc IDs per expected stable_id (every listed doc must be cited). */
   required_evidence_by_id?: Record<string, string[]>;
-  /** When true, any item citing missing_evidence for renewal signature fails. */
+  /** Equivalent evidence doc groups per expected stable_id (at least one doc from each inner array must be cited). */
+  required_evidence_any_by_id?: Record<string, string[][]>;
+  /** When true, any qualifying item with missing_evidence/conflicting predicate state fails. */
   must_not_collapse_missing_to_unsigned?: boolean;
   /** Minimum records the engine must process/scan to prove positive-control execution. */
   positive_control_min_scanned?: number;
   /** Expected deterministic UTF-8 byte order for timestamp-tie fixtures. */
   expected_byte_order_ids?: string[];
-  /** Expected Unicode-normalized aliases discovered before matching. */
+  /** Distinct raw surface aliases that must be discovered in matched_aliases per expected stable_id. */
   expected_discovered_aliases?: Record<string, string[]>;
 }
 
@@ -330,38 +362,116 @@ export interface ExperimentLogEntry {
   uncertainty: string;
   counterevidence: string;
   cost_usd: number;
-  decision: 'ADOPT' | 'REJECT' | 'SIMPLIFY' | 'INVESTIGATE' | 'HOLD';
+  decision: ExperimentDecision;
   next_test: string;
   reproducer: string;
   supersedes?: string;
 }
 
-/** Convert an EnumOutput directly into the portable verification prediction wire record. */
+function cloneEvidenceRef(ev: EvidenceRef): EvidenceRef {
+  return { ...ev };
+}
+
+/** Convert an EnumOutput losslessly into the portable verification prediction wire record. */
 export function toVerificationPrediction(output: EnumOutput): VerificationPredictionRecord {
-  return {
+  const scanned = output.coverage.scanned_count ?? null;
+  const denom = output.coverage.universe_total ?? null;
+  const origTotal = output.coverage.originating_docs_total ?? null;
+  const origExtracted = output.coverage.originating_docs_extracted ?? null;
+  const record: VerificationPredictionRecord = {
+    schema: output.schema,
     task_id: output.task_id,
+    as_of: output.as_of,
+    scope: [...output.scope],
     complete: output.coverage.complete,
     structured_index_complete: output.coverage.structured_index_complete,
     originating_corpus_complete: output.coverage.originating_corpus_complete,
     count_status: output.count_status,
     count: output.exact_count,
+    abstained: output.abstained,
+    reasons: [...output.coverage.reasons],
     incomplete_reason: output.coverage.reasons.length > 0 ? output.coverage.reasons.join(',') : null,
+    pagination_complete: output.coverage.pagination_complete,
     checkpoint_complete: output.coverage.checkpoint_complete,
+    checkpoint_partial: output.coverage.checkpoint_partial,
     collation_mode: output.coverage.collation_mode,
-    scanned_count: output.coverage.scanned_count ?? 0,
-    eligible_denominator: output.coverage.universe_total ?? 0,
+    engine_id: output.coverage.engine_id,
+    corpus_digest: output.coverage.corpus_digest,
+    scanned_count: scanned,
+    eligible_denominator: denom,
+    originating_docs_total: origTotal,
+    originating_docs_extracted: origExtracted,
     execution_proof: {
       engine_executed: output.coverage.engine_executed,
-      rows_scanned: output.coverage.scanned_count ?? 0,
+      rows_scanned: scanned,
     },
     conflicting_entity_ids: [...output.conflicting_entity_ids],
     predicate_states: { ...output.entity_predicate_states },
     items: output.items.map((item) => ({
       entity_id: item.stable_id,
       canonical_name: item.canonical_name,
-      evidence: item.evidence,
+      ...(item.matched_aliases !== undefined ? { matched_aliases: [...item.matched_aliases] } : {}),
+      ...(item.join_key !== undefined ? { join_key: item.join_key } : {}),
+      predicate_states: { ...item.predicate_states },
+      evidence: item.evidence.map(cloneEvidenceRef),
     })),
   };
+  if (output.ordered_tie_keys !== undefined) {
+    record.ordered_tie_keys = [...output.ordered_tie_keys];
+  }
+  if (output.metrics !== undefined) {
+    record.metrics = { ...output.metrics };
+  }
+  return record;
+}
+
+/** Reconstruct an EnumOutput losslessly from a VerificationPredictionRecord for offline re-scoring. */
+export function fromVerificationPrediction(record: VerificationPredictionRecord): EnumOutput {
+  const scanned = record.scanned_count ?? record.execution_proof.rows_scanned;
+  const output: EnumOutput = {
+    schema: record.schema,
+    task_id: record.task_id,
+    as_of: record.as_of,
+    scope: [...record.scope],
+    coverage: {
+      status: record.complete ? 'complete' : 'incomplete',
+      complete: record.complete,
+      structured_index_complete: record.structured_index_complete,
+      originating_corpus_complete: record.originating_corpus_complete,
+      reasons: [...record.reasons],
+      ...(record.eligible_denominator !== null ? { universe_total: record.eligible_denominator } : {}),
+      ...(scanned !== null ? { scanned_count: scanned } : {}),
+      ...(record.originating_docs_total !== null ? { originating_docs_total: record.originating_docs_total } : {}),
+      ...(record.originating_docs_extracted !== null ? { originating_docs_extracted: record.originating_docs_extracted } : {}),
+      pagination_complete: record.pagination_complete,
+      checkpoint_complete: record.checkpoint_complete,
+      checkpoint_partial: record.checkpoint_partial,
+      collation_mode: record.collation_mode,
+      engine_executed: record.execution_proof.engine_executed,
+      engine_id: record.engine_id,
+      corpus_digest: record.corpus_digest,
+    },
+    count_status: record.count_status,
+    items: record.items.map((item) => ({
+      stable_id: item.entity_id,
+      canonical_name: item.canonical_name,
+      ...(item.matched_aliases !== undefined ? { matched_aliases: [...item.matched_aliases] } : {}),
+      ...(item.join_key !== undefined ? { join_key: item.join_key } : {}),
+      predicate_states: { ...item.predicate_states },
+      evidence: item.evidence.map(cloneEvidenceRef),
+    })),
+    exact_count: record.count,
+    abstained: record.abstained,
+    conflicting_entity_ids: [...record.conflicting_entity_ids],
+    entity_predicate_states: { ...record.predicate_states },
+  };
+  if (record.ordered_tie_keys !== undefined) {
+    output.ordered_tie_keys = [...record.ordered_tie_keys];
+  }
+  if (record.metrics !== undefined) {
+    output.metrics = { ...record.metrics };
+  }
+  return output;
 }
 
 /** Deterministic UTF-8 byte comparison (independent of OS/ICU locale collation). */
@@ -372,7 +482,7 @@ export function compareUtf8Bytes(a: string, b: string): number {
 /**
  * Deterministic Unicode alias normalization:
  * NFC normalization, combining-mark folding for accent-insensitive discovery,
- * whitespace collapse, and lowercase.
+ * whitespace collapse, lowercase (so uppercase sharp S U+1E9E folds first), and sharp-s folding.
  */
 export function normalizeUnicodeAlias(raw: string): string {
   const nfc = raw.normalize('NFC').trim().replace(/\s+/g, ' ');
@@ -380,48 +490,113 @@ export function normalizeUnicodeAlias(raw: string): string {
     .normalize('NFD')
     .replace(/\p{Diacritic}/gu, '')
     .normalize('NFC')
-    .replace(/ß/gu, 'ss')
-    .toLowerCase();
+    .toLowerCase()
+    .replace(/ß/gu, 'ss');
 }
 
-/** SHA-256 digest of a task corpus for deterministic replay & auditability. */
+/** Recursively canonicalize object keys in UTF-8 byte order so Postgres jsonb key ordering matches JS objects. */
+function canonicalizeJson(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeJson);
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(value as Record<string, unknown>).sort(compareUtf8Bytes);
+    for (const k of keys) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) {
+        out[k] = canonicalizeJson(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/** SHA-256 digest of a corpus slice (recursively key-canonicalized for Postgres jsonb parity). */
 export function corpusDigest(entities: readonly SyntheticEntity[], docs: readonly SyntheticDocument[]): string {
   const h = createHash('sha256');
   const eSorted = [...entities].sort((a, b) => compareUtf8Bytes(a.stable_id, b.stable_id));
   const dSorted = [...docs].sort((a, b) => compareUtf8Bytes(a.id, b.id));
-  h.update(JSON.stringify({ entities: eSorted, docs: dSorted }));
+  h.update(JSON.stringify(canonicalizeJson({ entities: eSorted, docs: dSorted })));
   return h.digest('hex');
 }
 
-/** Check whether a mention batch trace suffered an unrecovered partial checkpoint. */
+/**
+ * Check whether a mention batch trace has incomplete mention coverage [1..total_mentions].
+ * Clamps all 'ok' batch intervals to [1, total_mentions], merges overlaps, and detects
+ * both failed-batch gaps and silent drops without requiring a failed batch record.
+ */
 export function hasPartialMentionCheckpoint(trace?: MentionBatchTrace): boolean {
   if (!trace) return false;
-  const covered = new Set<number>();
-  let anyFailed = false;
+  if (!Number.isInteger(trace.total_mentions) || trace.total_mentions < 0) return true;
+  if (trace.total_mentions === 0) return false;
+
+  const intervals: Array<[number, number]> = [];
   for (const b of trace.batches) {
-    if (b.status === 'failed') {
-      anyFailed = true;
-      continue;
+    if (b.status !== 'ok') continue;
+    if (!Number.isInteger(b.start) || !Number.isInteger(b.end)) continue;
+    if (b.start > b.end) continue;
+    const lo = Math.max(1, b.start);
+    const hi = Math.min(trace.total_mentions, b.end);
+    if (lo <= hi) {
+      intervals.push([lo, hi]);
     }
-    for (let i = b.start; i <= b.end; i++) covered.add(i);
   }
-  return anyFailed && covered.size < trace.total_mentions;
+  if (intervals.length === 0) return true;
+
+  intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  let covered = 0;
+  let curStart = intervals[0][0];
+  let curEnd = intervals[0][1];
+  for (let i = 1; i < intervals.length; i++) {
+    const [lo, hi] = intervals[i];
+    if (lo <= curEnd + 1) {
+      if (hi > curEnd) curEnd = hi;
+    } else {
+      covered += curEnd - curStart + 1;
+      curStart = lo;
+      curEnd = hi;
+    }
+  }
+  covered += curEnd - curStart + 1;
+  return covered < trace.total_mentions;
 }
 
-/** Validate an ExperimentLogEntry has all mandatory append-only fields. */
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+/** Validate an ExperimentLogEntry has all mandatory append-only fields with strict runtime checks. */
 export function validateExperimentLogEntry(entry: ExperimentLogEntry): string[] {
   const errs: string[] = [];
-  if (!/^\d{4}-\d{2}-\d{2}/.test(entry.date)) errs.push('date must start with YYYY-MM-DD');
-  if (!entry.owner.trim()) errs.push('owner is required');
-  if (!/^[0-9a-f]{7,40}$/i.test(entry.sha)) errs.push('sha must be a 7-40 char hex commit hash');
-  if (!entry.prior_belief.trim()) errs.push('prior_belief is required');
-  if (!(entry.prior_confidence >= 0 && entry.prior_confidence <= 1)) errs.push('prior_confidence must be in [0, 1]');
-  if (!entry.falsifier.trim()) errs.push('falsifier is required');
-  if (!entry.observed_result.trim()) errs.push('observed_result is required');
-  if (!entry.uncertainty.trim()) errs.push('uncertainty is required');
-  if (!entry.counterevidence.trim()) errs.push('counterevidence is required');
-  if (!(typeof entry.cost_usd === 'number' && Number.isFinite(entry.cost_usd) && entry.cost_usd >= 0)) errs.push('cost_usd must be non-negative finite number');
-  if (!entry.next_test.trim()) errs.push('next_test is required');
-  if (!entry.reproducer.trim()) errs.push('reproducer is required');
+  if (typeof entry.date !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(entry.date)) {
+    errs.push('date must start with YYYY-MM-DD');
+  }
+  if (!isNonEmptyString(entry.owner)) errs.push('owner is required');
+  if (typeof entry.sha !== 'string' || !/^[0-9a-f]{7,40}$/i.test(entry.sha)) {
+    errs.push('sha must be a 7-40 char hex commit hash');
+  }
+  if (!isNonEmptyString(entry.prior_belief)) errs.push('prior_belief is required');
+  if (
+    typeof entry.prior_confidence !== 'number' ||
+    !Number.isFinite(entry.prior_confidence) ||
+    entry.prior_confidence < 0 ||
+    entry.prior_confidence > 1
+  ) {
+    errs.push('prior_confidence must be a finite number in [0, 1]');
+  }
+  if (!isNonEmptyString(entry.falsifier)) errs.push('falsifier is required');
+  if (!isNonEmptyString(entry.observed_result)) errs.push('observed_result is required');
+  if (!isNonEmptyString(entry.uncertainty)) errs.push('uncertainty is required');
+  if (!isNonEmptyString(entry.counterevidence)) errs.push('counterevidence is required');
+  if (typeof entry.cost_usd !== 'number' || !Number.isFinite(entry.cost_usd) || entry.cost_usd < 0) {
+    errs.push('cost_usd must be non-negative finite number');
+  }
+  if (!VALID_EXPERIMENT_DECISIONS.includes(entry.decision)) {
+    errs.push(`decision must be one of ${VALID_EXPERIMENT_DECISIONS.join(', ')}`);
+  }
+  if (!isNonEmptyString(entry.next_test)) errs.push('next_test is required');
+  if (!isNonEmptyString(entry.reproducer)) errs.push('reproducer is required');
   return errs;
 }

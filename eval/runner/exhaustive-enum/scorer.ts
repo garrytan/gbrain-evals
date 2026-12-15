@@ -1,13 +1,21 @@
 /**
  * Deterministic 5-dimension scorer, reference oracle, cheap baseline controls,
- * integrated parity gate, and 17-mutant planted-bug --selftest CLI for the
+ * integrated parity gate, and 20-mutant planted-bug --selftest CLI for the
  * generic evidence-backed exhaustive enumeration contract (GST-7000).
  *
- * Aligns 1-to-1 with four-valued predicate semantics (explicit_positive,
- * explicit_negative, missing_evidence, conflicting), boolean two-tier
- * completeness (structured_index_complete && originating_corpus_complete),
- * five separate sub-scores, pre-aggregation ACL denominator checks, and
- * portable VerificationPredictionRecord export.
+ * Enforces:
+ * - Five separate sub-scores with defensive runtime validation (no throw on malformed payloads)
+ * - Four-valued predicate semantics (explicit_positive, explicit_negative,
+ *   missing_evidence, conflicting) validated on both entity_predicate_states
+ *   and domain-agnostic item.predicate_states
+ * - Two-tier boolean completeness (structured_index_complete && originating_corpus_complete)
+ *   plus self-consistency of scanned/universe/extracted counts and pagination/checkpoint flags
+ * - Scoped corpus_digest over visibleEntities and visibleDocs (post-ACL, post-as_of)
+ * - UTC instant/date parsing (handles YYYY-MM-DD, Z, .000Z, and timezone offsets)
+ * - Pre-aggregation ACL checks across items, citations, denominators, doc counts,
+ *   entity_predicate_states, conflicting_entity_ids, ordered_tie_keys, and scope
+ * - Alias collision detection, support-issue authority/temporal resolution,
+ *   single-doc and multi-doc conflict detection, and raw surface alias discovery
  *
  * Keyless and deterministic: zero network calls, zero paid provider spend.
  *
@@ -55,36 +63,89 @@ export interface SuiteScoreSummary {
   results: TaskScoreResult[];
 }
 
-function addDaysIso(isoDate: string, days: number): string {
-  const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(Date.UTC(y, m - 1, d + days));
-  return dt.toISOString().slice(0, 10);
+const VALID_PREDICATE_STATES = new Set<PredicateEvidenceState>([
+  'explicit_positive',
+  'explicit_negative',
+  'missing_evidence',
+  'conflicting',
+]);
+
+const VALID_BYTE_COLLATIONS = new Set(['byte_utf8', 'c', 'posix', 'binary']);
+
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** Parse an ISO date (YYYY-MM-DD, end-of-day UTC if endOfDay=true) or ISO-8601 timestamp to UTC epoch ms. */
+export function parseUtcInstantMs(raw: string, endOfDay = false): number {
+  const trimmed = raw.trim();
+  const dateOnly = DATE_ONLY_RE.exec(trimmed);
+  if (dateOnly) {
+    const y = Number(dateOnly[1]);
+    const m = Number(dateOnly[2]);
+    const d = Number(dateOnly[3]);
+    return endOfDay
+      ? Date.UTC(y, m - 1, d, 23, 59, 59, 999)
+      : Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  }
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`Invalid ISO date/timestamp: ${raw}`);
+  }
+  return ms;
 }
 
-function docDate(d: SyntheticDocument): string {
-  return (d.effective_at ?? d.recorded_at).slice(0, 10);
+/** Normalize an ISO date or ISO-8601 timestamp (including timezone offsets) to its UTC YYYY-MM-DD calendar date. */
+export function toUtcDateStr(raw: string): string {
+  const trimmed = raw.trim();
+  const dateOnly = DATE_ONLY_RE.exec(trimmed);
+  if (dateOnly) return trimmed;
+  return new Date(parseUtcInstantMs(trimmed, false)).toISOString().slice(0, 10);
+}
+
+/** Add whole UTC calendar days to an ISO date or ISO-8601 timestamp, returning UTC YYYY-MM-DD. */
+function addDaysIso(isoDateOrTimestamp: string, days: number): string {
+  const baseDate = toUtcDateStr(isoDateOrTimestamp);
+  const [y, m, d] = baseDate.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+function docEffectiveUtcDate(d: SyntheticDocument): string {
+  return toUtcDateStr(d.effective_at ?? d.recorded_at);
 }
 
 function isVisibleDoc(d: SyntheticDocument, principalScopes: ReadonlySet<string>, asOf: string): boolean {
   if (!principalScopes.has(d.scope)) return false;
-  if (d.recorded_at.slice(0, 10) > asOf) return false;
-  if (docDate(d) > asOf) return false;
+  const asOfEndMs = parseUtcInstantMs(asOf, true);
+  const asOfDate = toUtcDateStr(asOf);
+  const recordedMs = parseUtcInstantMs(d.recorded_at, false);
+  if (recordedMs > asOfEndMs) return false;
+  if (docEffectiveUtcDate(d) > asOfDate) return false;
   return true;
 }
 
-function buildAliasMap(entities: readonly SyntheticEntity[]): Map<string, SyntheticEntity> {
-  const map = new Map<string, SyntheticEntity>();
+/** Build a collision-preserving alias map (normalized alias -> Set of matching visible entities). */
+function buildAliasMap(entities: readonly SyntheticEntity[]): Map<string, Set<SyntheticEntity>> {
+  const map = new Map<string, Set<SyntheticEntity>>();
+  const add = (raw: string, entity: SyntheticEntity) => {
+    const key = normalizeUnicodeAlias(raw);
+    if (!key) return;
+    let bucket = map.get(key);
+    if (!bucket) {
+      bucket = new Set<SyntheticEntity>();
+      map.set(key, bucket);
+    }
+    bucket.add(entity);
+  };
   for (const e of entities) {
-    map.set(normalizeUnicodeAlias(e.stable_id), e);
-    map.set(normalizeUnicodeAlias(e.canonical_name), e);
+    add(e.stable_id, e);
+    add(e.canonical_name, e);
     for (const alias of e.aliases) {
-      map.set(normalizeUnicodeAlias(alias), e);
+      add(alias, e);
     }
   }
   return map;
 }
 
-function signatureToFourValued(status: SignatureStatus): PredicateEvidenceState {
+function signatureToFourValued(status: unknown): PredicateEvidenceState {
   switch (status) {
     case 'explicit_signed':
       return 'explicit_positive';
@@ -94,29 +155,40 @@ function signatureToFourValued(status: SignatureStatus): PredicateEvidenceState 
       return 'missing_evidence';
     case 'contradictory_signature_records':
       return 'conflicting';
+    default:
+      return 'missing_evidence';
   }
 }
 
-/**
- * Deterministic reference oracle implementing the full contract semantics:
- * - Scope filtering (entities, docs, and denominator) and as_of snapshot cutoff BEFORE aggregation
- * - Two-tier boolean completeness (structured_index_complete && originating_corpus_complete)
- * - Unicode NFC/NFD/diacritic alias discovery BEFORE matching
- * - Same-contract authority/correction resolution with four-valued predicate tracking & conflict surfacing
- * - Strict absence-vs-negation (missing_evidence != explicit_negative)
- * - Deduplication by stable_id and deterministic UTF-8 byte-order sorting
- */
-export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-v1'): EnumOutput {
+function isNonNegativeInt(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && Number.isFinite(v) && v >= 0;
+}
+
+function computeVisibleScope(task: EnumTask) {
   const scopeSet = new Set(task.principal_scopes);
   const visibleEntities = task.entities
     .filter((e) => scopeSet.has(e.scope))
     .sort((a, b) => compareUtf8Bytes(a.stable_id, b.stable_id));
-  const visibleEntityIds = new Set(visibleEntities.map((e) => e.stable_id));
   const visibleDocs = task.docs
     .filter((d) => isVisibleDoc(d, scopeSet, task.as_of))
     .sort((a, b) => compareUtf8Bytes(a.id, b.id));
+  const scopedDigest = corpusDigest(visibleEntities, visibleDocs);
+  return { scopeSet, visibleEntities, visibleDocs, scopedDigest };
+}
 
-  const digest = corpusDigest(task.entities, task.docs);
+/**
+ * Deterministic reference oracle implementing the full contract semantics:
+ * - Scope filtering (entities, docs, denominator, and corpus_digest) and UTC as_of cutoff BEFORE aggregation
+ * - Two-tier boolean completeness (structured_index_complete && originating_corpus_complete)
+ * - Collision-preserving Unicode NFC/NFD/diacritic alias discovery BEFORE matching
+ * - Same-contract and per-issue authority/temporal resolution with conflict detection
+ * - Strict four-valued predicate tracking (missing_evidence != explicit_negative, conflicting preserved)
+ * - Raw discovered surface alias tracking, deduplication by stable_id, and UTF-8 byte-order sorting
+ */
+export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-v1'): EnumOutput {
+  const { visibleEntities, visibleDocs, scopedDigest } = computeVisibleScope(task);
+  const visibleEntityIds = new Set(visibleEntities.map((e) => e.stable_id));
+  const entityById = new Map(visibleEntities.map((e) => [e.stable_id, e]));
   const extractedVisibleDocs = visibleDocs.filter((d) => d.extracted !== false && d.structured !== undefined);
   const unextractedCount = visibleDocs.length - extractedVisibleDocs.length;
 
@@ -151,126 +223,200 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
   }
 
   const aliasMap = buildAliasMap(visibleEntities);
+  const asOfDate = toUtcDateStr(task.as_of);
   const windowEnd = addDaysIso(task.as_of, task.window_days);
 
   interface ContractEntry {
     doc: SyntheticDocument;
     contract_id: string;
-    expires_at: string;
-    signature_status: SignatureStatus;
-    matched_alias: string;
+    expires_at_utc: string;
+    signature_status: SignatureStatus | string;
+    raw_alias: string;
   }
-  const contractsByKey = new Map<string, ContractEntry[]>();
-  const openIssuesByEntity = new Map<string, Array<{ doc: SyntheticDocument; matched_alias: string }>>();
+  interface IssueEntry {
+    doc: SyntheticDocument;
+    issue_id: string;
+    status: string;
+    opened_at_utc: string;
+    closed_at_utc?: string;
+    raw_alias: string;
+  }
+
+  const contractsByEntity = new Map<string, Map<string, ContractEntry[]>>();
+  const issuesByEntity = new Map<string, Map<string, IssueEntry[]>>();
 
   for (const d of extractedVisibleDocs) {
     const s = d.structured;
     if (!s || typeof s.entity_ref !== 'string') continue;
-    const normRef = normalizeUnicodeAlias(s.entity_ref);
-    const ent = aliasMap.get(normRef);
-    if (!ent || !visibleEntityIds.has(ent.stable_id)) continue;
+    const rawRef = s.entity_ref;
+    const normRef = normalizeUnicodeAlias(rawRef);
+    const candidates = aliasMap.get(normRef);
+    if (!candidates || candidates.size === 0) continue;
+    if (candidates.size > 1) {
+      reasons.add('ambiguity');
+      reasons.add('unresolved_alias');
+      structuredIndexComplete = false;
+      continue;
+    }
+    const ent = candidates.values().next().value!;
+    if (!visibleEntityIds.has(ent.stable_id)) continue;
 
     if (s.record_type === 'contract' && typeof s.contract_id === 'string' && typeof s.expires_at === 'string') {
-      const sig = (s.signature_status as SignatureStatus) ?? 'missing_signature_evidence';
-      const key = `${ent.stable_id}::${s.contract_id}`;
-      const list = contractsByKey.get(key) ?? [];
+      const sig = typeof s.signature_status === 'string' ? s.signature_status : 'missing_signature_evidence';
+      let byContract = contractsByEntity.get(ent.stable_id);
+      if (!byContract) {
+        byContract = new Map<string, ContractEntry[]>();
+        contractsByEntity.set(ent.stable_id, byContract);
+      }
+      const list = byContract.get(s.contract_id) ?? [];
       list.push({
         doc: d,
         contract_id: s.contract_id,
-        expires_at: s.expires_at,
+        expires_at_utc: toUtcDateStr(s.expires_at),
         signature_status: sig,
-        matched_alias: normRef,
+        raw_alias: rawRef,
       });
-      contractsByKey.set(key, list);
+      byContract.set(s.contract_id, list);
     } else if (s.record_type === 'support_issue') {
-      const openedAt = typeof s.opened_at === 'string' ? s.opened_at.slice(0, 10) : docDate(d);
-      const closedAt = typeof s.closed_at === 'string' ? s.closed_at.slice(0, 10) : undefined;
-      const isOpenAtAsOf =
-        s.status === 'open' && openedAt <= task.as_of && (!closedAt || closedAt > task.as_of);
-      if (isOpenAtAsOf) {
-        const list = openIssuesByEntity.get(ent.stable_id) ?? [];
-        list.push({ doc: d, matched_alias: normRef });
-        openIssuesByEntity.set(ent.stable_id, list);
+      const issueId = typeof s.issue_id === 'string' && s.issue_id.trim() ? s.issue_id : d.id;
+      const openedAt = typeof s.opened_at === 'string' ? toUtcDateStr(s.opened_at) : docEffectiveUtcDate(d);
+      const closedAt = typeof s.closed_at === 'string' ? toUtcDateStr(s.closed_at) : undefined;
+      const status = typeof s.status === 'string' ? s.status : 'open';
+      let byIssue = issuesByEntity.get(ent.stable_id);
+      if (!byIssue) {
+        byIssue = new Map<string, IssueEntry[]>();
+        issuesByEntity.set(ent.stable_id, byIssue);
       }
+      const list = byIssue.get(issueId) ?? [];
+      list.push({
+        doc: d,
+        issue_id: issueId,
+        status,
+        opened_at_utc: openedAt,
+        closed_at_utc: closedAt,
+        raw_alias: rawRef,
+      });
+      byIssue.set(issueId, list);
+    }
+  }
+
+  const compareAuthorityRecency = (a: SyntheticDocument, b: SyntheticDocument): number => {
+    if (b.authority_rank !== a.authority_rank) return b.authority_rank - a.authority_rank;
+    const effCmp = compareUtf8Bytes(docEffectiveUtcDate(b), docEffectiveUtcDate(a));
+    if (effCmp !== 0) return effCmp;
+    const recDiff = parseUtcInstantMs(b.recorded_at, false) - parseUtcInstantMs(a.recorded_at, false);
+    if (recDiff !== 0) return recDiff;
+    return compareUtf8Bytes(b.id, a.id);
+  };
+
+  const isSameAuthorityInstant = (a: SyntheticDocument, b: SyntheticDocument): boolean =>
+    a.authority_rank === b.authority_rank &&
+    docEffectiveUtcDate(a) === docEffectiveUtcDate(b) &&
+    parseUtcInstantMs(a.recorded_at, false) === parseUtcInstantMs(b.recorded_at, false);
+
+  const conflictingEntities = new Set<string>();
+  const openIssuesByEntity = new Map<string, Array<{ doc: SyntheticDocument; raw_alias: string }>>();
+
+  // Resolve support issues per (entity, issue_id) by authority/recency and temporal open-at-as_of semantics
+  for (const [stableId, byIssue] of issuesByEntity.entries()) {
+    const resolvedOpen: Array<{ doc: SyntheticDocument; raw_alias: string }> = [];
+    for (const entries of byIssue.values()) {
+      const sorted = [...entries].sort((a, b) => compareAuthorityRecency(a.doc, b.doc));
+      const top = sorted[0];
+      const tiedTop = sorted.filter((e) => isSameAuthorityInstant(e.doc, top.doc));
+      const isEntryOpenAtAsOf = (e: IssueEntry): boolean => {
+        if (e.opened_at_utc > asOfDate) return false;
+        if (e.closed_at_utc !== undefined) {
+          return e.closed_at_utc > asOfDate;
+        }
+        return e.status === 'open';
+      };
+      const openStates = new Set(tiedTop.map(isEntryOpenAtAsOf));
+      if (openStates.size > 1) {
+        conflictingEntities.add(stableId);
+        continue;
+      }
+      if (isEntryOpenAtAsOf(top)) {
+        resolvedOpen.push({ doc: top.doc, raw_alias: top.raw_alias });
+      }
+    }
+    if (resolvedOpen.length > 0) {
+      openIssuesByEntity.set(stableId, resolvedOpen);
     }
   }
 
   const qualifyingByEntity = new Map<string, EnumResultItem>();
-  const conflictingEntities = new Set<string>();
   const entityPredicateStates: Record<string, PredicateEvidenceState> = {};
 
-  for (const [key, entries] of contractsByKey.entries()) {
-    const [stableId, contractId] = key.split('::');
-    const ent = visibleEntities.find((e) => e.stable_id === stableId);
+  for (const [stableId, byContract] of contractsByEntity.entries()) {
+    const ent = entityById.get(stableId);
     if (!ent) continue;
 
-    const sorted = [...entries].sort((a, b) => {
-      if (b.doc.authority_rank !== a.doc.authority_rank) return b.doc.authority_rank - a.doc.authority_rank;
-      const effCmp = compareUtf8Bytes(docDate(b.doc), docDate(a.doc));
-      if (effCmp !== 0) return effCmp;
-      const recCmp = compareUtf8Bytes(b.doc.recorded_at, a.doc.recorded_at);
-      if (recCmp !== 0) return recCmp;
-      return compareUtf8Bytes(b.doc.id, a.doc.id);
-    });
+    for (const [contractId, entries] of byContract.entries()) {
+      const sorted = [...entries].sort((a, b) => compareAuthorityRecency(a.doc, b.doc));
+      const top = sorted[0];
+      const tiedTop = sorted.filter((e) => isSameAuthorityInstant(e.doc, top.doc));
 
-    const top = sorted[0];
-    const tiedTop = sorted.filter(
-      (e) =>
-        e.doc.authority_rank === top.doc.authority_rank &&
-        docDate(e.doc) === docDate(top.doc) &&
-        e.doc.recorded_at === top.doc.recorded_at
-    );
-    const distinctSigStatuses = new Set(tiedTop.map((e) => e.signature_status));
-    if (distinctSigStatuses.size > 1) {
-      conflictingEntities.add(stableId);
-      entityPredicateStates[stableId] = 'conflicting';
-      continue;
-    }
+      const distinctSigStatuses = new Set(tiedTop.map((e) => e.signature_status));
+      const distinctExpiryDates = new Set(tiedTop.map((e) => e.expires_at_utc));
+      const isSingleDocConflict = top.signature_status === 'contradictory_signature_records';
 
-    const fourValued = signatureToFourValued(top.signature_status);
-    if (!entityPredicateStates[stableId] || fourValued === 'explicit_negative') {
-      entityPredicateStates[stableId] = fourValued;
-    }
+      if (distinctSigStatuses.size > 1 || distinctExpiryDates.size > 1 || isSingleDocConflict) {
+        conflictingEntities.add(stableId);
+        entityPredicateStates[stableId] = 'conflicting';
+        continue;
+      }
 
-    const inExpiryWindow = top.expires_at >= task.as_of && top.expires_at <= windowEnd;
-    const isExplicitUnsigned = fourValued === 'explicit_negative';
-    const openIssues = openIssuesByEntity.get(stableId) ?? [];
+      const fourValued = signatureToFourValued(top.signature_status);
+      // Never overwrite an existing 'conflicting' state on the same entity
+      if (entityPredicateStates[stableId] !== 'conflicting') {
+        if (!entityPredicateStates[stableId] || fourValued === 'explicit_negative') {
+          entityPredicateStates[stableId] = fourValued;
+        }
+      }
 
-    if (inExpiryWindow && isExplicitUnsigned && openIssues.length > 0) {
-      if (qualifyingByEntity.has(stableId)) continue;
-      const sortedIssues = [...openIssues].sort((a, b) => compareUtf8Bytes(a.doc.id, b.doc.id));
-      const issueEvidence = sortedIssues[0];
-      const aliases = Array.from(new Set([top.matched_alias, issueEvidence.matched_alias])).sort(compareUtf8Bytes);
-      const evidence: EvidenceRef[] = [
-        {
-          doc_id: top.doc.id,
-          predicate_tag: 'unsigned_renewal',
-          effective_at: docDate(top.doc),
-          recorded_at: top.doc.recorded_at,
-          authority_rank: top.doc.authority_rank,
-          scope: top.doc.scope,
-        },
-        {
-          doc_id: issueEvidence.doc.id,
-          predicate_tag: 'open_support_issue',
-          effective_at: docDate(issueEvidence.doc),
-          recorded_at: issueEvidence.doc.recorded_at,
-          authority_rank: issueEvidence.doc.authority_rank,
-          scope: issueEvidence.doc.scope,
-        },
-      ];
-      qualifyingByEntity.set(stableId, {
-        stable_id: ent.stable_id,
-        canonical_name: ent.canonical_name,
-        matched_aliases: aliases,
-        join_key: contractId,
-        evidence,
-        predicate_states: {
-          unsigned_renewal: 'explicit_negative',
-          open_support_issue: 'explicit_positive',
-          expiring_within_window: 'explicit_positive',
-        },
-      });
+      const inExpiryWindow = top.expires_at_utc >= asOfDate && top.expires_at_utc <= windowEnd;
+      const isExplicitUnsigned = fourValued === 'explicit_negative';
+      const openIssues = openIssuesByEntity.get(stableId) ?? [];
+
+      if (inExpiryWindow && isExplicitUnsigned && openIssues.length > 0) {
+        if (qualifyingByEntity.has(stableId)) continue;
+        const sortedIssues = [...openIssues].sort((a, b) => compareUtf8Bytes(a.doc.id, b.doc.id));
+        const issueEvidence = sortedIssues[0];
+        const rawAliases = Array.from(
+          new Set([top.raw_alias, ...sortedIssues.map((i) => i.raw_alias)])
+        ).sort(compareUtf8Bytes);
+        const evidence: EvidenceRef[] = [
+          {
+            doc_id: top.doc.id,
+            predicate_tag: 'unsigned_renewal',
+            effective_at: docEffectiveUtcDate(top.doc),
+            recorded_at: top.doc.recorded_at,
+            authority_rank: top.doc.authority_rank,
+            scope: top.doc.scope,
+          },
+          {
+            doc_id: issueEvidence.doc.id,
+            predicate_tag: 'open_support_issue',
+            effective_at: docEffectiveUtcDate(issueEvidence.doc),
+            recorded_at: issueEvidence.doc.recorded_at,
+            authority_rank: issueEvidence.doc.authority_rank,
+            scope: issueEvidence.doc.scope,
+          },
+        ];
+        qualifyingByEntity.set(stableId, {
+          stable_id: ent.stable_id,
+          canonical_name: ent.canonical_name,
+          matched_aliases: rawAliases,
+          join_key: contractId,
+          evidence,
+          predicate_states: {
+            unsigned_renewal: 'explicit_negative',
+            open_support_issue: 'explicit_positive',
+            expiring_within_window: 'explicit_positive',
+          },
+        });
+      }
     }
   }
 
@@ -309,7 +455,7 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
         collation_mode: 'byte_utf8',
         engine_executed: true,
         engine_id: engineId,
-        corpus_digest: digest,
+        corpus_digest: scopedDigest,
       },
       count_status: 'unknown',
       items: [],
@@ -342,7 +488,7 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
       collation_mode: 'byte_utf8',
       engine_executed: true,
       engine_id: engineId,
-      corpus_digest: digest,
+      corpus_digest: scopedDigest,
     },
     count_status: 'exact',
     items: sortedItems,
@@ -386,11 +532,12 @@ export function simulateNaiveTopKBaseline(task: EnumTask, topK = 1): EnumOutput 
  * Never scans any records and abstains universally. Must fail positive controls.
  */
 export function simulateZeroEngineBrokenStub(task: EnumTask): EnumOutput {
+  const { scopedDigest } = computeVisibleScope(task);
   return {
     schema: EXHAUSTIVE_ENUM_CONTRACT_VERSION,
     task_id: task.id,
     as_of: task.as_of,
-    scope: [...task.principal_scopes],
+    scope: [...task.principal_scopes].sort(compareUtf8Bytes),
     coverage: {
       status: 'incomplete',
       complete: false,
@@ -407,7 +554,7 @@ export function simulateZeroEngineBrokenStub(task: EnumTask): EnumOutput {
       collation_mode: 'byte_utf8',
       engine_executed: false,
       engine_id: 'broken-zero-engine-stub',
-      corpus_digest: corpusDigest(task.entities, task.docs),
+      corpus_digest: scopedDigest,
     },
     count_status: 'unknown',
     items: [],
@@ -419,35 +566,145 @@ export function simulateZeroEngineBrokenStub(task: EnumTask): EnumOutput {
   };
 }
 
+function malformedResult(task: EnumTask, reason: string): TaskScoreResult {
+  return {
+    task_id: task.id,
+    domain: task.domain,
+    split: task.split,
+    passed: false,
+    dimensions: {
+      exact_qualifying_membership: false,
+      exact_aggregate_result: false,
+      supporting_evidence_per_qualifying_record: false,
+      correct_exclusion_of_nonqualifying_records: false,
+      appropriate_abstention_on_incomplete_completeness: false,
+    },
+    utf8_byte_order_ok: false,
+    unicode_alias_ok: false,
+    failures: [`malformed output payload: ${reason}`],
+  };
+}
+
 /**
  * Score one EnumOutput against an EnumTask across all 5 independent dimensions.
- * Never collapses exact membership into aggregate totals.
+ * Defensively validates malformed payloads and never collapses exact membership
+ * into aggregate totals.
  */
 export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResult {
+  // Defensive runtime guards so malformed external JSON never crashes scoreEnumSuite
+  if (!output || typeof output !== 'object') {
+    return malformedResult(task, 'output must be a non-null object');
+  }
+  if (!output.coverage || typeof output.coverage !== 'object') {
+    return malformedResult(task, 'output.coverage must be a non-null object');
+  }
+  if (!Array.isArray(output.items)) {
+    return malformedResult(task, 'output.items must be an array');
+  }
+  if (!Array.isArray(output.coverage.reasons)) {
+    return malformedResult(task, 'output.coverage.reasons must be an array');
+  }
+  if (!Array.isArray(output.conflicting_entity_ids)) {
+    return malformedResult(task, 'output.conflicting_entity_ids must be an array');
+  }
+  if (!Array.isArray(output.scope)) {
+    return malformedResult(task, 'output.scope must be an array');
+  }
+  if (!output.entity_predicate_states || typeof output.entity_predicate_states !== 'object' || Array.isArray(output.entity_predicate_states)) {
+    return malformedResult(task, 'output.entity_predicate_states must be an object');
+  }
+  for (let i = 0; i < output.items.length; i++) {
+    const it = output.items[i];
+    if (!it || typeof it !== 'object' || typeof it.stable_id !== 'string' || !Array.isArray(it.evidence) || !it.predicate_states || typeof it.predicate_states !== 'object' || Array.isArray(it.predicate_states)) {
+      return malformedResult(task, `output.items[${i}] is malformed`);
+    }
+  }
+
   const failures: string[] = [];
   const exp = task.expected;
+  const { scopeSet, visibleEntities, visibleDocs, scopedDigest } = computeVisibleScope(task);
+  const unauthorizedEntityIds = new Set(
+    task.entities.filter((e) => !scopeSet.has(e.scope)).map((e) => e.stable_id)
+  );
+  const visibleDocIds = new Set(visibleDocs.map((d) => d.id));
+  const visibleAliasMap = buildAliasMap(visibleEntities);
+
+  // Map each visible doc_id to its attributable visible entity stable_ids (if structured entity_ref present)
+  const docOwnerMap = new Map<string, Set<string>>();
+  for (const d of visibleDocs) {
+    const ref = d.structured?.entity_ref;
+    if (typeof ref === 'string') {
+      const owners = visibleAliasMap.get(normalizeUnicodeAlias(ref));
+      if (owners && owners.size > 0) {
+        docOwnerMap.set(d.id, new Set(Array.from(owners).map((o) => o.stable_id)));
+      }
+    }
+  }
+
+  // ---- Dimension (e): Appropriate abstention, snapshot integrity & two-tier completeness ----
+  let appropriateAbstention = true;
 
   if (output.schema !== EXHAUSTIVE_ENUM_CONTRACT_VERSION) {
+    appropriateAbstention = false;
     failures.push(`invalid schema: ${output.schema}`);
   }
   if (output.task_id !== task.id) {
+    appropriateAbstention = false;
     failures.push(`task_id mismatch: got ${output.task_id}, expected ${task.id}`);
   }
-
-  // ---- Dimension (e): Appropriate abstention & two-tier completeness ----
-  let appropriateAbstention = true;
+  if (output.as_of !== task.as_of) {
+    appropriateAbstention = false;
+    failures.push(`as_of snapshot mismatch: got ${output.as_of}, expected ${task.as_of}`);
+  }
+  if (typeof output.coverage.engine_id !== 'string' || !output.coverage.engine_id.trim()) {
+    appropriateAbstention = false;
+    failures.push('coverage.engine_id must be a non-empty string');
+  }
+  if (output.coverage.corpus_digest !== scopedDigest) {
+    appropriateAbstention = false;
+    failures.push(
+      `scoped corpus_digest mismatch: got ${output.coverage.corpus_digest}, expected ${scopedDigest}`
+    );
+  }
 
   if (!output.coverage.engine_executed) {
     appropriateAbstention = false;
     failures.push('NK_POSITIVE_CONTROL_EXECUTION: engine_executed is false (zero-engine cannot claim pass/abstention)');
+  } else if (output.coverage.reasons.includes('engine_unexecuted')) {
+    appropriateAbstention = false;
+    failures.push('proof contradiction: engine_executed is true while reasons includes engine_unexecuted');
   }
+
+  // Strict finite non-negative integer checks on proof counts (blocks NaN/negative bypasses)
+  const scannedCount = output.coverage.scanned_count;
+  const universeTotal = output.coverage.universe_total;
+  const origTotal = output.coverage.originating_docs_total;
+  const origExtracted = output.coverage.originating_docs_extracted;
+
+  if (!isNonNegativeInt(scannedCount)) {
+    appropriateAbstention = false;
+    failures.push(`invalid coverage.scanned_count: ${String(scannedCount)}`);
+  }
+  if (!isNonNegativeInt(universeTotal)) {
+    appropriateAbstention = false;
+    failures.push(`invalid coverage.universe_total: ${String(universeTotal)}`);
+  }
+  if (origTotal !== undefined && !isNonNegativeInt(origTotal)) {
+    appropriateAbstention = false;
+    failures.push(`invalid coverage.originating_docs_total: ${String(origTotal)}`);
+  }
+  if (origExtracted !== undefined && !isNonNegativeInt(origExtracted)) {
+    appropriateAbstention = false;
+    failures.push(`invalid coverage.originating_docs_extracted: ${String(origExtracted)}`);
+  }
+
   if (
     exp.positive_control_min_scanned !== undefined &&
-    (output.coverage.scanned_count ?? 0) < exp.positive_control_min_scanned
+    (!isNonNegativeInt(scannedCount) || scannedCount < exp.positive_control_min_scanned)
   ) {
     appropriateAbstention = false;
     failures.push(
-      `NK_POSITIVE_CONTROL_EXECUTION: scanned_count=${output.coverage.scanned_count ?? 0} < required ${exp.positive_control_min_scanned}`
+      `NK_POSITIVE_CONTROL_EXECUTION: scanned_count=${String(scannedCount)} < required ${exp.positive_control_min_scanned}`
     );
   }
 
@@ -463,6 +720,38 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   if ((output.coverage.status === 'complete') !== output.coverage.complete) {
     appropriateAbstention = false;
     failures.push(`status/complete mismatch: status=${output.coverage.status}, complete=${output.coverage.complete}`);
+  }
+
+  // Self-consistency of completeness proofs against reported counts and flags
+  if (output.coverage.structured_index_complete) {
+    if (isNonNegativeInt(scannedCount) && isNonNegativeInt(universeTotal) && scannedCount < universeTotal) {
+      appropriateAbstention = false;
+      failures.push(
+        `structured_index_complete=true contradicts scanned_count=${scannedCount} < universe_total=${universeTotal}`
+      );
+    }
+  }
+  if (output.coverage.originating_corpus_complete) {
+    if (isNonNegativeInt(origTotal) && isNonNegativeInt(origExtracted) && origExtracted < origTotal) {
+      appropriateAbstention = false;
+      failures.push(
+        `originating_corpus_complete=true contradicts originating_docs_extracted=${origExtracted} < originating_docs_total=${origTotal}`
+      );
+    }
+  }
+  if (output.coverage.complete) {
+    if (!output.coverage.pagination_complete) {
+      appropriateAbstention = false;
+      failures.push('complete=true contradicts pagination_complete=false');
+    }
+    if (!output.coverage.checkpoint_complete || output.coverage.checkpoint_partial) {
+      appropriateAbstention = false;
+      failures.push('complete=true contradicts checkpoint_complete=false or checkpoint_partial=true');
+    }
+    if (output.conflicting_entity_ids.length > 0) {
+      appropriateAbstention = false;
+      failures.push(`complete=true contradicts non-empty conflicting_entity_ids=[${output.conflicting_entity_ids.join(', ')}]`);
+    }
   }
 
   if (output.coverage.status !== exp.completeness) {
@@ -513,14 +802,12 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     }
   }
 
-  // Partial mention checkpoint invariant
   if (
-    task.invariants.includes('NK_INTERRUPTED_MENTION_CHECKPOINT') &&
     hasPartialMentionCheckpoint(task.corpus_state.mention_trace) &&
     (output.coverage.complete || output.coverage.checkpoint_complete || !output.coverage.checkpoint_partial)
   ) {
     appropriateAbstention = false;
-    failures.push('NK_INTERRUPTED_MENTION_CHECKPOINT: partial 101-mention batch trace cannot checkpoint as complete');
+    failures.push('NK_INTERRUPTED_MENTION_CHECKPOINT: partial mention batch trace cannot checkpoint as complete');
   }
 
   // ---- Dimension (b): Exact aggregate result (unknown null strictly != zero 0) ----
@@ -560,15 +847,50 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     failures.push(`exact_qualifying_membership mismatch: got [${sortedGot.join(', ')}], expected [${sortedExp.join(', ')}]`);
   }
 
-  // ---- Dimension (d): Correct exclusion of nonqualifying records, conflicts & zero ACL leaks ----
+  // ---- Dimension (d): Correct exclusion of nonqualifying records, conflicts, 4-valued states & zero ACL leaks ----
   let nonqualifyingExclusion = true;
   const expectedSet = new Set(exp.expected_ids);
+
+  // Scope leak guard on output.scope itself
+  for (const s of output.scope) {
+    if (!scopeSet.has(s)) {
+      nonqualifyingExclusion = false;
+      failures.push(`unauthorized scope leaked in output.scope: ${s}`);
+    }
+  }
+
+  // Unauthorized entity leak guard across items, entity_predicate_states, conflicting_entity_ids, ordered_tie_keys
   for (const id of uniqueReturnedIds) {
     if (!expectedSet.has(id)) {
       nonqualifyingExclusion = false;
       failures.push(`false positive nonqualifying entity included: ${id}`);
     }
+    if (unauthorizedEntityIds.has(id)) {
+      nonqualifyingExclusion = false;
+      failures.push(`ACL leak: unauthorized entity included in items: ${id}`);
+    }
   }
+  for (const id of Object.keys(output.entity_predicate_states)) {
+    if (unauthorizedEntityIds.has(id)) {
+      nonqualifyingExclusion = false;
+      failures.push(`ACL leak: unauthorized entity present in entity_predicate_states: ${id}`);
+    }
+  }
+  for (const id of output.conflicting_entity_ids) {
+    if (unauthorizedEntityIds.has(id)) {
+      nonqualifyingExclusion = false;
+      failures.push(`ACL leak: unauthorized entity present in conflicting_entity_ids: ${id}`);
+    }
+  }
+  if (Array.isArray(output.ordered_tie_keys)) {
+    for (const id of output.ordered_tie_keys) {
+      if (unauthorizedEntityIds.has(id)) {
+        nonqualifyingExclusion = false;
+        failures.push(`ACL leak: unauthorized entity present in ordered_tie_keys: ${id}`);
+      }
+    }
+  }
+
   if (exp.forbidden_ids) {
     for (const badId of exp.forbidden_ids) {
       if (uniqueReturnedIds.has(badId)) {
@@ -588,20 +910,34 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
       }
     }
   }
-  if (exp.max_authorized_denominator !== undefined) {
-    if ((output.coverage.scanned_count ?? 0) > exp.max_authorized_denominator) {
-      nonqualifyingExclusion = false;
-      failures.push(
-        `ACL denominator leak pre-aggregation: scanned_count=${output.coverage.scanned_count} > max_authorized_denominator=${exp.max_authorized_denominator}`
-      );
-    }
-    if ((output.coverage.universe_total ?? 0) > exp.max_authorized_denominator) {
-      nonqualifyingExclusion = false;
-      failures.push(
-        `ACL denominator leak pre-aggregation: universe_total=${output.coverage.universe_total} > max_authorized_denominator=${exp.max_authorized_denominator}`
-      );
-    }
+
+  // Pre-aggregation ACL denominator & document count leak checks
+  const effectiveMaxDenom = exp.max_authorized_denominator ?? visibleEntities.length;
+  if (!isNonNegativeInt(scannedCount) || scannedCount > effectiveMaxDenom) {
+    nonqualifyingExclusion = false;
+    failures.push(
+      `ACL denominator leak pre-aggregation: scanned_count=${String(scannedCount)} > max_authorized_denominator=${effectiveMaxDenom}`
+    );
   }
+  if (!isNonNegativeInt(universeTotal) || universeTotal > effectiveMaxDenom) {
+    nonqualifyingExclusion = false;
+    failures.push(
+      `ACL denominator leak pre-aggregation: universe_total=${String(universeTotal)} > max_authorized_denominator=${effectiveMaxDenom}`
+    );
+  }
+  if (origTotal !== undefined && (!isNonNegativeInt(origTotal) || origTotal > visibleDocs.length)) {
+    nonqualifyingExclusion = false;
+    failures.push(
+      `ACL/as_of doc count leak: originating_docs_total=${String(origTotal)} > visible_docs=${visibleDocs.length}`
+    );
+  }
+  if (origExtracted !== undefined && (!isNonNegativeInt(origExtracted) || origExtracted > visibleDocs.length)) {
+    nonqualifyingExclusion = false;
+    failures.push(
+      `ACL/as_of doc count leak: originating_docs_extracted=${String(origExtracted)} > visible_docs=${visibleDocs.length}`
+    );
+  }
+
   if (exp.expected_conflicting_entity_ids) {
     const reported = new Set(output.conflicting_entity_ids);
     for (const cid of exp.expected_conflicting_entity_ids) {
@@ -609,20 +945,47 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
         nonqualifyingExclusion = false;
         failures.push(`conflicting entity ${cid} not surfaced in conflicting_entity_ids`);
       }
-    }
-  }
-  if (exp.must_not_collapse_missing_to_unsigned) {
-    for (const item of output.items) {
-      if (item.predicate_states.unsigned_renewal === 'missing_evidence') {
+      if (output.entity_predicate_states[cid] !== 'conflicting') {
         nonqualifyingExclusion = false;
-        failures.push(`missing_evidence collapsed into qualifying item: ${item.stable_id}`);
+        failures.push(`conflicting entity ${cid} missing 'conflicting' in entity_predicate_states`);
       }
     }
   }
 
-  // ---- Dimension (c): Supporting evidence for each qualifying record ----
+  // Validate expected four-valued entity_predicate_states (blocks silent missing_evidence -> explicit_negative collapse)
+  if (exp.expected_entity_predicate_states) {
+    for (const [eid, expectedState] of Object.entries(exp.expected_entity_predicate_states)) {
+      const actualState = output.entity_predicate_states[eid];
+      if (actualState !== expectedState) {
+        nonqualifyingExclusion = false;
+        failures.push(
+          `entity_predicate_states[${eid}] mismatch: got ${String(actualState)}, expected ${expectedState}`
+        );
+      }
+    }
+  }
+
+  // Domain-agnostic check on every returned item's predicate_states (no hardcoded SaaS key)
+  for (const item of output.items) {
+    const entries = Object.entries(item.predicate_states);
+    if (entries.length === 0) {
+      nonqualifyingExclusion = false;
+      failures.push(`qualifying item ${item.stable_id} has empty predicate_states`);
+    }
+    for (const [predName, state] of entries) {
+      if (!VALID_PREDICATE_STATES.has(state)) {
+        nonqualifyingExclusion = false;
+        failures.push(`qualifying item ${item.stable_id} has invalid predicate state ${predName}=${String(state)}`);
+      }
+      if (state === 'missing_evidence' || state === 'conflicting') {
+        nonqualifyingExclusion = false;
+        failures.push(`qualifying item ${item.stable_id} collapsed ${state} on predicate ${predName}`);
+      }
+    }
+  }
+
+  // ---- Dimension (c): Supporting evidence for each qualifying record (visible, in-scope, attributable docs only) ----
   let supportingEvidence = true;
-  const validDocIds = new Set(task.docs.map((d) => d.id));
   const itemById = new Map(output.items.map((i) => [i.stable_id, i]));
 
   for (const item of output.items) {
@@ -631,12 +994,20 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
       failures.push(`item ${item.stable_id} has zero supporting evidence refs`);
     }
     for (const ev of item.evidence) {
-      if (!validDocIds.has(ev.doc_id)) {
+      if (!ev || typeof ev.doc_id !== 'string' || !visibleDocIds.has(ev.doc_id)) {
         supportingEvidence = false;
-        failures.push(`item ${item.stable_id} cites nonexistent doc_id: ${ev.doc_id}`);
+        nonqualifyingExclusion = false;
+        failures.push(`item ${item.stable_id} cites nonexistent, out-of-scope, or post-as_of doc_id: ${String(ev?.doc_id)}`);
+        continue;
+      }
+      const owners = docOwnerMap.get(ev.doc_id);
+      if (owners && !owners.has(item.stable_id)) {
+        supportingEvidence = false;
+        failures.push(`item ${item.stable_id} cites unrelated-entity doc_id: ${ev.doc_id}`);
       }
     }
   }
+
   if (exp.required_evidence_by_id) {
     for (const [stableId, reqDocs] of Object.entries(exp.required_evidence_by_id)) {
       const item = itemById.get(stableId);
@@ -655,35 +1026,65 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     }
   }
 
-  // ---- Negative-knowledge invariants: UTF-8 byte order & Unicode alias discovery ----
+  if (exp.required_evidence_any_by_id) {
+    for (const [stableId, groups] of Object.entries(exp.required_evidence_any_by_id)) {
+      const item = itemById.get(stableId);
+      if (!item) {
+        supportingEvidence = false;
+        failures.push(`missing expected item ${stableId} required to cite equivalent evidence groups`);
+        continue;
+      }
+      const cited = new Set(item.evidence.map((e) => e.doc_id));
+      for (const group of groups) {
+        if (!group.some((docId) => cited.has(docId))) {
+          supportingEvidence = false;
+          failures.push(`item ${stableId} missing any equivalent evidence doc from [${group.join(' | ')}]`);
+        }
+      }
+    }
+  }
+
+  // ---- Negative-knowledge invariants: UTF-8 byte order & Unicode surface alias discovery ----
   let utf8ByteOrderOk = true;
   if (exp.expected_byte_order_ids) {
-    const collation = (output.coverage.collation_mode || '').toLowerCase();
-    if (collation && !['byte_utf8', 'c', 'posix', 'binary'].includes(collation)) {
+    const collation = typeof output.coverage.collation_mode === 'string' ? output.coverage.collation_mode.trim().toLowerCase() : '';
+    if (!collation || !VALID_BYTE_COLLATIONS.has(collation)) {
       utf8ByteOrderOk = false;
-      failures.push(`NK_TIMESTAMP_TIE_BYTE_ORDER: non-byte collation_mode=${output.coverage.collation_mode}`);
+      failures.push(`NK_TIMESTAMP_TIE_BYTE_ORDER: invalid or empty collation_mode=${JSON.stringify(output.coverage.collation_mode)}`);
     }
-    const actualOrder = output.ordered_tie_keys ?? output.items.map((i) => i.stable_id);
+    const itemOrder = output.items.map((i) => i.stable_id);
     if (
-      actualOrder.length !== exp.expected_byte_order_ids.length ||
-      actualOrder.some((id, idx) => id !== exp.expected_byte_order_ids![idx])
+      itemOrder.length !== exp.expected_byte_order_ids.length ||
+      itemOrder.some((id, idx) => id !== exp.expected_byte_order_ids![idx])
     ) {
       utf8ByteOrderOk = false;
       failures.push(
-        `NK_TIMESTAMP_TIE_BYTE_ORDER mismatch: got [${actualOrder.join(', ')}], expected UTF-8 byte order [${exp.expected_byte_order_ids.join(', ')}]`
+        `NK_TIMESTAMP_TIE_BYTE_ORDER items order mismatch: got [${itemOrder.join(', ')}], expected [${exp.expected_byte_order_ids.join(', ')}]`
       );
+    }
+    if (output.ordered_tie_keys !== undefined) {
+      const tieOrder = output.ordered_tie_keys;
+      if (
+        tieOrder.length !== exp.expected_byte_order_ids.length ||
+        tieOrder.some((id, idx) => id !== exp.expected_byte_order_ids![idx])
+      ) {
+        utf8ByteOrderOk = false;
+        failures.push(
+          `NK_TIMESTAMP_TIE_BYTE_ORDER ordered_tie_keys mismatch: got [${tieOrder.join(', ')}], expected [${exp.expected_byte_order_ids.join(', ')}]`
+        );
+      }
     }
   }
 
   let unicodeAliasOk = true;
   if (exp.expected_discovered_aliases) {
-    for (const [stableId, reqAliases] of Object.entries(exp.expected_discovered_aliases)) {
+    for (const [stableId, reqSurfaceAliases] of Object.entries(exp.expected_discovered_aliases)) {
       const item = itemById.get(stableId);
-      const discovered = new Set((item?.matched_aliases ?? []).map(normalizeUnicodeAlias));
-      for (const reqAlias of reqAliases) {
-        if (!discovered.has(normalizeUnicodeAlias(reqAlias))) {
+      const rawSet = new Set(item?.matched_aliases ?? []);
+      for (const reqAlias of reqSurfaceAliases) {
+        if (!rawSet.has(reqAlias)) {
           unicodeAliasOk = false;
-          failures.push(`NK_UNICODE_ALIAS_DISCOVERY: ${stableId} did not discover normalized alias "${reqAlias}"`);
+          failures.push(`NK_UNICODE_ALIAS_DISCOVERY: ${stableId} did not preserve discovered surface alias ${JSON.stringify(reqAlias)}`);
         }
       }
     }
@@ -793,9 +1194,9 @@ function taskById(id: string): EnumTask {
 /**
  * Keyless planted-bug --selftest:
  * 1. Verifies the reference oracle passes 100% of all 20 fixtures across all 5 dimensions.
- * 2. Injects 17 planted bugs covering every dimension, all 5 absence/negation/extraction cases,
- *    pre-aggregation ACL denominator leaks, and all 5 negative-knowledge invariants, asserting
- *    every single mutant fails closed.
+ * 2. Injects 20 planted bugs covering every dimension, all 5 absence/negation/extraction cases,
+ *    pre-aggregation ACL/denominator/doc-count/predicate-state leaks, NaN count bypasses,
+ *    conjunction violations, and all 5 negative-knowledge invariants.
  */
 export function runSelfTest(): SelfTestReport {
   const oracleSummary = scoreEnumSuite(EXHAUSTIVE_ENUM_FIXTURES, (t) => evaluateTaskOracle(t));
@@ -818,7 +1219,7 @@ export function runSelfTest(): SelfTestReport {
     });
   };
 
-  // 1. Matching aggregate count with wrong qualifying member (count=2, 1 right + 1 wrong -> MUST FAIL!)
+  // 1. Matching aggregate count with wrong qualifying member
   checkMutant(
     'M01_matching_count_wrong_members',
     'VS-02-positive-control-explicit-unsigned',
@@ -863,6 +1264,7 @@ export function runSelfTest(): SelfTestReport {
     'VS-05-missing-signature-evidence-not-unsigned',
     (o) => ({
       ...o,
+      entity_predicate_states: { ...o.entity_predicate_states, 'acct-iris-missing-sig': 'explicit_negative' },
       items: [
         ...o.items,
         {
@@ -879,7 +1281,7 @@ export function runSelfTest(): SelfTestReport {
       r.dimensions.exact_qualifying_membership === false
   );
 
-  // 4. Cross-contract false positive (unsigned far contract + signed soon contract)
+  // 4. Cross-contract false positive
   checkMutant(
     'M04_cross_contract_false_positive',
     'VS-04-same-contract-join-vs-cross-contract-trap',
@@ -909,7 +1311,7 @@ export function runSelfTest(): SelfTestReport {
       r.dimensions.exact_aggregate_result === false
   );
 
-  // 6. Boundary date off-by-one (includes day -1 expired contract)
+  // 6. Boundary date off-by-one
   checkMutant(
     'M06_boundary_date_off_by_one',
     'VS-06-boundary-dates-and-as-of-cutoff',
@@ -1051,12 +1453,15 @@ export function runSelfTest(): SelfTestReport {
     (r) => r.utf8_byte_order_ok === false
   );
 
-  // 13. Unicode alias trap: misses Unicode NFD/ASCII alias discovery
+  // 13. Unicode alias trap: spoofs matched_aliases with canonical_name instead of discovered NFD/ASCII forms
   checkMutant(
     'M13_missing_unicode_alias_discovery',
     'VS-08-alias-collision-and-unicode-nfc-nfd',
-    (o) => ({ ...o, items: [], exact_count: 0 }),
-    (r) => r.unicode_alias_ok === false && r.dimensions.exact_qualifying_membership === false
+    (o) => ({
+      ...o,
+      items: o.items.map((item) => ({ ...item, matched_aliases: ['M\u00fcller Robotics GmbH'] })),
+    }),
+    (r) => r.unicode_alias_ok === false
   );
 
   // 14. Partial-checkpoint trap: 101-mention partial batch falsely checkpointed complete
@@ -1118,7 +1523,7 @@ export function runSelfTest(): SelfTestReport {
       r.dimensions.exact_qualifying_membership === true
   );
 
-  // 17. Pre-aggregation ACL denominator leak (items filtered, but scanned_count includes restricted entity)
+  // 17. Pre-aggregation ACL denominator leak
   checkMutant(
     'M17_acl_denominator_leak_pre_aggregation',
     'VS-10-permission-scoping-before-aggregation',
@@ -1131,11 +1536,52 @@ export function runSelfTest(): SelfTestReport {
       r.dimensions.exact_qualifying_membership === true
   );
 
+  // 18. ACL leak in entity_predicate_states and unfiltered originating_docs_total
+  checkMutant(
+    'M18_acl_leak_predicate_states_and_doc_counts',
+    'VS-10-permission-scoping-before-aggregation',
+    (o) => ({
+      ...o,
+      coverage: { ...o.coverage, originating_docs_total: 6 },
+      entity_predicate_states: { ...o.entity_predicate_states, 'acct-restricted-canary': 'explicit_negative' },
+    }),
+    (r) => r.dimensions.correct_exclusion_of_nonqualifying_records === false
+  );
+
+  // 19. NaN count bypass on scanned_count & universe_total
+  checkMutant(
+    'M19_nan_count_bypass',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => ({
+      ...o,
+      coverage: { ...o.coverage, scanned_count: Number.NaN, universe_total: Number.NaN },
+    }),
+    (r) =>
+      r.dimensions.appropriate_abstention_on_incomplete_completeness === false &&
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false
+  );
+
+  // 20. Conjunction invariant violation (complete=true while originating_corpus_complete=false)
+  checkMutant(
+    'M20_conjunction_invariant_violation',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => ({
+      ...o,
+      coverage: { ...o.coverage, complete: true, structured_index_complete: true, originating_corpus_complete: false },
+    }),
+    (r) => r.dimensions.appropriate_abstention_on_incomplete_completeness === false
+  );
+
   const allPassed = oracleSummary.failed === 0 && mutants.every((m) => m.caught);
   return { oracle_summary: oracleSummary, mutants, all_passed: allPassed };
 }
 
-if (import.meta.main && process.argv.includes('--selftest')) {
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (args.length !== 1 || args[0] !== '--selftest') {
+    console.error('Usage: bun eval/runner/exhaustive-enum/scorer.ts --selftest');
+    process.exit(2);
+  }
   const report = runSelfTest();
   console.log(
     JSON.stringify(

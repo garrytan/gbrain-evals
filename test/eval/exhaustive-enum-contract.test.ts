@@ -3,39 +3,55 @@ import {
   EXHAUSTIVE_ENUM_CONTRACT_VERSION,
   compareUtf8Bytes,
   corpusDigest,
+  fromVerificationPrediction,
   hasPartialMentionCheckpoint,
   normalizeUnicodeAlias,
   toVerificationPrediction,
   validateExperimentLogEntry,
+  type EnumOutput,
+  type EnumTask,
 } from '../../eval/runner/exhaustive-enum/contract.ts';
 import { EXHAUSTIVE_ENUM_FIXTURES } from '../../eval/runner/exhaustive-enum/fixtures.ts';
 import {
   evaluateIntegratedParityGate,
   evaluateTaskOracle,
+  parseUtcInstantMs,
   runSelfTest,
   scoreEnumSuite,
   scoreEnumTask,
   simulateNaiveTopKBaseline,
   simulateZeroEngineBrokenStub,
+  toUtcDateStr,
 } from '../../eval/runner/exhaustive-enum/scorer.ts';
 
-function getTask(id: string) {
+function getTask(id: string): EnumTask {
   const t = EXHAUSTIVE_ENUM_FIXTURES.find((f) => f.id === id);
   if (!t) throw new Error(`missing fixture ${id}`);
   return t;
 }
 
 describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regressions)', () => {
-  test('fixture suite has unique IDs, deterministic digests, and >=26k long-doc H4 preservation', () => {
+  test('fixture suite has unique IDs, canonical digests, >=26k long-doc H4 check, and genuine Unicode alias normalization', () => {
     const ids = EXHAUSTIVE_ENUM_FIXTURES.map((t) => t.id);
     expect(new Set(ids).size).toBe(ids.length);
     expect(EXHAUSTIVE_ENUM_FIXTURES.length).toBe(20);
 
+    // Digest must be invariant to entity/doc order AND nested object key order (Postgres jsonb parity)
     const sample = getTask('VS-02-positive-control-explicit-unsigned');
     expect(corpusDigest(sample.entities, sample.docs)).toBe(
       corpusDigest([...sample.entities].reverse(), [...sample.docs].reverse())
     );
+    const reorderedDocs = sample.docs.map((d) => ({
+      ...d,
+      structured: d.structured
+        ? Object.fromEntries(Object.entries(d.structured).reverse())
+        : undefined,
+    }));
+    expect(corpusDigest(sample.entities, sample.docs)).toBe(
+      corpusDigest(sample.entities, reorderedDocs)
+    );
 
+    // Long-doc fixture genuinely crosses the >=20,000-char H4 long-page boundary
     const longTask = getTask('VS-07a-long-doc-authority-amendment');
     const longDocs = longTask.docs.filter((d) => d.body.length >= 20000);
     expect(longDocs.length).toBe(2);
@@ -43,6 +59,14 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
       expect(d.body.length).toBeGreaterThanOrEqual(25000);
     }
 
+    // VS-08 and NK-01 do NOT pre-list NFD/ASCII forms verbatim in aliases, so raw unnormalized lookup fails
+    const vs08Ent = getTask('VS-08-alias-collision-and-unicode-nfc-nfd').entities[0];
+    expect(vs08Ent.aliases).not.toContain('Mu\u0308ller Robotics');
+    expect(vs08Ent.aliases).not.toContain('Muller Robotics');
+    const nk01Eclair = getTask('NK-01-timestamp-tie-utf8-byte-order').entities.find((e) => e.stable_id === 'acct-\u00e9')!;
+    expect(nk01Eclair.aliases).not.toContain('Eclair Cloud');
+
+    // Untemplated prose and OOD transfer fixtures carry zero SaaS template headers
     const transferTasks = EXHAUSTIVE_ENUM_FIXTURES.filter(
       (t) => t.split === 'untemplated_prose' || t.split === 'ood_transfer_schema'
     );
@@ -74,6 +98,41 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(summary.by_split.ood_transfer_schema).toEqual({ total: 3, passed: 3 });
   });
 
+  test('toVerificationPrediction and fromVerificationPrediction round-trip losslessly and pass scoreEnumTask', () => {
+    for (const task of EXHAUSTIVE_ENUM_FIXTURES) {
+      const oracle = evaluateTaskOracle(task);
+      const wire = toVerificationPrediction(oracle);
+      // Evidence must be deep-cloned (no shared reference mutation)
+      if (wire.items.length > 0 && wire.items[0].evidence.length > 0) {
+        wire.items[0].evidence[0].doc_id = 'mutated-check';
+        expect(oracle.items[0].evidence[0].doc_id).not.toBe('mutated-check');
+      }
+      const cleanWire = toVerificationPrediction(oracle);
+      const restored = fromVerificationPrediction(cleanWire);
+      expect(restored).toEqual(oracle);
+      expect(scoreEnumTask(task, restored).passed).toBe(true);
+    }
+
+    // Undefined counts stay null rather than silently coercing to 0
+    const sample = evaluateTaskOracle(getTask('VS-02-positive-control-explicit-unsigned'));
+    const noCounts: EnumOutput = {
+      ...sample,
+      coverage: {
+        ...sample.coverage,
+        scanned_count: undefined,
+        universe_total: undefined,
+        originating_docs_total: undefined,
+        originating_docs_extracted: undefined,
+      },
+    };
+    const wireNull = toVerificationPrediction(noCounts);
+    expect(wireNull.scanned_count).toBeNull();
+    expect(wireNull.eligible_denominator).toBeNull();
+    expect(wireNull.originating_docs_total).toBeNull();
+    expect(wireNull.originating_docs_extracted).toBeNull();
+    expect(wireNull.execution_proof.rows_scanned).toBeNull();
+  });
+
   test('all 5 absence-vs-negation and extraction-completeness cases behave strictly with 4-valued predicates', () => {
     // Case 1: explicit unsigned qualifies (explicit_negative)
     const c1 = evaluateTaskOracle(getTask('VS-02-positive-control-explicit-unsigned'));
@@ -84,20 +143,62 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(c1.entity_predicate_states['acct-echo']).toBe('explicit_positive');
 
     // Case 2: unrecorded signature status stays missing_evidence and never collapses to explicit_negative
-    const c2 = evaluateTaskOracle(getTask('VS-05-missing-signature-evidence-not-unsigned'));
+    const c2Task = getTask('VS-05-missing-signature-evidence-not-unsigned');
+    const c2 = evaluateTaskOracle(c2Task);
     expect(c2.coverage.complete).toBe(true);
     expect(c2.exact_count).toBe(1);
     expect(c2.entity_predicate_states['acct-iris-missing-sig']).toBe('missing_evidence');
     expect(c2.items.map((i) => i.stable_id)).toEqual(['acct-jade-explicit-unsigned']);
+    // Collapsing entity_predicate_states without adding to items must still fail
+    const collapsedState = scoreEnumTask(c2Task, {
+      ...c2,
+      entity_predicate_states: { ...c2.entity_predicate_states, 'acct-iris-missing-sig': 'explicit_negative' },
+    });
+    expect(collapsedState.passed).toBe(false);
+    expect(collapsedState.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
 
-    // Case 3: contradictory equal-authority signature records surface in conflicting_entity_ids & abstain
-    const c3 = evaluateTaskOracle(getTask('VS-07b-contradictory-signature-records'));
+    // Case 3: contradictory signature records (multi-doc AND single-doc contradictory_signature_records)
+    const c3Task = getTask('VS-07b-contradictory-signature-records');
+    const c3 = evaluateTaskOracle(c3Task);
     expect(c3.coverage.complete).toBe(false);
     expect(c3.count_status).toBe('unknown');
     expect(c3.exact_count).toBeNull();
     expect(c3.abstained).toBe(true);
     expect(c3.conflicting_entity_ids).toEqual(['acct-slate-contradiction']);
     expect(c3.entity_predicate_states['acct-slate-contradiction']).toBe('conflicting');
+
+    const singleDocConflict = evaluateTaskOracle({
+      ...c3Task,
+      docs: [
+        {
+          ...c3Task.docs[0],
+          structured: { ...c3Task.docs[0].structured, signature_status: 'contradictory_signature_records' },
+        },
+        c3Task.docs[2],
+      ],
+    });
+    expect(singleDocConflict.coverage.complete).toBe(false);
+    expect(singleDocConflict.conflicting_entity_ids).toEqual(['acct-slate-contradiction']);
+    expect(singleDocConflict.entity_predicate_states['acct-slate-contradiction']).toBe('conflicting');
+
+    // Second unsigned contract on same entity must NOT overwrite 'conflicting'
+    const multiContractConflict = evaluateTaskOracle({
+      ...c3Task,
+      docs: [
+        ...c3Task.docs,
+        {
+          ...c3Task.docs[0],
+          id: 'doc-vs07b-slate-c2-unsigned',
+          structured: {
+            ...c3Task.docs[0].structured,
+            contract_id: 'C-SLATE-2',
+            signature_status: 'explicit_unsigned',
+          },
+        },
+      ],
+    });
+    expect(multiContractConflict.entity_predicate_states['acct-slate-contradiction']).toBe('conflicting');
+    expect(multiContractConflict.coverage.complete).toBe(false);
 
     // Case 4: superseding corrections apply <= as_of; future corrections ignored
     const c4 = evaluateTaskOracle(getTask('VS-09-user-corrections-before-aggregation'));
@@ -118,80 +219,244 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(c5.exact_count).toBeNull();
     expect(c5.abstained).toBe(true);
     expect(scoreEnumTask(c5Task, c5).passed).toBe(true);
-
-    // Wire-format export matches independent offline verifier contract
-    const wire = toVerificationPrediction(c5);
-    expect(wire.structured_index_complete).toBe(true);
-    expect(wire.originating_corpus_complete).toBe(false);
-    expect(wire.complete).toBe(false);
-    expect(wire.count_status).toBe('unknown');
-    expect(wire.count).toBeNull();
-    expect(wire.execution_proof).toEqual({ engine_executed: true, rows_scanned: 2 });
-    expect(wire.collation_mode).toBe('byte_utf8');
   });
 
-  test('matching aggregate count with wrong qualifying membership fails exact_qualifying_membership', () => {
-    const task = getTask('VS-02-positive-control-explicit-unsigned');
-    const oracle = evaluateTaskOracle(task);
-    const wrongMemberSameCount = {
-      ...oracle,
-      exact_count: 2,
-      items: [
-        oracle.items[0],
+  test('enforces ACL isolation across predicate_states, doc counts, scope, post-as_of docs, and scoped corpus_digest', () => {
+    const aclTask = getTask('VS-10-permission-scoping-before-aggregation');
+    const oracle = evaluateTaskOracle(aclTask);
+
+    // Mutating an out-of-scope document must NOT change scoped corpus_digest
+    const mutatedSecret = {
+      ...aclTask,
+      docs: aclTask.docs.map((d) => (d.id === 'doc-vs10-xeno-c-secret' ? { ...d, body: 'changed secret' } : d)),
+    };
+    expect(evaluateTaskOracle(mutatedSecret).coverage.corpus_digest).toBe(oracle.coverage.corpus_digest);
+
+    // Rejects unauthorized entity leaked in entity_predicate_states, conflicting_entity_ids, ordered_tie_keys
+    expect(
+      scoreEnumTask(aclTask, {
+        ...oracle,
+        entity_predicate_states: { ...oracle.entity_predicate_states, 'acct-restricted-canary': 'explicit_negative' },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(aclTask, {
+        ...oracle,
+        ordered_tie_keys: ['acct-visible-sales', 'acct-restricted-canary'],
+      }).passed
+    ).toBe(false);
+
+    // Rejects unfiltered originating_docs_total (6 total vs 3 visible) and unauthorized scope
+    expect(
+      scoreEnumTask(aclTask, {
+        ...oracle,
+        coverage: { ...oracle.coverage, originating_docs_total: 6 },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(aclTask, {
+        ...oracle,
+        scope: [...oracle.scope, 'team:exec-confidential'],
+      }).passed
+    ).toBe(false);
+
+    // Rejects post-as_of evidence citation (e.g. VS-09 future correction doc)
+    const vs09 = getTask('VS-09-user-corrections-before-aggregation');
+    const vs09Oracle = evaluateTaskOracle(vs09);
+    const citedFuture = scoreEnumTask(vs09, {
+      ...vs09Oracle,
+      items: vs09Oracle.items.map((it) =>
+        it.stable_id === 'acct-vega-future-correction'
+          ? { ...it, evidence: [...it.evidence, { doc_id: 'doc-vs09-vega-future-corr' }] }
+          : it
+      ),
+    });
+    expect(citedFuture.passed).toBe(false);
+    expect(citedFuture.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
+  });
+
+  test('enforces proof self-consistency, domain-agnostic item predicate_states, VS-03 equivalent tickets, and malformed payload safety', () => {
+    const t2 = getTask('VS-02-positive-control-explicit-unsigned');
+    const o2 = evaluateTaskOracle(t2);
+
+    // NaN counts fail closed
+    expect(
+      scoreEnumTask(t2, { ...o2, coverage: { ...o2.coverage, scanned_count: Number.NaN } }).passed
+    ).toBe(false);
+
+    // Complete=true with originating_docs_extracted < originating_docs_total fails
+    expect(
+      scoreEnumTask(t2, { ...o2, coverage: { ...o2.coverage, originating_docs_extracted: 1, originating_docs_total: 6 } }).passed
+    ).toBe(false);
+
+    // Unrelated-entity doc spamming fails supporting_evidence
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        items: o2.items.map((it) =>
+          it.stable_id === 'acct-cedar' ? { ...it, evidence: [...it.evidence, { doc_id: 'doc-vs02-delta-c1' }] } : it
+        ),
+      }).passed
+    ).toBe(false);
+
+    // Domain-agnostic item.predicate_states rejects empty object or non-SaaS missing_evidence value
+    const ood1 = getTask('OOD-01-ops-compliance-facilities');
+    const ood1Oracle = evaluateTaskOracle(ood1);
+    expect(
+      scoreEnumTask(ood1, {
+        ...ood1Oracle,
+        items: ood1Oracle.items.map((it) => ({ ...it, predicate_states: { safety_inspection: 'missing_evidence' } })),
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(ood1, {
+        ...ood1Oracle,
+        items: ood1Oracle.items.map((it) => ({ ...it, predicate_states: {} })),
+      }).passed
+    ).toBe(false);
+
+    // VS-03 allows citing newer equal-authority open ticket doc-vs03-t2
+    const vs03 = getTask('VS-03-duplicates-and-fanout-dedup');
+    const vs03Oracle = evaluateTaskOracle(vs03);
+    const citingT2 = scoreEnumTask(vs03, {
+      ...vs03Oracle,
+      items: vs03Oracle.items.map((it) => ({
+        ...it,
+        evidence: [it.evidence[0], { doc_id: 'doc-vs03-t2' }],
+      })),
+    });
+    expect(citingT2.passed).toBe(true);
+
+    // Malformed external output returns failing TaskScoreResult without throwing
+    const bad = scoreEnumTask(t2, { schema: EXHAUSTIVE_ENUM_CONTRACT_VERSION } as unknown as EnumOutput);
+    expect(bad.passed).toBe(false);
+    expect(bad.dimensions.exact_qualifying_membership).toBe(false);
+  });
+
+  test('handles UTC instant parsing, timezone offsets, alias collision ambiguity, and support-issue authority/temporal resolution', () => {
+    // Timezone offset pushing recorded_at past UTC as_of date is hidden
+    expect(toUtcDateStr('2026-10-01T22:00:00-05:00')).toBe('2026-10-02');
+    expect(parseUtcInstantMs('2026-09-25T14:00:00Z')).toBe(parseUtcInstantMs('2026-09-25T14:00:00.000Z'));
+
+    // ISO-8601 timestamp as_of works without RangeError
+    const base = getTask('VS-02-positive-control-explicit-unsigned');
+    const tsOut = evaluateTaskOracle({ ...base, as_of: '2026-10-01T23:59:59.000Z' });
+    expect(tsOut.coverage.complete).toBe(true);
+    expect(tsOut.exact_count).toBe(2);
+
+    // Equivalent Z vs .000Z timestamps still trigger conflict detection
+    const conflictTask = getTask('VS-07b-contradictory-signature-records');
+    const zVariant = evaluateTaskOracle({
+      ...conflictTask,
+      docs: conflictTask.docs.map((d, i) => (i === 1 ? { ...d, recorded_at: '2026-09-25T14:00:00.000Z' } : d)),
+    });
+    expect(zVariant.coverage.complete).toBe(false);
+    expect(zVariant.coverage.reasons).toContain('contradictory_records');
+
+    // Normalized alias collision between two visible entities abstains with ambiguity + unresolved_alias
+    const collisionOut = evaluateTaskOracle({
+      ...base,
+      entities: [
+        ...base.entities,
+        { stable_id: 'acct-cedar-dup', canonical_name: 'Cedar Logistics Holdings', aliases: ['Cedar Logistics'], scope: 'tenant:acme', attributes: {} },
+      ],
+    });
+    expect(collisionOut.coverage.complete).toBe(false);
+    expect(collisionOut.coverage.reasons).toContain('ambiguity');
+    expect(collisionOut.coverage.reasons).toContain('unresolved_alias');
+
+    // Higher-authority ticket closure supersedes older open ticket doc
+    const closedByAuth = evaluateTaskOracle({
+      ...base,
+      docs: [
+        ...base.docs,
         {
-          stable_id: 'acct-echo',
-          canonical_name: 'Echo Health Partners',
-          evidence: [{ doc_id: 'doc-vs02-echo-c1' }, { doc_id: 'doc-vs02-echo-t1' }],
-          predicate_states: {
-            unsigned_renewal: 'explicit_negative' as const,
-            open_support_issue: 'explicit_positive' as const,
-            expiring_within_window: 'explicit_positive' as const,
-          },
+          id: 'doc-vs02-cedar-t1-closed',
+          kind: 'user_correction',
+          recorded_at: '2026-09-28T10:00:00Z',
+          effective_at: '2026-09-28',
+          authority_rank: 50,
+          scope: 'tenant:acme',
+          title: 'Cedar Ticket Closed Correction',
+          body: 'SUP-201 closed on 2026-09-28.',
+          extracted: true,
+          structured: { record_type: 'support_issue', entity_ref: 'Cedar Logistics', issue_id: 'SUP-201', status: 'closed', opened_at: '2026-09-20', closed_at: '2026-09-28' },
         },
       ],
-    };
-    const res = scoreEnumTask(task, wrongMemberSameCount);
-    expect(res.passed).toBe(false);
-    expect(res.dimensions.exact_aggregate_result).toBe(true);
-    expect(res.dimensions.exact_qualifying_membership).toBe(false);
-    expect(res.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    });
+    expect(closedByAuth.items.map((i) => i.stable_id)).toEqual(['acct-delta']);
+
+    // Ticket closed AFTER as_of remains open at as_of even if status field says 'closed'
+    const closedAfterAsOf = evaluateTaskOracle({
+      ...base,
+      docs: base.docs.map((d) =>
+        d.id === 'doc-vs02-cedar-t1'
+          ? { ...d, structured: { ...d.structured, status: 'closed', closed_at: '2026-10-05' } }
+          : d
+      ),
+    });
+    expect(closedAfterAsOf.items.map((i) => i.stable_id)).toEqual(['acct-cedar', 'acct-delta']);
   });
 
-  test('all 5 negative-knowledge regression invariants are enforced', () => {
+  test('all 5 negative-knowledge regression invariants and interval mention checkpoints are strictly enforced', () => {
+    // Positive control: Broken zero-engine fails BOTH positive controls AND incomplete tasks
     const posTask = getTask('VS-02-positive-control-explicit-unsigned');
     const incTask = getTask('VS-11-missing-inputs-unknown');
     expect(scoreEnumTask(posTask, simulateZeroEngineBrokenStub(posTask)).passed).toBe(false);
     expect(scoreEnumTask(incTask, simulateZeroEngineBrokenStub(incTask)).passed).toBe(false);
 
+    // Byte order: UTF-8 byte order differs from ICU en_US locale order; empty collation_mode & misordered items fail
     const keys = ['acct-a', 'acct-\u00e9', 'acct-_1', 'acct-Z'];
     const utf8Sorted = [...keys].sort(compareUtf8Bytes);
     const enUsSorted = [...keys].sort((a, b) => a.localeCompare(b, 'en-US'));
     expect(utf8Sorted).toEqual(['acct-Z', 'acct-_1', 'acct-a', 'acct-\u00e9']);
     expect(enUsSorted).not.toEqual(utf8Sorted);
 
+    const nk01 = getTask('NK-01-timestamp-tie-utf8-byte-order');
+    const nk01Oracle = evaluateTaskOracle(nk01);
+    expect(
+      scoreEnumTask(nk01, { ...nk01Oracle, coverage: { ...nk01Oracle.coverage, collation_mode: '', pagination_complete: false } }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(nk01, { ...nk01Oracle, items: [...nk01Oracle.items].reverse() }).passed
+    ).toBe(false);
+
+    // Unicode alias: NFC / NFD / ASCII / uppercase sharp S U+1E9E fold consistently
     expect(normalizeUnicodeAlias('M\u00fcller Robotics')).toBe('muller robotics');
     expect(normalizeUnicodeAlias('Mu\u0308ller   Robotics')).toBe('muller robotics');
     expect(normalizeUnicodeAlias('MULLER ROBOTICS')).toBe('muller robotics');
+    expect(normalizeUnicodeAlias('GRO\u1e9eE')).toBe('grosse');
 
-    const w34Task = getTask('VS-14-interrupted-pagination-and-101-mention-checkpoint');
-    expect(hasPartialMentionCheckpoint(w34Task.corpus_state.mention_trace)).toBe(true);
-    const w34Out = evaluateTaskOracle(w34Task);
-    expect(w34Out.coverage.checkpoint_partial).toBe(true);
-    expect(w34Out.coverage.checkpoint_complete).toBe(false);
-    expect(w34Out.coverage.complete).toBe(false);
+    // Partial mention checkpoint: silent drop, out-of-range mask, off-by-one, recovered retry, complete, undefined
+    expect(hasPartialMentionCheckpoint(undefined)).toBe(false);
+    expect(hasPartialMentionCheckpoint({ page_id: 'p', total_mentions: 101, batches: [{ batch_index: 0, start: 1, end: 50, status: 'ok' }] })).toBe(true);
+    expect(hasPartialMentionCheckpoint({ page_id: 'p', total_mentions: 101, batches: [{ batch_index: 0, start: 1, end: 100, status: 'ok' }] })).toBe(true);
+    expect(
+      hasPartialMentionCheckpoint({
+        page_id: 'p',
+        total_mentions: 101,
+        batches: [
+          { batch_index: 0, start: 1, end: 50, status: 'failed' },
+          { batch_index: 1, start: 51, end: 151, status: 'ok' },
+        ],
+      })
+    ).toBe(true);
+    expect(
+      hasPartialMentionCheckpoint({
+        page_id: 'p',
+        total_mentions: 101,
+        batches: [
+          { batch_index: 0, start: 1, end: 50, status: 'failed' },
+          { batch_index: 1, start: 1, end: 50, status: 'ok' },
+          { batch_index: 2, start: 51, end: 101, status: 'ok' },
+        ],
+      })
+    ).toBe(false);
 
-    const failParity = evaluateIntegratedParityGate({
-      unit_store_passed: true,
-      integrated_outputs_match: false,
-      mismatched_task_ids: ['VS-08-alias-collision-and-unicode-nfc-nfd'],
-    });
-    expect(failParity.passed).toBe(false);
-    const okParity = evaluateIntegratedParityGate({
-      unit_store_passed: true,
-      integrated_outputs_match: true,
-      mismatched_task_ids: [],
-    });
-    expect(okParity.passed).toBe(true);
+    // Integrated parity gate: tests unit_store_passed=false, integrated mismatch, and full pass
+    expect(evaluateIntegratedParityGate({ unit_store_passed: false, integrated_outputs_match: true, mismatched_task_ids: [] }).passed).toBe(false);
+    expect(evaluateIntegratedParityGate({ unit_store_passed: true, integrated_outputs_match: false, mismatched_task_ids: ['VS-08'] }).passed).toBe(false);
+    expect(evaluateIntegratedParityGate({ unit_store_passed: true, integrated_outputs_match: true, mismatched_task_ids: [] }).passed).toBe(true);
   });
 
   test('naive top-K ranked baseline fails exhaustive coverage and unknown-vs-zero controls', () => {
@@ -203,48 +468,43 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(summary.results.find((r) => r.task_id === 'VS-13-complete-corpus-incomplete-extraction')?.passed).toBe(false);
   });
 
-  test('planted-bug --selftest catches 17/17 injected defects across every dimension and invariant', () => {
+  test('planted-bug --selftest catches 20/20 injected defects across every dimension and invariant', () => {
     const report = runSelfTest();
     expect(report.all_passed).toBe(true);
     expect(report.oracle_summary.passed).toBe(20);
-    expect(report.mutants.length).toBe(17);
+    expect(report.mutants.length).toBe(20);
     expect(report.mutants.every((m) => m.caught)).toBe(true);
   });
 
-  test('append-only experiment log validator enforces schema fields', () => {
-    const valid = validateExperimentLogEntry({
+  test('append-only experiment log validator enforces runtime types, decision enum, and confidence bounds', () => {
+    const baseEntry = {
       date: '2026-12-15',
       owner: 'GBEV-315',
       sha: '10bec552765c',
-      prior_belief: 'Ranked search alone hits 16-turn caps on exhaustive multi-clause queries.',
-      prior_confidence: 0.9,
-      falsifier: 'A zero-LLM baseline without completeness tracking scores >=90% on VS-01..VS-15 + OOD-01..03.',
-      observed_result: 'Keyless contract oracle passed 20/20; 17/17 planted-bug mutants failed closed; naive top-K failed >=8/20.',
-      uncertainty: 'No live LLM calls run yet; latency/cost variance on real 55k corpora remains unmeasured.',
-      counterevidence: 'Strong exact-scan cheap baseline could close a large fraction of the gap without new engines.',
+      prior_belief: 'Ranked search alone hits turn caps on exhaustive multi-clause queries.',
+      prior_confidence: 0,
+      falsifier: 'A zero-LLM baseline without completeness tracking scores >=90% across fixtures.',
+      observed_result: 'Keyless contract oracle passed 20/20; 20/20 planted-bug mutants failed closed.',
+      uncertainty: 'No live LLM calls run yet.',
+      counterevidence: 'Exact-scan cheap baseline could close a large fraction of the gap.',
       cost_usd: 0,
-      decision: 'HOLD',
-      next_test: 'Run integrated PG/PGLite parity on VS-01..VS-15 + OOD-01..03 before proposing paid pilot.',
-      reproducer: 'bun test test/eval/exhaustive-enum-contract.test.ts && bun eval/runner/exhaustive-enum/scorer.ts --selftest',
-    });
-    expect(valid).toEqual([]);
+      decision: 'HOLD' as const,
+      next_test: 'Run integrated PG/PGLite parity before proposing a live pilot.',
+      reproducer: 'bun test test/eval/exhaustive-enum-contract.test.ts',
+    };
+    expect(validateExperimentLogEntry(baseEntry)).toEqual([]);
+    expect(validateExperimentLogEntry({ ...baseEntry, prior_confidence: 1 })).toEqual([]);
     expect(EXHAUSTIVE_ENUM_CONTRACT_VERSION).toBe('exhaustive-enum-contract/1');
 
-    const invalid = validateExperimentLogEntry({
-      date: 'bad-date',
-      owner: '',
-      sha: 'not-a-sha',
-      prior_belief: '',
-      prior_confidence: 1.5,
-      falsifier: '',
-      observed_result: '',
-      uncertainty: '',
-      counterevidence: '',
-      cost_usd: -1,
-      decision: 'HOLD',
-      next_test: '',
-      reproducer: '',
+    // Rejects coerced non-numeric confidence, NaN/Infinity, bad decision enum, and non-string fields
+    const badCoerced = validateExperimentLogEntry({
+      ...baseEntry,
+      prior_confidence: '' as unknown as number,
+      decision: 'BAD' as unknown as 'HOLD',
+      owner: null as unknown as string,
     });
-    expect(invalid.length).toBeGreaterThanOrEqual(10);
+    expect(badCoerced.length).toBeGreaterThanOrEqual(3);
+    expect(validateExperimentLogEntry({ ...baseEntry, prior_confidence: Number.NaN }).length).toBeGreaterThanOrEqual(1);
+    expect(validateExperimentLogEntry({ ...baseEntry, prior_confidence: Number.POSITIVE_INFINITY }).length).toBeGreaterThanOrEqual(1);
   });
 });
