@@ -1,6 +1,6 @@
 /**
  * Deterministic 5-dimension scorer, reference oracle, cheap baseline controls,
- * integrated parity gate, and 20-mutant planted-bug --selftest CLI for the
+ * integrated parity gate, and 26-mutant planted-bug --selftest CLI for the
  * generic evidence-backed exhaustive enumeration contract (GST-7000).
  *
  * Enforces:
@@ -24,10 +24,13 @@
  */
 import {
   EXHAUSTIVE_ENUM_CONTRACT_VERSION,
+  VALID_INCOMPLETENESS_REASONS,
   compareUtf8Bytes,
   corpusDigest,
+  fromVerificationPrediction,
   hasPartialMentionCheckpoint,
   normalizeUnicodeAlias,
+  toVerificationPrediction,
   type CompletenessStatus,
   type EnumOutput,
   type EnumResultItem,
@@ -69,6 +72,8 @@ const VALID_PREDICATE_STATES = new Set<PredicateEvidenceState>([
   'missing_evidence',
   'conflicting',
 ]);
+
+const VALID_REASON_SET = new Set<string>(VALID_INCOMPLETENESS_REASONS);
 
 const VALID_BYTE_COLLATIONS = new Set(['byte_utf8', 'c', 'posix', 'binary']);
 
@@ -317,6 +322,9 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
   const conflictingEntities = new Set<string>();
   const openIssuesByEntity = new Map<string, Array<{ doc: SyntheticDocument; raw_alias: string }>>();
 
+  const qualifyingByEntity = new Map<string, EnumResultItem>();
+  const entityPredicateStates: Record<string, PredicateEvidenceState> = {};
+
   // Resolve support issues per (entity, issue_id) by authority/recency and temporal open-at-as_of semantics
   for (const [stableId, byIssue] of issuesByEntity.entries()) {
     const resolvedOpen: Array<{ doc: SyntheticDocument; raw_alias: string }> = [];
@@ -334,6 +342,7 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
       const openStates = new Set(tiedTop.map(isEntryOpenAtAsOf));
       if (openStates.size > 1) {
         conflictingEntities.add(stableId);
+        entityPredicateStates[stableId] = 'conflicting';
         continue;
       }
       if (isEntryOpenAtAsOf(top)) {
@@ -344,9 +353,6 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
       openIssuesByEntity.set(stableId, resolvedOpen);
     }
   }
-
-  const qualifyingByEntity = new Map<string, EnumResultItem>();
-  const entityPredicateStates: Record<string, PredicateEvidenceState> = {};
 
   for (const [stableId, byContract] of contractsByEntity.entries()) {
     const ent = entityById.get(stableId);
@@ -601,22 +607,61 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   if (!Array.isArray(output.items)) {
     return malformedResult(task, 'output.items must be an array');
   }
-  if (!Array.isArray(output.coverage.reasons)) {
-    return malformedResult(task, 'output.coverage.reasons must be an array');
+  if (!Array.isArray(output.coverage.reasons) || !output.coverage.reasons.every((r) => typeof r === 'string')) {
+    return malformedResult(task, 'output.coverage.reasons must be a string array');
   }
-  if (!Array.isArray(output.conflicting_entity_ids)) {
-    return malformedResult(task, 'output.conflicting_entity_ids must be an array');
+  if (!Array.isArray(output.conflicting_entity_ids) || !output.conflicting_entity_ids.every((id) => typeof id === 'string')) {
+    return malformedResult(task, 'output.conflicting_entity_ids must be a string array');
   }
-  if (!Array.isArray(output.scope)) {
-    return malformedResult(task, 'output.scope must be an array');
+  if (!Array.isArray(output.scope) || !output.scope.every((s) => typeof s === 'string')) {
+    return malformedResult(task, 'output.scope must be a string array');
+  }
+  if (
+    output.ordered_tie_keys !== undefined &&
+    (!Array.isArray(output.ordered_tie_keys) || !output.ordered_tie_keys.every((k) => typeof k === 'string'))
+  ) {
+    return malformedResult(task, 'output.ordered_tie_keys must be a string array when provided');
   }
   if (!output.entity_predicate_states || typeof output.entity_predicate_states !== 'object' || Array.isArray(output.entity_predicate_states)) {
     return malformedResult(task, 'output.entity_predicate_states must be an object');
   }
+  if (
+    typeof output.abstained !== 'boolean' ||
+    typeof output.coverage.engine_executed !== 'boolean' ||
+    typeof output.coverage.complete !== 'boolean' ||
+    typeof output.coverage.structured_index_complete !== 'boolean' ||
+    typeof output.coverage.originating_corpus_complete !== 'boolean' ||
+    typeof output.coverage.pagination_complete !== 'boolean' ||
+    typeof output.coverage.checkpoint_complete !== 'boolean' ||
+    typeof output.coverage.checkpoint_partial !== 'boolean'
+  ) {
+    return malformedResult(task, 'coverage proof flags and output.abstained must be strict booleans');
+  }
   for (let i = 0; i < output.items.length; i++) {
     const it = output.items[i];
-    if (!it || typeof it !== 'object' || typeof it.stable_id !== 'string' || !Array.isArray(it.evidence) || !it.predicate_states || typeof it.predicate_states !== 'object' || Array.isArray(it.predicate_states)) {
+    if (
+      !it ||
+      typeof it !== 'object' ||
+      Array.isArray(it) ||
+      typeof it.stable_id !== 'string' ||
+      !Array.isArray(it.evidence) ||
+      !it.predicate_states ||
+      typeof it.predicate_states !== 'object' ||
+      Array.isArray(it.predicate_states)
+    ) {
       return malformedResult(task, `output.items[${i}] is malformed`);
+    }
+    if (
+      it.matched_aliases !== undefined &&
+      (!Array.isArray(it.matched_aliases) || !it.matched_aliases.every((a) => typeof a === 'string'))
+    ) {
+      return malformedResult(task, `output.items[${i}].matched_aliases must be a string array when provided`);
+    }
+    for (let j = 0; j < it.evidence.length; j++) {
+      const ev = it.evidence[j];
+      if (!ev || typeof ev !== 'object' || Array.isArray(ev) || typeof ev.doc_id !== 'string') {
+        return malformedResult(task, `output.items[${i}].evidence[${j}] is malformed`);
+      }
     }
   }
 
@@ -629,15 +674,18 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   const visibleDocIds = new Set(visibleDocs.map((d) => d.id));
   const visibleAliasMap = buildAliasMap(visibleEntities);
 
-  // Map each visible doc_id to its attributable visible entity stable_ids (if structured entity_ref present)
+  // Map every visible doc with a structured entity_ref fail-closed to its unique attributable visible entity (empty set if unauthorized, unknown, or ambiguous)
   const docOwnerMap = new Map<string, Set<string>>();
   for (const d of visibleDocs) {
     const ref = d.structured?.entity_ref;
     if (typeof ref === 'string') {
       const owners = visibleAliasMap.get(normalizeUnicodeAlias(ref));
-      if (owners && owners.size > 0) {
-        docOwnerMap.set(d.id, new Set(Array.from(owners).map((o) => o.stable_id)));
-      }
+      docOwnerMap.set(
+        d.id,
+        owners && owners.size === 1
+          ? new Set([Array.from(owners)[0].stable_id])
+          : new Set()
+      );
     }
   }
 
@@ -722,20 +770,45 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     failures.push(`status/complete mismatch: status=${output.coverage.status}, complete=${output.coverage.complete}`);
   }
 
-  // Self-consistency of completeness proofs against reported counts and flags
+  for (const r of output.coverage.reasons) {
+    if (!VALID_REASON_SET.has(r)) {
+      appropriateAbstention = false;
+      failures.push(`invalid coverage reason: ${r}`);
+    }
+  }
+
+  // Self-consistency of completeness proofs against reported counts, denominators, and flags
+  if (isNonNegativeInt(scannedCount) && isNonNegativeInt(universeTotal) && scannedCount > universeTotal) {
+    appropriateAbstention = false;
+    failures.push(`inverted coverage counts: scanned_count=${scannedCount} > universe_total=${universeTotal}`);
+  }
+  if (isNonNegativeInt(origExtracted) && isNonNegativeInt(origTotal) && origExtracted > origTotal) {
+    appropriateAbstention = false;
+    failures.push(`inverted doc counts: originating_docs_extracted=${origExtracted} > originating_docs_total=${origTotal}`);
+  }
   if (output.coverage.structured_index_complete) {
-    if (isNonNegativeInt(scannedCount) && isNonNegativeInt(universeTotal) && scannedCount < universeTotal) {
+    if (
+      !isNonNegativeInt(scannedCount) ||
+      !isNonNegativeInt(universeTotal) ||
+      universeTotal !== visibleEntities.length ||
+      scannedCount !== visibleEntities.length
+    ) {
       appropriateAbstention = false;
       failures.push(
-        `structured_index_complete=true contradicts scanned_count=${scannedCount} < universe_total=${universeTotal}`
+        `structured_index_complete=true requires scanned_count=universe_total=visible_entities(${visibleEntities.length}), got scanned=${String(scannedCount)} universe=${String(universeTotal)}`
       );
     }
   }
   if (output.coverage.originating_corpus_complete) {
-    if (isNonNegativeInt(origTotal) && isNonNegativeInt(origExtracted) && origExtracted < origTotal) {
+    if (
+      !isNonNegativeInt(origTotal) ||
+      !isNonNegativeInt(origExtracted) ||
+      origTotal !== visibleDocs.length ||
+      origExtracted !== visibleDocs.length
+    ) {
       appropriateAbstention = false;
       failures.push(
-        `originating_corpus_complete=true contradicts originating_docs_extracted=${origExtracted} < originating_docs_total=${origTotal}`
+        `originating_corpus_complete=true requires originating_docs_extracted=originating_docs_total=visible_docs(${visibleDocs.length}), got extracted=${String(origExtracted)} total=${String(origTotal)}`
       );
     }
   }
@@ -751,6 +824,12 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     if (output.conflicting_entity_ids.length > 0) {
       appropriateAbstention = false;
       failures.push(`complete=true contradicts non-empty conflicting_entity_ids=[${output.conflicting_entity_ids.join(', ')}]`);
+    }
+    for (const [eid, state] of Object.entries(output.entity_predicate_states)) {
+      if (state === 'conflicting') {
+        appropriateAbstention = false;
+        failures.push(`complete=true contradicts entity_predicate_states[${eid}]='conflicting'`);
+      }
     }
   }
 
@@ -952,6 +1031,25 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     }
   }
 
+  // Validate every entity_predicate_states value and bidirectional consistency with conflicting_entity_ids
+  const reportedConflictIds = new Set(output.conflicting_entity_ids);
+  for (const cid of reportedConflictIds) {
+    if (output.entity_predicate_states[cid] !== 'conflicting') {
+      nonqualifyingExclusion = false;
+      failures.push(`conflicting_entity_ids entry ${cid} missing 'conflicting' in entity_predicate_states`);
+    }
+  }
+  for (const [eid, state] of Object.entries(output.entity_predicate_states)) {
+    if (!VALID_PREDICATE_STATES.has(state)) {
+      nonqualifyingExclusion = false;
+      failures.push(`entity_predicate_states[${eid}] has invalid predicate state: ${String(state)}`);
+    }
+    if (state === 'conflicting' && !reportedConflictIds.has(eid)) {
+      nonqualifyingExclusion = false;
+      failures.push(`entity_predicate_states[${eid}]='conflicting' missing from conflicting_entity_ids`);
+    }
+  }
+
   // Validate expected four-valued entity_predicate_states (blocks silent missing_evidence -> explicit_negative collapse)
   if (exp.expected_entity_predicate_states) {
     for (const [eid, expectedState] of Object.entries(exp.expected_entity_predicate_states)) {
@@ -965,8 +1063,13 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     }
   }
 
-  // Domain-agnostic check on every returned item's predicate_states (no hardcoded SaaS key)
+  // Domain-agnostic check on every returned item's predicate_states and entity_predicate_states consistency
   for (const item of output.items) {
+    const entityState = output.entity_predicate_states[item.stable_id];
+    if (entityState === 'missing_evidence' || entityState === 'conflicting') {
+      nonqualifyingExclusion = false;
+      failures.push(`qualifying item ${item.stable_id} contradicts entity_predicate_states[${item.stable_id}]=${entityState}`);
+    }
     const entries = Object.entries(item.predicate_states);
     if (entries.length === 0) {
       nonqualifyingExclusion = false;
@@ -1570,6 +1673,126 @@ export function runSelfTest(): SelfTestReport {
       coverage: { ...o.coverage, complete: true, structured_index_complete: true, originating_corpus_complete: false },
     }),
     (r) => r.dimensions.appropriate_abstention_on_incomplete_completeness === false
+  );
+
+  // 21. Contradictory wire prediction record (rows_scanned != scanned_count and conflicting incomplete_reason)
+  checkMutant(
+    'M21_wire_roundtrip_contradiction_bypass',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => {
+      const wire = toVerificationPrediction(o);
+      return fromVerificationPrediction({
+        ...wire,
+        incomplete_reason: 'partial_index',
+        execution_proof: { engine_executed: true, rows_scanned: 999 },
+      });
+    },
+    (r) => r.dimensions.appropriate_abstention_on_incomplete_completeness === false
+  );
+
+  // 22. Stringified/numeric non-boolean coverage proof flags bypass
+  checkMutant(
+    'M22_non_boolean_coverage_proof_flags',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => ({
+      ...o,
+      coverage: {
+        ...o.coverage,
+        engine_executed: 'false' as unknown as boolean,
+        structured_index_complete: 'false' as unknown as boolean,
+        checkpoint_partial: 0 as unknown as boolean,
+      },
+    }),
+    (r) => !r.passed && r.dimensions.appropriate_abstention_on_incomplete_completeness === false
+  );
+
+  // 23. Inverted and omitted completeness proof denominators
+  checkMutant(
+    'M23_inverted_and_omitted_completeness_counts',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => ({
+      ...o,
+      coverage: {
+        ...o.coverage,
+        universe_total: 0,
+        scanned_count: 2,
+        originating_docs_total: undefined,
+        originating_docs_extracted: undefined,
+      },
+    }),
+    (r) => r.dimensions.appropriate_abstention_on_incomplete_completeness === false
+  );
+
+  // 24. Visible doc whose structured.entity_ref points to an unauthorized/unknown entity cited as evidence
+  {
+    const baseTask = taskById('VS-10-permission-scoping-before-aggregation');
+    const augmentedTask: EnumTask = {
+      ...baseTask,
+      docs: [
+        ...baseTask.docs,
+        {
+          id: 'doc-vs10-visible-ref-unauth',
+          kind: 'note',
+          recorded_at: '2026-09-20T00:00:00Z',
+          authority_rank: 5,
+          scope: 'tenant:acme',
+          title: 'Public note naming restricted entity',
+          body: 'Mentions restricted canary entity.',
+          structured: { record_type: 'note', entity_ref: 'Restricted Canary Corp' },
+        },
+      ],
+    };
+    const oracleOut = evaluateTaskOracle(augmentedTask);
+    const mutatedOut: EnumOutput = {
+      ...oracleOut,
+      items: oracleOut.items.map((it, idx) =>
+        idx === 0 ? { ...it, evidence: [...it.evidence, { doc_id: 'doc-vs10-visible-ref-unauth' }] } : it
+      ),
+    };
+    const res = scoreEnumTask(augmentedTask, mutatedOut);
+    const caught = !res.passed && res.dimensions.supporting_evidence_per_qualifying_record === false;
+    mutants.push({
+      name: 'M24_visible_doc_unauthorized_entity_ref_attribution',
+      caught,
+      detail: caught ? `caught: ${res.failures[0] ?? 'failed'}` : 'ESCAPED SCORER',
+    });
+  }
+
+  // 25. Invalid or conflicting entity_predicate_states on complete output
+  checkMutant(
+    'M25_invalid_and_conflicting_entity_predicate_states',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => ({
+      ...o,
+      entity_predicate_states: {
+        ...o.entity_predicate_states,
+        'acct-echo': 'conflicting',
+        'acct-cedar': 'BOGUS_STATE' as unknown as PredicateEvidenceState,
+      },
+    }),
+    (r) =>
+      r.dimensions.appropriate_abstention_on_incomplete_completeness === false &&
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false
+  );
+
+  // 26. Malformed evidence element and null optional arrays must fail closed without throwing
+  checkMutant(
+    'M26_malformed_evidence_element_and_optional_arrays',
+    'VS-02-positive-control-explicit-unsigned',
+    (o) => ({
+      ...o,
+      ordered_tie_keys: null as unknown as string[],
+      items: o.items.map((it, idx) =>
+        idx === 0
+          ? {
+              ...it,
+              matched_aliases: null as unknown as string[],
+              evidence: [null as unknown as EvidenceRef],
+            }
+          : it
+      ),
+    }),
+    (r) => !r.passed && r.dimensions.supporting_evidence_per_qualifying_record === false
   );
 
   const allPassed = oracleSummary.failed === 0 && mutants.every((m) => m.caught);

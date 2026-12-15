@@ -468,12 +468,237 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(summary.results.find((r) => r.task_id === 'VS-13-complete-corpus-incomplete-extraction')?.passed).toBe(false);
   });
 
-  test('planted-bug --selftest catches 20/20 injected defects across every dimension and invariant', () => {
+  test('planted-bug --selftest catches 26/26 injected defects across every dimension and invariant', () => {
     const report = runSelfTest();
     expect(report.all_passed).toBe(true);
     expect(report.oracle_summary.passed).toBe(20);
-    expect(report.mutants.length).toBe(20);
+    expect(report.mutants.length).toBe(26);
     expect(report.mutants.every((m) => m.caught)).toBe(true);
+  });
+
+  test('fromVerificationPrediction and scoreEnumTask fail closed on malformed, contradictory, non-boolean, inverted, unauthorized-ref, and conflicting payloads', () => {
+    const t2 = getTask('VS-02-positive-control-explicit-unsigned');
+    const o2 = evaluateTaskOracle(t2);
+    const w2 = toVerificationPrediction(o2);
+
+    // 1. Malformed / contradictory wire records never throw TypeError and always fail closed
+    expect(() => fromVerificationPrediction(null as unknown as typeof w2)).not.toThrow();
+    expect(scoreEnumTask(t2, fromVerificationPrediction(null as unknown as typeof w2)).passed).toBe(false);
+    expect(
+      scoreEnumTask(
+        t2,
+        fromVerificationPrediction({
+          ...w2,
+          execution_proof: null as unknown as typeof w2.execution_proof,
+          scope: null as unknown as string[],
+          reasons: null as unknown as typeof w2.reasons,
+          items: null as unknown as typeof w2.items,
+          ordered_tie_keys: null as unknown as string[],
+        })
+      ).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(
+        t2,
+        fromVerificationPrediction({
+          ...w2,
+          predicate_states: null as unknown as typeof w2.predicate_states,
+        })
+      ).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(
+        t2,
+        fromVerificationPrediction({
+          ...w2,
+          execution_proof: { engine_executed: true, rows_scanned: 999 },
+        })
+      ).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(
+        t2,
+        fromVerificationPrediction({
+          ...w2,
+          incomplete_reason: 'partial_index',
+        })
+      ).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(
+        t2,
+        fromVerificationPrediction({
+          ...w2,
+          coverage_status: 'incomplete',
+        })
+      ).passed
+    ).toBe(false);
+
+    // 2. Malformed item.evidence element and non-array optional fields fail closed without throwing
+    expect(() =>
+      scoreEnumTask(t2, {
+        ...o2,
+        ordered_tie_keys: null as unknown as string[],
+      })
+    ).not.toThrow();
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        ordered_tie_keys: null as unknown as string[],
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        items: o2.items.map((it, idx) => (idx === 0 ? { ...it, matched_aliases: null as unknown as string[] } : it)),
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        items: o2.items.map((it, idx) => (idx === 0 ? { ...it, evidence: [null as unknown as typeof it.evidence[0]] } : it)),
+      }).passed
+    ).toBe(false);
+
+    // 3. Non-boolean coverage proof flags and abstained fail closed (no truthy string/numeric bypass)
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        coverage: {
+          ...o2.coverage,
+          engine_executed: 'false' as unknown as boolean,
+          structured_index_complete: 'false' as unknown as boolean,
+          originating_corpus_complete: 'false' as unknown as boolean,
+          pagination_complete: 'false' as unknown as boolean,
+          checkpoint_complete: 'false' as unknown as boolean,
+          checkpoint_partial: 0 as unknown as boolean,
+        },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        abstained: 0 as unknown as boolean,
+      }).passed
+    ).toBe(false);
+
+    // 4. Inverted, zero, and omitted completeness proof counts fail closed
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        coverage: { ...o2.coverage, universe_total: 0, scanned_count: 2 },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        coverage: { ...o2.coverage, originating_docs_total: 0, originating_docs_extracted: 3 },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        coverage: { ...o2.coverage, universe_total: 0, scanned_count: 0 },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        coverage: { ...o2.coverage, originating_docs_total: undefined, originating_docs_extracted: undefined },
+      }).passed
+    ).toBe(false);
+
+    // 5. Visible document whose entity_ref targets an unauthorized or unknown entity cannot be cited
+    const t10 = getTask('VS-10-permission-scoping-before-aggregation');
+    const t10WithPublicUnauthRef = {
+      ...t10,
+      docs: [
+        ...t10.docs,
+        {
+          id: 'doc-public-ref-unauth',
+          kind: 'note',
+          recorded_at: '2026-09-20T00:00:00Z',
+          authority_rank: 5,
+          scope: 'tenant:acme',
+          title: 'Public note mentioning restricted entity',
+          body: 'Mentions restricted canary.',
+          structured: { record_type: 'note', entity_ref: 'Restricted Canary Corp' },
+        },
+      ],
+    };
+    const o10 = evaluateTaskOracle(t10WithPublicUnauthRef);
+    expect(scoreEnumTask(t10WithPublicUnauthRef, o10).passed).toBe(true);
+    const badAttr = scoreEnumTask(t10WithPublicUnauthRef, {
+      ...o10,
+      items: o10.items.map((it, idx) =>
+        idx === 0 ? { ...it, evidence: [...it.evidence, { doc_id: 'doc-public-ref-unauth' }] } : it
+      ),
+    });
+    expect(badAttr.passed).toBe(false);
+    expect(badAttr.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
+
+    // 6. Invalid, conflicting, or item-contradicting entity_predicate_states fail closed
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        entity_predicate_states: { ...o2.entity_predicate_states, 'acct-echo': 'BOGUS' as unknown as 'explicit_positive' },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        entity_predicate_states: { ...o2.entity_predicate_states, 'acct-echo': 'conflicting' },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        entity_predicate_states: { ...o2.entity_predicate_states, 'acct-cedar': 'missing_evidence' },
+      }).passed
+    ).toBe(false);
+
+    // 7. Oracle tied support-issue conflict sets entity_predicate_states[stableId]='conflicting' and stays self-consistent
+    const tiedIssueTask = {
+      ...t2,
+      id: 'SYNTH-tied-support-issue-conflict',
+      docs: [
+        ...t2.docs,
+        {
+          id: 'doc-vs02-cedar-t-conflict-closed',
+          kind: 'support_issue',
+          recorded_at: '2026-09-20T09:00:00Z',
+          authority_rank: 10,
+          scope: 'tenant:acme',
+          title: 'Equal-authority closed ticket contradicting open ticket',
+          body: 'Support issue SUP-201 marked closed at same authority and instant.',
+          structured: {
+            record_type: 'support_issue',
+            entity_ref: 'Cedar Logistics',
+            issue_id: 'SUP-201',
+            status: 'closed',
+            opened_at: '2026-09-20',
+            closed_at: '2026-09-20',
+          },
+        },
+      ],
+      expected: {
+        ...t2.expected,
+        completeness: 'incomplete' as const,
+        expected_structured_index_complete: false,
+        expected_originating_corpus_complete: true,
+        expected_incompleteness_reasons: ['contradictory_records' as const],
+        expected_ids: [],
+        expected_count: null,
+        expected_conflicting_entity_ids: ['acct-cedar'],
+        expected_entity_predicate_states: { 'acct-cedar': 'conflicting' as const },
+        required_evidence_by_id: undefined,
+        required_evidence_any_by_id: undefined,
+      },
+    };
+    const tiedOracle = evaluateTaskOracle(tiedIssueTask);
+    expect(tiedOracle.conflicting_entity_ids).toContain('acct-cedar');
+    expect(tiedOracle.entity_predicate_states['acct-cedar']).toBe('conflicting');
+    expect(scoreEnumTask(tiedIssueTask, tiedOracle).passed).toBe(true);
   });
 
   test('append-only experiment log validator enforces runtime types, decision enum, and confidence bounds', () => {

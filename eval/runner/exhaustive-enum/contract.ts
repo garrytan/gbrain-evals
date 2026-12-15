@@ -58,18 +58,21 @@ export type CompletenessStatus = 'complete' | 'incomplete';
 
 export type CountStatus = 'exact' | 'unknown';
 
-export type IncompletenessReason =
-  | 'missing_inputs'
-  | 'partial_index'
-  | 'incomplete_extraction'
-  | 'interrupted_pagination'
-  | 'partial_mention_coverage'
-  | 'scope_denied'
-  | 'truncation'
-  | 'unresolved_alias'
-  | 'ambiguity'
-  | 'contradictory_records'
-  | 'engine_unexecuted';
+export const VALID_INCOMPLETENESS_REASONS = [
+  'missing_inputs',
+  'partial_index',
+  'incomplete_extraction',
+  'interrupted_pagination',
+  'partial_mention_coverage',
+  'scope_denied',
+  'truncation',
+  'unresolved_alias',
+  'ambiguity',
+  'contradictory_records',
+  'engine_unexecuted',
+] as const;
+
+export type IncompletenessReason = (typeof VALID_INCOMPLETENESS_REASONS)[number];
 
 export type NegativeKnowledgeInvariant =
   | 'NK_POSITIVE_CONTROL_EXECUTION'
@@ -197,6 +200,7 @@ export interface VerificationPredictionRecord {
   task_id: string;
   as_of: string;
   scope: string[];
+  coverage_status?: CompletenessStatus;
   complete: boolean;
   structured_index_complete: boolean;
   originating_corpus_complete: boolean;
@@ -368,6 +372,10 @@ export interface ExperimentLogEntry {
   supersedes?: string;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
 function cloneEvidenceRef(ev: EvidenceRef): EvidenceRef {
   return { ...ev };
 }
@@ -383,6 +391,7 @@ export function toVerificationPrediction(output: EnumOutput): VerificationPredic
     task_id: output.task_id,
     as_of: output.as_of,
     scope: [...output.scope],
+    coverage_status: output.coverage.status,
     complete: output.coverage.complete,
     structured_index_complete: output.coverage.structured_index_complete,
     originating_corpus_complete: output.coverage.originating_corpus_complete,
@@ -425,51 +434,119 @@ export function toVerificationPrediction(output: EnumOutput): VerificationPredic
   return record;
 }
 
-/** Reconstruct an EnumOutput losslessly from a VerificationPredictionRecord for offline re-scoring. */
+/** Reconstruct an EnumOutput fail-closed from a VerificationPredictionRecord without throwing on malformed wire JSON. */
 export function fromVerificationPrediction(record: VerificationPredictionRecord): EnumOutput {
-  const scanned = record.scanned_count ?? record.execution_proof.rows_scanned;
+  if (!isPlainObject(record)) {
+    return null as unknown as EnumOutput;
+  }
+  const execProof = isPlainObject(record.execution_proof)
+    ? (record.execution_proof as VerificationPredictionRecord['execution_proof'])
+    : null;
+  const hasScannedCount = record.scanned_count !== null && record.scanned_count !== undefined;
+  const hasRowsScanned = execProof !== null && execProof.rows_scanned !== null && execProof.rows_scanned !== undefined;
+  const scannedContradiction =
+    execProof !== null && hasScannedCount && hasRowsScanned && record.scanned_count !== execProof.rows_scanned;
+  const scanned = scannedContradiction
+    ? Number.NaN
+    : hasScannedCount
+      ? record.scanned_count
+      : hasRowsScanned
+        ? execProof.rows_scanned
+        : null;
+
+  const reasons: IncompletenessReason[] = Array.isArray(record.reasons)
+    ? [...record.reasons]
+    : (record.reasons as unknown as IncompletenessReason[]);
+  if (Array.isArray(reasons) && record.incomplete_reason !== undefined) {
+    const expectedJoined = reasons.length > 0 ? reasons.join(',') : null;
+    if (record.incomplete_reason !== expectedJoined) {
+      reasons.push('wire_incomplete_reason_contradiction' as IncompletenessReason);
+    }
+  }
+
+  const coverageStatus: CompletenessStatus =
+    record.coverage_status !== undefined
+      ? record.coverage_status
+      : typeof record.complete === 'boolean'
+        ? (record.complete ? 'complete' : 'incomplete')
+        : (record.complete as unknown as CompletenessStatus);
+
+  const items: EnumResultItem[] = Array.isArray(record.items)
+    ? record.items.map((item) => {
+        if (!isPlainObject(item)) {
+          return item as unknown as EnumResultItem;
+        }
+        const typed = item as VerificationPredictionRecord['items'][number];
+        return {
+          stable_id: typed.entity_id,
+          canonical_name: typed.canonical_name,
+          ...(typed.matched_aliases !== undefined
+            ? {
+                matched_aliases: Array.isArray(typed.matched_aliases)
+                  ? [...typed.matched_aliases]
+                  : (typed.matched_aliases as unknown as string[]),
+              }
+            : {}),
+          ...(typed.join_key !== undefined ? { join_key: typed.join_key } : {}),
+          predicate_states: isPlainObject(typed.predicate_states)
+            ? { ...typed.predicate_states }
+            : (typed.predicate_states as unknown as Record<string, PredicateEvidenceState>),
+          evidence: Array.isArray(typed.evidence)
+            ? typed.evidence.map((ev) => (isPlainObject(ev) ? cloneEvidenceRef(ev as unknown as EvidenceRef) : (ev as unknown as EvidenceRef)))
+            : (typed.evidence as unknown as EvidenceRef[]),
+        };
+      })
+    : (record.items as unknown as EnumResultItem[]);
+
   const output: EnumOutput = {
     schema: record.schema,
     task_id: record.task_id,
     as_of: record.as_of,
-    scope: [...record.scope],
+    scope: Array.isArray(record.scope) ? [...record.scope] : (record.scope as unknown as string[]),
     coverage: {
-      status: record.complete ? 'complete' : 'incomplete',
+      status: coverageStatus,
       complete: record.complete,
       structured_index_complete: record.structured_index_complete,
       originating_corpus_complete: record.originating_corpus_complete,
-      reasons: [...record.reasons],
-      ...(record.eligible_denominator !== null ? { universe_total: record.eligible_denominator } : {}),
-      ...(scanned !== null ? { scanned_count: scanned } : {}),
-      ...(record.originating_docs_total !== null ? { originating_docs_total: record.originating_docs_total } : {}),
-      ...(record.originating_docs_extracted !== null ? { originating_docs_extracted: record.originating_docs_extracted } : {}),
+      reasons,
+      ...(record.eligible_denominator !== null && record.eligible_denominator !== undefined
+        ? { universe_total: record.eligible_denominator }
+        : {}),
+      ...(scanned !== null && scanned !== undefined ? { scanned_count: scanned } : {}),
+      ...(record.originating_docs_total !== null && record.originating_docs_total !== undefined
+        ? { originating_docs_total: record.originating_docs_total }
+        : {}),
+      ...(record.originating_docs_extracted !== null && record.originating_docs_extracted !== undefined
+        ? { originating_docs_extracted: record.originating_docs_extracted }
+        : {}),
       pagination_complete: record.pagination_complete,
       checkpoint_complete: record.checkpoint_complete,
       checkpoint_partial: record.checkpoint_partial,
       collation_mode: record.collation_mode,
-      engine_executed: record.execution_proof.engine_executed,
+      engine_executed: execProof !== null ? execProof.engine_executed : (undefined as unknown as boolean),
       engine_id: record.engine_id,
       corpus_digest: record.corpus_digest,
     },
     count_status: record.count_status,
-    items: record.items.map((item) => ({
-      stable_id: item.entity_id,
-      canonical_name: item.canonical_name,
-      ...(item.matched_aliases !== undefined ? { matched_aliases: [...item.matched_aliases] } : {}),
-      ...(item.join_key !== undefined ? { join_key: item.join_key } : {}),
-      predicate_states: { ...item.predicate_states },
-      evidence: item.evidence.map(cloneEvidenceRef),
-    })),
+    items,
     exact_count: record.count,
     abstained: record.abstained,
-    conflicting_entity_ids: [...record.conflicting_entity_ids],
-    entity_predicate_states: { ...record.predicate_states },
+    conflicting_entity_ids: Array.isArray(record.conflicting_entity_ids)
+      ? [...record.conflicting_entity_ids]
+      : (record.conflicting_entity_ids as unknown as string[]),
+    entity_predicate_states: isPlainObject(record.predicate_states)
+      ? { ...record.predicate_states }
+      : (record.predicate_states as unknown as Record<string, PredicateEvidenceState>),
   };
   if (record.ordered_tie_keys !== undefined) {
-    output.ordered_tie_keys = [...record.ordered_tie_keys];
+    output.ordered_tie_keys = Array.isArray(record.ordered_tie_keys)
+      ? [...record.ordered_tie_keys]
+      : (record.ordered_tie_keys as unknown as string[]);
   }
   if (record.metrics !== undefined) {
-    output.metrics = { ...record.metrics };
+    output.metrics = isPlainObject(record.metrics)
+      ? { ...record.metrics }
+      : (record.metrics as unknown as EnumOutput['metrics']);
   }
   return output;
 }
