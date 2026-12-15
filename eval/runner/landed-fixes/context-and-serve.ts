@@ -10,14 +10,23 @@
  *   rebuild         the checkout directory is deleted and recreated at the same path (a rebuilt container or worktree),
  *                   which gives it a new inode, so the ownership stamp no longer identifies the directory.
  */
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { cliChildEnv, expectThat, step, type CheckContext, type CliBrain, type CliResult, type LandedFixCheck } from '../landed-fix-checks.ts';
 
-const GIT_ENV = { ...process.env, GIT_AUTHOR_NAME: 'Eval Author', GIT_AUTHOR_EMAIL: 'eval@example.com', GIT_COMMITTER_NAME: 'Eval Author', GIT_COMMITTER_EMAIL: 'eval@example.com', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+/**
+ * The environment fixture git runs in: only PATH and locale, a scratch HOME (the repository's parent directory, which lives
+ * under the check's own home), no system or global git config, and none of the caller's GIT_* variables (GIT_DIR,
+ * GIT_WORK_TREE, GIT_INDEX_FILE and friends would point a fixture command at the caller's repository). The commit identity
+ * is passed with -c so it does not depend on any config file.
+ */
+const gitEnv = (cwd: string): Record<string, string> => ({
+  PATH: process.env.PATH ?? '', HOME: dirname(cwd), LANG: 'en_US.UTF-8', TZ: 'UTC', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
+});
+const GIT_IDENTITY = ['-c', 'user.name=Eval Author', '-c', 'user.email=eval@example.com', '-c', 'commit.gpgsign=false'];
 
-const git = (cwd: string, args: readonly string[]): string => execFileSync('git', ['-C', cwd, ...args], { env: GIT_ENV, stdio: ['ignore', 'pipe', 'pipe'] }).toString('utf8').trim();
+const git = (cwd: string, args: readonly string[]): string => execFileSync('git', [...GIT_IDENTITY, '-C', cwd, ...args], { env: gitEnv(cwd), stdio: ['ignore', 'pipe', 'pipe'] }).toString('utf8').trim();
 
 /** The last lines of a CLI result, for failure text. Carries engine_capability_missing through so a refusal reads as NOT COVERED. */
 const tail = (r: CliResult) => `exit ${r.code}: ${`${r.stderr}\n${r.stdout}`.trim().split('\n').slice(-6).join(' | ').slice(0, 700)}`;
@@ -76,7 +85,7 @@ export const contextPackTopicCheck: LandedFixCheck = {
       return (out.cards ?? []).map((c: { slug: string }) => c.slug) as string[];
     };
     const setup = await step(ctx.kind, record, 'three pages written, and a pack naming the exact slug returns that page', async () => {
-      mustRun(brain, `put ${TOPIC_PAGE}`, ['put', TOPIC_PAGE], { input: page('Quartzmint Ledger Design Notes', 'The invoice reconciler runs nightly and Dana owns it.') });
+      mustRun(brain, `put ${TOPIC_PAGE}`, ['put', TOPIC_PAGE], { input: page('Quartzmint Ledger Design Notes', 'The invoice reconciler runs nightly and the reviewer owns it.') });
       mustRun(brain, `put ${BODY_PAGE}`, ['put', BODY_PAGE], { input: page('Weekly sync', 'We agreed to retire the zephyrfield exporter before March.') });
       mustRun(brain, `put ${OTHER_PAGE}`, ['put', OTHER_PAGE], { input: page('Harborlight Rota', 'Who covers the pager on which night.') });
       const slugs = pack([TOPIC_PAGE]);
@@ -148,31 +157,62 @@ export const localExcludeCheck: LandedFixCheck = {
 
 const SERVE_FACT = 'Alpha gateway listens on port 8443';
 
-/** Collects a child's output and lets a caller wait for a line, with a time limit. */
-function lineReader(child: ChildProcess) {
-  let buf = '';
-  const waiters: Array<() => void> = [];
-  child.stdout?.on('data', (d: Buffer) => { buf += d.toString('utf8'); for (const w of waiters.splice(0)) w(); });
-  return async (needle: string, ms = 30_000): Promise<string> => {
-    const end = Date.now() + ms;
-    for (;;) {
-      const nl = buf.split('\n').find((l) => l.includes(needle));
-      if (nl) return nl;
-      if (Date.now() > end) throw new Error(`timed out after ${ms / 1000} s waiting for a line containing ${needle}; got: ${buf.slice(-200)}`);
-      await new Promise<void>((r) => { waiters.push(r); setTimeout(r, 200); });
-    }
-  };
+/** A value as short JSON text for a failure message (never throws, even for undefined). */
+const show = (v: unknown): string => String(JSON.stringify(v)).slice(0, 300);
+
+/** A JSON-RPC message from a line of a child's stdout, or undefined when the line is not one. */
+function rpcOf(line: string): { id?: unknown; error?: unknown; result?: any } | undefined { // eslint-disable-line @typescript-eslint/no-explicit-any
+  try { const m = JSON.parse(line); return m && typeof m === 'object' ? m : undefined; } catch { return undefined; }
 }
 
-/** Spawn a gbrain CLI call without blocking this process (the serve child's stdin only closes when the event loop runs). */
-function spawnCli(ctx: CheckContext, args: readonly string[], env: Record<string, string> = {}) {
-  const child = spawn(process.execPath, [join(ctx.root, 'src/cli.ts'), ...args], { env: cliChildEnv(ctx.home, env), cwd: ctx.home, stdio: ['pipe', 'pipe', 'pipe'] });
-  let out = '';
-  child.stdout?.on('data', (d: Buffer) => { out += d.toString('utf8'); });
-  child.stderr?.on('data', (d: Buffer) => { out += d.toString('utf8'); });
-  const done = new Promise<{ code: number | null; out: string }>((resolve) => { child.on('close', (code) => resolve({ code, out })); });
-  return { child, done, output: () => out };
+/** Wait until `test` is true, polling, with a time limit; the thrown text says what was awaited. */
+async function waitFor(what: string, ms: number, test: () => boolean): Promise<void> {
+  const end = Date.now() + ms;
+  while (!test()) {
+    if (Date.now() > end) throw new Error(`timed out after ${ms / 1000} s waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
+
+/**
+ * Spawn a gbrain CLI call without blocking this process (the serve child's stdin only closes when the event loop runs).
+ * Every child has its own deadline and is killed when it passes, so a hung call cannot outlive the check.
+ */
+function spawnCli(ctx: CheckContext, args: readonly string[], o: { env?: Record<string, string>; preload?: string; deadlineMs: number }) {
+  const argv = [...(o.preload ? ['--preload', o.preload] : []), join(ctx.root, 'src/cli.ts'), ...args];
+  const child = spawn(process.execPath, argv, { env: cliChildEnv(ctx.home, o.env ?? {}), cwd: ctx.home, stdio: ['pipe', 'pipe', 'pipe'] });
+  let stdout = '';
+  let stderr = '';
+  let timedOut = false;
+  child.stdout?.on('data', (d: Buffer) => { stdout += d.toString('utf8'); });
+  child.stderr?.on('data', (d: Buffer) => { stderr += d.toString('utf8'); });
+  const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, o.deadlineMs);
+  const done = new Promise<{ code: number | null; out: string; stdout: string; timedOut: boolean }>((resolve) => {
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code, out: `${stderr}\n${stdout}`.trim(), stdout, timedOut }); });
+  });
+  const kill = () => { clearTimeout(timer); if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); };
+  return { child, done, kill, stdout: () => stdout, output: () => `${stderr}\n${stdout}`.trim() };
+}
+
+/**
+ * A Bun preload that tells this check when a gbrain process has tried the PGLite kernel lock and found it held. It rewrites
+ * `src/core/pglite-lock.ts` as Bun loads it (the same text in the parent of the fix and in master): after each failed
+ * `tryAcquireNativeLock(kernelPath)` it appends a line to the file named by GBRAIN_EVAL_LOCK_HIT_FILE. gbrain itself prints
+ * nothing while it waits for the lock, so this is the only way to see that the archive run is waiting on serve rather than
+ * still starting. If the lock code changes shape the preload throws, which fails the step with a clear message.
+ */
+const LOCK_HIT_PRELOAD = String.raw`import { plugin } from 'bun';
+import { readFileSync } from 'node:fs';
+const NEEDLE = 'const nativeLock = await tryAcquireNativeLock(kernelPath);';
+plugin({ name: 'landed-fix-lock-hit', setup(build) {
+  build.onLoad({ filter: /pglite-lock\.ts$/ }, (args) => {
+    const src = readFileSync(args.path, 'utf8');
+    if (!src.includes(NEEDLE)) throw new Error('landed-fix-lock-hit: tryAcquireNativeLock(kernelPath) not found in ' + args.path);
+    const mark = NEEDLE + ' if (!nativeLock && process.env.GBRAIN_EVAL_LOCK_HIT_FILE) (await import("node:fs")).appendFileSync(process.env.GBRAIN_EVAL_LOCK_HIT_FILE, "held" + String.fromCharCode(10));';
+    return { contents: src.split(NEEDLE).join(mark), loader: 'ts' };
+  });
+} });
+`;
 
 export const serveTeardownCheck: LandedFixCheck = {
   id: 'serve-teardown-archive-waits',
@@ -194,37 +234,68 @@ export const serveTeardownCheck: LandedFixCheck = {
     const dataDir = String(brain.config.database_path ?? '');
     const lockDir = join(dataDir, '.gbrain-lock');
     const archiveArgs = ['transcripts', 'archive', 'run', '--quiet-minutes', '0', '--json'];
-    const serve = spawnCli(ctx, ['serve', '--surface', 'starter', '--advertise', 'verbs']);
-    const read = lineReader(serve.child);
+    const preload = join(ctx.home, 'lock-hit-preload.ts');
+    const hitFile = join(ctx.home, 'archive-lock-hits.log');
+    writeFileSync(preload, LOCK_HIT_PRELOAD);
+    const serve = spawnCli(ctx, ['serve', '--surface', 'starter', '--advertise', 'verbs'], { deadlineMs: 120_000 });
+    const replies = new Map<number, { error?: unknown; result?: any }>(); // eslint-disable-line @typescript-eslint/no-explicit-any
+    let pending = '';
+    serve.child.stdout?.on('data', (d: Buffer) => {
+      pending += d.toString('utf8');
+      const lines = pending.split('\n');
+      pending = lines.pop() ?? '';
+      for (const line of lines) { const m = rpcOf(line); if (m && typeof m.id === 'number') replies.set(m.id, m); }
+    });
     const send = (msg: object) => serve.child.stdin?.write(`${JSON.stringify(msg)}\n`);
+    const reply = async (id: number) => { await waitFor(`the serve reply to request ${id} (output so far: ${serve.output().slice(-200)})`, 30_000, () => replies.has(id)); return replies.get(id)!; };
+    const archives: Array<{ kill: () => void }> = [];
     try {
       const live = await step(ctx.kind, record, 'a live stdio serve answers a remember call and holds the database lock', async () => {
         expectThat(dataDir !== '', 'the PGLite brain config has no database_path');
         send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'landed-fix-check', version: '1' } } });
-        await read('"id":1');
+        const init = await reply(1);
+        expectThat(init.error === undefined && init.result !== undefined, `initialize was refused: ${show(init)}`);
         send({ jsonrpc: '2.0', method: 'notifications/initialized' });
         send({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'remember', arguments: { fact: SERVE_FACT, provenance: 'landed-fix-check' } } });
-        const reply = await read('"id":2');
-        expectThat(!/"isError":\s*true/.test(reply), `remember returned an error: ${reply.slice(0, 300)}`);
+        const remembered = await reply(2);
+        expectThat(remembered.error === undefined, `remember returned a JSON-RPC error: ${show(remembered.error)}`);
+        expectThat(remembered.result !== undefined && remembered.result.isError !== true, `remember reported a tool error: ${show(remembered.result)}`);
         expectThat(existsSync(lockDir), `the serve holds no lock directory at ${lockDir}`);
       }, { control: true });
       if (live.status !== 'pass') return;
       await step(ctx.kind, record, 'while serve stays open, an archive run with no wait is refused as busy', async () => {
-        const arch = spawnCli(ctx, archiveArgs, { GBRAIN_SERVE_TEARDOWN_WAIT_MS: '300' });
+        const arch = spawnCli(ctx, archiveArgs, { env: { GBRAIN_SERVE_TEARDOWN_WAIT_MS: '300' }, deadlineMs: 60_000 });
+        archives.push(arch);
         const r = await arch.done;
+        expectThat(!r.timedOut, `the archive run with a 300 ms wait did not end within 60 s: ${r.out.slice(-300)}`);
         expectThat(r.code !== 0 && /pglite_busy/.test(r.out), `an archive run against a live serve should be refused as pglite_busy, got exit ${r.code}: ${r.out.slice(-300)}`);
       }, { control: true });
-      await step(ctx.kind, record, 'an archive run started while serve is open and serve closing 2 s later archives cleanly', async () => {
-        const arch = spawnCli(ctx, archiveArgs);
+      await step(ctx.kind, record, 'an archive run waiting on the held lock archives cleanly once serve closes', async () => {
+        // Close serve only after the archive process has itself found the lock held (not after a fixed delay), so a slow
+        // start cannot let the run begin after serve is gone. The build under test decides what happens next: the fix waits
+        // for the lock; the parent of the fix refuses with pglite_busy within about a second.
+        writeFileSync(hitFile, '');
+        const arch = spawnCli(ctx, archiveArgs, { env: { GBRAIN_EVAL_LOCK_HIT_FILE: hitFile }, preload, deadlineMs: 90_000 });
+        archives.push(arch);
         const serveExit = new Promise<number | null>((resolve) => { serve.child.on('close', (code) => resolve(code)); });
-        // Cold Bun start takes about 0.7 s, so the archive run reaches the lock while serve still holds it.
-        await new Promise((r) => setTimeout(r, 2_000));
+        let archiveEnded = false;
+        void arch.done.then(() => { archiveEnded = true; });
+        await waitFor(`the archive run to find the database lock held (its output so far: ${arch.output().slice(-300)})`, 30_000, () => archiveEnded || readFileSync(hitFile, 'utf8').includes('held'));
+        const hits = readFileSync(hitFile, 'utf8').split('\n').filter((l) => l === 'held').length;
+        expectThat(hits > 0, `the archive run ended without ever finding the lock held, so it did not run against a live serve: ${arch.output().slice(-300)}`);
+        expectThat(existsSync(lockDir), `the lock directory ${lockDir} was gone when the archive run reached it, so serve was not holding it`);
         serve.child.stdin?.end();
-        const [r, serveCode] = await Promise.all([arch.done, serveExit]);
+        const serveCode = await Promise.race([serveExit, new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 30_000))]);
         expectThat(serveCode === 0, `serve exited ${serveCode} instead of 0 after its input closed: ${serve.output().slice(-300)}`);
+        const r = await arch.done;
+        expectThat(!r.timedOut, `the archive run did not finish within 90 s of serve closing: ${r.out.slice(-300)}`);
         expectThat(!/pglite_busy/.test(r.out), `the archive run hit a busy database while serve was closing: ${r.out.slice(-300)}`);
         expectThat(r.code === 0, `the archive run exited ${r.code}: ${r.out.slice(-300)}`);
-        return `archive run exited 0 and serve exited ${serveCode}`;
+        const at = r.stdout.indexOf('{');
+        expectThat(at >= 0, `the archive run printed no JSON result: ${r.out.slice(-300)}`);
+        const doc = JSON.parse(r.stdout.slice(at));
+        expectThat(doc.mode === 'run' && doc.enabled === true, `the archive run did not report running (mode ${JSON.stringify(doc.mode)}, enabled ${JSON.stringify(doc.enabled)}): ${r.stdout.slice(at, at + 300)}`);
+        return `archive run found the lock held ${hits} time(s), then ran (mode ${doc.mode}) and exited 0; serve exited ${serveCode}`;
       });
       await step(ctx.kind, record, 'the lock is released and the fact written through serve is readable', async () => {
         expectThat(!existsSync(lockDir), `the lock directory ${lockDir} is still there after serve and the archive run ended`);
@@ -232,7 +303,8 @@ export const serveTeardownCheck: LandedFixCheck = {
         expectThat(out.includes('8443'), `recall did not find the fact written through serve: ${out.slice(0, 200)}`);
       }, { control: true });
     } finally {
-      if (serve.child.exitCode === null) serve.child.kill('SIGKILL');
+      serve.kill();
+      for (const a of archives) a.kill();
     }
   },
 };
@@ -302,16 +374,28 @@ export const checkoutRebindCheck: LandedFixCheck = {
       const again = sync(brain, 'code-src');
       expectThat(again.code === 0, `a second sync after the rebind failed, ${tail(again)}`);
     });
-    await step(ctx.kind, record, 'the writable notes checkout is refused without --rebind-checkout (control for the flag step)', async () => {
+    const noteStamp = join(noteRoot, '.gbrain-owner.json');
+    /** The text of the notes page as gbrain serves it, or the failure text when it cannot be read. */
+    const notePage = () => { const r = brain.run(['call', 'get_page', JSON.stringify({ slug: 'notes/a', source_id: 'notes-src', include_content: true })]); return r.code === 0 ? r.stdout : tail(r); };
+    let stampBefore = '';
+    await step(ctx.kind, record, 'the writable notes checkout is refused with recovery_required without --rebind-checkout (control for the flag step)', async () => {
+      expectThat(notePage().includes('first version'), `before the rebuild the notes page does not read "first version": ${notePage().slice(0, 300)}`);
+      stampBefore = readFileSync(noteStamp, 'utf8');
       const ino = rebuildCheckout(noteRoot, 'notes/a.md', '# Alpha\n\nsecond version\n', 'second version', true);
       // The stamp is kept on purpose: only the directory identity changed, as when a backup is restored over the path.
       expectThat(ino.before !== ino.after, `the rebuilt notes checkout kept inode ${ino.before}`);
       const r = sync(brain, 'notes-src');
-      expectThat(r.code !== 0, `a writable source must not rebind by itself, but sync exited 0: ${tail(r)}`);
+      const text = `${r.stderr}\n${r.stdout}`;
+      expectThat(r.code !== 0 && /recovery_required/.test(text) && /inode or birth time changed/.test(text), `a writable source must refuse a rebuilt checkout with recovery_required (its inode or birth time changed), got ${tail(r)}`);
+      expectThat(!notePage().includes('second version'), 'the refused sync still imported the new note text');
     }, { control: true });
-    await step(ctx.kind, record, 'sync --rebind-checkout re-stamps the writable notes checkout and syncs it', async () => {
+    await step(ctx.kind, record, 'sync --rebind-checkout re-stamps the writable notes checkout and imports its new text', async () => {
       const r = sync(brain, 'notes-src', ['--rebind-checkout']);
       expectThat(r.code === 0, `sync --rebind-checkout did not recover, ${tail(r)}`);
+      const stampAfter = existsSync(noteStamp) ? readFileSync(noteStamp, 'utf8') : '';
+      expectThat(stampAfter !== '' && stampAfter !== stampBefore, `the ownership stamp did not change after --rebind-checkout (${stampAfter === '' ? 'missing' : 'identical'})`);
+      const page = notePage();
+      expectThat(page.includes('second version'), `after --rebind-checkout the notes page does not read "second version": ${page.slice(0, 300)}`);
       const again = sync(brain, 'notes-src');
       expectThat(again.code === 0, `a plain sync after the explicit rebind failed, ${tail(again)}`);
     });

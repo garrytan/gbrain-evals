@@ -234,7 +234,8 @@ export const restrictedFactOriginCheck: LandedFixCheck = {
         expectThat(!out.error, `${label} returned an error for the owner: ${out.text.slice(0, 200)}`);
         seen[label] = out.text.includes(OPEN_CROSS);
       }
-      expectThat(Object.values(seen).some(Boolean), `the owner read the open page's fact on none of the surfaces, so a hidden restricted fact proves nothing: ${show(seen)}`);
+      const missing = Object.entries(seen).filter(([, found]) => !found).map(([label]) => label);
+      expectThat(missing.length === 0, `the owner did not read the open page's fact on ${missing.join(', ')}, so a hidden restricted fact there proves nothing: ${show(seen)}`);
       return show(seen);
     }, { control: true });
     await step(ctx.kind, record, 'the owner cannot read the facts extracted from the restricted page', async () => {
@@ -401,7 +402,14 @@ export const slowDuplicateCheck: LandedFixCheck = {
       expectThat(!!dup && dup.why.includes(`#${earlier.id}`), `no cross_entity_duplicate notice naming fact #${earlier.id}: ${show(notices.map((n) => n.code))}`);
       return `fact #${earlier.id} saved, then #${second.id} saved with a duplicate notice naming #${earlier.id}`;
     }, { control: true });
-    await step(ctx.kind, record, `with the near-duplicate lookup stalled ${STALL_S} s on the server, the third save is confirmed within ${BUDGET_MS / 1000} s`, async () => {
+    const stalledSql = (sql: string) => `WITH stall AS (SELECT 0 FROM pg_sleep(${STALL_S})) ${sql} OFFSET (SELECT * FROM stall)`;
+    const isLookup = (sql: string) => sql.includes('f.embedding <=>') && sql.includes('withdrawal_covers_survivor');
+    const raw = engine.executeRaw;
+    // 'record' passes the near-duplicate query through and keeps it; 'stall' rewrites it to sleep first and notes how it ended.
+    let mode: 'off' | 'record' | 'stall' = 'off';
+    let recorded: { sql: string; params?: unknown[] } | undefined;
+    const stallRuns: Array<{ ended: 'completed' | string; ms: number }> = [];
+    const seedEmbeddings = async () => {
       const [col] = await engine.executeRaw<{ dims: number | string }>(`SELECT atttypmod AS dims FROM pg_attribute WHERE attrelid = 'facts'::regclass AND attname = 'embedding'`);
       const dims = Number(col?.dims);
       expectThat(dims > 1, `the facts.embedding column has no fixed size (${show(col)})`);
@@ -413,28 +421,63 @@ export const slowDuplicateCheck: LandedFixCheck = {
           RETURN NEW;
         END $$`);
       await engine.executeRaw('CREATE TRIGGER seed_embedding BEFORE INSERT ON facts FOR EACH ROW EXECUTE FUNCTION seed_test_embedding()');
-      const raw = engine.executeRaw;
-      let stalled = 0;
+    };
+    const install = () => {
       engine.executeRaw = async function <T>(this: BrainEngine, sql: string, params?: unknown[], opts?: Parameters<BrainEngine['executeRaw']>[2]) {
-        if (sql.includes('f.embedding <=>') && sql.includes('withdrawal_covers_survivor')) {
-          stalled++;
-          return raw.call(this, `WITH stall AS (SELECT 0 FROM pg_sleep(${STALL_S})) ${sql} OFFSET (SELECT * FROM stall)`, params, opts) as Promise<T[]>;
+        if (mode !== 'off' && isLookup(sql)) {
+          if (mode === 'record') { recorded ??= { sql, params }; return raw.call(this, sql, params, opts) as Promise<T[]>; }
+          const entered = performance.now();
+          try {
+            const rows = await raw.call(this, stalledSql(sql), params, opts) as T[];
+            stallRuns.push({ ended: 'completed', ms: performance.now() - entered });
+            return rows;
+          } catch (err) {
+            stallRuns.push({ ended: String((err as { code?: string }).code ?? (err as Error).name ?? 'error'), ms: performance.now() - entered });
+            throw err;
+          }
         }
         return raw.call(this, sql, params, opts) as Promise<T[]>;
       } as BrainEngine['executeRaw'];
-      try {
+    };
+    const savedRow = async (id: unknown) => (await raw.call(engine, 'SELECT fact, entity_slug FROM facts WHERE id = $1', [id]))[0] as { fact: string; entity_slug: string } | undefined;
+    try {
+      await step(ctx.kind, record, `the near-duplicate query, rewritten to stall ${STALL_S} s and given no time bound, runs to completion`, async () => {
+        await seedEmbeddings();
+        install();
+        // A different fact: the lookup stops at three matches, so each fact is saved at most three times.
+        const FACT_B = 'Send the monthly digest on the first Monday.';
+        await remember(rememberContext(ctx, [], true), { fact: FACT_B, entity: 'projects/digest-first-example', visibility: 'world', provenance: 'digest session one' });
+        mode = 'record';
+        const third = await remember(rememberContext(ctx, [], true), { fact: FACT_B, entity: 'projects/digest-second-example', visibility: 'world', provenance: 'digest session two' });
+        mode = 'off';
+        expectThat(third.status === 'inserted', `the digest remember returned ${show(third)}`);
+        expectThat(!!recorded, 'the near-duplicate query was never issued, so there is nothing to stall');
+        const entered = performance.now();
+        const rows = await raw.call(engine, stalledSql(recorded!.sql), recorded!.params) as unknown[];
+        const ms = performance.now() - entered;
+        expectThat(Array.isArray(rows) && ms >= STALL_S * 1000 - 500, `the stalled query came back after ${Math.round(ms)} ms, expected about ${STALL_S * 1000} ms`);
+        return `the stalled query completed after ${Math.round(ms)} ms with ${rows.length} row(s)`;
+      }, { control: true });
+      await step(ctx.kind, record, `with the near-duplicate lookup stalled ${STALL_S} s on the server, the third save is confirmed within ${BUDGET_MS / 1000} s and the stalled query is cancelled`, async () => {
+        mode = 'stall';
         const notices: Array<{ code: string; why: string }> = [];
-        const t0 = Date.now();
-        const third = await remember(rememberContext(ctx, notices, true), { fact: FACT, entity: 'projects/third-example', visibility: 'world', provenance: 'third session' });
-        const ms = Date.now() - t0;
-        expectThat(stalled > 0, 'the near-duplicate lookup never ran, so nothing was stalled');
-        expectThat(third.status === 'inserted', `the third remember returned ${show(third)}`);
-        const rows = await raw.call(engine, 'SELECT id FROM facts WHERE fact = $1', [FACT]);
-        expectThat(rows.length === 3, `${rows.length} rows hold the fact, expected 3`);
+        const t0 = performance.now();
+        const saved = await remember(rememberContext(ctx, notices, true), { fact: FACT, entity: 'projects/third-example', visibility: 'world', provenance: 'third session' });
+        const ms = Math.round(performance.now() - t0);
+        mode = 'off';
+        expectThat(stallRuns.length > 0, `the near-duplicate lookup never ran, so nothing was stalled (remember returned ${show(saved)} in ${ms} ms, notices ${show(notices.map((n) => n.code))})`);
+        const run = stallRuns[0]!;
+        expectThat(saved.status === 'inserted', `the third remember returned ${show(saved)}`);
+        const row = await savedRow(saved.id);
+        expectThat(row?.fact === FACT && row.entity_slug === 'projects/third-example', `the saved row #${saved.id} reads ${show(row)}`);
+        expectThat(run.ended === '57014' || run.ended === '55P03', `the stalled query ${run.ended === 'completed' ? `ran to completion after ${Math.round(run.ms)} ms` : `ended with ${run.ended}`} instead of being cancelled by the server (statement timeout 57014)`);
+        expectThat(run.ms < STALL_S * 1000 - 1500, `the stalled query was cancelled only after ${Math.round(run.ms)} ms`);
         expectThat(ms <= BUDGET_MS, `the third remember took ${ms} ms with the lookup stalled ${STALL_S} s (limit ${BUDGET_MS} ms)`);
-        return `confirmed in ${ms} ms, the stalled lookup ran ${stalled} time(s)`;
-      } finally { engine.executeRaw = raw; }
-    });
+        const active = await raw.call(engine, `SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%pg_sleep%'`, []) as unknown[];
+        expectThat(active.length === 0, `${active.length} stalled statement(s) still run on the server`);
+        return `fact #${saved.id} confirmed in ${ms} ms; the stalled query was cancelled with ${run.ended} after ${Math.round(run.ms)} ms`;
+      });
+    } finally { engine.executeRaw = raw; }
   },
 };
 

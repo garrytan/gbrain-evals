@@ -15,16 +15,19 @@
  * Statuses, per check and per step:
  *   pass                            the behavior held.
  *   fail                            the behavior broke, a control failed, or the check hung past its time limit.
- *   engine_not_supported_by_runner  the engine refused a step with its typed engine_capability_missing (the Rust
- *                                   engine's raw SQL refusal included), refuses every remote caller, or the check
+ *   engine_not_supported_by_runner  the Rust engine refused a step with gbrain's typed engine_capability_missing
+ *                                   (its raw SQL refusal included; the same refusal on PGLite or Postgres is a fail),
+ *                                   or the check
  *                                   declares that this engine skips the code path silently (so an unchanged answer
  *                                   would prove nothing). Reported as NOT COVERED, never a pass and never a fail.
  * A check takes its worst step: fail, then engine_not_supported_by_runner, then pass.
  *
  * Exit 0 when every check passed, 1 when one failed, 69 (EVAL_ENGINE_REFUSED_EXIT) when none failed but the engine could
  * not open or a check was not covered. A harness error also exits 1. No model or embedding call is made: every write
- * is keyword-only with embeddings disabled, provider keys are removed from the environment, and a fetch guard refuses
- * any request that leaves the machine (the count is printed).
+ * is keyword-only with embeddings disabled, and provider keys are removed from the environment (CLI children get an
+ * allowlisted environment with none). A fetch guard in this process refuses any request that leaves the machine and
+ * any redirect (the count is printed); it does not reach CLI child processes, which rely on the missing keys. GIT_*
+ * variables are removed so fixture git commands stay inside their scratch directories.
  */
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -109,6 +112,17 @@ export function checkStatus(steps: readonly CheckStep[]): CheckStatus {
   return steps.reduce<CheckStatus>((worst, s) => (RANK[s.status] > RANK[worst] ? s.status : worst), 'pass');
 }
 
+/**
+ * Whether an error is gbrain's typed engine refusal on the Rust engine. Only the Rust engine refuses members today, so
+ * the same refusal on PGLite or Postgres is a real failure, never NOT COVERED. Text-only errors (CLI output, MCP tool
+ * errors) count only when they carry gbrain's refusal sentence, not merely the code name.
+ */
+export const REFUSAL_TEXT = /engine_capability_missing\]?:?\s*This brain's engine does not support/;
+export function isEngineRefusal(kind: EvalEngineKind, e: unknown): boolean {
+  if (kind !== 'rust') return false;
+  return isCapabilityMissing(e) || REFUSAL_TEXT.test(e instanceof Error ? e.message : String(e));
+}
+
 export const oneLine = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/\s+/g, ' ').trim().slice(0, 500);
 
 /**
@@ -123,7 +137,7 @@ export async function step(kind: EvalEngineKind, record: (s: CheckStep) => void,
     const got = await body();
     out = typeof got === 'object' && got ? got : { step: name, status: 'pass', detail: typeof got === 'string' ? got : 'held' };
   } catch (e) {
-    out = isCapabilityMissing(e) || /engine_capability_missing/.test(oneLine(e))
+    out = isEngineRefusal(kind, e)
       ? { step: name, status: ENGINE_NOT_SUPPORTED_BY_RUNNER, detail: `NOT COVERED: the ${kind} engine refused with engine_capability_missing: ${oneLine(e)}` }
       : { step: name, status: 'fail', detail: `${o.control ? 'control failed, so the probe cannot be judged: ' : ''}${oneLine(e)}` };
   }
@@ -157,8 +171,10 @@ const noCliBrain: OpenCliBrain = async () => { throw new Error('this run has no 
 
 /**
  * Run each check on a fresh brain from `open`, under its own GBRAIN_HOME (gbrain keeps host identity, locks and config
- * there), with its time limit. A hung check is a fail and its brain is not closed. A check that declares this engine in
- * `notCoveredOn` is not run and reports NOT COVERED with its reason.
+ * there), with its time limit. The limit is checked while the check awaits; a blocking CLI call is bounded by its own
+ * kill deadline instead. A hung check is a fail: its brain and CLI brain get a bounded cleanup, and every later check
+ * reports "not run" (a fail), because the hung work may still be running in this process. A check that declares this
+ * engine in `notCoveredOn` is not run and reports NOT COVERED with its reason.
  */
 export async function runLandedFixChecks(o: { kind: EvalEngineKind; root?: string; checks: readonly LandedFixCheck[]; open: OpenEngine; openCli?: OpenCliBrain; load: CheckContext['load'] }): Promise<CheckResult[]> {
   const results: CheckResult[] = [];
@@ -197,18 +213,32 @@ export async function runLandedFixChecks(o: { kind: EvalEngineKind; root?: strin
         steps.push({ step: 'time limit', status: 'fail', detail: `hang: the check did not finish within ${limit / 1000} s` });
       }
     } catch (e) {
-      steps.push({ step: 'harness', status: isCapabilityMissing(e) ? ENGINE_NOT_SUPPORTED_BY_RUNNER : 'fail', detail: oneLine(e) });
+      steps.push({ step: 'harness', status: isEngineRefusal(o.kind, e) ? ENGINE_NOT_SUPPORTED_BY_RUNNER : 'fail', detail: oneLine(e) });
     } finally {
       clearTimeout(timer);
     }
-    if (!hung && brain) {
+    if (hung) {
+      // The hung work may still be running in this process, so no later check may share the process with it. Try a
+      // bounded cleanup of what this check opened, then report every remaining check as not run (a fail).
+      const bounded = (p: Promise<unknown>) => Promise.race([p.catch(() => {}), new Promise((r) => setTimeout(r, 15_000))]);
+      if (cli) await bounded((cli as { drop(): Promise<void> }).drop());
+      if (brain) await bounded((brain as { close(): Promise<void> }).close());
+      for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      results.push({ id: check.id, title: check.title, bug: check.bug, fix: check.fix, engine: o.kind, status: checkStatus(steps), ms: Date.now() - t0, steps });
+      for (const rest of o.checks.slice(o.checks.indexOf(check) + 1)) {
+        results.push({ id: rest.id, title: rest.title, bug: rest.bug, fix: rest.fix, engine: o.kind, status: 'fail', ms: 0,
+          steps: [{ step: 'not run', status: 'fail', detail: `not run: ${check.id} hung earlier in this process; run it alone with --only ${rest.id}` }] });
+      }
+      return results;
+    }
+    if (brain) {
       const persistence = await o.load<{ disposePersistenceConsumer?(e: BrainEngine): Promise<void> }>('src/core/persistence/service.ts').catch(() => ({}));
       await (persistence as { disposePersistenceConsumer?(e: BrainEngine): Promise<void> }).disposePersistenceConsumer?.((brain as { engine: BrainEngine }).engine).catch(() => {});
       await (brain as { close(): Promise<void> }).close().catch(() => {});
     }
-    if (!hung && cli) await (cli as { drop(): Promise<void> }).drop().catch(() => {});
+    if (cli) await (cli as { drop(): Promise<void> }).drop().catch(() => {});
     for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
-    if (!hung) rmSync(home, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
     results.push({ id: check.id, title: check.title, bug: check.bug, fix: check.fix, engine: o.kind, status: checkStatus(steps), ms: Date.now() - t0, steps });
   }
   return results;
@@ -218,7 +248,7 @@ export async function runLandedFixChecks(o: { kind: EvalEngineKind; root?: strin
 export function cliChildEnv(home: string, extra: Record<string, string> = {}): Record<string, string> {
   const env: Record<string, string> = {
     PATH: process.env.PATH ?? '', HOME: home, GBRAIN_HOME: home, GBRAIN_SKIP_STARTUP_HOOKS: '1', GBRAIN_EMBEDDING_DISABLED: '1',
-    TZ: 'UTC', LANG: 'en_US.UTF-8', NO_COLOR: '1', ...rustEngineEnv(),
+    TZ: 'UTC', LANG: 'en_US.UTF-8', NO_COLOR: '1', GIT_CONFIG_NOSYSTEM: '1', ...rustEngineEnv(),
   };
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
   return { ...env, ...extra };
@@ -252,17 +282,17 @@ export function cliBrainFactory(gut: GbrainUnderTest, kind: EvalEngineKind, pgAd
       config,
       run(args, ro = {}) {
         const r = spawnSync(process.execPath, [join(gut.root, 'src/cli.ts'), ...args], {
-          env: cliChildEnv(home, ro.env), cwd: ro.cwd ?? home, encoding: 'utf8', input: ro.input, timeout: ro.timeoutMs ?? 120_000,
+          env: cliChildEnv(home, ro.env), cwd: ro.cwd ?? home, encoding: 'utf8', input: ro.input, timeout: ro.timeoutMs ?? 120_000, killSignal: 'SIGKILL',
         });
         return { code: r.status, stdout: r.stdout ?? '', stderr: `${r.stderr ?? ''}${r.error ? `\n[spawn] ${r.error.message}` : ''}` };
       },
     };
-    const init = brain.run(['init', '--migrate-only', '--non-interactive'], { timeoutMs: 300_000 });
+    const init = brain.run(['init', '--migrate-only', '--non-interactive'], { timeoutMs: 150_000 });
     if (init.code !== 0) {
       await drop();
       const out = `${init.stderr}\n${init.stdout}`;
       const tail = out.trim().split('\n').slice(-6).join(' | ').slice(0, 600);
-      if (/engine_capability_missing/.test(out)) throw Object.assign(new Error(`gbrain init on a ${kind} CLI brain: ${tail}`), { code: 'engine_capability_missing' });
+      if (kind === 'rust' && REFUSAL_TEXT.test(out)) throw Object.assign(new Error(`gbrain init on a ${kind} CLI brain: ${tail}`), { code: 'engine_capability_missing' });
       throw new Error(`gbrain init --migrate-only on a ${kind} CLI brain exited ${init.code}: ${tail}`);
     }
     return { brain, drop };
@@ -291,7 +321,7 @@ export function renderResults(results: readonly CheckResult[]): string {
 export function isLoopbackUrl(url: string): boolean {
   try {
     const host = new URL(url).hostname.replace(/^\[|\]$/g, '');
-    return host === 'localhost' || host === '::1' || /^127\./.test(host);
+    return host === 'localhost' || host === '::1' || /^127(\.\d{1,3}){3}$/.test(host);
   } catch {
     return false;
   }
@@ -309,7 +339,7 @@ export function installNetworkGuard(): { blocked: string[] } {
       state.blocked.push(host);
       throw new Error(`landed-fix-checks: network call to ${host} refused (keyless run)`);
     }
-    return real(input, init);
+    return real(input, { ...init, redirect: 'error' });
   }) as typeof fetch;
   globalThis.fetch = Object.assign(guarded, real);
   return state;
@@ -324,6 +354,17 @@ export function stripProviderKeys(env: Record<string, string | undefined> = proc
   return removed;
 }
 
+/**
+ * Git variables a hook or shell can set (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_CONFIG_*) would point a check's
+ * fixture `git -C <scratch>` at the caller's repository; remove them, and system config, before any check runs.
+ */
+export function stripGitEnv(env: Record<string, string | undefined> = process.env): string[] {
+  const removed = Object.keys(env).filter((k) => k.startsWith('GIT_'));
+  for (const k of removed) delete env[k];
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  return removed;
+}
+
 // ─── CLI ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 function flag(argv: readonly string[], name: string): string | undefined {
@@ -333,8 +374,9 @@ function flag(argv: readonly string[], name: string): string | undefined {
 }
 
 export function selectChecks(all: readonly LandedFixCheck[], only: string | undefined): LandedFixCheck[] {
-  if (!only) return [...all];
+  if (only === undefined) return [...all];
   const want = only.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!want.length) throw new Error('--only names no check; give one or more check ids, comma-separated');
   const unknown = want.filter((id) => !all.some((c) => c.id === id));
   if (unknown.length) throw new Error(`--only names unknown checks: ${unknown.join(', ')}. Known: ${all.map((c) => c.id).join(', ')}`);
   return all.filter((c) => want.includes(c.id));
@@ -342,6 +384,7 @@ export function selectChecks(all: readonly LandedFixCheck[], only: string | unde
 
 async function main(argv: string[]): Promise<number> {
   stripProviderKeys();
+  stripGitEnv();
   process.env.GBRAIN_EMBEDDING_DISABLED = '1';
   const guard = installNetworkGuard();
   const kind = evalEngineKind();

@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from 'bun:test';
 import {
-  ENGINE_NOT_SUPPORTED_BY_RUNNER, checkStatus, exitCodeFor, runLandedFixChecks, selectChecks, step,
+  ENGINE_NOT_SUPPORTED_BY_RUNNER, checkStatus, exitCodeFor, isEngineRefusal, isLoopbackUrl, runLandedFixChecks, selectChecks, step, stripGitEnv,
   type CheckResult, type CheckStep, type LandedFixCheck,
 } from '../../eval/runner/landed-fix-checks.ts';
 import { LANDED_FIX_CHECKS } from '../../eval/runner/landed-fixes/index.ts';
@@ -97,6 +97,44 @@ describe('landed-fix checks: accounting', () => {
     expect(dropped).toBe(1);
   });
 
+  test('an engine refusal is NOT COVERED only on rust, and only with gbrain\'s refusal sentence', async () => {
+    const typed = Object.assign(new Error('nope'), { code: 'engine_capability_missing' });
+    const cli = new Error("put failed: Error [engine_capability_missing]: This brain's engine does not support executeRaw yet");
+    expect(isEngineRefusal('rust', typed)).toBe(true);
+    expect(isEngineRefusal('rust', cli)).toBe(true);
+    expect(isEngineRefusal('rust', new Error('migration failed near engine_capability_missing table'))).toBe(false);
+    expect(isEngineRefusal('pglite', typed)).toBe(false);
+    expect(isEngineRefusal('postgres', cli)).toBe(false);
+    const steps: CheckStep[] = [];
+    await step('postgres', (x) => steps.push(x), 'refused on postgres', async () => { throw typed; });
+    expect(steps[0].status).toBe('fail');
+  });
+
+  test('git variables are removed and system config is off; loopback means exactly localhost, ::1 or 127.x.y.z', () => {
+    const env: Record<string, string | undefined> = { GIT_DIR: '/x/.git', GIT_WORK_TREE: '/x', PATH: '/bin' };
+    expect(stripGitEnv(env).sort()).toEqual(['GIT_DIR', 'GIT_WORK_TREE']);
+    expect(env).toEqual({ PATH: '/bin', GIT_CONFIG_NOSYSTEM: '1' });
+    expect(isLoopbackUrl('http://127.0.0.1:8080/x')).toBe(true);
+    expect(isLoopbackUrl('http://[::1]/')).toBe(true);
+    expect(isLoopbackUrl('http://127.attacker.example/')).toBe(false);
+    expect(isLoopbackUrl('https://api.example.com/')).toBe(false);
+  });
+
+  test('a hung check stops the run: later checks report not run, as fails', async () => {
+    let ranLater = false;
+    const results = await runLandedFixChecks({
+      kind: 'pglite',
+      checks: [
+        { id: 'hangs', title: 't', bug: 'b', fix: FIX, timeoutMs: 50, run: () => new Promise(() => {}) },
+        { id: 'later', title: 't', bug: 'b', fix: FIX, async run(_c, record) { ranLater = true; record(s('pass')); } },
+      ],
+      open: noEngine, load: async <T,>() => ({}) as T,
+    });
+    expect(results.map(r => [r.id, r.status])).toEqual([['hangs', 'fail'], ['later', 'fail']]);
+    expect(results[1].steps[0].detail).toContain('not run');
+    expect(ranLater).toBe(false);
+  });
+
   test('a check that hangs past its limit fails as a hang', async () => {
     const [r] = await runLandedFixChecks({
       kind: 'pglite', checks: [{ id: 'slow', title: 'slow', bug: 'slow', fix: FIX, timeoutMs: 50, run: () => new Promise(() => {}) }],
@@ -130,5 +168,7 @@ describe('landed-fix checks: catalog', () => {
   test('--only picks named checks and refuses an unknown id', () => {
     expect(selectChecks(LANDED_FIX_CHECKS, undefined)).toHaveLength(LANDED_FIX_CHECKS.length);
     expect(() => selectChecks(LANDED_FIX_CHECKS, 'nope')).toThrow('unknown checks: nope');
+    expect(() => selectChecks(LANDED_FIX_CHECKS, ',')).toThrow('names no check');
+    expect(() => selectChecks(LANDED_FIX_CHECKS, '')).toThrow('names no check');
   });
 });

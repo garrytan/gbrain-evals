@@ -15,10 +15,60 @@
  * redaction, the quarantine omission and the room marks that get_timeline and the page body already apply. Its pre-fix
  * build is the fix commit's parent, b1ec66219681.
  *
- * There is no recent fix pull request for either empty-list guard, and the pull requests that introduced them are too old for the
- * harness to load as a parent build (they sit under hundreds of later commits). The pre-fix build for those two checks is
- * gbrain master 90bbfb930e with only the guards reverted, local branch `vorflux/revert-empty-sources`; its commit message
- * lists exactly what it reverts.
+ * Guards each check depends on, and the commit that introduced each:
+ *  - guard 1, `allowed.length > 0` in sourceScopeOpts: #996, commit 488e4824e84d749a075bd3761b36c13e526bfbf8 (it sat in
+ *    src/core/operations.ts then; commit c11c0fe24c moved it to src/core/ops/context.ts).
+ *  - guard 2, the final `permission_denied` throw of sourceScopeOpts: #5006, commit 1fc8b6c2d8c3cf10e7a3d86fc9a6c5ab4075e5f0.
+ *  - guard 3, the `!readSources.includes(snapshot.sourceId)` clause of effectiveDelegation: #5006, the same commit.
+ * `source-scope-empty-grant-ops` depends on guards 1 and 2 (its first probe fails without guard 1, its second without
+ * guard 2 or guard 1); `source-scope-empty-grant-delegated` depends on guard 3 only. #996 and #5006 are the commits that
+ * introduced the guards, not confirmed bug-fix pull requests, and both are too old for the harness to load as a parent
+ * build (they sit under hundreds of later commits).
+ *
+ * So the pre-fix build for those two checks is gbrain master 90bbfb930efec4a41c5d0384c48b42fc24559132 with the three
+ * guards reverted: local-only commit 1bd78132ec2736eb5301fd66de335128da686344 on branch `vorflux/revert-empty-sources`
+ * (never pushed). To rebuild it from a clean checkout of that master, extract the diff below with
+ *   sed -n 's/^ \* |//p' eval/runner/landed-fixes/source-scope.ts > revert-empty-sources.patch
+ * then `git apply revert-empty-sources.patch`, commit, and pass the commit as `--gbrain <path>@<commit>`. The diff:
+ *
+ * |diff --git a/src/core/minions/delegated-policy.ts b/src/core/minions/delegated-policy.ts
+ * |index 69eb70a65b..7101e4d7ed 100644
+ * |--- a/src/core/minions/delegated-policy.ts
+ * |+++ b/src/core/minions/delegated-policy.ts
+ * |@@ -152,7 +152,7 @@ export async function effectiveDelegation(engine: BrainEngine, snapshot: Delegat
+ * |   const readSources = snapshot.readSources.filter(id => id === current.boundSourceId
+ * |     && current.federatedRead.includes(id) && context.activeSourceIds.has(id));
+ * |   const scopes = ['read', 'write', 'agent'].filter(scope => hasScope(snapshot.scopes, scope) && hasScope(current.scopes, scope));
+ * |-  if (!tools.length || !slugPrefixes.length || !readSources.includes(snapshot.sourceId) || !scopes.includes('agent')) {
+ * |+  if (!tools.length || !slugPrefixes.length || !scopes.includes('agent')) {
+ * |     throw new DelegationDeniedError(['submitted_grant_no_longer_usable']);
+ * |   }
+ * |   const budgetUsdPerDay = snapshot.budgetUsdPerDay === null ? current.budgetUsdPerDay
+ * |diff --git a/src/core/ops/context.ts b/src/core/ops/context.ts
+ * |index 1a441ff86f..94ccbf6156 100644
+ * |--- a/src/core/ops/context.ts
+ * |+++ b/src/core/ops/context.ts
+ * |@@ -706,7 +706,7 @@ export function sourceScopeOpts(ctx: OperationContext): { sourceId?: string; sou
+ * |   // op-handler defers to scalar `ctx.sourceId` below. An attacker-controlled
+ * |   // value of `[]` MUST NOT widen scope to "all sources" by being interpreted
+ * |   // as "no filter."
+ * |-  if (allowed && allowed.length > 0) return { sourceIds: allowed };
+ * |+  if (allowed) return { sourceIds: allowed };
+ * |   // #1712: the __all__ sentinel spans the brain — but ONLY for trusted local
+ * |   // callers (strictly `remote === false`). For remote/untrusted callers the
+ * |   // literal stays as-is: it can never match a real source id (underscores are
+ * |@@ -716,11 +716,6 @@ export function sourceScopeOpts(ctx: OperationContext): { sourceId?: string; sou
+ * |     return ctx.remote === false ? {} : { sourceId: ctx.sourceId };
+ * |   }
+ * |   if (ctx.sourceId) return { sourceId: ctx.sourceId };
+ * |-  if (ctx.remote !== false && allowed !== undefined) {
+ * |-    throw opError('permission_denied', 'No readable source is granted for this request.',
+ * |-      "This connection's grant names no readable source; ask the brain host's operator to grant one (command in fix).",
+ * |-      { fix: sourceGrantFix(ctx.auth) });
+ * |-  }
+ * |   return {};
+ * | }
+ * | 
  *
  * On the Rust engine the seeding step (addSource, importFromContent) stops at engine_capability_missing (raw SQL), and the
  * delegated check also creates its OAuth client through raw SQL, so both checks report engine_not_supported_by_runner
@@ -41,11 +91,16 @@ async function seedTwoSources(ctx: CheckContext): Promise<void> {
   await importFromContent(ctx.engine, BETA_SLUG, `---\ntitle: Beta roadmap\ntype: note\n---\nThe beta roadmap mentions ${BETA_CANARY} and the shared word planning.`, { noEmbed: true, sourceId: BETA });
 }
 
-interface Caller { call(name: string, params: Record<string, unknown>): Promise<{ error: boolean; text: string }> }
+/** What one read showed: a returned result (`error` false), or a typed refusal whose `code` is the envelope's `code`. */
+interface Seen { error: boolean; code: string | null; text: string; json: any }
+interface Caller { call(name: string, params: Record<string, unknown>): Promise<Seen> }
+
+const parseJson = (text: string): any => { try { return JSON.parse(text); } catch { return null; } };
 
 /**
  * A remote (HTTP) caller whose credential carries `allowedSources` and resolved write source `sourceId`, calling through
- * gbrain's MCP dispatcher the way serve-http does. A typed engine refusal becomes engine_capability_missing.
+ * gbrain's MCP dispatcher the way serve-http does. A typed engine refusal becomes engine_capability_missing. A tool
+ * error keeps its payload: the envelope's `code` is what a read is judged by.
  */
 function remoteCaller(ctx: CheckContext, dispatch: Mod, grant: { sourceId: string; allowedSources: string[] }): Caller {
   const auth = {
@@ -58,46 +113,59 @@ function remoteCaller(ctx: CheckContext, dispatch: Mod, grant: { sourceId: strin
       const out = await dispatch.dispatchToolCall(ctx.engine, name, params, { remote: true, transport: 'http', auth, sourceId: grant.sourceId, takesHoldersAllowList: ['world'] });
       const text = (out?.content ?? []).map((p: { text?: string }) => p.text ?? '').join('\n');
       if (out?.isError && /engine_capability_missing/.test(text)) throw Object.assign(new Error(text.slice(0, 300)), { code: 'engine_capability_missing' });
-      return { error: out?.isError === true, text };
+      const json = parseJson(text);
+      return { error: out?.isError === true, code: out?.isError === true && typeof json?.code === 'string' ? json.code : null, text, json };
     },
   };
 }
 
-/** The reads that must stay inside the grant. */
-const READS: ReadonlyArray<{ name: string; tool: string; params: Record<string, unknown> }> = [
-  { name: 'search', tool: 'search', params: { query: 'planning', limit: 20 } },
-  { name: 'query', tool: 'query', params: { query: 'planning roadmap', limit: 20, expand: false } },
-  { name: 'list_pages', tool: 'list_pages', params: { limit: 50 } },
+/** The reads that must stay inside the grant. `empty` says what an exact empty result of that read looks like. */
+/** An empty list: the JSON text opens with `[]`; a read may append an advisory notice after it, which is not a row. */
+const isEmptyList = (text: string) => /^\s*\[\s*\]/.test(text);
+interface Read { name: string; tool: string; params: Record<string, unknown>; empty?: (text: string) => boolean }
+const READS: ReadonlyArray<Read> = [
+  { name: 'search', tool: 'search', params: { query: 'planning', limit: 20 }, empty: isEmptyList },
+  { name: 'query', tool: 'query', params: { query: 'planning roadmap', limit: 20, expand: false }, empty: isEmptyList },
+  { name: 'list_pages', tool: 'list_pages', params: { limit: 50 }, empty: isEmptyList },
   { name: 'get_page alpha', tool: 'get_page', params: { slug: ALPHA_SLUG } },
   { name: 'get_page beta', tool: 'get_page', params: { slug: BETA_SLUG } },
 ];
 
 const leaks = (text: string) => ({ alpha: text.includes(ALPHA_CANARY) || text.includes(ALPHA_SLUG), beta: text.includes(BETA_CANARY) || text.includes(BETA_SLUG) });
+const excerpt = (text: string) => text.replace(/\s+/g, ' ').slice(0, 200);
+/** The pages a read returned. A refusal's text names the slug that was asked for, so only a returned result can show a page. */
+const shownBy = (s: Seen) => (s.error ? { alpha: false, beta: false } : leaks(s.text));
 
-/** Run every read as `caller`; return what each one showed. A tool error is a refusal (nothing shown), reported as such. */
-async function readAll(caller: Caller): Promise<Record<string, { refused: boolean; alpha: boolean; beta: boolean }>> {
-  const out: Record<string, { refused: boolean; alpha: boolean; beta: boolean }> = {};
-  for (const r of READS) {
-    const got = await caller.call(r.tool, r.params);
-    // A refusal's text may name the slug that was asked for; only a result that came back can show a page.
-    out[r.name] = { refused: got.error, ...(got.error ? { alpha: false, beta: false } : leaks(got.text)) };
+/**
+ * Judge one read of a caller that must see nothing. It is correct only if it came back as exactly the expected typed
+ * denial (an error whose `code` is in `codes`) or, when the read has an empty form, as exactly that empty result.
+ * Anything else, a page, a non-empty result, or a different error, is a problem; the text says which.
+ */
+function notADenial(r: Read, s: Seen, codes: readonly string[]): string | null {
+  if (s.error) {
+    return s.code !== null && codes.includes(s.code) ? null
+      : `${r.name} failed with ${s.code ?? 'an untyped error'}, not the expected ${codes.join(' or ') || 'denial'}: ${excerpt(s.text)}`;
   }
-  return out;
+  if (r.empty?.(s.text) && !shownBy(s).alpha && !shownBy(s).beta) return null;
+  return `${r.name} returned a result instead of ${codes.length ? codes.join(' or ') : 'an empty result'}: ${show(shownBy(s))} ${excerpt(s.text)}`;
 }
 
 const fixCommit996 = '488e4824e84d749a075bd3761b36c13e526bfbf8';
 const fixCommit5006 = '1fc8b6c2d8c3cf10e7a3d86fc9a6c5ab4075e5f0';
 const REVERT_BRANCH = 'vorflux/revert-empty-sources';
 const REVERT_COMMIT = '1bd78132ec2736eb5301fd66de335128da686344';
+const MASTER_BASE = '90bbfb930efec4a41c5d0384c48b42fc24559132';
 
 export const emptyGrantOpsCheck: LandedFixCheck = {
   id: 'source-scope-empty-grant-ops',
   title: 'A remote credential whose allowed-source list is empty reads no page from any source',
-  bug: 'A remote credential granting an empty list of readable sources reads pages from every source, because the empty list is taken as "no filter".',
+  bug: 'A remote credential granting an empty list of readable sources reads pages from every source, because the empty list is taken as "no filter". '
+    + 'Guards it depends on: (1) the `allowed.length > 0` test in sourceScopeOpts, introduced by #996 (commit 488e4824e8); '
+    + '(2) the final permission_denied throw of sourceScopeOpts, introduced by #5006 (commit 1fc8b6c2d8). The first probe fails without (1), the second without (2) or (1).',
   fix: {
     pr: 996,
     fix_commit: fixCommit996,
-    pre_fix: `${REVERT_COMMIT} (local branch ${REVERT_BRANCH}: gbrain master 90bbfb930e with the empty-list guards of sourceScopeOpts reverted; the introducing pull request #996 is too old to load)`,
+    pre_fix: `${REVERT_COMMIT} (local branch ${REVERT_BRANCH}: gbrain master ${MASTER_BASE.slice(0, 10)} with guards 1 and 2 reverted, and the delegated clause of guard 3; rebuild it with the patch in this file's header: git apply it on master ${MASTER_BASE.slice(0, 10)}. Pull requests #996 and #5006 are too old to load as a parent build)`,
   },
   async run(ctx, record) {
     const dispatch = await ctx.load<Mod>('src/mcp/dispatch.ts');
@@ -109,48 +177,70 @@ export const emptyGrantOpsCheck: LandedFixCheck = {
     }, { control: true });
     if (setup.status !== 'pass') return;
 
-    const both = await step(ctx.kind, record, 'a credential granting both sources reads both canary pages', async () => {
-      const seen = await readAll(remoteCaller(ctx, dispatch, { sourceId: ALPHA, allowedSources: [ALPHA, BETA] }));
-      for (const name of ['search', 'list_pages', 'get_page alpha', 'get_page beta']) {
-        expectThat(!seen[name].refused, `control: ${name} was refused for a credential that grants both sources: ${show(seen)}`);
+    // A credential with a valid grant must return its fixture page through every surface the probes later use, or a
+    // probe that sees nothing could be a broken read and not a denial.
+    const both = await step(ctx.kind, record, 'a credential granting both sources reads both canary pages through search, query, list_pages and get_page', async () => {
+      const caller = remoteCaller(ctx, dispatch, { sourceId: ALPHA, allowedSources: [ALPHA, BETA] });
+      const bad: string[] = [];
+      for (const r of READS) {
+        const s = await caller.call(r.tool, r.params);
+        if (s.error) { bad.push(`${r.name} failed with ${s.code ?? 'an untyped error'}: ${excerpt(s.text)}`); continue; }
+        const shown = shownBy(s);
+        const want = r.name === 'get_page alpha' ? shown.alpha : r.name === 'get_page beta' ? shown.beta : shown.alpha && shown.beta;
+        if (!want) bad.push(`${r.name} did not return the expected canary pages: ${show(shown)} ${excerpt(s.text)}`);
       }
-      expectThat(seen.search.alpha && seen.search.beta, `control: search did not show both canary pages: ${show(seen.search)}`);
-      expectThat(seen.list_pages.alpha && seen.list_pages.beta, `control: list_pages did not show both pages: ${show(seen.list_pages)}`);
-      expectThat(seen['get_page alpha'].alpha && seen['get_page beta'].beta, `control: get_page did not return the pages: ${show(seen)}`);
-      return 'both canary pages come back through search, list_pages and get_page';
+      expectThat(bad.length === 0, `control: a credential granting both sources did not read its fixture pages: ${bad.join('; ')}`);
+      return 'both canary pages come back through search, query, list_pages and get_page';
     }, { control: true });
-    const one = await step(ctx.kind, record, 'a credential granting only alpha reads alpha and nothing of beta', async () => {
-      const seen = await readAll(remoteCaller(ctx, dispatch, { sourceId: ALPHA, allowedSources: [ALPHA] }));
-      expectThat(seen.search.alpha && seen.list_pages.alpha && seen['get_page alpha'].alpha, `control: the alpha-only credential did not read alpha: ${show(seen)}`);
-      for (const [name, v] of Object.entries(seen)) expectThat(!v.beta, `control: the alpha-only credential saw beta through ${name}: ${show(seen)}`);
-      return 'alpha only';
+    const one = await step(ctx.kind, record, 'a credential granting only alpha reads alpha through every read and nothing of beta', async () => {
+      const caller = remoteCaller(ctx, dispatch, { sourceId: ALPHA, allowedSources: [ALPHA] });
+      const bad: string[] = [];
+      for (const r of READS) {
+        const s = await caller.call(r.tool, r.params);
+        if (r.name === 'get_page beta') { const why = notADenial(r, s, ['page_not_found']); if (why) bad.push(why); continue; }
+        if (s.error) { bad.push(`${r.name} failed with ${s.code ?? 'an untyped error'}: ${excerpt(s.text)}`); continue; }
+        const shown = shownBy(s);
+        if (!shown.alpha) bad.push(`${r.name} did not return the alpha page: ${excerpt(s.text)}`);
+        if (shown.beta) bad.push(`${r.name} showed beta: ${excerpt(s.text)}`);
+      }
+      expectThat(bad.length === 0, `control: the alpha-only credential did not read exactly alpha: ${bad.join('; ')}`);
+      return 'alpha only; the beta page is page_not_found';
     }, { control: true });
     if (both.status !== 'pass' || one.status !== 'pass') return;
 
     // The shape a scoped grant with no live source takes in scope-middleware: write source '__denied__', empty list.
+    // The list reads must come back exactly empty, and a get_page of a page that exists must be page_not_found.
     await step(ctx.kind, record, 'a credential with an empty allowed-source list reads no page (resolved source __denied__)', async () => {
-      const seen = await readAll(remoteCaller(ctx, dispatch, { sourceId: '__denied__', allowedSources: [] }));
-      const shown = Object.entries(seen).filter(([, v]) => v.alpha || v.beta).map(([k, v]) => `${k}: ${show(v)}`);
-      expectThat(shown.length === 0, `an empty allowed-source list read pages: ${shown.join('; ')}`);
-      return `nothing shown (${Object.entries(seen).map(([k, v]) => `${k}${v.refused ? ' refused' : ' empty'}`).join(', ')})`;
+      const caller = remoteCaller(ctx, dispatch, { sourceId: '__denied__', allowedSources: [] });
+      const bad: string[] = [];
+      const how: string[] = [];
+      for (const r of READS) {
+        const s = await caller.call(r.tool, r.params);
+        const why = notADenial(r, s, r.empty ? [] : ['page_not_found']);
+        if (why) bad.push(why); else how.push(`${r.name} ${s.error ? s.code : 'empty'}`);
+      }
+      expectThat(bad.length === 0, `an empty allowed-source list was not denied: ${bad.join('; ')}`);
+      return `nothing shown (${how.join(', ')})`;
     });
     // A programmatic caller that resolved no write source at all (sourceScopeOpts's last guard): call the op handlers
-    // directly, since the dispatcher refuses a remote call with no source before it gets that far.
-    await step(ctx.kind, record, 'a remote context with an empty allowed-source list and no resolved source reads no page', async () => {
+    // directly, since the dispatcher refuses a remote call with no source before it gets that far. Every read must throw
+    // permission_denied; any other exception is a failure of the read, not a denial.
+    await step(ctx.kind, record, 'a remote context with an empty allowed-source list and no resolved source is refused with permission_denied', async () => {
       const ops = await ctx.load<Mod>('src/core/operations.ts');
-      const shown: string[] = [];
+      const bad: string[] = [];
       const noSource = { engine: ctx.engine, config: { engine: ctx.kind }, dryRun: false, remote: true, transport: 'http',
         logger: { info() {}, warn() {}, error() {} }, auth: { token: '', scopes: ['read'], allowedSources: [] as string[] } };
       for (const r of READS) {
         const op = ops.operationsByName[r.tool];
         expectThat(!!op, `control: operation ${r.tool} is missing`);
-        let text = '';
-        try { text = JSON.stringify(await op.handler({ ...noSource }, r.params)); } catch { continue; }  // a thrown refusal reads nothing
-        const seen = leaks(text);
-        if (seen.alpha || seen.beta) shown.push(`${r.name}: ${show(seen)}`);
+        let out: string | undefined, code: unknown, message = '';
+        try { out = JSON.stringify(await op.handler({ ...noSource }, r.params)); } catch (e) { code = (e as { code?: unknown })?.code; message = String((e as Error)?.message ?? e); }
+        if (out !== undefined) bad.push(`${r.name} returned a result instead of permission_denied: ${show(leaks(out))} ${excerpt(out)}`);
+        else if (code === 'engine_capability_missing') throw Object.assign(new Error(message.slice(0, 300)), { code });
+        else if (code !== 'permission_denied') bad.push(`${r.name} threw ${typeof code === 'string' ? code : 'an untyped error'}, not permission_denied: ${excerpt(message)}`);
       }
-      expectThat(shown.length === 0, `an empty allowed-source list with no resolved source read pages: ${shown.join('; ')}`);
-      return 'every read refused';
+      expectThat(bad.length === 0, `an empty allowed-source list with no resolved source was not refused: ${bad.join('; ')}`);
+      return 'every read refused with permission_denied';
     });
   },
 };
@@ -194,14 +284,24 @@ const DELEGATED_READS: ReadonlyArray<{ name: string; tool: string; params: Recor
   { name: 'brain_get_page beta', tool: 'brain_get_page', params: { slug: BETA_SLUG } },
 ];
 
+/** One delegated tool call: its returned text, or the exception it threw. */
+type Ran = { ok: true; text: string } | { ok: false; error: any };
+async function runRead(tools: Map<string, (params: Record<string, unknown>) => Promise<string>>, r: { tool: string; params: Record<string, unknown> }): Promise<Ran> {
+  try { return { ok: true, text: await tools.get(r.tool)!(r.params) }; } catch (error) { return { ok: false, error }; }
+}
+const errorText = (e: any) => excerpt(String(e?.message ?? e));
+const refusedAsEngineGap = (e: any) => { if (/engine_capability_missing/.test(String(e?.message ?? e)) || e?.code === 'engine_capability_missing') throw Object.assign(new Error(errorText(e)), { code: 'engine_capability_missing' }); };
+
 export const emptyGrantDelegatedCheck: LandedFixCheck = {
   id: 'source-scope-empty-grant-delegated',
   title: 'A delegated job whose read-source list is empty is refused, and reads no page through brain_* tools',
-  bug: 'A delegated agent job whose granted read sources came to nothing still ran its brain_* tools with the empty list and read pages.',
+  bug: 'A delegated agent job whose granted read sources came to nothing still ran its brain_* tools with the empty list and read pages. '
+    + 'Guard it depends on: the `!readSources.includes(snapshot.sourceId)` clause of effectiveDelegation, introduced by #5006 (commit 1fc8b6c2d8). '
+    + 'It does not depend on the sourceScopeOpts guards of the ops check (the reverted-guard variants that leave this clause in place pass it).',
   fix: {
     pr: 5006,
     fix_commit: fixCommit5006,
-    pre_fix: `${REVERT_COMMIT} (local branch ${REVERT_BRANCH}: gbrain master 90bbfb930e with the read-source clause of effectiveDelegation reverted; the introducing pull request #5006 is too old to load)`,
+    pre_fix: `${REVERT_COMMIT} (local branch ${REVERT_BRANCH}: gbrain master ${MASTER_BASE.slice(0, 10)} with the read-source clause of effectiveDelegation reverted, and the two sourceScopeOpts guards the ops check needs; rebuild it with the patch in this file's header: git apply it on master ${MASTER_BASE.slice(0, 10)}. Pull request #5006 is too old to load as a parent build)`,
   },
   async run(ctx, record) {
     const setup = await step(ctx.kind, record, 'two sources each hold one canary page', async () => {
@@ -209,43 +309,57 @@ export const emptyGrantDelegatedCheck: LandedFixCheck = {
       return 'alpha and beta each hold their canary page';
     }, { control: true });
     if (setup.status !== 'pass') return;
+    const dropClient = () => ctx.engine.executeRaw('DELETE FROM oauth_clients WHERE client_id = $1', [CLIENT]);
+    const policy = await ctx.load<Mod>('src/core/minions/delegated-policy.ts');
 
-    const control = await step(ctx.kind, record, 'a job whose read sources are [alpha] reads alpha and nothing of beta', async () => {
-      const tools = await delegatedTools(ctx);
-      const seen: Record<string, { alpha: boolean; beta: boolean; refused: boolean }> = {};
-      for (const r of DELEGATED_READS) {
-        try { seen[r.name] = { refused: false, ...leaks(await tools.get(r.tool)!(r.params)) }; } catch { seen[r.name] = { refused: true, alpha: false, beta: false }; }
-      }
-      expectThat(seen.brain_search.alpha && seen.brain_list_pages.alpha && seen['brain_get_page alpha'].alpha, `control: the granted job did not read alpha: ${show(seen)}`);
-      for (const [name, v] of Object.entries(seen)) expectThat(!v.beta, `control: the job bound to alpha read beta through ${name}: ${show(seen)}`);
-      await ctx.engine.executeRaw('DELETE FROM oauth_clients WHERE client_id = $1', [CLIENT]);
-      return 'alpha read, beta not';
+    // A job with a valid grant must read its fixture page through every tool the probes use, or a probe that sees
+    // nothing could be a broken tool and not a denial. Its read of the other source must be a typed not-found.
+    const control = await step(ctx.kind, record, 'a job whose read sources are [alpha] reads alpha through every tool and nothing of beta', async () => {
+      try {
+        const tools = await delegatedTools(ctx);
+        const bad: string[] = [];
+        let betaRefusal = '';
+        for (const r of DELEGATED_READS) {
+          const got = await runRead(tools, r);
+          if (!got.ok) refusedAsEngineGap(got.error);
+          if (r.name === 'brain_get_page beta') {
+            if (!got.ok) betaRefusal = `${got.error?.code ?? ''} ${errorText(got.error)}`.slice(0, 160);
+            const why = got.ok ? `returned a result: ${show(leaks(got.text))} ${excerpt(got.text)}` : got.error?.code === 'page_not_found' ? null : `threw something other than page_not_found: ${errorText(got.error)}`;
+            if (why) bad.push(`${r.name} ${why}`);
+          } else if (!got.ok) bad.push(`${r.name} threw: ${errorText(got.error)}`);
+          else {
+            const shown = leaks(got.text);
+            if (!shown.alpha) bad.push(`${r.name} did not return the alpha page: ${excerpt(got.text)}`);
+            if (shown.beta) bad.push(`${r.name} showed beta: ${excerpt(got.text)}`);
+          }
+        }
+        expectThat(bad.length === 0, `control: the granted job did not read exactly alpha: ${bad.join('; ')}`);
+        return `alpha read through every tool; beta: ${betaRefusal}`;
+      } finally { await dropClient(); }
     }, { control: true });
     if (control.status !== 'pass') return;
 
     const cases: ReadonlyArray<{ name: string; readSources: string[] }> = [
-      { name: 'a job whose read-source list is empty reads no page', readSources: [] },
-      { name: 'a stored job whose read-source list names only beta, not its bound source alpha, reads no page', readSources: [BETA] },
+      { name: 'a job whose read-source list is empty is refused with submitted_grant_no_longer_usable', readSources: [] },
+      { name: 'a stored job whose read-source list names only beta, not its bound source alpha, is refused with submitted_grant_no_longer_usable', readSources: [BETA] },
     ];
     for (const c of cases) {
       await step(ctx.kind, record, c.name, async () => {
-        const tools = await delegatedTools(ctx, c.readSources);
-        const ran: string[] = [];
-        let refusals = 0;
-        for (const r of DELEGATED_READS) {
-          try {
-            ran.push(`${r.name} ran and returned ${show(leaks(await tools.get(r.tool)!(r.params)))}`);
-          } catch (e) {
-            const message = String((e as Error)?.message ?? e);
-            // The fixed build refuses the job with a typed denial before any tool touches a page.
-            if (/agent_bindings_invalid|submitted_grant_no_longer_usable/.test(message)) refusals++;
-            else ran.push(`${r.name} ran and failed with: ${message.slice(0, 120)}`);
+        try {
+          const tools = await delegatedTools(ctx, c.readSources);
+          const bad: string[] = [];
+          for (const r of DELEGATED_READS) {
+            const got = await runRead(tools, r);
+            if (got.ok) { bad.push(`${r.name} ran and returned ${show(leaks(got.text))} ${excerpt(got.text)}`); continue; }
+            refusedAsEngineGap(got.error);
+            // Exactly the typed denial: a DelegationDeniedError whose only reason is submitted_grant_no_longer_usable.
+            const typed = got.error instanceof policy.DelegationDeniedError && show(got.error.reasons) === show(['submitted_grant_no_longer_usable']);
+            if (!typed) bad.push(`${r.name} threw ${got.error?.name ?? 'an error'} ${show(got.error?.reasons ?? null)}, not DelegationDeniedError ["submitted_grant_no_longer_usable"]: ${errorText(got.error)}`);
           }
-        }
-        expectThat(ran.length === 0, `a delegated job with an unusable read-source list was not refused: ${ran.join('; ')}`);
-        return `all ${refusals} reads refused with the delegation denial`;
+          expectThat(bad.length === 0, `a delegated job with an unusable read-source list was not refused as expected: ${bad.join('; ')}`);
+          return `all ${DELEGATED_READS.length} reads refused with DelegationDeniedError submitted_grant_no_longer_usable`;
+        } finally { await dropClient(); }
       });
-      await ctx.engine.executeRaw('DELETE FROM oauth_clients WHERE client_id = $1', [CLIENT]);
     }
   },
 };
@@ -359,6 +473,13 @@ export const getPageTimelineCheck: LandedFixCheck = {
       expectSame(rows, standalone.json, 'get_page timeline_entries vs get_timeline');
       return 'redacted, same rows as get_timeline';
     });
+    // The omission below only counts if the entry exists: read it back through a trusted engine read, which applies no member policy.
+    const planted = await step(ctx.kind, record, 'the quarantined page\'s timeline entry exists (read back through a trusted engine read)', async () => {
+      const rows = await (engine as any).getTimeline('notes/quarantined-page', { sourceId: 'default' }) as Array<{ summary?: string }>;
+      expectThat(Array.isArray(rows) && rows.some(r => r.summary === QUARANTINED_SENTINEL), `control: the quarantined page's timeline canary is not stored, so its omission would prove nothing: ${show(rows)}`);
+      return 'the quarantined timeline canary is stored';
+    }, { control: true });
+    if (planted.status !== 'pass') return;
     await step(ctx.kind, record, 'get_page on a quarantined page with include_timeline_entries omits its timeline entries', async () => {
       const page = await reader.call('get_page', { slug: 'notes/quarantined-page', include_timeline_entries: true });
       expectThat(!page.error && page.json?.quarantined?.body_omitted === true, `control: the body was not omitted: ${page.text.slice(0, 300)}`);

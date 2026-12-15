@@ -80,11 +80,16 @@ const NESTED_FENCE_TITLES: LandedFixCheck = {
 type BackupVerdict = { state: string; detail?: string; verification?: { state?: string; local_commit?: string; remote_commit?: string } };
 type AssessBackup = (root: string, kind: 'source_repo', id: string, now: Date, budget: { remaining: number; timeoutMs?: number }) => Promise<BackupVerdict>;
 
-function git(cwd: string, ...args: string[]): string {
-  return execFileSync('git', ['-C', cwd, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null', GIT_AUTHOR_NAME: 'Check', GIT_AUTHOR_EMAIL: 'check@example.invalid', GIT_COMMITTER_NAME: 'Check', GIT_COMMITTER_EMAIL: 'check@example.invalid' },
-  }).trim();
+/**
+ * Fixture git with an allowlisted environment: only PATH and a scratch HOME are passed on, so no inherited GIT_DIR,
+ * GIT_WORK_TREE, GIT_INDEX_FILE or user/system git config can move the fixture's add, commit or push out of its
+ * directory. Identity comes from -c, and the only transport allowed is a local file path.
+ */
+function fixtureGit(scratchHome: string) {
+  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: scratchHome, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+  const flags = ['-c', 'user.name=Check', '-c', 'user.email=check@example.invalid', '-c', 'commit.gpgsign=false',
+    '-c', 'protocol.allow=never', '-c', 'protocol.file.allow=always'];
+  return (cwd: string, ...args: string[]): string => execFileSync('git', [...flags, '-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env }).trim();
 }
 
 const DETACHED_WORKTREE_BACKUP: LandedFixCheck = {
@@ -102,6 +107,9 @@ const DETACHED_WORKTREE_BACKUP: LandedFixCheck = {
     const mod = await ctx.load<{ assessBackupRepository: AssessBackup }>('src/core/backup/repository.ts');
     const now = new Date('2026-12-01T12:00:00Z');
     const base = join(ctx.home, 'backup');
+    const scratchHome = join(ctx.home, 'git-home');
+    mkdirSync(scratchHome, { recursive: true });
+    const git = fixtureGit(scratchHome);
     const remote = join(base, 'origin.git');
     const main = join(base, 'main');
     const detached = join(base, 'detached');
@@ -187,14 +195,15 @@ const SKILL_RESOLVER_COMPOSED: LandedFixCheck = {
       expectThat(ids(doc).some((s: string) => s.startsWith('task-1:')), `the parent skill task-1 is missing: ${show(ids(doc))}`);
     });
 
-    await step(ctx.kind, record, 'the gemini and muse harnesses are accepted by index build and resolve', async () => {
-      const b = brain.run(['skills', 'index', 'build', '--catalog', 'gem', '--dir', plain, '--harness', 'gemini', '--json']);
-      expectThat(b.code === 0, `index build --harness gemini failed: ${out(b)}`);
-      for (const harness of ['gemini', 'muse']) {
-        const doc = jsonOf(resolve('gem', harness, 3), `skills resolve --harness ${harness}`);
-        expectThat(ids(doc).length > 0, `--harness ${harness} suggested nothing: ${show(doc).slice(0, 300)}`);
-      }
-    });
+    for (const harness of ['gemini', 'muse']) {
+      await step(ctx.kind, record, `the ${harness} harness is accepted by index build and resolve (its own catalog)`, async () => {
+        const catalog = `h-${harness}`;
+        const b = brain.run(['skills', 'index', 'build', '--catalog', catalog, '--dir', plain, '--harness', harness, '--json']);
+        expectThat(b.code === 0, `index build --harness ${harness} failed: ${out(b)}`);
+        const doc = jsonOf(resolve(catalog, harness, 3), `skills resolve --harness ${harness}`);
+        expectThat(ids(doc).some((s: string) => s.startsWith('task-')), `--harness ${harness} suggested no task skill: ${show(doc).slice(0, 300)}`);
+      });
+    }
   },
 };
 
