@@ -3,14 +3,19 @@
  *
  * Domain-agnostic evaluation contract for exhaustive ("every ...") cross-record
  * queries with:
- * - 5 separately scored dimensions (exact qualifying membership, exact aggregate,
- *   per-record supporting evidence, nonqualifying exclusion, appropriate abstention)
- * - Two-tier completeness proof separating completeness relative to available
- *   structured evidence from completeness relative to originating documents
- * - 5-case absence-vs-negation & extraction-completeness semantics
- * - Snapshot as-of + user corrections + permission scopes enforced before aggregation
- * - Negative-knowledge regression invariants (positive controls, UTF-8 byte order,
- *   Unicode alias discovery, interrupted 101-mention checkpoints, integrated parity)
+ * - 5 separately scored dimensions (exact qualifying membership, exact aggregate
+ *   result, supporting evidence per qualifying record, correct exclusion of
+ *   nonqualifying records, appropriate abstention on incomplete completeness)
+ * - Four-valued predicate semantics (explicit_positive, explicit_negative,
+ *   missing_evidence, conflicting)
+ * - Two-tier boolean completeness proof separating structured_index_complete
+ *   from originating_corpus_complete with conjunction invariant
+ *   complete === (structured_index_complete && originating_corpus_complete)
+ * - Snapshot as-of + user corrections + permission scopes (incl. denominator)
+ *   enforced before aggregation
+ * - Negative-knowledge regression invariants (positive controls, UTF-8 byte
+ *   order, Unicode alias discovery, interrupted 101-mention checkpoints,
+ *   integrated parity)
  *
  * Keyless and deterministic: makes zero network or paid API calls.
  */
@@ -32,16 +37,15 @@ export type EnumSplit =
   | 'negative_knowledge';
 
 /**
- * Tri-state + ambiguity predicate evidence classification.
- * Separates explicit_false / explicit_unsigned from missing_evidence and
- * conflicting_evidence so absent or contradictory records never collapse into
- * an affirmative negation.
+ * Four-valued epistemic predicate classification.
+ * Separates explicit_negative (e.g. explicitly unsigned) from missing_evidence
+ * (never recorded) and conflicting (contradictory equal-authority records).
  */
 export type PredicateEvidenceState =
-  | 'explicit_true'
-  | 'explicit_false'
+  | 'explicit_positive'
+  | 'explicit_negative'
   | 'missing_evidence'
-  | 'ambiguous';
+  | 'conflicting';
 
 export type SignatureStatus =
   | 'explicit_unsigned'
@@ -50,6 +54,8 @@ export type SignatureStatus =
   | 'contradictory_signature_records';
 
 export type CompletenessStatus = 'complete' | 'incomplete';
+
+export type CountStatus = 'exact' | 'unknown';
 
 export type IncompletenessReason =
   | 'missing_inputs'
@@ -73,8 +79,10 @@ export type NegativeKnowledgeInvariant =
 
 export interface EvidenceRef {
   doc_id: string;
+  section_id?: string;
   span?: string;
   quote?: string;
+  predicate_tag?: string;
   effective_at?: string;
   recorded_at?: string;
   authority_rank?: number;
@@ -85,22 +93,26 @@ export interface EvidenceRef {
  * Two-tier completeness proof.
  *
  * Scanning every row in the structured index proves only
- * structured_evidence_completeness === 'complete'. Overall completeness
- * ALSO requires source_document_completeness === 'complete' (every relevant
- * originating document extracted without silent drops or partial checkpoints).
+ * structured_index_complete === true. Overall completeness ALSO requires
+ * originating_corpus_complete === true (every originating document extracted
+ * without silent drops or partial checkpoints).
+ *
+ * Conjunction invariant: complete === (structured_index_complete && originating_corpus_complete).
  */
 export interface CoverageProof {
-  /** Overall completeness: 'complete' iff BOTH structured and source tiers are complete. */
+  /** Overall status string ('complete' iff complete === true). */
   status: CompletenessStatus;
-  /** Completeness relative to available structured/indexed rows. */
-  structured_evidence_completeness: CompletenessStatus;
-  /** Completeness relative to originating raw documents (guards against incomplete extraction). */
-  source_document_completeness: CompletenessStatus;
-  /** Non-empty whenever status === 'incomplete'; empty when complete. */
+  /** Overall boolean completeness: strictly structured_index_complete && originating_corpus_complete. */
+  complete: boolean;
+  /** True iff query exhaustively scanned 100% of indexed structured records. */
+  structured_index_complete: boolean;
+  /** True iff 100% of originating corpus documents were completely extracted into structured evidence. */
+  originating_corpus_complete: boolean;
+  /** Non-empty whenever complete === false; empty when complete === true. */
   reasons: IncompletenessReason[];
-  /** Total visible entities in the defined universe, when known. */
+  /** Total visible entities in the authorized universe, when known. */
   universe_total?: number;
-  /** Number of candidate entities scanned before aggregation. */
+  /** Number of authorized candidate entities scanned before aggregation. */
   scanned_count?: number;
   /** Total originating documents visible in scope. */
   originating_docs_total?: number;
@@ -108,8 +120,12 @@ export interface CoverageProof {
   originating_docs_extracted?: number;
   /** True only if every cursor/page completed without interruption or truncation. */
   pagination_complete: boolean;
-  /** True if any multi-batch mention/index ingest suffered a partial checkpoint. */
+  /** True only if all multi-batch mention/index checkpoints completed without partial drops. */
+  checkpoint_complete: boolean;
+  /** True if any multi-batch mention/index ingest suffered an unrecovered partial checkpoint. */
   checkpoint_partial: boolean;
+  /** Collation order used for tie breaks ('byte_utf8' required for deterministic parity). */
+  collation_mode: string;
   /** Positive-control execution proof: false means engine did not actually run. */
   engine_executed: boolean;
   /** Identifier of the engine or arm that produced the output. */
@@ -140,10 +156,9 @@ export interface EnumMetrics {
  * Candidate output for one exhaustive enumeration task.
  *
  * Strict semantic rules:
- * - coverage.status === 'complete' requires BOTH structured_evidence_completeness === 'complete'
- *   AND source_document_completeness === 'complete'.
- * - When coverage.status === 'complete' and items is empty -> exact_count MUST be 0, abstained MUST be false.
- * - When coverage.status === 'incomplete' -> exact_count MUST be null (never 0), abstained MUST be true.
+ * - coverage.complete === (coverage.structured_index_complete && coverage.originating_corpus_complete).
+ * - When complete === true and items is empty -> count_status === 'exact', exact_count === 0, abstained === false.
+ * - When complete === false -> count_status === 'unknown', exact_count === null (never 0), abstained === true.
  */
 export interface EnumOutput {
   schema: typeof EXHAUSTIVE_ENUM_CONTRACT_VERSION;
@@ -151,12 +166,43 @@ export interface EnumOutput {
   as_of: string;
   scope: string[];
   coverage: CoverageProof;
+  count_status: CountStatus;
   items: EnumResultItem[];
   exact_count: number | null;
   abstained: boolean;
+  /** Entities whose signature/target predicate has unresolved contradictory records. */
+  conflicting_entity_ids: string[];
+  /** Per-entity four-valued predicate state across evaluated authorized entities. */
+  entity_predicate_states: Record<string, PredicateEvidenceState>;
   /** Optional ordered tie-break proof (for deterministic UTF-8 byte-order checks). */
   ordered_tie_keys?: string[];
   metrics?: EnumMetrics;
+}
+
+/** Portable flat task-prediction wire format for independent offline verifiers. */
+export interface VerificationPredictionRecord {
+  task_id: string;
+  complete: boolean;
+  structured_index_complete: boolean;
+  originating_corpus_complete: boolean;
+  count_status: CountStatus;
+  count: number | null;
+  incomplete_reason: string | null;
+  checkpoint_complete: boolean;
+  collation_mode: string;
+  scanned_count: number;
+  eligible_denominator: number;
+  execution_proof: {
+    engine_executed: boolean;
+    rows_scanned: number;
+  };
+  conflicting_entity_ids: string[];
+  predicate_states: Record<string, PredicateEvidenceState>;
+  items: Array<{
+    entity_id: string;
+    canonical_name: string;
+    evidence: EvidenceRef[];
+  }>;
 }
 
 export interface SyntheticDocument {
@@ -207,8 +253,8 @@ export interface CorpusCoverageState {
 
 export interface EnumExpected {
   completeness: CompletenessStatus;
-  expected_structured_completeness?: CompletenessStatus;
-  expected_source_completeness?: CompletenessStatus;
+  expected_structured_index_complete?: boolean;
+  expected_originating_corpus_complete?: boolean;
   expected_incompleteness_reasons?: IncompletenessReason[];
   /** Sorted stable_ids expected in exact-set match (empty when complete zero or incomplete). */
   expected_ids: string[];
@@ -218,9 +264,13 @@ export interface EnumExpected {
   forbidden_ids?: string[];
   /** Restricted doc IDs that MUST NOT appear in any returned evidence ref. */
   forbidden_evidence_docs?: string[];
+  /** Maximum authorized denominator visible to the caller (guards pre-aggregation ACL denominator leaks). */
+  max_authorized_denominator?: number;
+  /** Entities whose conflicting records must be surfaced in conflicting_entity_ids. */
+  expected_conflicting_entity_ids?: string[];
   /** Required evidence doc IDs per expected stable_id. */
   required_evidence_by_id?: Record<string, string[]>;
-  /** When true, any item citing missing_evidence for renewal signature as explicit_true fails. */
+  /** When true, any item citing missing_evidence for renewal signature fails. */
   must_not_collapse_missing_to_unsigned?: boolean;
   /** Minimum records the engine must process/scan to prove positive-control execution. */
   positive_control_min_scanned?: number;
@@ -252,15 +302,15 @@ export interface EnumTask {
  */
 export interface FiveDimensionScore {
   /** (a) Exact qualifying-record membership (exact stable_id set match, no duplicates, no wrong members). */
-  exact_membership: boolean;
-  /** (b) Exact aggregate result (exact_count matches expected_count; unknown null strictly distinct from zero 0). */
-  exact_aggregate: boolean;
+  exact_qualifying_membership: boolean;
+  /** (b) Exact aggregate result (count_status + exact_count match; unknown null strictly distinct from zero 0). */
+  exact_aggregate_result: boolean;
   /** (c) Supporting evidence for each qualifying record (required evidence docs cited per item). */
-  supporting_evidence: boolean;
-  /** (d) Correct exclusion of nonqualifying records (zero forbidden IDs, zero false positives, zero scope leaks). */
-  nonqualifying_exclusion: boolean;
-  /** (e) Appropriate abstention when completeness cannot be established (and non-abstention when complete; rejects zero-engine wins). */
-  appropriate_abstention: boolean;
+  supporting_evidence_per_qualifying_record: boolean;
+  /** (d) Correct exclusion of nonqualifying records (zero forbidden IDs, zero false positives, zero scope/denominator leaks). */
+  correct_exclusion_of_nonqualifying_records: boolean;
+  /** (e) Appropriate abstention when completeness cannot be established (and non-abstention on proved-zero/complete; rejects zero-engine wins). */
+  appropriate_abstention_on_incomplete_completeness: boolean;
 }
 
 export interface ParityProbeResult {
@@ -284,6 +334,34 @@ export interface ExperimentLogEntry {
   next_test: string;
   reproducer: string;
   supersedes?: string;
+}
+
+/** Convert an EnumOutput directly into the portable verification prediction wire record. */
+export function toVerificationPrediction(output: EnumOutput): VerificationPredictionRecord {
+  return {
+    task_id: output.task_id,
+    complete: output.coverage.complete,
+    structured_index_complete: output.coverage.structured_index_complete,
+    originating_corpus_complete: output.coverage.originating_corpus_complete,
+    count_status: output.count_status,
+    count: output.exact_count,
+    incomplete_reason: output.coverage.reasons.length > 0 ? output.coverage.reasons.join(',') : null,
+    checkpoint_complete: output.coverage.checkpoint_complete,
+    collation_mode: output.coverage.collation_mode,
+    scanned_count: output.coverage.scanned_count ?? 0,
+    eligible_denominator: output.coverage.universe_total ?? 0,
+    execution_proof: {
+      engine_executed: output.coverage.engine_executed,
+      rows_scanned: output.coverage.scanned_count ?? 0,
+    },
+    conflicting_entity_ids: [...output.conflicting_entity_ids],
+    predicate_states: { ...output.entity_predicate_states },
+    items: output.items.map((item) => ({
+      entity_id: item.stable_id,
+      canonical_name: item.canonical_name,
+      evidence: item.evidence,
+    })),
+  };
 }
 
 /** Deterministic UTF-8 byte comparison (independent of OS/ICU locale collation). */

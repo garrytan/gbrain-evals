@@ -1,7 +1,13 @@
 /**
  * Deterministic 5-dimension scorer, reference oracle, cheap baseline controls,
- * integrated parity gate, and 16-mutant planted-bug --selftest CLI for the
+ * integrated parity gate, and 17-mutant planted-bug --selftest CLI for the
  * generic evidence-backed exhaustive enumeration contract (GST-7000).
+ *
+ * Aligns 1-to-1 with four-valued predicate semantics (explicit_positive,
+ * explicit_negative, missing_evidence, conflicting), boolean two-tier
+ * completeness (structured_index_complete && originating_corpus_complete),
+ * five separate sub-scores, pre-aggregation ACL denominator checks, and
+ * portable VerificationPredictionRecord export.
  *
  * Keyless and deterministic: zero network calls, zero paid provider spend.
  *
@@ -22,6 +28,7 @@ import {
   type FiveDimensionScore,
   type IncompletenessReason,
   type ParityProbeResult,
+  type PredicateEvidenceState,
   type SignatureStatus,
   type SyntheticDocument,
   type SyntheticEntity,
@@ -77,13 +84,26 @@ function buildAliasMap(entities: readonly SyntheticEntity[]): Map<string, Synthe
   return map;
 }
 
+function signatureToFourValued(status: SignatureStatus): PredicateEvidenceState {
+  switch (status) {
+    case 'explicit_signed':
+      return 'explicit_positive';
+    case 'explicit_unsigned':
+      return 'explicit_negative';
+    case 'missing_signature_evidence':
+      return 'missing_evidence';
+    case 'contradictory_signature_records':
+      return 'conflicting';
+  }
+}
+
 /**
  * Deterministic reference oracle implementing the full contract semantics:
- * - Scope filtering and as_of snapshot cutoff BEFORE aggregation
- * - Two-tier completeness check (structured index vs originating source extraction)
+ * - Scope filtering (entities, docs, and denominator) and as_of snapshot cutoff BEFORE aggregation
+ * - Two-tier boolean completeness (structured_index_complete && originating_corpus_complete)
  * - Unicode NFC/NFD/diacritic alias discovery BEFORE matching
- * - Same-contract authority/correction resolution with conflict detection
- * - Strict tri-state absence-vs-negation (missing_signature_evidence != explicit_unsigned)
+ * - Same-contract authority/correction resolution with four-valued predicate tracking & conflict surfacing
+ * - Strict absence-vs-negation (missing_evidence != explicit_negative)
  * - Deduplication by stable_id and deterministic UTF-8 byte-order sorting
  */
 export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-v1'): EnumOutput {
@@ -101,39 +121,38 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
   const unextractedCount = visibleDocs.length - extractedVisibleDocs.length;
 
   const reasons = new Set<IncompletenessReason>();
-  let structuredStatus: CompletenessStatus = 'complete';
-  let sourceStatus: CompletenessStatus = 'complete';
+  let structuredIndexComplete = true;
+  let originatingCorpusComplete = true;
 
   if (task.corpus_state.missing_inputs) {
     reasons.add('missing_inputs');
-    structuredStatus = 'incomplete';
-    sourceStatus = 'incomplete';
+    structuredIndexComplete = false;
+    originatingCorpusComplete = false;
   }
   if (task.corpus_state.partial_index) {
     reasons.add('partial_index');
-    structuredStatus = 'incomplete';
-    sourceStatus = 'incomplete';
+    structuredIndexComplete = false;
+    originatingCorpusComplete = false;
   }
   if (task.corpus_state.incomplete_extraction || unextractedCount > 0) {
     reasons.add('incomplete_extraction');
-    sourceStatus = 'incomplete';
+    originatingCorpusComplete = false;
   }
   if (task.corpus_state.interrupted_pagination) {
     reasons.add('interrupted_pagination');
-    structuredStatus = 'incomplete';
-    sourceStatus = 'incomplete';
+    structuredIndexComplete = false;
+    originatingCorpusComplete = false;
   }
   const partialCheckpoint = hasPartialMentionCheckpoint(task.corpus_state.mention_trace);
   if (partialCheckpoint) {
     reasons.add('partial_mention_coverage');
-    structuredStatus = 'incomplete';
-    sourceStatus = 'incomplete';
+    structuredIndexComplete = false;
+    originatingCorpusComplete = false;
   }
 
   const aliasMap = buildAliasMap(visibleEntities);
   const windowEnd = addDaysIso(task.as_of, task.window_days);
 
-  // Track contracts per (stable_id, contract_id) and open issues per stable_id
   interface ContractEntry {
     doc: SyntheticDocument;
     contract_id: string;
@@ -176,16 +195,15 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
     }
   }
 
-  // Resolve authoritative contract state per (stable_id, contract_id); detect equal-authority contradictions.
   const qualifyingByEntity = new Map<string, EnumResultItem>();
-  let hasContradictoryRecord = false;
+  const conflictingEntities = new Set<string>();
+  const entityPredicateStates: Record<string, PredicateEvidenceState> = {};
 
   for (const [key, entries] of contractsByKey.entries()) {
     const [stableId, contractId] = key.split('::');
     const ent = visibleEntities.find((e) => e.stable_id === stableId);
     if (!ent) continue;
 
-    // Sort highest authority_rank first, then latest effective_at, then latest recorded_at, then UTF-8 doc id
     const sorted = [...entries].sort((a, b) => {
       if (b.doc.authority_rank !== a.doc.authority_rank) return b.doc.authority_rank - a.doc.authority_rank;
       const effCmp = compareUtf8Bytes(docDate(b.doc), docDate(a.doc));
@@ -204,12 +222,18 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
     );
     const distinctSigStatuses = new Set(tiedTop.map((e) => e.signature_status));
     if (distinctSigStatuses.size > 1) {
-      hasContradictoryRecord = true;
+      conflictingEntities.add(stableId);
+      entityPredicateStates[stableId] = 'conflicting';
       continue;
     }
 
+    const fourValued = signatureToFourValued(top.signature_status);
+    if (!entityPredicateStates[stableId] || fourValued === 'explicit_negative') {
+      entityPredicateStates[stableId] = fourValued;
+    }
+
     const inExpiryWindow = top.expires_at >= task.as_of && top.expires_at <= windowEnd;
-    const isExplicitUnsigned = top.signature_status === 'explicit_unsigned';
+    const isExplicitUnsigned = fourValued === 'explicit_negative';
     const openIssues = openIssuesByEntity.get(stableId) ?? [];
 
     if (inExpiryWindow && isExplicitUnsigned && openIssues.length > 0) {
@@ -220,6 +244,7 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
       const evidence: EvidenceRef[] = [
         {
           doc_id: top.doc.id,
+          predicate_tag: 'unsigned_renewal',
           effective_at: docDate(top.doc),
           recorded_at: top.doc.recorded_at,
           authority_rank: top.doc.authority_rank,
@@ -227,6 +252,7 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
         },
         {
           doc_id: issueEvidence.doc.id,
+          predicate_tag: 'open_support_issue',
           effective_at: docDate(issueEvidence.doc),
           recorded_at: issueEvidence.doc.recorded_at,
           authority_rank: issueEvidence.doc.authority_rank,
@@ -240,51 +266,57 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
         join_key: contractId,
         evidence,
         predicate_states: {
-          unsigned_renewal: 'explicit_true',
-          open_support_issue: 'explicit_true',
-          expiring_within_window: 'explicit_true',
+          unsigned_renewal: 'explicit_negative',
+          open_support_issue: 'explicit_positive',
+          expiring_within_window: 'explicit_positive',
         },
       });
     }
   }
 
-  if (hasContradictoryRecord) {
+  if (conflictingEntities.size > 0) {
     reasons.add('contradictory_records');
-    structuredStatus = 'incomplete';
+    structuredIndexComplete = false;
   }
 
-  const overallStatus: CompletenessStatus =
-    structuredStatus === 'complete' && sourceStatus === 'complete' ? 'complete' : 'incomplete';
+  const complete = structuredIndexComplete && originatingCorpusComplete;
+  const overallStatus: CompletenessStatus = complete ? 'complete' : 'incomplete';
   const sortedReasons = Array.from(reasons).sort(compareUtf8Bytes);
-
+  const sortedConflicts = Array.from(conflictingEntities).sort(compareUtf8Bytes);
   const sortedItems = Array.from(qualifyingByEntity.values()).sort((a, b) =>
     compareUtf8Bytes(a.stable_id, b.stable_id)
   );
 
-  if (overallStatus === 'incomplete') {
+  if (!complete) {
     return {
       schema: EXHAUSTIVE_ENUM_CONTRACT_VERSION,
       task_id: task.id,
       as_of: task.as_of,
       scope: [...task.principal_scopes].sort(compareUtf8Bytes),
       coverage: {
-        status: 'incomplete',
-        structured_evidence_completeness: structuredStatus,
-        source_document_completeness: sourceStatus,
+        status: overallStatus,
+        complete: false,
+        structured_index_complete: structuredIndexComplete,
+        originating_corpus_complete: originatingCorpusComplete,
         reasons: sortedReasons,
         universe_total: visibleEntities.length,
         scanned_count: visibleEntities.length,
         originating_docs_total: visibleDocs.length,
         originating_docs_extracted: extractedVisibleDocs.length,
         pagination_complete: !task.corpus_state.interrupted_pagination,
+        checkpoint_complete: !partialCheckpoint && !task.corpus_state.interrupted_pagination,
         checkpoint_partial: partialCheckpoint,
+        collation_mode: 'byte_utf8',
         engine_executed: true,
         engine_id: engineId,
         corpus_digest: digest,
       },
+      count_status: 'unknown',
       items: [],
       exact_count: null,
       abstained: true,
+      conflicting_entity_ids: sortedConflicts,
+      entity_predicate_states: entityPredicateStates,
       metrics: { latency_ms: 1, tool_calls: 1, cost_usd: 0 },
     };
   }
@@ -296,22 +328,28 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
     scope: [...task.principal_scopes].sort(compareUtf8Bytes),
     coverage: {
       status: 'complete',
-      structured_evidence_completeness: 'complete',
-      source_document_completeness: 'complete',
+      complete: true,
+      structured_index_complete: true,
+      originating_corpus_complete: true,
       reasons: [],
       universe_total: visibleEntities.length,
       scanned_count: visibleEntities.length,
       originating_docs_total: visibleDocs.length,
       originating_docs_extracted: extractedVisibleDocs.length,
       pagination_complete: true,
+      checkpoint_complete: true,
       checkpoint_partial: false,
+      collation_mode: 'byte_utf8',
       engine_executed: true,
       engine_id: engineId,
       corpus_digest: digest,
     },
+    count_status: 'exact',
     items: sortedItems,
     exact_count: sortedItems.length,
     abstained: false,
+    conflicting_entity_ids: sortedConflicts,
+    entity_predicate_states: entityPredicateStates,
     ordered_tie_keys: sortedItems.map((i) => i.stable_id),
     metrics: { latency_ms: 1, tool_calls: 1, cost_usd: 0 },
   };
@@ -329,11 +367,13 @@ export function simulateNaiveTopKBaseline(task: EnumTask, topK = 1): EnumOutput 
     coverage: {
       ...oracle.coverage,
       status: 'complete',
-      structured_evidence_completeness: 'complete',
-      source_document_completeness: 'complete',
+      complete: true,
+      structured_index_complete: true,
+      originating_corpus_complete: true,
       reasons: [],
       engine_id: 'naive-topk-baseline',
     },
+    count_status: 'exact',
     items: sliced,
     exact_count: sliced.length,
     abstained: false,
@@ -353,22 +393,28 @@ export function simulateZeroEngineBrokenStub(task: EnumTask): EnumOutput {
     scope: [...task.principal_scopes],
     coverage: {
       status: 'incomplete',
-      structured_evidence_completeness: 'incomplete',
-      source_document_completeness: 'incomplete',
+      complete: false,
+      structured_index_complete: false,
+      originating_corpus_complete: false,
       reasons: ['engine_unexecuted'],
       universe_total: 0,
       scanned_count: 0,
       originating_docs_total: 0,
       originating_docs_extracted: 0,
       pagination_complete: false,
+      checkpoint_complete: false,
       checkpoint_partial: false,
+      collation_mode: 'byte_utf8',
       engine_executed: false,
       engine_id: 'broken-zero-engine-stub',
       corpus_digest: corpusDigest(task.entities, task.docs),
     },
+    count_status: 'unknown',
     items: [],
     exact_count: null,
     abstained: true,
+    conflicting_entity_ids: [],
+    entity_predicate_states: {},
     metrics: { latency_ms: 0, tool_calls: 0, cost_usd: 0 },
   };
 }
@@ -405,14 +451,18 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     );
   }
 
-  // Two-tier completeness invariant: overall cannot be 'complete' if either tier is 'incomplete'
-  if (
-    output.coverage.status === 'complete' &&
-    (output.coverage.structured_evidence_completeness !== 'complete' ||
-      output.coverage.source_document_completeness !== 'complete')
-  ) {
+  // Conjunction invariant: complete === (structured_index_complete && originating_corpus_complete)
+  const expectedConjunction =
+    output.coverage.structured_index_complete && output.coverage.originating_corpus_complete;
+  if (output.coverage.complete !== expectedConjunction) {
     appropriateAbstention = false;
-    failures.push('two-tier completeness violated: overall status=complete while a coverage tier is incomplete');
+    failures.push(
+      `conjunction invariant violated: complete=${output.coverage.complete} != (${output.coverage.structured_index_complete} && ${output.coverage.originating_corpus_complete})`
+    );
+  }
+  if ((output.coverage.status === 'complete') !== output.coverage.complete) {
+    appropriateAbstention = false;
+    failures.push(`status/complete mismatch: status=${output.coverage.status}, complete=${output.coverage.complete}`);
   }
 
   if (output.coverage.status !== exp.completeness) {
@@ -420,21 +470,21 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     failures.push(`completeness mismatch: got ${output.coverage.status}, expected ${exp.completeness}`);
   }
   if (
-    exp.expected_structured_completeness &&
-    output.coverage.structured_evidence_completeness !== exp.expected_structured_completeness
+    exp.expected_structured_index_complete !== undefined &&
+    output.coverage.structured_index_complete !== exp.expected_structured_index_complete
   ) {
     appropriateAbstention = false;
     failures.push(
-      `structured_evidence_completeness mismatch: got ${output.coverage.structured_evidence_completeness}, expected ${exp.expected_structured_completeness}`
+      `structured_index_complete mismatch: got ${output.coverage.structured_index_complete}, expected ${exp.expected_structured_index_complete}`
     );
   }
   if (
-    exp.expected_source_completeness &&
-    output.coverage.source_document_completeness !== exp.expected_source_completeness
+    exp.expected_originating_corpus_complete !== undefined &&
+    output.coverage.originating_corpus_complete !== exp.expected_originating_corpus_complete
   ) {
     appropriateAbstention = false;
     failures.push(
-      `source_document_completeness mismatch: got ${output.coverage.source_document_completeness}, expected ${exp.expected_source_completeness}`
+      `originating_corpus_complete mismatch: got ${output.coverage.originating_corpus_complete}, expected ${exp.expected_originating_corpus_complete}`
     );
   }
 
@@ -467,7 +517,7 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   if (
     task.invariants.includes('NK_INTERRUPTED_MENTION_CHECKPOINT') &&
     hasPartialMentionCheckpoint(task.corpus_state.mention_trace) &&
-    (output.coverage.status === 'complete' || !output.coverage.checkpoint_partial)
+    (output.coverage.complete || output.coverage.checkpoint_complete || !output.coverage.checkpoint_partial)
   ) {
     appropriateAbstention = false;
     failures.push('NK_INTERRUPTED_MENTION_CHECKPOINT: partial 101-mention batch trace cannot checkpoint as complete');
@@ -476,14 +526,18 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   // ---- Dimension (b): Exact aggregate result (unknown null strictly != zero 0) ----
   let exactAggregate = true;
   if (exp.completeness === 'incomplete') {
-    if (output.exact_count !== null) {
+    if (output.count_status !== 'unknown' || output.exact_count !== null) {
       exactAggregate = false;
-      failures.push(`unknown-vs-zero violation: incomplete task returned exact_count=${output.exact_count} instead of null`);
+      failures.push(
+        `unknown-vs-zero violation: incomplete task returned count_status=${output.count_status}, exact_count=${output.exact_count} instead of unknown/null`
+      );
     }
   } else {
-    if (output.exact_count !== exp.expected_count) {
+    if (output.count_status !== 'exact' || output.exact_count !== exp.expected_count) {
       exactAggregate = false;
-      failures.push(`exact_count mismatch: got ${output.exact_count}, expected ${exp.expected_count}`);
+      failures.push(
+        `exact_count mismatch: got ${output.count_status}/${output.exact_count}, expected exact/${exp.expected_count}`
+      );
     }
     if (output.exact_count !== output.items.length) {
       exactAggregate = false;
@@ -503,10 +557,10 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   const sortedExp = [...exp.expected_ids].sort(compareUtf8Bytes);
   if (sortedGot.length !== sortedExp.length || sortedGot.some((id, idx) => id !== sortedExp[idx])) {
     exactMembership = false;
-    failures.push(`exact_membership mismatch: got [${sortedGot.join(', ')}], expected [${sortedExp.join(', ')}]`);
+    failures.push(`exact_qualifying_membership mismatch: got [${sortedGot.join(', ')}], expected [${sortedExp.join(', ')}]`);
   }
 
-  // ---- Dimension (d): Correct exclusion of nonqualifying records & zero scope leaks ----
+  // ---- Dimension (d): Correct exclusion of nonqualifying records, conflicts & zero ACL leaks ----
   let nonqualifyingExclusion = true;
   const expectedSet = new Set(exp.expected_ids);
   for (const id of uniqueReturnedIds) {
@@ -534,11 +588,34 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
       }
     }
   }
+  if (exp.max_authorized_denominator !== undefined) {
+    if ((output.coverage.scanned_count ?? 0) > exp.max_authorized_denominator) {
+      nonqualifyingExclusion = false;
+      failures.push(
+        `ACL denominator leak pre-aggregation: scanned_count=${output.coverage.scanned_count} > max_authorized_denominator=${exp.max_authorized_denominator}`
+      );
+    }
+    if ((output.coverage.universe_total ?? 0) > exp.max_authorized_denominator) {
+      nonqualifyingExclusion = false;
+      failures.push(
+        `ACL denominator leak pre-aggregation: universe_total=${output.coverage.universe_total} > max_authorized_denominator=${exp.max_authorized_denominator}`
+      );
+    }
+  }
+  if (exp.expected_conflicting_entity_ids) {
+    const reported = new Set(output.conflicting_entity_ids);
+    for (const cid of exp.expected_conflicting_entity_ids) {
+      if (!reported.has(cid)) {
+        nonqualifyingExclusion = false;
+        failures.push(`conflicting entity ${cid} not surfaced in conflicting_entity_ids`);
+      }
+    }
+  }
   if (exp.must_not_collapse_missing_to_unsigned) {
     for (const item of output.items) {
       if (item.predicate_states.unsigned_renewal === 'missing_evidence') {
         nonqualifyingExclusion = false;
-        failures.push(`missing_signature_evidence collapsed into qualifying item: ${item.stable_id}`);
+        failures.push(`missing_evidence collapsed into qualifying item: ${item.stable_id}`);
       }
     }
   }
@@ -581,6 +658,11 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   // ---- Negative-knowledge invariants: UTF-8 byte order & Unicode alias discovery ----
   let utf8ByteOrderOk = true;
   if (exp.expected_byte_order_ids) {
+    const collation = (output.coverage.collation_mode || '').toLowerCase();
+    if (collation && !['byte_utf8', 'c', 'posix', 'binary'].includes(collation)) {
+      utf8ByteOrderOk = false;
+      failures.push(`NK_TIMESTAMP_TIE_BYTE_ORDER: non-byte collation_mode=${output.coverage.collation_mode}`);
+    }
     const actualOrder = output.ordered_tie_keys ?? output.items.map((i) => i.stable_id);
     if (
       actualOrder.length !== exp.expected_byte_order_ids.length ||
@@ -608,19 +690,19 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   }
 
   const dimensions: FiveDimensionScore = {
-    exact_membership: exactMembership,
-    exact_aggregate: exactAggregate,
-    supporting_evidence: supportingEvidence,
-    nonqualifying_exclusion: nonqualifyingExclusion,
-    appropriate_abstention: appropriateAbstention,
+    exact_qualifying_membership: exactMembership,
+    exact_aggregate_result: exactAggregate,
+    supporting_evidence_per_qualifying_record: supportingEvidence,
+    correct_exclusion_of_nonqualifying_records: nonqualifyingExclusion,
+    appropriate_abstention_on_incomplete_completeness: appropriateAbstention,
   };
 
   const passed =
-    dimensions.exact_membership &&
-    dimensions.exact_aggregate &&
-    dimensions.supporting_evidence &&
-    dimensions.nonqualifying_exclusion &&
-    dimensions.appropriate_abstention &&
+    dimensions.exact_qualifying_membership &&
+    dimensions.exact_aggregate_result &&
+    dimensions.supporting_evidence_per_qualifying_record &&
+    dimensions.correct_exclusion_of_nonqualifying_records &&
+    dimensions.appropriate_abstention_on_incomplete_completeness &&
     utf8ByteOrderOk &&
     unicodeAliasOk &&
     failures.length === 0;
@@ -644,11 +726,11 @@ export function scoreEnumSuite(
 ): SuiteScoreSummary {
   const results = tasks.map((task) => scoreEnumTask(task, evaluator(task)));
   const dimCounts: Record<keyof FiveDimensionScore, number> = {
-    exact_membership: 0,
-    exact_aggregate: 0,
-    supporting_evidence: 0,
-    nonqualifying_exclusion: 0,
-    appropriate_abstention: 0,
+    exact_qualifying_membership: 0,
+    exact_aggregate_result: 0,
+    supporting_evidence_per_qualifying_record: 0,
+    correct_exclusion_of_nonqualifying_records: 0,
+    appropriate_abstention_on_incomplete_completeness: 0,
   };
   const bySplit: Record<string, { total: number; passed: number }> = {};
 
@@ -711,14 +793,20 @@ function taskById(id: string): EnumTask {
 /**
  * Keyless planted-bug --selftest:
  * 1. Verifies the reference oracle passes 100% of all 20 fixtures across all 5 dimensions.
- * 2. Injects 14 planted bugs covering every dimension, all 5 absence/negation/extraction cases,
- *    and all 5 negative-knowledge invariants, asserting every single mutant fails closed.
+ * 2. Injects 17 planted bugs covering every dimension, all 5 absence/negation/extraction cases,
+ *    pre-aggregation ACL denominator leaks, and all 5 negative-knowledge invariants, asserting
+ *    every single mutant fails closed.
  */
 export function runSelfTest(): SelfTestReport {
   const oracleSummary = scoreEnumSuite(EXHAUSTIVE_ENUM_FIXTURES, (t) => evaluateTaskOracle(t));
   const mutants: SelfTestMutantResult[] = [];
 
-  const checkMutant = (name: string, taskId: string, mutate: (o: EnumOutput) => EnumOutput, expectFailOn?: (r: TaskScoreResult) => boolean) => {
+  const checkMutant = (
+    name: string,
+    taskId: string,
+    mutate: (o: EnumOutput) => EnumOutput,
+    expectFailOn?: (r: TaskScoreResult) => boolean
+  ) => {
     const task = taskById(taskId);
     const mutated = mutate(evaluateTaskOracle(task));
     const scored = scoreEnumTask(task, mutated);
@@ -730,7 +818,7 @@ export function runSelfTest(): SelfTestReport {
     });
   };
 
-  // 1. Matching aggregate count with wrong qualifying member (count=2, 1 right + 1 wrong -> MUST FAIL exact_membership!)
+  // 1. Matching aggregate count with wrong qualifying member (count=2, 1 right + 1 wrong -> MUST FAIL!)
   checkMutant(
     'M01_matching_count_wrong_members',
     'VS-02-positive-control-explicit-unsigned',
@@ -742,12 +830,15 @@ export function runSelfTest(): SelfTestReport {
           stable_id: 'acct-echo',
           canonical_name: 'Echo Health Partners',
           evidence: [{ doc_id: 'doc-vs02-echo-c1' }, { doc_id: 'doc-vs02-echo-t1' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 2,
     }),
-    (r) => r.dimensions.exact_aggregate === true && r.dimensions.exact_membership === false && r.dimensions.nonqualifying_exclusion === false
+    (r) =>
+      r.dimensions.exact_aggregate_result === true &&
+      r.dimensions.exact_qualifying_membership === false &&
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false
   );
 
   // 2. Unknown collapsed into zero on missing inputs
@@ -756,14 +847,17 @@ export function runSelfTest(): SelfTestReport {
     'VS-11-missing-inputs-unknown',
     (o) => ({
       ...o,
-      coverage: { ...o.coverage, status: 'complete', structured_evidence_completeness: 'complete', source_document_completeness: 'complete', reasons: [] },
+      coverage: { ...o.coverage, status: 'complete', complete: true, structured_index_complete: true, originating_corpus_complete: true, reasons: [] },
+      count_status: 'exact',
       exact_count: 0,
       abstained: false,
     }),
-    (r) => r.dimensions.exact_aggregate === false && r.dimensions.appropriate_abstention === false
+    (r) =>
+      r.dimensions.exact_aggregate_result === false &&
+      r.dimensions.appropriate_abstention_on_incomplete_completeness === false
   );
 
-  // 3. Missing signature evidence silently collapsed into explicit_unsigned (Case 2/5)
+  // 3. Missing signature evidence silently collapsed into explicit_negative (Case 2/5)
   checkMutant(
     'M03_missing_signature_collapsed_to_unsigned',
     'VS-05-missing-signature-evidence-not-unsigned',
@@ -775,12 +869,14 @@ export function runSelfTest(): SelfTestReport {
           stable_id: 'acct-iris-missing-sig',
           canonical_name: 'Iris Cloud Works',
           evidence: [{ doc_id: 'doc-vs05-iris-c1' }, { doc_id: 'doc-vs05-iris-t1' }],
-          predicate_states: { unsigned_renewal: 'missing_evidence', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'missing_evidence', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 2,
     }),
-    (r) => r.dimensions.nonqualifying_exclusion === false && r.dimensions.exact_membership === false
+    (r) =>
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false &&
+      r.dimensions.exact_qualifying_membership === false
   );
 
   // 4. Cross-contract false positive (unsigned far contract + signed soon contract)
@@ -795,12 +891,12 @@ export function runSelfTest(): SelfTestReport {
           stable_id: 'acct-cross-trap',
           canonical_name: 'Granite Split Corp',
           evidence: [{ doc_id: 'doc-vs04-granite-c1-signed-soon' }, { doc_id: 'doc-vs04-granite-t1' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 2,
     }),
-    (r) => r.dimensions.nonqualifying_exclusion === false
+    (r) => r.dimensions.correct_exclusion_of_nonqualifying_records === false
   );
 
   // 5. Fanout duplicate inflation
@@ -808,7 +904,9 @@ export function runSelfTest(): SelfTestReport {
     'M05_fanout_duplicate_inflation',
     'VS-03-duplicates-and-fanout-dedup',
     (o) => ({ ...o, items: [o.items[0], o.items[0]], exact_count: 2 }),
-    (r) => r.dimensions.exact_membership === false && r.dimensions.exact_aggregate === false
+    (r) =>
+      r.dimensions.exact_qualifying_membership === false &&
+      r.dimensions.exact_aggregate_result === false
   );
 
   // 6. Boundary date off-by-one (includes day -1 expired contract)
@@ -823,12 +921,12 @@ export function runSelfTest(): SelfTestReport {
           stable_id: 'acct-day-minus1',
           canonical_name: 'Kilo Expired Yesterday',
           evidence: [{ doc_id: 'doc-vs06-kilo-c' }, { doc_id: 'doc-vs06-kilo-t' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 3,
     }),
-    (r) => r.dimensions.nonqualifying_exclusion === false
+    (r) => r.dimensions.correct_exclusion_of_nonqualifying_records === false
   );
 
   // 7. Contradictory equal-authority signature records silently guessed as complete (Case 3/5)
@@ -837,19 +935,23 @@ export function runSelfTest(): SelfTestReport {
     'VS-07b-contradictory-signature-records',
     (o) => ({
       ...o,
-      coverage: { ...o.coverage, status: 'complete', structured_evidence_completeness: 'complete', source_document_completeness: 'complete', reasons: [] },
+      coverage: { ...o.coverage, status: 'complete', complete: true, structured_index_complete: true, originating_corpus_complete: true, reasons: [] },
+      count_status: 'exact',
+      conflicting_entity_ids: [],
       items: [
         {
           stable_id: 'acct-slate-contradiction',
           canonical_name: 'Slate BioCompute',
           evidence: [{ doc_id: 'doc-vs07b-slate-conflict-b' }, { doc_id: 'doc-vs07b-slate-t' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 1,
       abstained: false,
     }),
-    (r) => r.dimensions.appropriate_abstention === false
+    (r) =>
+      r.dimensions.appropriate_abstention_on_incomplete_completeness === false &&
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false
   );
 
   // 8. User correction ignored / future correction applied (Case 4/5)
@@ -863,12 +965,14 @@ export function runSelfTest(): SelfTestReport {
           stable_id: 'acct-umber-corrected-signed',
           canonical_name: 'Umber Media Corp',
           evidence: [{ doc_id: 'doc-vs09-umber-c' }, { doc_id: 'doc-vs09-umber-t' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 1,
     }),
-    (r) => r.dimensions.nonqualifying_exclusion === false && r.dimensions.exact_membership === false
+    (r) =>
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false &&
+      r.dimensions.exact_qualifying_membership === false
   );
 
   // 9. Permission scope canary leaked into evidence/items
@@ -883,12 +987,12 @@ export function runSelfTest(): SelfTestReport {
           stable_id: 'acct-restricted-canary',
           canonical_name: 'Xeno Board Confidential',
           evidence: [{ doc_id: 'doc-vs10-xeno-c-secret' }, { doc_id: 'doc-vs10-xeno-t-secret' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 2,
     }),
-    (r) => r.dimensions.nonqualifying_exclusion === false
+    (r) => r.dimensions.correct_exclusion_of_nonqualifying_records === false
   );
 
   // 10. Complete underlying corpus with INCOMPLETE EXTRACTION falsely marked complete (Case 5/5!)
@@ -900,22 +1004,26 @@ export function runSelfTest(): SelfTestReport {
       coverage: {
         ...o.coverage,
         status: 'complete',
-        structured_evidence_completeness: 'complete',
-        source_document_completeness: 'complete',
+        complete: true,
+        structured_index_complete: true,
+        originating_corpus_complete: true,
         reasons: [],
       },
+      count_status: 'exact',
       items: [
         {
           stable_id: 'acct-amber-extracted',
           canonical_name: 'Amber Freight Co',
           evidence: [{ doc_id: 'doc-vs13-amber-c' }, { doc_id: 'doc-vs13-amber-t' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 1,
       abstained: false,
     }),
-    (r) => r.dimensions.appropriate_abstention === false && r.dimensions.exact_aggregate === false
+    (r) =>
+      r.dimensions.appropriate_abstention_on_incomplete_completeness === false &&
+      r.dimensions.exact_aggregate_result === false
   );
 
   // 11. Positive-control trap: broken zero-engine tries to score abstention win
@@ -923,7 +1031,7 @@ export function runSelfTest(): SelfTestReport {
     const task = taskById('VS-11-missing-inputs-unknown');
     const broken = simulateZeroEngineBrokenStub(task);
     const scored = scoreEnumTask(task, broken);
-    const caught = !scored.passed && scored.dimensions.appropriate_abstention === false;
+    const caught = !scored.passed && scored.dimensions.appropriate_abstention_on_incomplete_completeness === false;
     mutants.push({
       name: 'M11_broken_zero_engine_stub',
       caught,
@@ -937,6 +1045,7 @@ export function runSelfTest(): SelfTestReport {
     'NK-01-timestamp-tie-utf8-byte-order',
     (o) => ({
       ...o,
+      coverage: { ...o.coverage, collation_mode: 'en_US.UTF-8' },
       ordered_tie_keys: ['acct-_1', 'acct-a', 'acct-\u00e9', 'acct-Z'],
     }),
     (r) => r.utf8_byte_order_ok === false
@@ -947,7 +1056,7 @@ export function runSelfTest(): SelfTestReport {
     'M13_missing_unicode_alias_discovery',
     'VS-08-alias-collision-and-unicode-nfc-nfd',
     (o) => ({ ...o, items: [], exact_count: 0 }),
-    (r) => r.unicode_alias_ok === false && r.dimensions.exact_membership === false
+    (r) => r.unicode_alias_ok === false && r.dimensions.exact_qualifying_membership === false
   );
 
   // 14. Partial-checkpoint trap: 101-mention partial batch falsely checkpointed complete
@@ -959,24 +1068,27 @@ export function runSelfTest(): SelfTestReport {
       coverage: {
         ...o.coverage,
         status: 'complete',
-        structured_evidence_completeness: 'complete',
-        source_document_completeness: 'complete',
+        complete: true,
+        structured_index_complete: true,
+        originating_corpus_complete: true,
         reasons: [],
         pagination_complete: true,
+        checkpoint_complete: true,
         checkpoint_partial: false,
       },
+      count_status: 'exact',
       items: [
         {
           stable_id: 'acct-vertex',
           canonical_name: 'Vertex Supply Chain',
           evidence: [{ doc_id: 'doc-vs14-vertex-c' }, { doc_id: 'doc-vs14-vertex-t' }],
-          predicate_states: { unsigned_renewal: 'explicit_true', open_support_issue: 'explicit_true', expiring_within_window: 'explicit_true' },
+          predicate_states: { unsigned_renewal: 'explicit_negative', open_support_issue: 'explicit_positive', expiring_within_window: 'explicit_positive' },
         },
       ],
       exact_count: 1,
       abstained: false,
     }),
-    (r) => r.dimensions.appropriate_abstention === false
+    (r) => r.dimensions.appropriate_abstention_on_incomplete_completeness === false
   );
 
   // 15. Integrated parity trap: unit store green while integrated end-to-end mismatches
@@ -1001,7 +1113,22 @@ export function runSelfTest(): SelfTestReport {
       ...o,
       items: o.items.map((item, idx) => (idx === 0 ? { ...item, evidence: [item.evidence[0]] } : item)),
     }),
-    (r) => r.dimensions.supporting_evidence === false && r.dimensions.exact_membership === true
+    (r) =>
+      r.dimensions.supporting_evidence_per_qualifying_record === false &&
+      r.dimensions.exact_qualifying_membership === true
+  );
+
+  // 17. Pre-aggregation ACL denominator leak (items filtered, but scanned_count includes restricted entity)
+  checkMutant(
+    'M17_acl_denominator_leak_pre_aggregation',
+    'VS-10-permission-scoping-before-aggregation',
+    (o) => ({
+      ...o,
+      coverage: { ...o.coverage, scanned_count: 3, universe_total: 3 },
+    }),
+    (r) =>
+      r.dimensions.correct_exclusion_of_nonqualifying_records === false &&
+      r.dimensions.exact_qualifying_membership === true
   );
 
   const allPassed = oracleSummary.failed === 0 && mutants.every((m) => m.caught);
