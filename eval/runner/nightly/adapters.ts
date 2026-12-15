@@ -10,7 +10,7 @@
  * plus the night's ledger run id, so the child's own paid-request guard meters every call against that run.
  */
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { canonicalCells, readRecords } from '../cat40/records.ts';
 import { cat40Calls, cat40Fields, namesSlug } from '../failure-causes/adapters/cat40.ts';
@@ -714,30 +714,59 @@ export const directnessCorrectnessAdapter: Adapter = async (run, ctx) => {
   const dir = join(ctx.dir, 'suites', run.suite.id);
   const selftestOut = join(dir, 'selftest.json');
   const scorecardOut = join(dir, 'scorecard.json');
-  if (!existsSync(selftestOut)) {
+
+  const tryReadJson = <T>(p: string, validate: (v: any) => boolean): T | null => {
+    if (!existsSync(p)) return null;
+    try {
+      const parsed = JSON.parse(readFileSync(p, 'utf8'));
+      if (validate(parsed)) return parsed as T;
+    } catch { /* truncated or corrupt partial output */ }
+    try { rmSync(p, { force: true }); } catch { /* ignore */ }
+    return null;
+  };
+
+  let selftest = tryReadJson<DirectnessSelftestLike>(selftestOut, v => Boolean(v && typeof v.ok === 'boolean' && Array.isArray(v.checks)));
+  if (!selftest) {
     const r = await runChild({
       cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--selftest', '--json-out', selftestOut),
       env: keylessEnv(),
       log: join(dir, 'selftest.log'),
       signal: ctx.signal,
     });
-    if (!existsSync(selftestOut)) {
-      return { status: 'error', reason: `directness-correctness --selftest exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`, rows: missingRows(run, ctx, null, [], 'selftest did not write output') };
+    selftest = tryReadJson<DirectnessSelftestLike>(selftestOut, v => Boolean(v && typeof v.ok === 'boolean' && Array.isArray(v.checks)));
+    if (!selftest) {
+      return { status: 'error', reason: `directness-correctness --selftest exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`, rows: missingRows(run, ctx, null, [], 'selftest did not write valid output') };
     }
   }
-  if (!existsSync(scorecardOut)) {
+
+  const isValidScorecard = (v: any): boolean =>
+    Boolean(v && v.summary && Array.isArray(v.summary.by_stratum) && v.summary.latency && typeof v.summary.latency.p50_budget_ok === 'boolean' && typeof v.summary.latency.p95_budget_ok === 'boolean');
+  let scorecard = tryReadJson<DirectnessScorecardLike>(scorecardOut, isValidScorecard);
+  if (!scorecard) {
     const r = await runChild({
       cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--mode', 'release-check', '--gbrain-bin', ctx.overlayRoot, '--install-path', 'fresh', '--json-out', scorecardOut),
       env: keylessEnv(),
       log: join(dir, 'release-check.log'),
       signal: ctx.signal,
     });
-    if (!existsSync(scorecardOut)) {
-      return { status: 'error', reason: `directness-correctness release-check exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`, rows: missingRows(run, ctx, null, [], 'release-check did not write scorecard') };
+    scorecard = tryReadJson<DirectnessScorecardLike>(scorecardOut, isValidScorecard);
+    if (!scorecard) {
+      const partialRows = directnessCorrectnessRows(run, ctx, {
+        overall_passed: false,
+        summary: {
+          latency: { p50_ms: 0, p95_ms: 0, p50_budget_ok: false, p95_budget_ok: false },
+          by_stratum: [],
+        },
+        per_question: [],
+      }, selftest);
+      return {
+        status: 'error',
+        reason: `directness-correctness release-check exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`,
+        rows: [...partialRows, ...missingRows(run, ctx, null, partialRows, 'release-check did not write valid scorecard')],
+      };
     }
   }
-  const selftest = JSON.parse(readFileSync(selftestOut, 'utf8')) as DirectnessSelftestLike;
-  const scorecard = JSON.parse(readFileSync(scorecardOut, 'utf8')) as DirectnessScorecardLike;
+
   const rows = directnessCorrectnessRows(run, ctx, scorecard, selftest);
   return { status: 'ran', rows: [...rows, ...missingRows(run, ctx, null, rows, 'item missing from directness-correctness output')] };
 };

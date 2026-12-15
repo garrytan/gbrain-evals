@@ -29,7 +29,7 @@ import {
 export const DEFAULT_DATASET_PATH = join(import.meta.dir, 'dataset.json');
 
 /** Updated and verified against eval/suites/directness-correctness/dataset.json. */
-export const COMMITTED_DATASET_SHA256 = 'fd70e9d05f8c75e724557c97908fb41c7f31429ba769873d77a6d7daa86230f5';
+export const COMMITTED_DATASET_SHA256 = '0e31efa1ae96c381e05672282b6006c3a87b15918b45e450e4d8a424dfe5e393';
 
 export const BUILTIN_EXPECTED_COUNTS = Object.freeze({
   questions_total: 100,
@@ -37,13 +37,47 @@ export const BUILTIN_EXPECTED_COUNTS = Object.freeze({
 });
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const SLUG_RE = /^[a-z0-9_-]+\/[a-z0-9_./-]+$/;
+const SLUG_RE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+const DIGEST_RE = /^[a-f0-9]{64}$/;
 const PACK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const QUESTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VALID_STRATA = new Set<string>(STRATA);
 const VALID_SOURCES = new Set<string>(CORPUS_SOURCES);
 const VALID_NR_RULES = new Set<string>(NR_RULES);
 const VALID_STATUSES = new Set(['active', 'superseded', 'deleted', 'draft', 'retired', 'future']);
+const VALID_WAVES = new Set(['base', 'upgrade']);
+
+function validatePatternString(value: unknown, label: string, problems: string[]): void {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    problems.push(`${label} must be a non-empty string`);
+    return;
+  }
+  if (value.startsWith('/') && value.endsWith('/') && value.length > 2) {
+    try {
+      new RegExp(value.slice(1, -1), 'i');
+    } catch (err) {
+      problems.push(`${label} contains invalid regex ${JSON.stringify(value)}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+}
+
+function validateNonEmptyStringArray(value: unknown, label: string, problems: string[], opts: { allowEmpty?: boolean; checkPatterns?: boolean } = {}): void {
+  if (!Array.isArray(value)) {
+    problems.push(`${label} must be an array of non-empty strings`);
+    return;
+  }
+  if (!opts.allowEmpty && value.length === 0) {
+    problems.push(`${label} must be a non-empty array of strings`);
+    return;
+  }
+  for (let i = 0; i < value.length; i++) {
+    if (opts.checkPatterns) {
+      validatePatternString(value[i], `${label}[${i}]`, problems);
+    } else if (typeof value[i] !== 'string' || value[i].trim().length === 0) {
+      problems.push(`${label}[${i}] must be a non-empty string`);
+    }
+  }
+}
 
 // Assembled from parts so static scanners never see literal blocked/secret strings.
 const BLOCKED_FIXTURE_NAME_RE = new RegExp(['\\bsteph', 'anie\\b'].join(''), 'i');
@@ -186,8 +220,45 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
     if (doc.status !== undefined && (typeof doc.status !== 'string' || !VALID_STATUSES.has(doc.status))) {
       problems.push(`${prefix}.status invalid: ${JSON.stringify(doc.status)}`);
     }
+    if (doc.wave !== undefined && (typeof doc.wave !== 'string' || !VALID_WAVES.has(doc.wave))) {
+      problems.push(`${prefix}.wave must be 'base' or 'upgrade'`);
+    }
+    if (doc.supersedes !== undefined && (typeof doc.supersedes !== 'string' || !SLUG_RE.test(doc.supersedes))) {
+      problems.push(`${prefix}.supersedes invalid slug: ${JSON.stringify(doc.supersedes)}`);
+    }
+    if (doc.superseded_by !== undefined && (typeof doc.superseded_by !== 'string' || !SLUG_RE.test(doc.superseded_by))) {
+      problems.push(`${prefix}.superseded_by invalid slug: ${JSON.stringify(doc.superseded_by)}`);
+    }
     if (typeof doc.body !== 'string' || doc.body.trim().length === 0) {
       problems.push(`${prefix}.body must be a non-empty string`);
+    }
+    if (doc.facts !== undefined) {
+      validateNonEmptyStringArray(doc.facts, `${prefix}.facts`, problems, { allowEmpty: true });
+    }
+    if (doc.links !== undefined) {
+      if (!Array.isArray(doc.links)) {
+        problems.push(`${prefix}.links must be an array`);
+      } else {
+        for (let j = 0; j < doc.links.length; j++) {
+          const ln = doc.links[j] as Record<string, unknown>;
+          if (!ln || typeof ln !== 'object' || Array.isArray(ln)) {
+            problems.push(`${prefix}.links[${j}] must be an object`);
+            continue;
+          }
+          if (typeof ln.target !== 'string' || ln.target.trim().length === 0) {
+            problems.push(`${prefix}.links[${j}].target must be a non-empty string`);
+          }
+          if (typeof ln.relation !== 'string' || ln.relation.trim().length === 0) {
+            problems.push(`${prefix}.links[${j}].relation must be a non-empty string`);
+          }
+          if (ln.note !== undefined && typeof ln.note !== 'string') {
+            problems.push(`${prefix}.links[${j}].note must be a string`);
+          }
+        }
+      }
+    }
+    if (doc.metadata !== undefined && (!doc.metadata || typeof doc.metadata !== 'object' || Array.isArray(doc.metadata))) {
+      problems.push(`${prefix}.metadata must be an object`);
     }
   }
 
@@ -235,22 +306,137 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
         } else if (corpusBySlug.size > 0 && !corpusBySlug.has(ec.slug.toLowerCase())) {
           problems.push(`${prefix}.expected_citations references unknown corpus slug "${ec.slug}"`);
         }
+        if (ec?.source !== undefined && (typeof ec.source !== 'string' || !VALID_SOURCES.has(ec.source))) {
+          problems.push(`${prefix}.expected_citations has invalid source`);
+        }
         if (ec?.date !== undefined && (typeof ec.date !== 'string' || !ISO_DATE_RE.test(ec.date))) {
           problems.push(`${prefix}.expected_citations has invalid date`);
+        }
+        if (ec?.require_date !== undefined && typeof ec.require_date !== 'boolean') {
+          problems.push(`${prefix}.expected_citations.require_date must be boolean`);
+        }
+      }
+    }
+    if (q.required_source_facts !== undefined) {
+      if (!Array.isArray(q.required_source_facts)) {
+        problems.push(`${prefix}.required_source_facts must be an array`);
+      } else {
+        for (let j = 0; j < q.required_source_facts.length; j++) {
+          const rf = q.required_source_facts[j] as Record<string, unknown>;
+          if (!rf || typeof rf !== 'object' || Array.isArray(rf)) {
+            problems.push(`${prefix}.required_source_facts[${j}] must be an object`);
+            continue;
+          }
+          if (typeof rf.source !== 'string' || !VALID_SOURCES.has(rf.source)) {
+            problems.push(`${prefix}.required_source_facts[${j}].source invalid`);
+          }
+          if (rf.slug !== undefined && (typeof rf.slug !== 'string' || !SLUG_RE.test(rf.slug))) {
+            problems.push(`${prefix}.required_source_facts[${j}].slug invalid`);
+          }
+          validateNonEmptyStringArray(rf.any_of, `${prefix}.required_source_facts[${j}].any_of`, problems);
         }
       }
     }
     if (!Array.isArray(q.expected_facts) || !q.expected_facts.every(f => typeof f === 'string' && f.trim().length > 0)) {
       problems.push(`${prefix}.expected_facts must be an array of non-empty strings`);
     }
-    if (!Array.isArray(q.forbidden_substrings) || !q.forbidden_substrings.every(f => typeof f === 'string' && f.trim().length > 0)) {
-      problems.push(`${prefix}.forbidden_substrings must be an array of non-empty strings`);
+    if (q.expected_any_of !== undefined) {
+      if (!Array.isArray(q.expected_any_of)) {
+        problems.push(`${prefix}.expected_any_of must be an array of string arrays`);
+      } else {
+        for (let j = 0; j < q.expected_any_of.length; j++) {
+          validateNonEmptyStringArray(q.expected_any_of[j], `${prefix}.expected_any_of[${j}]`, problems);
+        }
+      }
+    }
+    validateNonEmptyStringArray(q.forbidden_substrings, `${prefix}.forbidden_substrings`, problems, { allowEmpty: true, checkPatterns: true });
+    if (q.stale_substrings !== undefined) {
+      validateNonEmptyStringArray(q.stale_substrings, `${prefix}.stale_substrings`, problems, { allowEmpty: true, checkPatterns: true });
+    }
+    if (q.fresh_required_substrings !== undefined) {
+      validateNonEmptyStringArray(q.fresh_required_substrings, `${prefix}.fresh_required_substrings`, problems, { allowEmpty: true });
     }
     if (typeof q.abstention_expected !== 'boolean') {
       problems.push(`${prefix}.abstention_expected must be a boolean`);
     }
+    if (q.abstention_reason !== undefined && typeof q.abstention_reason !== 'string') {
+      problems.push(`${prefix}.abstention_reason must be a string`);
+    }
+    if (q.abstention_any_of !== undefined) {
+      validateNonEmptyStringArray(q.abstention_any_of, `${prefix}.abstention_any_of`, problems);
+    }
+    if (q.allow_caveat_language !== undefined && typeof q.allow_caveat_language !== 'boolean') {
+      problems.push(`${prefix}.allow_caveat_language must be a boolean`);
+    }
     if (q.nr_rule !== undefined && (typeof q.nr_rule !== 'string' || !VALID_NR_RULES.has(q.nr_rule))) {
       problems.push(`${prefix}.nr_rule invalid: ${JSON.stringify(q.nr_rule)}`);
+    }
+    if (q.split_denominator_spec !== undefined) {
+      const sp = q.split_denominator_spec as Record<string, unknown>;
+      if (!sp || typeof sp !== 'object' || Array.isArray(sp)) {
+        problems.push(`${prefix}.split_denominator_spec must be an object`);
+      } else {
+        if (!Array.isArray(sp.required_denominators) || sp.required_denominators.length === 0) {
+          problems.push(`${prefix}.split_denominator_spec.required_denominators must be a non-empty array`);
+        } else {
+          for (let j = 0; j < sp.required_denominators.length; j++) {
+            const d = sp.required_denominators[j] as Record<string, unknown>;
+            if (!d || typeof d !== 'object' || Array.isArray(d)) {
+              problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}] must be an object`);
+              continue;
+            }
+            if (typeof d.label !== 'string' || d.label.trim().length === 0) problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].label invalid`);
+            if (typeof d.numerator !== 'number' || !Number.isInteger(d.numerator) || d.numerator < 0) problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].numerator invalid`);
+            if (typeof d.denominator !== 'number' || !Number.isInteger(d.denominator) || d.denominator < 1) problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].denominator invalid`);
+            validateNonEmptyStringArray(d.any_of, `${prefix}.split_denominator_spec.required_denominators[${j}].any_of`, problems, { checkPatterns: true });
+          }
+        }
+        if (!Array.isArray(sp.excluded_populations)) {
+          problems.push(`${prefix}.split_denominator_spec.excluded_populations must be an array`);
+        } else {
+          for (let j = 0; j < sp.excluded_populations.length; j++) {
+            const ex = sp.excluded_populations[j] as Record<string, unknown>;
+            if (!ex || typeof ex !== 'object' || Array.isArray(ex)) {
+              problems.push(`${prefix}.split_denominator_spec.excluded_populations[${j}] must be an object`);
+              continue;
+            }
+            if (typeof ex.label !== 'string' || ex.label.trim().length === 0) problems.push(`${prefix}.split_denominator_spec.excluded_populations[${j}].label invalid`);
+            if (typeof ex.count !== 'number' || !Number.isInteger(ex.count) || ex.count < 0) problems.push(`${prefix}.split_denominator_spec.excluded_populations[${j}].count invalid`);
+            validateNonEmptyStringArray(ex.any_of, `${prefix}.split_denominator_spec.excluded_populations[${j}].any_of`, problems, { checkPatterns: true });
+          }
+        }
+        validateNonEmptyStringArray(sp.forbidden_pooled_patterns, `${prefix}.split_denominator_spec.forbidden_pooled_patterns`, problems, { allowEmpty: true, checkPatterns: true });
+        validateNonEmptyStringArray(sp.forbidden_inference_patterns, `${prefix}.split_denominator_spec.forbidden_inference_patterns`, problems, { allowEmpty: true, checkPatterns: true });
+      }
+    }
+    if (q.extract_spec !== undefined) {
+      const es = q.extract_spec as Record<string, unknown>;
+      if (!es || typeof es !== 'object' || Array.isArray(es)) {
+        problems.push(`${prefix}.extract_spec must be an object`);
+      } else {
+        if (!Array.isArray(es.required_retrieved_slugs) || !es.required_retrieved_slugs.every(s => typeof s === 'string' && SLUG_RE.test(s))) {
+          problems.push(`${prefix}.extract_spec.required_retrieved_slugs must be an array of valid slugs`);
+        }
+        if (es.superseded_slugs !== undefined && (!Array.isArray(es.superseded_slugs) || !es.superseded_slugs.every(s => typeof s === 'string' && SLUG_RE.test(s)))) {
+          problems.push(`${prefix}.extract_spec.superseded_slugs must be an array of valid slugs`);
+        }
+        if (es.rendered_answer !== undefined && typeof es.rendered_answer !== 'string') {
+          problems.push(`${prefix}.extract_spec.rendered_answer must be a string`);
+        }
+        if (es.missing_evidence_fallback !== undefined && typeof es.missing_evidence_fallback !== 'string') {
+          problems.push(`${prefix}.extract_spec.missing_evidence_fallback must be a string`);
+        }
+        if (!Array.isArray(es.required_evidence_snippets)) {
+          problems.push(`${prefix}.extract_spec.required_evidence_snippets must be an array`);
+        } else {
+          for (let j = 0; j < es.required_evidence_snippets.length; j++) {
+            const sn = es.required_evidence_snippets[j] as Record<string, unknown>;
+            if (!sn || typeof sn !== 'object' || Array.isArray(sn) || typeof sn.slug !== 'string' || !SLUG_RE.test(sn.slug) || typeof sn.snippet !== 'string' || sn.snippet.trim().length === 0) {
+              problems.push(`${prefix}.extract_spec.required_evidence_snippets[${j}] requires valid slug and non-empty snippet`);
+            }
+          }
+        }
+      }
     }
     if (typeof q.latency_budget_ms !== 'number' || !Number.isFinite(q.latency_budget_ms) || q.latency_budget_ms <= 0) {
       problems.push(`${prefix}.latency_budget_ms must be a positive finite number`);
@@ -266,17 +452,30 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
     if (!ds || typeof ds !== 'object' || Array.isArray(ds)) {
       problems.push(`${prefix}.directness_spec must be an object`);
     } else {
+      if (ds.min_words !== undefined && (typeof ds.min_words !== 'number' || !Number.isInteger(ds.min_words) || ds.min_words < 0)) {
+        problems.push(`${prefix}.directness_spec.min_words must be integer >= 0`);
+      }
       if (typeof ds.max_words !== 'number' || !Number.isInteger(ds.max_words) || ds.max_words < 5) {
         problems.push(`${prefix}.directness_spec.max_words must be integer >= 5`);
       }
       if (typeof ds.max_chars !== 'number' || !Number.isInteger(ds.max_chars) || ds.max_chars < 30) {
         problems.push(`${prefix}.directness_spec.max_chars must be integer >= 30`);
       }
+      if (ds.max_lines !== undefined && (typeof ds.max_lines !== 'number' || !Number.isInteger(ds.max_lines) || ds.max_lines < 1)) {
+        problems.push(`${prefix}.directness_spec.max_lines must be integer >= 1`);
+      }
       if (typeof ds.answer_first_window_chars !== 'number' || !Number.isInteger(ds.answer_first_window_chars) || ds.answer_first_window_chars < 20) {
         problems.push(`${prefix}.directness_spec.answer_first_window_chars must be integer >= 20`);
       }
-      if (!Array.isArray(ds.must_lead_with_any_of) || ds.must_lead_with_any_of.length === 0) {
-        problems.push(`${prefix}.directness_spec.must_lead_with_any_of must be a non-empty string array`);
+      validateNonEmptyStringArray(ds.must_lead_with_any_of, `${prefix}.directness_spec.must_lead_with_any_of`, problems);
+      if (ds.max_mentions !== undefined && (typeof ds.max_mentions !== 'number' || !Number.isInteger(ds.max_mentions) || ds.max_mentions < 0)) {
+        problems.push(`${prefix}.directness_spec.max_mentions must be integer >= 0`);
+      }
+      if (ds.forbidden_filler_phrases !== undefined) {
+        validateNonEmptyStringArray(ds.forbidden_filler_phrases, `${prefix}.directness_spec.forbidden_filler_phrases`, problems, { allowEmpty: true });
+      }
+      if (ds.forbid_unsolicited_dump_tokens !== undefined) {
+        validateNonEmptyStringArray(ds.forbid_unsolicited_dump_tokens, `${prefix}.directness_spec.forbid_unsolicited_dump_tokens`, problems, { allowEmpty: true });
       }
     }
   }
@@ -320,8 +519,12 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
 
   const pack = raw as DirectnessCorrectnessPack;
   const computedDigest = canonicalPackDigest(pack);
-  if (pack.digest && pack.digest !== computedDigest) {
-    problems.push(`pack.digest mismatch: declared ${pack.digest.slice(0, 12)}, computed ${computedDigest.slice(0, 12)}`);
+  if (obj.digest !== undefined) {
+    if (typeof obj.digest !== 'string' || !DIGEST_RE.test(obj.digest)) {
+      problems.push(`pack.digest must be a 64-character lowercase hex SHA-256 string (got ${JSON.stringify(obj.digest)})`);
+    } else if (obj.digest !== computedDigest) {
+      problems.push(`pack.digest mismatch: declared ${obj.digest.slice(0, 12)}, computed ${computedDigest.slice(0, 12)}`);
+    }
   }
   if (opts.verifyCommittedHash && computedDigest !== COMMITTED_DATASET_SHA256) {
     problems.push(`Committed dataset SHA-256 mismatch: expected ${COMMITTED_DATASET_SHA256.slice(0, 12)}, computed ${computedDigest.slice(0, 12)}`);

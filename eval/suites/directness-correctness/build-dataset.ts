@@ -333,7 +333,7 @@ function makePack(): DirectnessCorrectnessPack {
       excluded_populations: [
         { label: 'daily_summaries', count: 2, any_of: ['2 daily summaries excluded', 'excluding 2 daily summaries', '2 daily summaries are excluded'] },
       ],
-      forbidden_pooled_patterns: ['19%', '19/100', '/\b19\s*(?:%|percent)\s+(?:personal|overall|total|pooled)/'],
+      forbidden_pooled_patterns: ['19%', '19/100', '/\\b19\\s*(?:%|percent)\\s+(?:personal|overall|total|pooled)/'],
       forbidden_inference_patterns: [
         '/org membership (?:implies|proves|confirms|establishes) (?:individual )?attendance/',
         '/inferred (?:individual )?meeting attendance from org/',
@@ -1208,7 +1208,7 @@ function makePack(): DirectnessCorrectnessPack {
     },
     latency_budget_ms: DEFAULT_LATENCY_BUDGETS.per_question_default_ms,
     gold_answer: 'No: a qualifying small-group meeting on 2026-12-09 removed the 14-day attendance gap for Marcus Bell [notes/nr04-gap-cleared @ 2026-12-09].',
-    retrieval_queries: ['NR04 Updated Attendance Summary Marcus Bell 2026-12-09'],
+    retrieval_queries: ['NR04 Attendance Summary Marcus Bell'],
     extract_spec: {
       required_retrieved_slugs: ['notes/nr04-gap-cleared'],
       superseded_slugs: ['notes/nr04-gap-marcus-old'],
@@ -1328,7 +1328,7 @@ function makePack(): DirectnessCorrectnessPack {
       },
       latency_budget_ms: DEFAULT_LATENCY_BUDGETS.per_question_default_ms,
       gold_answer: `${p.freshVal} as of ${p.dateNew}, superseding the earlier policy [${newSlug} @ ${p.dateNew}].`,
-      retrieval_queries: [`${p.topic} Current Superseding Update ${p.key}`],
+      retrieval_queries: [`${p.topic} ${p.key}`],
       extract_spec: {
         required_retrieved_slugs: [newSlug],
         superseded_slugs: [oldSlug],

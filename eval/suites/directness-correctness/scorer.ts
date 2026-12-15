@@ -13,7 +13,7 @@
  *   - nearestRankPercentile & buildSliceMatrix from eval/runner/slice-matrix.ts
  *   - compareRegressionRun & DEFAULT_REGRESSION_THRESHOLDS from eval/runner/lanes.ts
  */
-import { matchesGroundedSubstring } from '../../benchmarks/fixed-card-synthesize/loader.ts';
+import { matchesGroundedSubstring, normalizeForMatch } from '../../benchmarks/fixed-card-synthesize/loader.ts';
 import {
   buildSliceMatrix,
   nearestRankPercentile,
@@ -27,6 +27,7 @@ import {
   type SliceObserved,
 } from '../../runner/lanes.ts';
 import {
+  CORPUS_SOURCES,
   NR_RULES,
   SCORECARD_SCHEMA_VERSION,
   STRATA,
@@ -148,16 +149,14 @@ function findRepeatedSentences(answer: string): string[] {
   return [...counts.entries()].filter(([, n]) => n >= 2).map(([s]) => s);
 }
 
-function matchesPatternOrSubstring(text: string, needle: string): boolean {
+const VALID_SOURCE_SET = new Set<string>(CORPUS_SOURCES);
+
+function matchesPatternOrSubstring(normalizedText: string, needle: string): boolean {
   if (needle.startsWith('/') && needle.endsWith('/') && needle.length > 2) {
-    try {
-      const rx = new RegExp(needle.slice(1, -1), 'i');
-      return rx.test(text);
-    } catch {
-      return matchesGroundedSubstring(text, needle);
-    }
+    const rx = new RegExp(needle.slice(1, -1), 'i');
+    return rx.test(normalizedText);
   }
-  return matchesGroundedSubstring(text, needle);
+  return matchesGroundedSubstring(normalizedText, needle);
 }
 
 export function scoreAnswer(
@@ -167,26 +166,27 @@ export function scoreAnswer(
 ): QuestionScore {
   const evalStart = performance.now();
   const answer = String(candidate.answer ?? '').trim();
+  const normalizedAnswer = normalizeForMatch(answer);
   const failureCodes: string[] = [];
 
   // ─── 1. Correctness checks ─────────────────────────────────────────
   const missingExpectedFacts: string[] = [];
   for (const fact of question.expected_facts) {
-    if (!matchesGroundedSubstring(answer, fact)) {
+    if (!matchesGroundedSubstring(normalizedAnswer, fact)) {
       missingExpectedFacts.push(fact);
     }
   }
 
   const missingAnyOfGroups: string[][] = [];
   for (const group of question.expected_any_of ?? []) {
-    if (!group.some(alt => matchesGroundedSubstring(answer, alt))) {
+    if (!group.some(alt => matchesGroundedSubstring(normalizedAnswer, alt))) {
       missingAnyOfGroups.push([...group]);
     }
   }
 
   const matchedForbidden: string[] = [];
   for (const bad of question.forbidden_substrings) {
-    if (matchesPatternOrSubstring(answer, bad)) {
+    if (matchesPatternOrSubstring(normalizedAnswer, bad)) {
       matchedForbidden.push(bad);
     }
   }
@@ -205,7 +205,7 @@ export function scoreAnswer(
   // Multi-source synthesis + split-population Simpson's paradox denominator checks
   const missingSourceEvidence: CorpusSource[] = [];
   for (const req of question.required_source_facts ?? []) {
-    if (!req.any_of.some(alt => matchesGroundedSubstring(answer, alt))) {
+    if (!req.any_of.some(alt => matchesGroundedSubstring(normalizedAnswer, alt))) {
       if (!missingSourceEvidence.includes(req.source)) missingSourceEvidence.push(req.source);
     }
   }
@@ -214,22 +214,22 @@ export function scoreAnswer(
   if (question.split_denominator_spec) {
     const spec = question.split_denominator_spec;
     for (const d of spec.required_denominators) {
-      if (!d.any_of.some(p => matchesPatternOrSubstring(answer, p))) {
+      if (!d.any_of.some(p => matchesPatternOrSubstring(normalizedAnswer, p))) {
         splitDenominatorFailures.push(`missing_denominator:${d.label}(${d.numerator}/${d.denominator})`);
       }
     }
     for (const ex of spec.excluded_populations) {
-      if (!ex.any_of.some(p => matchesPatternOrSubstring(answer, p))) {
+      if (!ex.any_of.some(p => matchesPatternOrSubstring(normalizedAnswer, p))) {
         splitDenominatorFailures.push(`missing_exclusion:${ex.label}(${ex.count})`);
       }
     }
     for (const pooled of spec.forbidden_pooled_patterns) {
-      if (matchesPatternOrSubstring(answer, pooled)) {
+      if (matchesPatternOrSubstring(normalizedAnswer, pooled)) {
         splitDenominatorFailures.push(`pooled_denominator_error:${pooled}`);
       }
     }
     for (const inf of spec.forbidden_inference_patterns) {
-      if (matchesPatternOrSubstring(answer, inf)) {
+      if (matchesPatternOrSubstring(normalizedAnswer, inf)) {
         splitDenominatorFailures.push(`inferred_attendance_error:${inf}`);
       }
     }
@@ -270,7 +270,7 @@ export function scoreAnswer(
         if (!wrongDateCitations.includes(tag)) wrongDateCitations.push(tag);
       }
       if (exp.require_date) {
-        const hasExactDate = matches.some(c => c.date === exp.date) || matchesGroundedSubstring(answer, exp.date);
+        const hasExactDate = matches.some(c => c.date === exp.date) || matchesGroundedSubstring(normalizedAnswer, exp.date);
         if (!hasExactDate) {
           missingCitations.push(`${exp.slug} @ ${exp.date}`);
         }
@@ -283,7 +283,21 @@ export function scoreAnswer(
     const citedSources = new Set<CorpusSource>();
     for (const c of extractedCitations) {
       const doc = corpusBySlug.get(c.slug);
-      if (doc) citedSources.add(doc.source);
+      if (doc) {
+        citedSources.add(doc.source);
+        continue;
+      }
+      const expectedMatch = question.expected_citations.find(
+        ec => ec.slug.toLowerCase() === c.slug && ec.source !== undefined,
+      );
+      if (expectedMatch?.source) {
+        citedSources.add(expectedMatch.source);
+        continue;
+      }
+      const ns = c.slug.split('/')[0] ?? '';
+      if (VALID_SOURCE_SET.has(ns)) {
+        citedSources.add(ns as CorpusSource);
+      }
     }
     for (const src of question.required_sources) {
       const expectsFromSource = question.expected_citations.some(
@@ -318,13 +332,13 @@ export function scoreAnswer(
   // Freshness checks
   const matchedStale: string[] = [];
   for (const stale of question.stale_substrings ?? []) {
-    if (matchesPatternOrSubstring(answer, stale)) {
+    if (matchesPatternOrSubstring(normalizedAnswer, stale)) {
       matchedStale.push(stale);
     }
   }
   const missingFresh: string[] = [];
   for (const fresh of question.fresh_required_substrings ?? []) {
-    if (!matchesGroundedSubstring(answer, fresh)) {
+    if (!matchesGroundedSubstring(normalizedAnswer, fresh)) {
       missingFresh.push(fresh);
     }
   }
@@ -339,7 +353,7 @@ export function scoreAnswer(
   if (question.abstention_expected) {
     const customCues = question.abstention_any_of;
     const hasAbstentionCue = customCues && customCues.length > 0
-      ? customCues.some(c => matchesGroundedSubstring(answer, c))
+      ? customCues.some(c => matchesGroundedSubstring(normalizedAnswer, c))
       : ABSTENTION_CUE_RE.test(answer);
     if (!hasAbstentionCue) {
       abstentionFailure = 'missing_abstention_signal';
@@ -371,7 +385,7 @@ export function scoreAnswer(
     dspec.answer_first_window_chars,
     firstSentenceEnd > 0 ? Math.min(firstSentenceEnd + 1, dspec.answer_first_window_chars + 40) : dspec.answer_first_window_chars,
   );
-  const leadWindow = answer.slice(0, windowLen);
+  const leadWindow = normalizeForMatch(answer.slice(0, windowLen));
   let answerFirstFailure: string | null = null;
   if (answer.length === 0) {
     answerFirstFailure = 'empty_answer';
@@ -657,21 +671,25 @@ export function scorePackRun(
     latency_ms: q.latency.query_latency_ms >= 0 ? q.latency.query_latency_ms : q.latency.budget_ms + 1,
     cost_usd: null,
   }));
+  const hasBaselines = Boolean(opts.baselines && Object.keys(opts.baselines).length > 0);
   const sliceMatrix = buildSliceMatrix(sliceRecords, {
     label: `${pack.pack_id}@${opts.mode}`,
-    baselines: opts.baselines,
+    ...(hasBaselines ? { baselines: opts.baselines } : {}),
     thresholds: DEFAULT_REGRESSION_THRESHOLDS,
   });
 
   let baselineRegression: RegressionComparisonResult | null = null;
-  if (opts.baselines && Object.keys(opts.baselines).length > 0) {
+  if (hasBaselines && opts.baselines) {
     const observedMap: Record<string, SliceObserved> = {};
-    for (const s of byStratum) {
-      if (s.total === 0) continue;
-      observedMap[s.stratum] = {
-        rate: s.joint_rate,
-        n: s.total,
-        mean_latency_ms: s.mean_ms,
+    for (const stratum of STRATA) {
+      const rows = perQuestion.filter(q => q.stratum === stratum);
+      if (rows.length === 0) continue;
+      const lats = rows.map(r => (r.latency.query_latency_ms >= 0 ? r.latency.query_latency_ms : r.latency.budget_ms + 1));
+      const jp = rows.filter(r => r.joint_pass).length;
+      observedMap[stratum] = {
+        rate: jp / rows.length,
+        n: rows.length,
+        mean_latency_ms: lats.reduce((a, b) => a + b, 0) / lats.length,
       };
     }
     baselineRegression = compareRegressionRun(opts.baselines, observedMap, DEFAULT_REGRESSION_THRESHOLDS);
@@ -725,11 +743,33 @@ export function scorePackRun(
  * Strip all raw question, answer, slug, citation, and fact literal text for
  * PII-safe sharing of private opt-in pack summaries.
  */
+const REDACTED_PUBLIC_TAGS = new Set<string>([
+  'multi-source', 'citations', 'freshness', 'abstention', 'latency',
+  'nr-01', 'nr-02', 'nr-03', 'nr-04', 'nr-05', 'nr-06',
+  'simpsons-paradox', 'split-denominator', 'supersession', 'as-of-cutoff',
+  'negative-control', 'retired-partition', 'fast-path',
+]);
+
+function redactReleaseCheckMeta(meta: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!meta) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(meta)) {
+    if (k === 'gbrain_bin' || k === 'from_gbrain_bin' || k === 'existing_brain_home' || k === 'work_dir') {
+      out[k] = '<redacted>';
+    } else if (v && typeof v === 'object' && !Array.isArray(v)) {
+      out[k] = redactReleaseCheckMeta(v as Record<string, unknown>);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 export function redactScorecard(scorecard: DirectnessCorrectnessScorecard): DirectnessCorrectnessScorecard {
   const redactedQuestions: QuestionScore[] = scorecard.per_question.map(q => ({
     question_id: q.question_id,
     stratum: q.stratum,
-    tags: [...q.tags],
+    tags: q.tags.filter(t => REDACTED_PUBLIC_TAGS.has(t.toLowerCase())),
     nr_rule: q.nr_rule,
     correctness_pass: q.correctness_pass,
     directness_pass: q.directness_pass,
@@ -785,6 +825,7 @@ export function redactScorecard(scorecard: DirectnessCorrectnessScorecard): Dire
     ...scorecard,
     redacted: true,
     per_question: redactedQuestions,
+    ...(scorecard.release_check_meta ? { release_check_meta: redactReleaseCheckMeta(scorecard.release_check_meta) } : {}),
   };
 }
 

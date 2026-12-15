@@ -14,7 +14,7 @@
  *
  * Zero live API spend ($0.00): runs strictly offline with hermetic keylessEnv isolation.
  */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { SliceBaseline } from '../../runner/lanes.ts';
 import { loadAnswersFile, runGbrainReleaseCheck, runSyntheticAdapter } from './adapter.ts';
@@ -22,15 +22,55 @@ import { DEFAULT_DATASET_PATH, loadDirectnessCorrectnessPack } from './loader.ts
 import { formatScorecardMarkdown, scorePackRun } from './scorer.ts';
 import { runDirectnessCorrectnessSelftest } from './selftest.ts';
 
+const VALUE_FLAGS = new Set([
+  '--validate-pack',
+  '--mode',
+  '--pack',
+  '--answers',
+  '--baseline',
+  '--json-out',
+  '--md-out',
+  '--gbrain-bin',
+  '--install-path',
+  '--from-gbrain-bin',
+  '--existing-brain-home',
+  '--work-dir',
+]);
+const BOOL_FLAGS = new Set(['--selftest', '--redact-summary', '--help', '-h']);
+
+function validateCliArgs(args: readonly string[]): void {
+  for (let i = 0; i < args.length; i++) {
+    const tok = args[i]!;
+    if (VALUE_FLAGS.has(tok)) {
+      const next = args[i + 1];
+      if (next === undefined || next.trim().length === 0 || next.startsWith('--')) {
+        throw new Error(`Flag ${tok} requires a non-empty argument value`);
+      }
+      i++;
+    } else if (BOOL_FLAGS.has(tok)) {
+      continue;
+    } else {
+      throw new Error(`Unknown or unexpected CLI argument: ${tok}`);
+    }
+  }
+}
+
 function flagVal(args: readonly string[], flag: string): string | undefined {
   const i = args.indexOf(flag);
-  return i >= 0 && args[i + 1] !== undefined && !args[i + 1]!.startsWith('--') ? args[i + 1] : undefined;
+  if (i < 0) return undefined;
+  const next = args[i + 1];
+  if (next === undefined || next.trim().length === 0 || next.startsWith('--')) {
+    throw new Error(`Flag ${flag} requires a non-empty argument value`);
+  }
+  return next;
 }
 
 function writeOut(filePath: string, content: string): void {
   const abs = resolve(filePath);
   mkdirSync(dirname(abs), { recursive: true });
-  writeFileSync(abs, content, 'utf8');
+  const tmp = `${abs}.tmp-${process.pid}-${Date.now()}`;
+  writeFileSync(tmp, content, 'utf8');
+  renameSync(tmp, abs);
 }
 
 function loadBaseline(path: string): Record<string, SliceBaseline> {
@@ -56,6 +96,11 @@ function loadBaseline(path: string): Record<string, SliceBaseline> {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  validateCliArgs(args);
+  if (args.includes('--help') || args.includes('-h')) {
+    console.log('Usage: bun eval/suites/directness-correctness/cli.ts --selftest | --validate-pack <file> | --mode synthetic|release-check ...');
+    return;
+  }
   const jsonOut = flagVal(args, '--json-out');
   const mdOut = flagVal(args, '--md-out');
 

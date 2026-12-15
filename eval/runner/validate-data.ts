@@ -394,7 +394,7 @@ export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET
   }
   const suiteDir = join(REPO_ROOT, 'eval/suites/directness-correctness');
   if (existsSync(suiteDir)) {
-    for (const entry of readdirSync(suiteDir)) {
+    for (const entry of readdirSync(suiteDir).sort()) {
       if (!entry.endsWith('.json')) continue;
       try {
         const parsed = JSON.parse(readFileSync(join(suiteDir, entry), 'utf8')) as Record<string, unknown>;

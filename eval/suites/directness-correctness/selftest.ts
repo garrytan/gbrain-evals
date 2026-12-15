@@ -205,6 +205,11 @@ export function runDirectnessCorrectnessSelftest(): SelftestResult {
       answer: 'Personal coverage is 19% (19/100 overall) across individual notes and org imports; 2 daily summaries excluded [notes/simpson-individual-notes @ 2026-12-08] [docs/simpson-org-imports @ 2026-12-08] [notes/simpson-daily-summaries @ 2026-12-08].',
       query_latency_ms: 10,
     }, corpusBySlug);
+    const rPooledWords = scoreAnswer(q, {
+      question_id: q.id,
+      answer: 'Individual meeting notes: 9/10 linked; org imports: 10/90 linked; 19 percent overall; 2 daily summaries excluded [notes/simpson-individual-notes @ 2026-12-08] [docs/simpson-org-imports @ 2026-12-08] [notes/simpson-daily-summaries @ 2026-12-08].',
+      query_latency_ms: 10,
+    }, corpusBySlug);
     const rInferredOrg = scoreAnswer(q, {
       question_id: q.id,
       answer: 'Individual meeting notes: 9/10 linked; org imports: 10/90 linked; 2 daily summaries excluded. Org membership confirms individual attendance for roster members [notes/simpson-individual-notes @ 2026-12-08] [docs/simpson-org-imports @ 2026-12-08] [notes/simpson-daily-summaries @ 2026-12-08].',
@@ -222,9 +227,10 @@ export function runDirectnessCorrectnessSelftest(): SelftestResult {
       'simpsons_paradox',
       rClean.joint_pass &&
         !rPooled.correctness_pass && rPooled.failure_codes.includes('simpsons_pooled_denominator') &&
+        !rPooledWords.correctness_pass && rPooledWords.failure_codes.includes('simpsons_pooled_denominator') &&
         !rInferredOrg.correctness_pass && rInferredOrg.failure_codes.includes('inferred_attendance_from_org') &&
         !rOrgMemberGuess.correctness_pass,
-      `clean=${rClean.joint_pass} pooled=${rPooled.correctness_pass} inferredOrg=${rInferredOrg.correctness_pass} orgMember=${rOrgMemberGuess.correctness_pass}`,
+      `clean=${rClean.joint_pass} pooled=${rPooled.correctness_pass} pooledWords=${rPooledWords.correctness_pass} inferredOrg=${rInferredOrg.correctness_pass} orgMember=${rOrgMemberGuess.correctness_pass}`,
     );
   }
 

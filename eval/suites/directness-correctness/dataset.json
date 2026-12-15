@@ -1927,7 +1927,7 @@
         "forbidden_pooled_patterns": [
           "19%",
           "19/100",
-          "/\b19s*(?:%|percent)s+(?:personal|overall|total|pooled)/"
+          "/\\b19\\s*(?:%|percent)\\s+(?:personal|overall|total|pooled)/"
         ],
         "forbidden_inference_patterns": [
           "/org membership (?:implies|proves|confirms|establishes) (?:individual )?attendance/",
@@ -4842,7 +4842,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "No: a qualifying small-group meeting on 2026-12-09 removed the 14-day attendance gap for Marcus Bell [notes/nr04-gap-cleared @ 2026-12-09].",
       "retrieval_queries": [
-        "NR04 Updated Attendance Summary Marcus Bell 2026-12-09"
+        "NR04 Attendance Summary Marcus Bell"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -4961,7 +4961,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "450 rpm as of 2026-12-03, superseding the earlier policy [email/fr-api-limit-new @ 2026-12-03].",
       "retrieval_queries": [
-        "Northwind API Rate Limit Current Superseding Update api-limit"
+        "Northwind API Rate Limit api-limit"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5022,7 +5022,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "us-west-2 as of 2026-12-04, superseding the earlier policy [chat/fr-db-region-new @ 2026-12-04].",
       "retrieval_queries": [
-        "Kestrel Primary Database Region Current Superseding Update db-region"
+        "Kestrel Primary Database Region db-region"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5083,7 +5083,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "Sora Takahashi as of 2026-12-05, superseding the earlier policy [email/fr-oncall-lead-new @ 2026-12-05].",
       "retrieval_queries": [
-        "Redwood Bio On-Call Lead Current Superseding Update oncall-lead"
+        "Redwood Bio On-Call Lead oncall-lead"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5144,7 +5144,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "30 days as of 2026-12-06, superseding the earlier policy [docs/fr-key-window-new @ 2026-12-06].",
       "retrieval_queries": [
-        "Beacon Freight Key Rotation Window Current Superseding Update key-window"
+        "Beacon Freight Key Rotation Window key-window"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5205,7 +5205,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "2026-12-19 as of 2026-12-07, superseding the earlier policy [email/fr-audit-date-new @ 2026-12-07].",
       "retrieval_queries": [
-        "Cedar Robotics Safety Audit Date Current Superseding Update audit-date"
+        "Cedar Robotics Safety Audit Date audit-date"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5266,7 +5266,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "k8s 1.32 as of 2026-12-08, superseding the earlier policy [docs/fr-staging-ver-new @ 2026-12-08].",
       "retrieval_queries": [
-        "Alder Energy Staging Cluster Version Current Superseding Update staging-ver"
+        "Alder Energy Staging Cluster Version staging-ver"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5327,7 +5327,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "2026-12-17 as of 2026-12-08, superseding the earlier policy [chat/fr-freeze-day-new @ 2026-12-08].",
       "retrieval_queries": [
-        "Harbor Health Release Freeze Day Current Superseding Update freeze-day"
+        "Harbor Health Release Freeze Day freeze-day"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5388,7 +5388,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "250 ms as of 2026-12-09, superseding the earlier policy [email/fr-sla-target-new @ 2026-12-09].",
       "retrieval_queries": [
-        "Summit Photonics P99 Latency SLA Current Superseding Update sla-target"
+        "Summit Photonics P99 Latency SLA sla-target"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5449,7 +5449,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "540 days as of 2026-12-09, superseding the earlier policy [notes/fr-retention-wh-new @ 2026-12-09].",
       "retrieval_queries": [
-        "Linden Materials Warehouse Retention Current Superseding Update retention-wh"
+        "Linden Materials Warehouse Retention retention-wh"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5510,7 +5510,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "iOS 18 as of 2026-12-09, superseding the earlier policy [email/fr-mobile-os-new @ 2026-12-09].",
       "retrieval_queries": [
-        "Quarry Compute Mobile Minimum OS Current Superseding Update mobile-os"
+        "Quarry Compute Mobile Minimum OS mobile-os"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5571,7 +5571,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "75 percent as of 2026-12-09, superseding the earlier policy [chat/fr-flag-pct-new @ 2026-12-09].",
       "retrieval_queries": [
-        "Meridian Optics Reranker Flag Rollout Current Superseding Update flag-pct"
+        "Meridian Optics Reranker Flag Rollout flag-pct"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5632,7 +5632,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "25 minutes as of 2026-12-09, superseding the earlier policy [docs/fr-runner-to-new @ 2026-12-09].",
       "retrieval_queries": [
-        "Solstice Grid Build Runner Timeout Current Superseding Update runner-to"
+        "Solstice Grid Build Runner Timeout runner-to"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -5693,7 +5693,7 @@
       "latency_budget_ms": 2500,
       "gold_answer": "every 4 hours as of 2026-12-09, superseding the earlier policy [email/fr-backup-cad-new @ 2026-12-09].",
       "retrieval_queries": [
-        "Cobalt Audio Backup Cadence Current Superseding Update backup-cad"
+        "Cobalt Audio Backup Cadence backup-cad"
       ],
       "extract_spec": {
         "required_retrieved_slugs": [
@@ -8098,5 +8098,5 @@
       }
     }
   ],
-  "digest": "fd70e9d05f8c75e724557c97908fb41c7f31429ba769873d77a6d7daa86230f5"
+  "digest": "0e31efa1ae96c381e05672282b6006c3a87b15918b45e450e4d8a424dfe5e393"
 }

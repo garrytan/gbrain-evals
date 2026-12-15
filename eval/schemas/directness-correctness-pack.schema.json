@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/garrytan/gbrain-evals/eval/schemas/directness-correctness-pack.schema.json",
+  "$id": "https://brainbench.dev/schemas/directness-correctness-pack.schema.json",
   "title": "Directness & Correctness Portable Benchmark / Private Opt-In Pack",
   "description": "Fail-closed contract for the 100-question clean-room synthetic benchmark and local private opt-in packs covering multi-source synthesis, citations, freshness, abstention, latency, NR-01..NR-06 network-report rules, and split-population denominators.",
   "type": "object",
@@ -105,7 +105,7 @@
       "properties": {
         "slug": {
           "type": "string",
-          "pattern": "^[a-z0-9_-]+/[a-z0-9_./-]+$"
+          "pattern": "^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
         },
         "source": {
           "type": "string",
@@ -211,7 +211,7 @@
       "properties": {
         "slug": {
           "type": "string",
-          "pattern": "^[a-z0-9_-]+/[a-z0-9_./-]+$"
+          "pattern": "^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
         },
         "source": {
           "type": "string",
