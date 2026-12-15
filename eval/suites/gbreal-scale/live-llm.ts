@@ -163,19 +163,23 @@ function requiredApiKeyEnvVar(model: EvalSubjectModel): string {
 
 export type LiveProviderFetcher = (url: string, init: RequestInit) => Promise<Response>;
 
-async function fetchWithTimeout(
+export async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs = 300_000,
   fetcher: LiveProviderFetcher = (u, i) => fetch(u, i),
-): Promise<Response> {
+): Promise<{ resp: Response; bodyText: string }> {
   const ac = new AbortController();
+  let resp: Response | undefined;
+  const onAbort = new Promise<never>((_, rej) => ac.signal.addEventListener('abort', () => { void resp?.body?.cancel?.().catch(() => {}); rej(Object.assign(new Error(`Fetch timed out after ${timeoutMs}ms`), { name: 'AbortError' })); }, { once: true }));
+  onAbort.catch(() => {});
   const t = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    return await fetcher(url, { ...init, signal: ac.signal });
-  } finally {
-    clearTimeout(t);
-  }
+    const fp = fetcher(url, { ...init, signal: ac.signal }); fp.catch(() => {});
+    resp = await Promise.race([fp, onAbort]);
+    const tp = resp.text(); tp.catch(() => {});
+    return { resp, bodyText: await Promise.race([tp, onAbort]) };
+  } finally { clearTimeout(t); }
 }
 
 async function callSingleProviderOnce(
@@ -184,6 +188,7 @@ async function callSingleProviderOnce(
   userPrompt: string,
   maxOutputTokensOverride?: number,
   fetcher?: LiveProviderFetcher,
+  timeoutMs = 300_000,
 ): Promise<Omit<LiveProviderCallResult, 'retries'>> {
   const spec = SUBJECT_MODEL_SPECS[model];
   const maxOut = maxOutputTokensOverride ?? spec.maxOutputTokens;
@@ -192,7 +197,7 @@ async function callSingleProviderOnce(
   if (model === 'openai/gpt-6.3-astra') {
     const key = process.env.OPENAI_API_KEY;
     if (!key) throw new Error('OPENAI_API_KEY is not set');
-    const resp = await fetchWithTimeout(
+    const { resp, bodyText } = await fetchWithTimeout(
       'https://api.openai.com/v1/responses',
       {
         method: 'POST',
@@ -208,11 +213,10 @@ async function callSingleProviderOnce(
           max_output_tokens: maxOut,
         }),
       },
-      300_000,
+      timeoutMs,
       fetcher,
     );
     const latencyMs = Number((performance.now() - started).toFixed(2));
-    const bodyText = await resp.text();
     if (!resp.ok) {
       return {
         model,
@@ -287,7 +291,7 @@ async function callSingleProviderOnce(
   if (model === 'google/gemini-4-neon') {
     const key = process.env.GEMINI_API_KEY;
     if (!key) throw new Error('GEMINI_API_KEY is not set');
-    const resp = await fetchWithTimeout(
+    const { resp, bodyText } = await fetchWithTimeout(
       'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
       {
         method: 'POST',
@@ -305,11 +309,10 @@ async function callSingleProviderOnce(
           max_completion_tokens: maxOut,
         }),
       },
-      300_000,
+      timeoutMs,
       fetcher,
     );
     const latencyMs = Number((performance.now() - started).toFixed(2));
-    const bodyText = await resp.text();
     if (!resp.ok) {
       return {
         model,
@@ -372,7 +375,7 @@ async function callSingleProviderOnce(
   // anthropic/claude-opus-5-5 (Claude 5 rejects temperature)
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) throw new Error('ANTHROPIC_API_KEY is not set');
-  const resp = await fetchWithTimeout(
+  const { resp, bodyText } = await fetchWithTimeout(
     'https://api.anthropic.com/v1/messages',
     {
       method: 'POST',
@@ -388,11 +391,10 @@ async function callSingleProviderOnce(
         messages: [{ role: 'user', content: userPrompt }],
       }),
     },
-    300_000,
+    timeoutMs,
     fetcher,
   );
   const latencyMs = Number((performance.now() - started).toFixed(2));
-  const bodyText = await resp.text();
   if (!resp.ok) {
     return {
       model,
@@ -467,6 +469,7 @@ export async function executeLeasedModelCall(params: {
   retryDelayMs?: number;
   /** Test-only fetcher override (never set in production live runs). */
   fetcher?: LiveProviderFetcher;
+  timeoutMs?: number;
 }): Promise<LiveProviderCallResult> {
   const keyEnv = requiredApiKeyEnvVar(params.model);
   if (!process.env[keyEnv]) {
@@ -509,6 +512,7 @@ export async function executeLeasedModelCall(params: {
         params.userPrompt,
         undefined,
         params.fetcher,
+        params.timeoutMs,
       );
     } catch (err) {
       fetchErr = err;

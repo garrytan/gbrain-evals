@@ -3,15 +3,17 @@
  * Zero network calls, zero Docker/PG dependencies, $0.00 API spend.
  */
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
+  WarmGbrainMcpClient,
   assertNonDegradedVoyageQuery,
   buildIsolatedChildEnv,
   formatGbrainHitsToContext,
   parseGbrainSearchPayload,
   runGbrainCli,
+  runGbrainCliAsync,
 } from '../../eval/suites/gbreal-scale/gbrain-client.ts';
 import {
   JSON_PARSE_FAILED_TOKEN,
@@ -542,5 +544,115 @@ describe('gbreal-scale offline harness', () => {
     expect(sum.supersessionRankInversionCount).toBe(1);
     expect(sum.supersessionRankInversionRatePct).toBe(50);
     expect(sum.disallowedHitTotal).toBe(0);
+  });
+
+  test('buildIsolatedChildEnv resolves relative and ..-containing homeDir paths to absolute GBRAIN_HOME', () => {
+    const relPath = './rel-gbrain-work/../gbrain-home-abs';
+    const expectedAbs = resolve(relPath);
+    const clean = buildIsolatedChildEnv(relPath);
+    expect(clean.HOME).toBe(expectedAbs);
+    expect(clean.GBRAIN_HOME).toBe(expectedAbs);
+    expect(clean.GBRAIN_HOME?.startsWith('/')).toBe(true);
+    expect(clean.GBRAIN_HOME?.includes('..')).toBe(false);
+  });
+
+  test('runGbrainCli err.output, runGbrainCliAsync, and WarmGbrainMcpClient exit errors redact URL passwords', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'gbreal-redact-'));
+    try {
+      const stubDir = join(tmp, 'stub-gbrain');
+      const homeDir = join(tmp, 'home');
+      mkdirSync(join(stubDir, 'src'), { recursive: true });
+      const secretWord = ['pg', 'pw', 'redact', '777'].join('_');
+      const fakeUrl = ['postgres://', 'evaluser:', secretWord, '@127.0.0.1:54329/db'].join('');
+      writeFileSync(
+        join(stubDir, 'src/cli.ts'),
+        'console.log(' + JSON.stringify('stdout url ' + fakeUrl) + ');\n' +
+          'console.error(' + JSON.stringify('stderr url ' + fakeUrl) + ');\n' +
+          'process.exit(1);\n',
+        'utf8',
+      );
+
+      let caught: unknown = null;
+      try {
+        runGbrainCli(stubDir, homeDir, ['init']);
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const errObj = caught as { message: string; stack?: string; stdout?: unknown; stderr?: unknown; output?: unknown };
+      expect(errObj.message).not.toContain(secretWord);
+      expect(String(errObj.stderr ?? '')).not.toContain(secretWord);
+      expect(String(errObj.stdout ?? '')).not.toContain(secretWord);
+      expect(JSON.stringify(errObj.output ?? [])).not.toContain(secretWord);
+      expect(JSON.stringify(errObj.output ?? [])).toContain('***');
+
+      const asyncRes = await runGbrainCliAsync(stubDir, homeDir, ['init']);
+      expect(asyncRes.exitCode).toBe(1);
+      expect(asyncRes.stdout).not.toContain(secretWord);
+      expect(asyncRes.stderr).not.toContain(secretWord);
+      expect(asyncRes.stderr).toContain('***');
+
+      const mcp = new WarmGbrainMcpClient(stubDir, homeDir);
+      let mcpErrMsg = '';
+      try {
+        await mcp.start();
+      } catch (e) {
+        mcpErrMsg = e instanceof Error ? e.message : String(e);
+      }
+      expect(mcpErrMsg.length).toBeGreaterThan(0);
+      expect(mcpErrMsg).not.toContain(secretWord);
+      expect(mcpErrMsg).toContain('***');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('executeLeasedModelCall aborts stalled response body reads and charges SQLite lease fail-closed', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'gbreal-stall-'));
+    const savedOpenAi = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = ['dummy', 'openai', 'stall', 'key'].join('_');
+    const lease = new AtomicFailClosedLease({
+      leaseId: 'gbreal-test-stall',
+      leaseCeilingUsd: 5.0,
+      statePath: join(tmp, 'lease.sqlite'),
+    });
+    try {
+      let signalAborted = false;
+      const stallingFetcher = async (_url: string, init: RequestInit): Promise<Response> => {
+        init.signal?.addEventListener('abort', () => {
+          signalAborted = true;
+        });
+        return {
+          ok: true,
+          status: 200,
+          text: () => new Promise<string>(() => {}),
+        } as unknown as Response;
+      };
+
+      const res = await executeLeasedModelCall({
+        lease,
+        callId: 'stall-body-1',
+        cellKey: 'test',
+        model: 'openai/gpt-6.3-astra',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxRetries: 0,
+        retryDelayMs: 1,
+        timeoutMs: 40,
+        fetcher: stallingFetcher,
+      });
+
+      expect(signalAborted).toBe(true);
+      expect(res.infraError).toBe(true);
+      expect(res.infraErrorCode).toBe('AbortError');
+      const snap = lease.snapshot();
+      expect(snap.activeReservedUsd).toBe(0);
+      expect(snap.settledActualUsd).toBeGreaterThan(0);
+    } finally {
+      lease.close();
+      if (savedOpenAi === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = savedOpenAi;
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -11,7 +11,7 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
   HERMETIC_KEY_PATTERN,
   HERMETIC_STRIPPED_KEYS,
@@ -93,8 +93,7 @@ export function buildIsolatedChildEnv(
       delete env[k];
     }
   }
-  env.HOME = homeDir;
-  env.GBRAIN_HOME = homeDir;
+  env.HOME = env.GBRAIN_HOME = resolve(homeDir);
   if (envExtra) {
     for (const [k, v] of Object.entries(envExtra)) {
       env[k] = v;
@@ -126,11 +125,12 @@ export function runGbrainCli(
     if (err instanceof Error) {
       err.message = redactUrlPasswords(err.message);
       if (err.stack) err.stack = redactUrlPasswords(err.stack);
-      const e = err as { stdout?: unknown; stderr?: unknown };
+      const e = err as { stdout?: unknown; stderr?: unknown; output?: unknown };
       if (typeof e.stdout === 'string') e.stdout = redactUrlPasswords(e.stdout);
       else if (Buffer.isBuffer(e.stdout)) e.stdout = redactUrlPasswords(e.stdout.toString('utf8'));
       if (typeof e.stderr === 'string') e.stderr = redactUrlPasswords(e.stderr);
       else if (Buffer.isBuffer(e.stderr)) e.stderr = redactUrlPasswords(e.stderr.toString('utf8'));
+      if (Array.isArray(e.output)) e.output = e.output.map(v => (typeof v === 'string' ? redactUrlPasswords(v) : Buffer.isBuffer(v) ? redactUrlPasswords(v.toString('utf8')) : v));
     }
     throw err;
   }
@@ -167,6 +167,8 @@ export async function runGbrainCliAsync(
       if (timer) clearTimeout(timer);
       if (!settled) {
         settled = true;
+        err.message = redactUrlPasswords(err.message);
+        if (err.stack) err.stack = redactUrlPasswords(err.stack);
         reject(err);
       }
     });
@@ -175,8 +177,8 @@ export async function runGbrainCliAsync(
       if (!settled) {
         settled = true;
         resolve({
-          stdout,
-          stderr,
+          stdout: redactUrlPasswords(stdout),
+          stderr: redactUrlPasswords(stderr),
           exitCode: code ?? 1,
           wallMs: Number((performance.now() - started).toFixed(2)),
         });
@@ -403,20 +405,20 @@ export class WarmGbrainMcpClient {
     });
 
     child.stdin.on('error', (stdinErr) => {
-      const err = new Error(`Warm GBrain MCP stdin error: ${stdinErr.message}`);
+      const err = new Error(`Warm GBrain MCP stdin error: ${redactUrlPasswords(stdinErr.message)}`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
     });
 
     child.on('error', (spawnErr) => {
-      const err = new Error(`Warm GBrain MCP spawn error: ${spawnErr.message}`);
+      const err = new Error(`Warm GBrain MCP spawn error: ${redactUrlPasswords(spawnErr.message)}`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
       this.proc = null;
     });
 
     child.on('exit', (code, signal) => {
-      const err = new Error(`Warm GBrain MCP exited unexpectedly (code=${code}, signal=${signal}): ${this.stderrBuf.slice(-400)}`);
+      const err = new Error(`Warm GBrain MCP exited unexpectedly (code=${code}, signal=${signal}): ${redactUrlPasswords(this.stderrBuf).slice(-400)}`);
       for (const [, p] of this.pending) p.reject(err);
       this.pending.clear();
       this.proc = null;
