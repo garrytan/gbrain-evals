@@ -2118,7 +2118,6 @@
           "source": "calendar",
           "slug": "calendar/ms-northwind-rel-a",
           "any_of": [
-            "for 2026-12-02",
             "2026-12-02"
           ]
         },
@@ -2133,7 +2132,7 @@
           "source": "docs",
           "slug": "docs/ms-northwind-rel-c",
           "any_of": [
-            "error rate"
+            "1.5%"
           ]
         }
       ],
@@ -2157,7 +2156,7 @@
       "expected_facts": [
         "2026-12-02",
         "Clara Mendez",
-        "error rate"
+        "1.5%"
       ],
       "forbidden_substrings": [
         "release v3.9"
@@ -2218,8 +2217,7 @@
           "source": "docs",
           "slug": "docs/ms-kestrel-dr-a",
           "any_of": [
-            "is eu-central-2",
-            "Victor Solis"
+            "eu-central-2"
           ]
         },
         {
@@ -2243,7 +2241,7 @@
         }
       ],
       "expected_facts": [
-        "Victor Solis",
+        "eu-central-2",
         "Victor Solis"
       ],
       "forbidden_substrings": [
@@ -2300,7 +2298,6 @@
           "source": "notes",
           "slug": "notes/ms-redwood-assay-a",
           "any_of": [
-            "at 4C",
             "4C"
           ]
         },
@@ -2315,7 +2312,7 @@
           "source": "docs",
           "slug": "docs/ms-redwood-assay-c",
           "any_of": [
-            "Wing B"
+            "Lab Wing B"
           ]
         }
       ],
@@ -2339,7 +2336,7 @@
       "expected_facts": [
         "4C",
         "PolarLine Express",
-        "Wing B"
+        "Lab Wing B"
       ],
       "forbidden_substrings": [
         "Lab Wing D"
@@ -2400,7 +2397,6 @@
           "source": "calendar",
           "slug": "calendar/ms-beacon-port-a",
           "any_of": [
-            "Pier 14",
             "Pier 14"
           ]
         },
@@ -2482,7 +2478,6 @@
           "source": "docs",
           "slug": "docs/ms-cedar-arm-a",
           "any_of": [
-            "kg payload",
             "14 kg"
           ]
         },
@@ -2497,7 +2492,7 @@
           "source": "chat",
           "slug": "chat/ms-cedar-arm-c",
           "any_of": [
-            "firmware fw-6.4.1"
+            "fw-6.4.1"
           ]
         }
       ],
@@ -2521,7 +2516,7 @@
       "expected_facts": [
         "14 kg",
         "Bay 3",
-        "firmware fw-6.4.1"
+        "fw-6.4.1"
       ],
       "forbidden_substrings": [
         "22 kg payload"
@@ -2582,7 +2577,6 @@
           "source": "email",
           "slug": "email/ms-alder-grid-a",
           "any_of": [
-            "MW peak",
             "48 MW"
           ]
         },
@@ -2663,7 +2657,6 @@
           "source": "calendar",
           "slug": "calendar/ms-harbor-ehr-a",
           "any_of": [
-            "for 2026-12-06",
             "2026-12-06"
           ]
         },
@@ -2671,7 +2664,7 @@
           "source": "email",
           "slug": "email/ms-harbor-ehr-b",
           "any_of": [
-            "Mei Zhou"
+            "Dr. Mei Zhou"
           ]
         }
       ],
@@ -2689,7 +2682,7 @@
       ],
       "expected_facts": [
         "2026-12-06",
-        "Mei Zhou"
+        "Dr. Mei Zhou"
       ],
       "forbidden_substrings": [
         "Dr. Alan Cruz"
@@ -2744,7 +2737,6 @@
           "source": "docs",
           "slug": "docs/ms-summit-laser-a",
           "any_of": [
-            "nm wavelength",
             "1550 nm"
           ]
         },
@@ -2826,7 +2818,6 @@
           "source": "notes",
           "slug": "notes/ms-linden-alloy-a",
           "any_of": [
-            "6 hours",
             "6 hours"
           ]
         },
@@ -2926,7 +2917,6 @@
           "source": "docs",
           "slug": "docs/ms-quarry-rack-a",
           "any_of": [
-            "liquid-cooled nodes",
             "64 liquid-cooled nodes"
           ]
         },
@@ -2934,7 +2924,7 @@
           "source": "email",
           "slug": "email/ms-quarry-rack-b",
           "any_of": [
-            "38C inlet"
+            "38C"
           ]
         }
       ],
@@ -2952,7 +2942,7 @@
       ],
       "expected_facts": [
         "64 liquid-cooled nodes",
-        "38C inlet"
+        "38C"
       ],
       "forbidden_substrings": [
         "128 air-cooled nodes"
@@ -3007,7 +2997,6 @@
           "source": "calendar",
           "slug": "calendar/ms-meridian-lens-a",
           "any_of": [
-            "for 2026-12-09",
             "2026-12-09"
           ]
         },
@@ -3088,7 +3077,6 @@
           "source": "docs",
           "slug": "docs/ms-solstice-batt-a",
           "any_of": [
-            "MWh capacity",
             "120 MWh"
           ]
         },
@@ -3169,7 +3157,6 @@
           "source": "email",
           "slug": "email/ms-cobalt-dsp-a",
           "any_of": [
-            "loopback latency",
             "1.8 ms"
           ]
         },
@@ -3250,7 +3237,6 @@
           "source": "calendar",
           "slug": "calendar/ms-verve-fleet-a",
           "any_of": [
-            "charger bays",
             "28 charger bays"
           ]
         },
@@ -3332,7 +3318,6 @@
           "source": "docs",
           "slug": "docs/ms-bramble-wal-a",
           "any_of": [
-            "64 MiB",
             "64 MiB"
           ]
         },
@@ -3340,7 +3325,7 @@
           "source": "chat",
           "slug": "chat/ms-bramble-wal-b",
           "any_of": [
-            "is quorum-3"
+            "quorum-3"
           ]
         },
         {
@@ -3370,7 +3355,7 @@
       ],
       "expected_facts": [
         "64 MiB",
-        "is quorum-3",
+        "quorum-3",
         "Omar Darwish"
       ],
       "forbidden_substrings": [
@@ -3761,8 +3746,7 @@
         }
       ],
       "expected_facts": [
-        "365 days",
-        "2026-11-02"
+        "365 days"
       ],
       "forbidden_substrings": [
         "2026-10-01"
@@ -3815,8 +3799,7 @@
         }
       ],
       "expected_facts": [
-        "45 days",
-        "2026-11-05"
+        "45 days"
       ],
       "forbidden_substrings": [
         "2026-12-01"
@@ -3869,8 +3852,7 @@
         }
       ],
       "expected_facts": [
-        "Room Cedar-4",
-        "2026-11-07"
+        "Room Cedar-4"
       ],
       "forbidden_substrings": [
         "2026-11-20"
@@ -3923,8 +3905,7 @@
         }
       ],
       "expected_facts": [
-        "16 concurrent jobs",
-        "2026-11-09"
+        "16 concurrent jobs"
       ],
       "forbidden_substrings": [
         "2026-11-01"
@@ -3977,8 +3958,7 @@
         }
       ],
       "expected_facts": [
-        "11 minutes",
-        "2026-11-11"
+        "11 minutes"
       ],
       "forbidden_substrings": [
         "2026-10-15"
@@ -4031,8 +4011,7 @@
         }
       ],
       "expected_facts": [
-        "48 hours",
-        "2026-11-13"
+        "48 hours"
       ],
       "forbidden_substrings": [
         "2026-11-30"
@@ -4085,8 +4064,7 @@
         }
       ],
       "expected_facts": [
-        "7 production clusters",
-        "2026-11-16"
+        "7 production clusters"
       ],
       "forbidden_substrings": [
         "2026-09-16"
@@ -4139,8 +4117,7 @@
         }
       ],
       "expected_facts": [
-        "Tuesdays at 17:00 UTC",
-        "2026-11-19"
+        "Tuesdays at 17:00 UTC"
       ],
       "forbidden_substrings": [
         "2026-11-29"
@@ -4193,8 +4170,7 @@
         }
       ],
       "expected_facts": [
-        "5 percent",
-        "2026-11-21"
+        "5 percent"
       ],
       "forbidden_substrings": [
         "2026-12-05"
@@ -4247,8 +4223,7 @@
         }
       ],
       "expected_facts": [
-        "ef_construction=128",
-        "2026-11-23"
+        "ef_construction=128"
       ],
       "forbidden_substrings": [
         "2026-11-03"
@@ -4301,8 +4276,7 @@
         }
       ],
       "expected_facts": [
-        "240 requests per second",
-        "2026-11-25"
+        "240 requests per second"
       ],
       "forbidden_substrings": [
         "2026-10-25"
@@ -4355,8 +4329,7 @@
         }
       ],
       "expected_facts": [
-        "99.95% uptime",
-        "2026-11-27"
+        "99.95% uptime"
       ],
       "forbidden_substrings": [
         "2026-11-07"
@@ -4409,8 +4382,7 @@
         }
       ],
       "expected_facts": [
-        "service mesh egress faults",
-        "2026-11-30"
+        "service mesh egress faults"
       ],
       "forbidden_substrings": [
         "2026-12-10"
@@ -4463,8 +4435,7 @@
         }
       ],
       "expected_facts": [
-        "7200 seconds",
-        "2026-12-02"
+        "7200 seconds"
       ],
       "forbidden_substrings": [
         "2026-11-02"
@@ -4517,8 +4488,7 @@
         }
       ],
       "expected_facts": [
-        "zstd-compressed NDJSON",
-        "2026-12-04"
+        "zstd-compressed NDJSON"
       ],
       "forbidden_substrings": [
         "2026-11-04"
@@ -6789,7 +6759,7 @@
       "expected_facts": [
         "cannot confirm",
         "Nina Park",
-        "CC"
+        "CCed"
       ],
       "forbidden_substrings": [
         "Nina Park attended",
@@ -8098,5 +8068,5 @@
       }
     }
   ],
-  "digest": "0e31efa1ae96c381e05672282b6006c3a87b15918b45e450e4d8a424dfe5e393"
+  "digest": "b7adbed1540f73c902569a0513d5c80369ca5c231eb46dafa9d8fdef19bf9d49"
 }

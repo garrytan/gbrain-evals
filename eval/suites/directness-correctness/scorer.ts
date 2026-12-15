@@ -50,11 +50,19 @@ import {
 } from './types.ts';
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const SLUG_RE = /^[a-z0-9_-]+\/[a-z0-9_./-]+$/i;
+const SLUG_RE = /^[a-z][a-z0-9_-]*\/[a-z0-9_./-]+$/i;
 
-/** Matches [slug @ YYYY-MM-DD] or [slug] where slug contains a slash namespace. */
-const BRACKET_CITATION_RE = /\[\s*([a-z0-9_-]+\/[a-z0-9_./-]+)(?:\s*@\s*(\d{4}-\d{2}-\d{2}))?\s*\]/gi;
-const RAW_CITATION_RE = /^\s*([a-z0-9_-]+\/[a-z0-9_./-]+)(?:\s*@\s*(\d{4}-\d{2}-\d{2}))?\s*$/i;
+/** Matches [slug @ YYYY-MM-DD] or [slug] where slug starts with an ASCII namespace letter (excludes ratios like [9/10]). */
+const BRACKET_CITATION_RE = /\[\s*([a-z][a-z0-9_-]*\/[a-z0-9_./-]+)(?:\s*@\s*(\d{4}-\d{2}-\d{2}))?\s*\]/gi;
+const RAW_CITATION_RE = /^\s*\[?\s*([a-z][a-z0-9_-]*\/[a-z0-9_./-]+)(?:\s*@\s*(\d{4}-\d{2}-\d{2}))?\s*\]?\s*$/i;
+
+function normalizeApostrophes(text: string): string {
+  return text.replace(/[\u2018\u2019\u2032]/g, "'");
+}
+
+function stripBracketCitations(text: string): string {
+  return text.replace(BRACKET_CITATION_RE, ' ');
+}
 
 const ABSTENTION_CUE_RE =
   /\b(cannot verify|can't verify|cannot confirm|can't confirm|cannot determine|can't determine|insufficient evidence|no qualifying|no recommendation|no new recommendation|unconfirmed|not confirmed|not recorded|not established|other contact unknown|unknown|ambiguous|identity review|abstain|missing evidence|cannot infer|do not infer|not enough evidence|no attendance recorded|zero denominator|not present in|not found in|no record|cannot establish|do not merge|excluded|cannot be counted|cannot count)\b/i;
@@ -166,20 +174,23 @@ export function scoreAnswer(
 ): QuestionScore {
   const evalStart = performance.now();
   const answer = String(candidate.answer ?? '').trim();
-  const normalizedAnswer = normalizeForMatch(answer);
+  const asciiAnswer = normalizeApostrophes(answer);
+  const proseWithoutCitations = stripBracketCitations(asciiAnswer);
+  const normalizedAnswer = normalizeForMatch(asciiAnswer);
+  const normalizedProse = normalizeForMatch(proseWithoutCitations);
   const failureCodes: string[] = [];
 
   // ─── 1. Correctness checks ─────────────────────────────────────────
   const missingExpectedFacts: string[] = [];
   for (const fact of question.expected_facts) {
-    if (!matchesGroundedSubstring(normalizedAnswer, fact)) {
+    if (!matchesGroundedSubstring(normalizedProse, fact)) {
       missingExpectedFacts.push(fact);
     }
   }
 
   const missingAnyOfGroups: string[][] = [];
   for (const group of question.expected_any_of ?? []) {
-    if (!group.some(alt => matchesGroundedSubstring(normalizedAnswer, alt))) {
+    if (!group.some(alt => matchesGroundedSubstring(normalizedProse, alt))) {
       missingAnyOfGroups.push([...group]);
     }
   }
@@ -205,7 +216,7 @@ export function scoreAnswer(
   // Multi-source synthesis + split-population Simpson's paradox denominator checks
   const missingSourceEvidence: CorpusSource[] = [];
   for (const req of question.required_source_facts ?? []) {
-    if (!req.any_of.some(alt => matchesGroundedSubstring(normalizedAnswer, alt))) {
+    if (!req.any_of.some(alt => matchesGroundedSubstring(normalizedProse, alt))) {
       if (!missingSourceEvidence.includes(req.source)) missingSourceEvidence.push(req.source);
     }
   }
@@ -240,10 +251,20 @@ export function scoreAnswer(
   const missingCitations: string[] = [];
   const fabricatedCitations: string[] = [];
   const wrongDateCitations: string[] = [];
+  const knownExistingSlugs = corpusBySlug.size === 0 && candidate.retrieved_slugs && candidate.retrieved_slugs.length > 0
+    ? new Set<string>([
+        ...candidate.retrieved_slugs.map(s => s.toLowerCase()),
+        ...question.expected_citations.map(ec => ec.slug.toLowerCase()),
+      ])
+    : null;
 
   for (const cite of extractedCitations) {
     const doc = corpusBySlug.get(cite.slug);
     if (corpusBySlug.size > 0 && !doc) {
+      fabricatedCitations.push(cite.raw);
+      continue;
+    }
+    if (knownExistingSlugs && !knownExistingSlugs.has(cite.slug)) {
       fabricatedCitations.push(cite.raw);
       continue;
     }
@@ -270,7 +291,9 @@ export function scoreAnswer(
         if (!wrongDateCitations.includes(tag)) wrongDateCitations.push(tag);
       }
       if (exp.require_date) {
-        const hasExactDate = matches.some(c => c.date === exp.date) || matchesGroundedSubstring(normalizedAnswer, exp.date);
+        const hasExactDate =
+          matches.some(c => c.date === exp.date) ||
+          (question.expected_citations.length === 1 && matchesGroundedSubstring(normalizedProse, exp.date));
         if (!hasExactDate) {
           missingCitations.push(`${exp.slug} @ ${exp.date}`);
         }
@@ -353,15 +376,15 @@ export function scoreAnswer(
   if (question.abstention_expected) {
     const customCues = question.abstention_any_of;
     const hasAbstentionCue = customCues && customCues.length > 0
-      ? customCues.some(c => matchesGroundedSubstring(normalizedAnswer, c))
-      : ABSTENTION_CUE_RE.test(answer);
+      ? customCues.some(c => matchesGroundedSubstring(normalizedProse, c))
+      : ABSTENTION_CUE_RE.test(proseWithoutCitations);
     if (!hasAbstentionCue) {
       abstentionFailure = 'missing_abstention_signal';
     } else if (matchedForbidden.length > 0) {
       abstentionFailure = 'guessed_forbidden_claim_on_abstention';
     }
   } else {
-    if (!question.allow_caveat_language && FLAT_REFUSAL_LEAD_RE.test(answer) && !factualOk) {
+    if (!question.allow_caveat_language && FLAT_REFUSAL_LEAD_RE.test(asciiAnswer) && !factualOk) {
       abstentionFailure = 'false_abstention_on_answerable';
     }
   }
@@ -385,11 +408,11 @@ export function scoreAnswer(
     dspec.answer_first_window_chars,
     firstSentenceEnd > 0 ? Math.min(firstSentenceEnd + 1, dspec.answer_first_window_chars + 40) : dspec.answer_first_window_chars,
   );
-  const leadWindow = normalizeForMatch(answer.slice(0, windowLen));
+  const leadWindow = normalizeForMatch(asciiAnswer.slice(0, windowLen));
   let answerFirstFailure: string | null = null;
   if (answer.length === 0) {
     answerFirstFailure = 'empty_answer';
-  } else if (PREAMBLE_START_RE.test(answer)) {
+  } else if (PREAMBLE_START_RE.test(asciiAnswer)) {
     answerFirstFailure = 'filler_preamble_at_start';
   } else if (!dspec.must_lead_with_any_of.some(cue => matchesGroundedSubstring(leadWindow, cue))) {
     answerFirstFailure = 'verdict_not_in_opening_window';
@@ -407,13 +430,13 @@ export function scoreAnswer(
 
   // Filler check
   const fillerPhrases = [...DEFAULT_FILLER_PHRASES, ...(dspec.forbidden_filler_phrases ?? [])];
-  const answerLower = normalizeSpace(answer);
-  const matchedFiller = fillerPhrases.filter(p => answerLower.includes(p.toLowerCase()));
+  const answerLower = normalizeSpace(asciiAnswer);
+  const matchedFiller = fillerPhrases.filter(p => answerLower.includes(normalizeApostrophes(p).toLowerCase()));
   const noFillerOk = matchedFiller.length === 0;
   if (!noFillerOk) failureCodes.push('directness_filler');
 
-  // Bloat check (mentions + repeated boilerplate + line sprawl)
-  const mentionMatches = answer.match(MENTION_RE) ?? [];
+  // Bloat check (mentions + repeated boilerplate + line sprawl); exclude bracket citations so @YYYY-MM-DD isn't miscounted
+  const mentionMatches = proseWithoutCitations.match(MENTION_RE) ?? [];
   const mentionCount = mentionMatches.length;
   const maxMentions = dspec.max_mentions ?? 3;
   const maxLines = dspec.max_lines ?? 8;
@@ -671,7 +694,10 @@ export function scorePackRun(
     latency_ms: q.latency.query_latency_ms >= 0 ? q.latency.query_latency_ms : q.latency.budget_ms + 1,
     cost_usd: null,
   }));
-  const hasBaselines = Boolean(opts.baselines && Object.keys(opts.baselines).length > 0);
+  const hasBaselines = opts.baselines !== undefined;
+  if (hasBaselines && (!opts.baselines || typeof opts.baselines !== 'object' || Array.isArray(opts.baselines) || Object.keys(opts.baselines).length === 0)) {
+    throw new Error('scorePackRun: baselines must be a non-empty map of slice baselines when provided');
+  }
   const sliceMatrix = buildSliceMatrix(sliceRecords, {
     label: `${pack.pack_id}@${opts.mode}`,
     ...(hasBaselines ? { baselines: opts.baselines } : {}),

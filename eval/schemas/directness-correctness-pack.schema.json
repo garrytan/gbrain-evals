@@ -105,7 +105,7 @@
       "properties": {
         "slug": {
           "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
+          "pattern": "^[a-z][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
         },
         "source": {
           "type": "string",
@@ -119,7 +119,8 @@
         },
         "type": {
           "type": "string",
-          "minLength": 1
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$"
         },
         "title": {
           "type": "string",
@@ -211,7 +212,7 @@
       "properties": {
         "slug": {
           "type": "string",
-          "pattern": "^[a-z0-9][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
+          "pattern": "^[a-z][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
         },
         "source": {
           "type": "string",
@@ -581,7 +582,55 @@
         },
         "extract_spec": {
           "type": "object",
-          "additionalProperties": true
+          "additionalProperties": false,
+          "required": [
+            "required_retrieved_slugs",
+            "required_evidence_snippets"
+          ],
+          "properties": {
+            "required_retrieved_slugs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
+              }
+            },
+            "required_evidence_snippets": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "slug",
+                  "snippet"
+                ],
+                "properties": {
+                  "slug": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
+                  },
+                  "snippet": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "superseded_slugs": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_-]*(?:/[a-z0-9][a-z0-9_-]*)+$"
+              }
+            },
+            "rendered_answer": {
+              "type": "string",
+              "minLength": 1
+            },
+            "missing_evidence_fallback": {
+              "type": "string"
+            }
+          }
         }
       }
     }

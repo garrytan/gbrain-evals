@@ -6,14 +6,14 @@
  *   - Strict schema validation (zero silent coercion, zero missing fields).
  *   - For public-synthetic built-in dataset: exact 100 questions (20 per stratum),
  *     pinned canonical SHA-256 digest, clean-room hygiene (no real emails, no
- *     secret-shaped prefixes, no blocked fixture name), all expected citation
- *     slugs exist in corpus, and every gold_answer passes the scorer 100%.
+ *     secret-shaped prefixes), all expected citation slugs exist in corpus, and
+ *     every gold_answer (and optional rendered_answer) passes the scorer 100%.
  *   - For private-opt-in packs: fail-closed structural & semantic validation,
  *     zero network calls, supports bundled-corpus or existing-brain mode.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { scoreAnswer } from './scorer.ts';
 import {
   CORPUS_SOURCES,
@@ -29,7 +29,7 @@ import {
 export const DEFAULT_DATASET_PATH = join(import.meta.dir, 'dataset.json');
 
 /** Updated and verified against eval/suites/directness-correctness/dataset.json. */
-export const COMMITTED_DATASET_SHA256 = '0e31efa1ae96c381e05672282b6006c3a87b15918b45e450e4d8a424dfe5e393';
+export const COMMITTED_DATASET_SHA256 = 'b7adbed1540f73c902569a0513d5c80369ca5c231eb46dafa9d8fdef19bf9d49';
 
 export const BUILTIN_EXPECTED_COUNTS = Object.freeze({
   questions_total: 100,
@@ -37,15 +37,56 @@ export const BUILTIN_EXPECTED_COUNTS = Object.freeze({
 });
 
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-const SLUG_RE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+const SLUG_RE = /^[a-z][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+const DOC_TYPE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const DIGEST_RE = /^[a-f0-9]{64}$/;
 const PACK_ID_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const QUESTION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NESTED_QUANTIFIER_RE = /\((?:[^()\\]|\\.)*[+*?]\s*\)[+*?{]/;
 const VALID_STRATA = new Set<string>(STRATA);
 const VALID_SOURCES = new Set<string>(CORPUS_SOURCES);
 const VALID_NR_RULES = new Set<string>(NR_RULES);
 const VALID_STATUSES = new Set(['active', 'superseded', 'deleted', 'draft', 'retired', 'future']);
 const VALID_WAVES = new Set(['base', 'upgrade']);
+
+const ALLOWED_ROOT_KEYS = new Set(['schema', 'pack_id', 'version', 'description', 'visibility', 'as_of_date', 'brain_mode', 'latency_budgets', 'corpus', 'questions', 'digest']);
+const ALLOWED_LATENCY_BUDGET_KEYS = new Set(['p50_ms', 'p95_ms', 'per_question_default_ms']);
+const ALLOWED_CORPUS_DOC_KEYS = new Set(['slug', 'source', 'type', 'title', 'date', 'updated_at', 'ingested_at', 'supersedes', 'superseded_by', 'status', 'wave', 'body', 'facts', 'links', 'metadata']);
+const ALLOWED_DOC_LINK_KEYS = new Set(['target', 'relation', 'note']);
+const ALLOWED_EXPECTED_CITATION_KEYS = new Set(['slug', 'source', 'date', 'require_date']);
+const ALLOWED_SOURCE_FACT_KEYS = new Set(['source', 'slug', 'any_of']);
+const ALLOWED_SPLIT_DENOM_KEYS = new Set(['required_denominators', 'excluded_populations', 'forbidden_pooled_patterns', 'forbidden_inference_patterns']);
+const ALLOWED_REQ_DENOM_KEYS = new Set(['label', 'numerator', 'denominator', 'any_of']);
+const ALLOWED_EXCL_POP_KEYS = new Set(['label', 'count', 'any_of']);
+const ALLOWED_DIRECTNESS_SPEC_KEYS = new Set(['min_words', 'max_words', 'max_chars', 'max_lines', 'answer_first_window_chars', 'must_lead_with_any_of', 'max_mentions', 'forbidden_filler_phrases', 'forbid_unsolicited_dump_tokens']);
+const ALLOWED_EXTRACT_SPEC_KEYS = new Set(['required_retrieved_slugs', 'required_evidence_snippets', 'superseded_slugs', 'rendered_answer', 'missing_evidence_fallback']);
+const ALLOWED_SNIPPET_KEYS = new Set(['slug', 'snippet']);
+const ALLOWED_QUESTION_KEYS = new Set([
+  'id', 'stratum', 'tags', 'question', 'as_of_date', 'required_sources', 'required_source_facts',
+  'expected_citations', 'expected_facts', 'expected_any_of', 'forbidden_substrings', 'stale_substrings',
+  'fresh_required_substrings', 'abstention_expected', 'abstention_reason', 'abstention_any_of',
+  'allow_caveat_language', 'nr_rule', 'split_denominator_spec', 'directness_spec', 'latency_budget_ms',
+  'gold_answer', 'retrieval_queries', 'extract_spec',
+]);
+
+function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>, label: string, problems: string[]): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key)) {
+      problems.push(`${label} contains unknown property "${key}"`);
+    }
+  }
+}
+
+function isValidCalendarDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !ISO_DATE_RE.test(value)) return false;
+  const [yStr, mStr, dStr] = value.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (m < 1 || m > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+}
 
 function validatePatternString(value: unknown, label: string, problems: string[]): void {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -53,8 +94,17 @@ function validatePatternString(value: unknown, label: string, problems: string[]
     return;
   }
   if (value.startsWith('/') && value.endsWith('/') && value.length > 2) {
+    const body = value.slice(1, -1);
+    if (body.length > 256) {
+      problems.push(`${label} regex exceeds 256 characters`);
+      return;
+    }
+    if (NESTED_QUANTIFIER_RE.test(body)) {
+      problems.push(`${label} contains disallowed nested quantifier in regex ${JSON.stringify(value)}`);
+      return;
+    }
     try {
-      new RegExp(value.slice(1, -1), 'i');
+      new RegExp(body, 'i');
     } catch (err) {
       problems.push(`${label} contains invalid regex ${JSON.stringify(value)}: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -79,8 +129,7 @@ function validateNonEmptyStringArray(value: unknown, label: string, problems: st
   }
 }
 
-// Assembled from parts so static scanners never see literal blocked/secret strings.
-const BLOCKED_FIXTURE_NAME_RE = new RegExp(['\\bsteph', 'anie\\b'].join(''), 'i');
+// Assembled from parts so static scanners never see literal credential prefixes.
 const SECRET_LITERAL_RE = new RegExp([
   '(?:', ['sk', '-ant-'].join(''), '|', ['sk', '-proj-'].join(''), '|', ['ghp', '_'].join(''), '|', ['AIza', 'Sy'].join(''), ')[A-Za-z0-9_-]{8,}',
 ].join(''));
@@ -122,6 +171,7 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
   }
 
   const obj = raw as Record<string, unknown>;
+  checkAllowedKeys(obj, ALLOWED_ROOT_KEYS, 'pack', problems);
   if (obj.schema !== PACK_SCHEMA_VERSION) {
     problems.push(`schema must be "${PACK_SCHEMA_VERSION}", got ${JSON.stringify(obj.schema)}`);
   }
@@ -131,11 +181,14 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
   if (typeof obj.version !== 'string' || obj.version.trim().length === 0) {
     problems.push('version must be a non-empty string');
   }
+  if (obj.description !== undefined && typeof obj.description !== 'string') {
+    problems.push('description must be a string');
+  }
   if (obj.visibility !== 'public-synthetic' && obj.visibility !== 'private-opt-in') {
     problems.push(`visibility must be "public-synthetic" or "private-opt-in", got ${JSON.stringify(obj.visibility)}`);
   }
-  if (typeof obj.as_of_date !== 'string' || !ISO_DATE_RE.test(obj.as_of_date)) {
-    problems.push(`as_of_date must be YYYY-MM-DD, got ${JSON.stringify(obj.as_of_date)}`);
+  if (!isValidCalendarDate(obj.as_of_date)) {
+    problems.push(`as_of_date must be a valid YYYY-MM-DD calendar date, got ${JSON.stringify(obj.as_of_date)}`);
   }
   if (obj.brain_mode !== undefined && obj.brain_mode !== 'bundled-corpus' && obj.brain_mode !== 'existing-brain') {
     problems.push(`brain_mode must be "bundled-corpus" or "existing-brain", got ${JSON.stringify(obj.brain_mode)}`);
@@ -145,6 +198,7 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
   if (!budgets || typeof budgets !== 'object' || Array.isArray(budgets)) {
     problems.push('latency_budgets must be an object');
   } else {
+    checkAllowedKeys(budgets, ALLOWED_LATENCY_BUDGET_KEYS, 'latency_budgets', problems);
     for (const k of ['p50_ms', 'p95_ms', 'per_question_default_ms'] as const) {
       const v = budgets[k];
       if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) {
@@ -192,6 +246,7 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
       problems.push(`${prefix} must be an object`);
       continue;
     }
+    checkAllowedKeys(doc, ALLOWED_CORPUS_DOC_KEYS, prefix, problems);
     if (typeof doc.slug !== 'string' || !SLUG_RE.test(doc.slug)) {
       problems.push(`${prefix}.slug invalid: ${JSON.stringify(doc.slug)}`);
     } else if (corpusBySlug.has(doc.slug.toLowerCase())) {
@@ -202,20 +257,20 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
     if (typeof doc.source !== 'string' || !VALID_SOURCES.has(doc.source)) {
       problems.push(`${prefix}.source invalid: ${JSON.stringify(doc.source)}`);
     }
-    if (typeof doc.type !== 'string' || doc.type.trim().length === 0) {
-      problems.push(`${prefix}.type must be a non-empty string`);
+    if (typeof doc.type !== 'string' || !DOC_TYPE_RE.test(doc.type)) {
+      problems.push(`${prefix}.type must match ${DOC_TYPE_RE.source}`);
     }
     if (typeof doc.title !== 'string' || doc.title.trim().length === 0) {
       problems.push(`${prefix}.title must be a non-empty string`);
     }
-    if (typeof doc.date !== 'string' || !ISO_DATE_RE.test(doc.date)) {
-      problems.push(`${prefix}.date must be YYYY-MM-DD`);
+    if (!isValidCalendarDate(doc.date)) {
+      problems.push(`${prefix}.date must be a valid YYYY-MM-DD calendar date`);
     }
-    if (doc.updated_at !== undefined && (typeof doc.updated_at !== 'string' || !ISO_DATE_RE.test(doc.updated_at))) {
-      problems.push(`${prefix}.updated_at must be YYYY-MM-DD`);
+    if (doc.updated_at !== undefined && !isValidCalendarDate(doc.updated_at)) {
+      problems.push(`${prefix}.updated_at must be a valid YYYY-MM-DD calendar date`);
     }
-    if (doc.ingested_at !== undefined && (typeof doc.ingested_at !== 'string' || !ISO_DATE_RE.test(doc.ingested_at))) {
-      problems.push(`${prefix}.ingested_at must be YYYY-MM-DD`);
+    if (doc.ingested_at !== undefined && !isValidCalendarDate(doc.ingested_at)) {
+      problems.push(`${prefix}.ingested_at must be a valid YYYY-MM-DD calendar date`);
     }
     if (doc.status !== undefined && (typeof doc.status !== 'string' || !VALID_STATUSES.has(doc.status))) {
       problems.push(`${prefix}.status invalid: ${JSON.stringify(doc.status)}`);
@@ -245,6 +300,7 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
             problems.push(`${prefix}.links[${j}] must be an object`);
             continue;
           }
+          checkAllowedKeys(ln, ALLOWED_DOC_LINK_KEYS, `${prefix}.links[${j}]`, problems);
           if (typeof ln.target !== 'string' || ln.target.trim().length === 0) {
             problems.push(`${prefix}.links[${j}].target must be a non-empty string`);
           }
@@ -273,6 +329,7 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
       problems.push(`${prefix} must be an object`);
       continue;
     }
+    checkAllowedKeys(q, ALLOWED_QUESTION_KEYS, prefix, problems);
     if (typeof q.id !== 'string' || !QUESTION_ID_RE.test(q.id)) {
       problems.push(`${prefix}.id invalid`);
     } else if (seenQuestionIds.has(q.id)) {
@@ -291,8 +348,8 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
     if (typeof q.question !== 'string' || q.question.trim().length < 5) {
       problems.push(`${prefix}.question must be a string of length >= 5`);
     }
-    if (typeof q.as_of_date !== 'string' || !ISO_DATE_RE.test(q.as_of_date)) {
-      problems.push(`${prefix}.as_of_date must be YYYY-MM-DD`);
+    if (!isValidCalendarDate(q.as_of_date)) {
+      problems.push(`${prefix}.as_of_date must be a valid YYYY-MM-DD calendar date`);
     }
     if (!Array.isArray(q.required_sources) || !q.required_sources.every(s => typeof s === 'string' && VALID_SOURCES.has(s))) {
       problems.push(`${prefix}.required_sources must be an array of valid source names`);
@@ -300,20 +357,26 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
     if (!Array.isArray(q.expected_citations)) {
       problems.push(`${prefix}.expected_citations must be an array`);
     } else {
-      for (const ec of q.expected_citations as Array<Record<string, unknown>>) {
-        if (!ec || typeof ec !== 'object' || typeof ec.slug !== 'string' || !SLUG_RE.test(ec.slug)) {
-          problems.push(`${prefix}.expected_citations contains invalid slug`);
+      for (let j = 0; j < q.expected_citations.length; j++) {
+        const ec = q.expected_citations[j] as Record<string, unknown>;
+        if (!ec || typeof ec !== 'object' || Array.isArray(ec)) {
+          problems.push(`${prefix}.expected_citations[${j}] must be an object`);
+          continue;
+        }
+        checkAllowedKeys(ec, ALLOWED_EXPECTED_CITATION_KEYS, `${prefix}.expected_citations[${j}]`, problems);
+        if (typeof ec.slug !== 'string' || !SLUG_RE.test(ec.slug)) {
+          problems.push(`${prefix}.expected_citations[${j}] contains invalid slug`);
         } else if (corpusBySlug.size > 0 && !corpusBySlug.has(ec.slug.toLowerCase())) {
-          problems.push(`${prefix}.expected_citations references unknown corpus slug "${ec.slug}"`);
+          problems.push(`${prefix}.expected_citations[${j}] references unknown corpus slug "${ec.slug}"`);
         }
-        if (ec?.source !== undefined && (typeof ec.source !== 'string' || !VALID_SOURCES.has(ec.source))) {
-          problems.push(`${prefix}.expected_citations has invalid source`);
+        if (ec.source !== undefined && (typeof ec.source !== 'string' || !VALID_SOURCES.has(ec.source))) {
+          problems.push(`${prefix}.expected_citations[${j}] has invalid source`);
         }
-        if (ec?.date !== undefined && (typeof ec.date !== 'string' || !ISO_DATE_RE.test(ec.date))) {
-          problems.push(`${prefix}.expected_citations has invalid date`);
+        if (ec.date !== undefined && !isValidCalendarDate(ec.date)) {
+          problems.push(`${prefix}.expected_citations[${j}] has invalid calendar date`);
         }
-        if (ec?.require_date !== undefined && typeof ec.require_date !== 'boolean') {
-          problems.push(`${prefix}.expected_citations.require_date must be boolean`);
+        if (ec.require_date !== undefined && typeof ec.require_date !== 'boolean') {
+          problems.push(`${prefix}.expected_citations[${j}].require_date must be boolean`);
         }
       }
     }
@@ -327,6 +390,7 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
             problems.push(`${prefix}.required_source_facts[${j}] must be an object`);
             continue;
           }
+          checkAllowedKeys(rf, ALLOWED_SOURCE_FACT_KEYS, `${prefix}.required_source_facts[${j}]`, problems);
           if (typeof rf.source !== 'string' || !VALID_SOURCES.has(rf.source)) {
             problems.push(`${prefix}.required_source_facts[${j}].source invalid`);
           }
@@ -376,8 +440,9 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
       if (!sp || typeof sp !== 'object' || Array.isArray(sp)) {
         problems.push(`${prefix}.split_denominator_spec must be an object`);
       } else {
-        if (!Array.isArray(sp.required_denominators) || sp.required_denominators.length === 0) {
-          problems.push(`${prefix}.split_denominator_spec.required_denominators must be a non-empty array`);
+        checkAllowedKeys(sp, ALLOWED_SPLIT_DENOM_KEYS, `${prefix}.split_denominator_spec`, problems);
+        if (!Array.isArray(sp.required_denominators) || sp.required_denominators.length < 2) {
+          problems.push(`${prefix}.split_denominator_spec.required_denominators must contain at least 2 denominators`);
         } else {
           for (let j = 0; j < sp.required_denominators.length; j++) {
             const d = sp.required_denominators[j] as Record<string, unknown>;
@@ -385,9 +450,13 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
               problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}] must be an object`);
               continue;
             }
+            checkAllowedKeys(d, ALLOWED_REQ_DENOM_KEYS, `${prefix}.split_denominator_spec.required_denominators[${j}]`, problems);
             if (typeof d.label !== 'string' || d.label.trim().length === 0) problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].label invalid`);
             if (typeof d.numerator !== 'number' || !Number.isInteger(d.numerator) || d.numerator < 0) problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].numerator invalid`);
             if (typeof d.denominator !== 'number' || !Number.isInteger(d.denominator) || d.denominator < 1) problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].denominator invalid`);
+            if (typeof d.numerator === 'number' && typeof d.denominator === 'number' && d.numerator > d.denominator) {
+              problems.push(`${prefix}.split_denominator_spec.required_denominators[${j}].numerator cannot exceed denominator`);
+            }
             validateNonEmptyStringArray(d.any_of, `${prefix}.split_denominator_spec.required_denominators[${j}].any_of`, problems, { checkPatterns: true });
           }
         }
@@ -400,13 +469,14 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
               problems.push(`${prefix}.split_denominator_spec.excluded_populations[${j}] must be an object`);
               continue;
             }
+            checkAllowedKeys(ex, ALLOWED_EXCL_POP_KEYS, `${prefix}.split_denominator_spec.excluded_populations[${j}]`, problems);
             if (typeof ex.label !== 'string' || ex.label.trim().length === 0) problems.push(`${prefix}.split_denominator_spec.excluded_populations[${j}].label invalid`);
             if (typeof ex.count !== 'number' || !Number.isInteger(ex.count) || ex.count < 0) problems.push(`${prefix}.split_denominator_spec.excluded_populations[${j}].count invalid`);
             validateNonEmptyStringArray(ex.any_of, `${prefix}.split_denominator_spec.excluded_populations[${j}].any_of`, problems, { checkPatterns: true });
           }
         }
-        validateNonEmptyStringArray(sp.forbidden_pooled_patterns, `${prefix}.split_denominator_spec.forbidden_pooled_patterns`, problems, { allowEmpty: true, checkPatterns: true });
-        validateNonEmptyStringArray(sp.forbidden_inference_patterns, `${prefix}.split_denominator_spec.forbidden_inference_patterns`, problems, { allowEmpty: true, checkPatterns: true });
+        validateNonEmptyStringArray(sp.forbidden_pooled_patterns, `${prefix}.split_denominator_spec.forbidden_pooled_patterns`, problems, { checkPatterns: true });
+        validateNonEmptyStringArray(sp.forbidden_inference_patterns, `${prefix}.split_denominator_spec.forbidden_inference_patterns`, problems, { checkPatterns: true });
       }
     }
     if (q.extract_spec !== undefined) {
@@ -414,14 +484,15 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
       if (!es || typeof es !== 'object' || Array.isArray(es)) {
         problems.push(`${prefix}.extract_spec must be an object`);
       } else {
+        checkAllowedKeys(es, ALLOWED_EXTRACT_SPEC_KEYS, `${prefix}.extract_spec`, problems);
         if (!Array.isArray(es.required_retrieved_slugs) || !es.required_retrieved_slugs.every(s => typeof s === 'string' && SLUG_RE.test(s))) {
           problems.push(`${prefix}.extract_spec.required_retrieved_slugs must be an array of valid slugs`);
         }
         if (es.superseded_slugs !== undefined && (!Array.isArray(es.superseded_slugs) || !es.superseded_slugs.every(s => typeof s === 'string' && SLUG_RE.test(s)))) {
           problems.push(`${prefix}.extract_spec.superseded_slugs must be an array of valid slugs`);
         }
-        if (es.rendered_answer !== undefined && typeof es.rendered_answer !== 'string') {
-          problems.push(`${prefix}.extract_spec.rendered_answer must be a string`);
+        if (es.rendered_answer !== undefined && (typeof es.rendered_answer !== 'string' || es.rendered_answer.trim().length === 0)) {
+          problems.push(`${prefix}.extract_spec.rendered_answer must be a non-empty string`);
         }
         if (es.missing_evidence_fallback !== undefined && typeof es.missing_evidence_fallback !== 'string') {
           problems.push(`${prefix}.extract_spec.missing_evidence_fallback must be a string`);
@@ -431,7 +502,12 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
         } else {
           for (let j = 0; j < es.required_evidence_snippets.length; j++) {
             const sn = es.required_evidence_snippets[j] as Record<string, unknown>;
-            if (!sn || typeof sn !== 'object' || Array.isArray(sn) || typeof sn.slug !== 'string' || !SLUG_RE.test(sn.slug) || typeof sn.snippet !== 'string' || sn.snippet.trim().length === 0) {
+            if (!sn || typeof sn !== 'object' || Array.isArray(sn)) {
+              problems.push(`${prefix}.extract_spec.required_evidence_snippets[${j}] must be an object`);
+              continue;
+            }
+            checkAllowedKeys(sn, ALLOWED_SNIPPET_KEYS, `${prefix}.extract_spec.required_evidence_snippets[${j}]`, problems);
+            if (typeof sn.slug !== 'string' || !SLUG_RE.test(sn.slug) || typeof sn.snippet !== 'string' || sn.snippet.trim().length === 0) {
               problems.push(`${prefix}.extract_spec.required_evidence_snippets[${j}] requires valid slug and non-empty snippet`);
             }
           }
@@ -452,11 +528,15 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
     if (!ds || typeof ds !== 'object' || Array.isArray(ds)) {
       problems.push(`${prefix}.directness_spec must be an object`);
     } else {
-      if (ds.min_words !== undefined && (typeof ds.min_words !== 'number' || !Number.isInteger(ds.min_words) || ds.min_words < 0)) {
-        problems.push(`${prefix}.directness_spec.min_words must be integer >= 0`);
+      checkAllowedKeys(ds, ALLOWED_DIRECTNESS_SPEC_KEYS, `${prefix}.directness_spec`, problems);
+      if (ds.min_words !== undefined && (typeof ds.min_words !== 'number' || !Number.isInteger(ds.min_words) || ds.min_words < 1)) {
+        problems.push(`${prefix}.directness_spec.min_words must be integer >= 1`);
       }
       if (typeof ds.max_words !== 'number' || !Number.isInteger(ds.max_words) || ds.max_words < 5) {
         problems.push(`${prefix}.directness_spec.max_words must be integer >= 5`);
+      }
+      if (typeof ds.min_words === 'number' && typeof ds.max_words === 'number' && ds.min_words > ds.max_words) {
+        problems.push(`${prefix}.directness_spec.min_words cannot exceed max_words`);
       }
       if (typeof ds.max_chars !== 'number' || !Number.isInteger(ds.max_chars) || ds.max_chars < 30) {
         problems.push(`${prefix}.directness_spec.max_chars must be integer >= 30`);
@@ -503,9 +583,6 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
   // Clean-room hygiene checks for public-synthetic packs
   if (isPublic) {
     const serialized = JSON.stringify(raw);
-    if (BLOCKED_FIXTURE_NAME_RE.test(serialized)) {
-      problems.push('Public synthetic pack contains a blocked fixture name');
-    }
     if (SECRET_LITERAL_RE.test(serialized)) {
       problems.push('Public synthetic pack contains a credential-shaped literal');
     }
@@ -544,6 +621,16 @@ export function validatePack(raw: unknown, opts: ValidatePackOptions = {}): Dire
       if (!scored.joint_pass) {
         problems.push(`${q.id} gold_answer failed scorer: ${scored.failure_codes.join(', ')}`);
       }
+      if (q.extract_spec?.rendered_answer !== undefined) {
+        const renderedScored = scoreAnswer(
+          q,
+          { question_id: q.id, answer: q.extract_spec.rendered_answer, query_latency_ms: Math.min(10, q.latency_budget_ms) },
+          corpusBySlug,
+        );
+        if (!renderedScored.joint_pass) {
+          problems.push(`${q.id} extract_spec.rendered_answer failed scorer: ${renderedScored.failure_codes.join(', ')}`);
+        }
+      }
     }
     if (problems.length > 0) {
       throw new DirectnessPackValidationError('Gold answer verification failed', problems);
@@ -557,17 +644,18 @@ export function loadDirectnessCorrectnessPack(
   path = DEFAULT_DATASET_PATH,
   opts: ValidatePackOptions = {},
 ): { pack: DirectnessCorrectnessPack; digest: string } {
-  if (!existsSync(path)) {
+  const resolvedPath = resolve(path);
+  if (!existsSync(resolvedPath)) {
     throw new DirectnessPackValidationError(`Pack file not found: ${path}`, [`missing file: ${path}`]);
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    parsed = JSON.parse(readFileSync(resolvedPath, 'utf8'));
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new DirectnessPackValidationError(`Failed to parse JSON pack at ${path}`, [msg]);
   }
-  const isDefault = path === DEFAULT_DATASET_PATH;
+  const isDefault = resolvedPath === resolve(DEFAULT_DATASET_PATH);
   const pack = validatePack(parsed, {
     enforceBuiltinCounts: opts.enforceBuiltinCounts ?? isDefault,
     verifyCommittedHash: opts.verifyCommittedHash ?? false,

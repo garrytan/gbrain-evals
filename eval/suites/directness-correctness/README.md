@@ -20,6 +20,8 @@ The built-in dataset ([dataset.json](dataset.json)) holds exactly 100 questions 
 - **Directness:** Answer-first lead window, word/character/line conciseness, zero throat-clearing filler, zero auto-mention or repeated-boilerplate bloat, and zero unsolicited raw dumps.
 - **Latency:** Per-question budget compliance plus aggregate `p50_ms` and `p95_ms` checks computed via [slice-matrix.ts](../../runner/slice-matrix.ts) and optional baseline regression comparison via [lanes.ts](../../runner/lanes.ts).
 
+Note on keyless `--mode release-check`: without a live LLM, the release-check adapter validates real `gbrain` retrieval coverage, supersession ranking, as-of cutoff filtering, latency, and deterministic rubric gating using an evidence-gated extractive composer. End-to-end LLM prose directness is graded by passing agent or LLM outputs via `--answers <path>`.
+
 ## Commands
 
 Run the planted-bug self-test (proves the scorer catches bloated-but-correct answers, direct-but-stale answers, missing/fabricated/wrong-date citations, abstention guessing, single-source partial synthesis, latency breaches, Simpson's-paradox pooled denominators, NR-01 through NR-06 regressions, and private pack schema/redaction guards):
@@ -76,7 +78,7 @@ Operators can evaluate a local private pack through the exact same fail-closed v
     --json-out /local/path/redacted-scorecard.json \
     --md-out /local/path/redacted-scorecard.md
 
-  # Query an existing local brain read-only (no init/import mutation)
+  # Query an isolated snapshot copy of an existing local PGLite brain (never mutates live DB)
   bun eval/suites/directness-correctness/cli.ts \
     --mode release-check \
     --gbrain-bin /path/to/gbrain \

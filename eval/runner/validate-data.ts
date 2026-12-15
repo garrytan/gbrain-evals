@@ -394,17 +394,26 @@ export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET
   }
   const suiteDir = join(REPO_ROOT, 'eval/suites/directness-correctness');
   if (existsSync(suiteDir)) {
-    for (const entry of readdirSync(suiteDir).sort()) {
-      if (!entry.endsWith('.json')) continue;
-      try {
-        const parsed = JSON.parse(readFileSync(join(suiteDir, entry), 'utf8')) as Record<string, unknown>;
-        if (parsed?.visibility === 'private-opt-in') {
-          failures.push(`private-opt-in pack committed under eval/suites/directness-correctness/${entry}`);
+    const scanDir = (dir: string, relPrefix: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = join(dir, entry.name);
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          scanDir(full, rel);
+          continue;
         }
-      } catch {
-        // invalid JSON checked separately if it's dataset.json
+        if (!entry.name.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>;
+          if (parsed?.visibility === 'private-opt-in') {
+            failures.push(`private-opt-in pack committed under eval/suites/directness-correctness/${rel}`);
+          }
+        } catch (err) {
+          failures.push(`invalid or unreadable JSON file under eval/suites/directness-correctness/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+        }
       }
-    }
+    };
+    scanDir(suiteDir, '');
   }
   return { check: 'directness-correctness', failures, warnings: [] };
 }

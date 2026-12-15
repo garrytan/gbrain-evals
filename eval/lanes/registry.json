@@ -408,7 +408,7 @@
       "evidence_doc": "eval/suites/directness-correctness/README.md",
       "gbrain_build": "v0.60.841.0",
       "keyless_ci": true,
-      "metric": "Joint correctness, directness, and latency pass rate across 100 stratified clean-room synthetic questions (multi-source synthesis, citations, freshness, abstention, latency, NR-01..NR-06, split-population denominators)",
+      "metric": "Keyless retrieval grounding, supersession ranking, cutoff integrity, latency, and deterministic correctness/directness rubric pass rate across 100 stratified clean-room synthetic questions (LLM prose directness is graded via --answers)",
       "graduation_threshold": 0.95,
       "graduated_at": "2026-12-15",
       "graduation_reason": "Deterministic keyless regression suite and planted-bug selftest passing 100/100 on real local gbrain v0.60.841.0 fresh and upgrade paths (p50 ~70 ms, p95 ~246 ms).",

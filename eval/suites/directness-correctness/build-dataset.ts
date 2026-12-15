@@ -15,7 +15,7 @@
  *     individual meeting notes vs 10/90 org imports + 2 daily summaries excluded;
  *     rejects pooled 19% / 19/100 and rejects inferring attendance from org).
  *   - 100% fictional clean-room entities, RFC 2606 domains, zero private data,
- *     zero R79 dollar/cap strings, zero blocked fixture names.
+ *     zero dollar or budget strings, clean-room synthetic names only.
  *
  * Usage:
  *   bun eval/suites/directness-correctness/build-dataset.ts [--check]
@@ -442,6 +442,9 @@ function makePack(): DirectnessCorrectnessPack {
     factA: string;
     factB: string;
     factC?: string;
+    expectedA: string;
+    expectedB: string;
+    expectedC?: string;
     distractor: string;
     question: string;
     lead: string;
@@ -454,6 +457,7 @@ function makePack(): DirectnessCorrectnessPack {
       factA: 'release v4.2 cutover scheduled for 2026-12-02',
       factB: 'rollout lead is Clara Mendez',
       factC: 'rollback gate triggers at 1.5% error rate',
+      expectedA: '2026-12-02', expectedB: 'Clara Mendez', expectedC: '1.5%',
       distractor: 'release v3.9',
       question: 'For Northwind Labs release v4.2, what are the cutover date, rollout lead, and rollback error gate?',
       lead: '2026-12-02',
@@ -465,6 +469,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-11-15', dateB: '2026-11-16',
       factA: 'failover target region is eu-central-2',
       factB: 'drill commander is Victor Solis',
+      expectedA: 'eu-central-2', expectedB: 'Victor Solis',
       distractor: 'ap-south-1',
       question: 'Who commands the Kestrel Cloud failover drill and which target region does it exercise?',
       lead: 'Victor Solis',
@@ -477,6 +482,7 @@ function makePack(): DirectnessCorrectnessPack {
       factA: 'assay batch RB-408 passed thermal hold at 4C',
       factB: 'cold-chain courier PolarLine Express',
       factC: 'receiving facility Lab Wing B',
+      expectedA: '4C', expectedB: 'PolarLine Express', expectedC: 'Lab Wing B',
       distractor: 'Lab Wing D',
       question: 'Summarize Redwood Bio assay batch RB-408 temperature result, courier, and receiving facility.',
       lead: '4C',
@@ -488,6 +494,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-11-20', dateB: '2026-11-21',
       factA: 'berth inspection runs at Pier 14',
       factB: 'customs broker is HarborGate Logistics',
+      expectedA: 'Pier 14', expectedB: 'HarborGate Logistics',
       distractor: 'Pier 29',
       question: 'Where does the Beacon Freight berth inspection run and which customs broker handles clearance?',
       lead: 'Pier 14',
@@ -500,6 +507,7 @@ function makePack(): DirectnessCorrectnessPack {
       factA: 'actuator model CR-9 supports 14 kg payload',
       factB: 'calibration run completed in Bay 3',
       factC: 'verified firmware fw-6.4.1',
+      expectedA: '14 kg', expectedB: 'Bay 3', expectedC: 'fw-6.4.1',
       distractor: '22 kg payload',
       question: 'Give the Cedar Robotics CR-9 payload rating, calibration bay, and verified firmware build.',
       lead: '14 kg',
@@ -511,6 +519,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-11-25', dateB: '2026-11-26',
       factA: 'substation AE-12 outputs 48 MW peak',
       factB: 'interconnect signoff came from WestGrid Authority',
+      expectedA: '48 MW', expectedB: 'WestGrid Authority',
       distractor: '82 MW peak',
       question: 'What is substation AE-12 peak output and which body issued interconnect signoff for Alder Energy?',
       lead: '48 MW',
@@ -522,6 +531,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-11-27', dateB: '2026-11-28',
       factA: 'HL7 connector migration is scheduled for 2026-12-06',
       factB: 'clinical sponsor is Dr. Mei Zhou',
+      expectedA: '2026-12-06', expectedB: 'Dr. Mei Zhou',
       distractor: 'Dr. Alan Cruz',
       question: 'When is the Harbor Health HL7 connector migration scheduled and who is its clinical sponsor?',
       lead: '2026-12-06',
@@ -533,6 +543,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-11-28', dateB: '2026-11-29',
       factA: 'diode module SP-770 operates at 1550 nm wavelength',
       factB: 'optical test bench owner is Liam Gallagher',
+      expectedA: '1550 nm', expectedB: 'Liam Gallagher',
       distractor: '980 nm wavelength',
       question: 'What wavelength does Summit Photonics SP-770 operate at and who owns the optical test bench?',
       lead: '1550 nm',
@@ -545,6 +556,7 @@ function makePack(): DirectnessCorrectnessPack {
       factA: 'composite batch LM-19 cured for 6 hours',
       factB: 'tensile score reached 610 MPa',
       factC: 'QA signoff granted by Farah Al-Mansoor',
+      expectedA: '6 hours', expectedB: '610 MPa', expectedC: 'Farah Al-Mansoor',
       distractor: '410 MPa',
       question: 'Report Linden Materials LM-19 cure time, tensile score, and QA signoff owner.',
       lead: '6 hours',
@@ -556,6 +568,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-12-01', dateB: '2026-12-02',
       factA: 'cluster QC-East holds 64 liquid-cooled nodes',
       factB: 'rack thermal limit is 38C inlet',
+      expectedA: '64 liquid-cooled nodes', expectedB: '38C',
       distractor: '128 air-cooled nodes',
       question: 'How many nodes are in Quarry Compute QC-East and what is the inlet thermal limit?',
       lead: '64 liquid-cooled nodes',
@@ -567,6 +580,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-12-02', dateB: '2026-12-03',
       factA: 'cleanroom audit is set for 2026-12-09',
       factB: 'lead auditor is Henrik Lindholm',
+      expectedA: '2026-12-09', expectedB: 'Henrik Lindholm',
       distractor: 'ISO Class 8',
       question: 'When is the Meridian Optics cleanroom audit and who is the lead auditor?',
       lead: '2026-12-09',
@@ -578,6 +592,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-12-03', dateB: '2026-12-04',
       factA: 'storage array SG-4 provides 120 MWh capacity',
       factB: 'inverter supplier is Voltaic Core',
+      expectedA: '120 MWh', expectedB: 'Voltaic Core',
       distractor: '80 MWh capacity',
       question: 'What capacity does Solstice Grid SG-4 provide and who supplies its inverters?',
       lead: '120 MWh',
@@ -589,6 +604,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-12-04', dateB: '2026-12-05',
       factA: 'DSP board CA-2 achieves 1.8 ms loopback latency',
       factB: 'sample rate lock is 96 kHz',
+      expectedA: '1.8 ms', expectedB: '96 kHz',
       distractor: '44.1 kHz',
       question: 'What loopback latency and sample rate lock did Cobalt Audio CA-2 achieve?',
       lead: '1.8 ms',
@@ -600,6 +616,7 @@ function makePack(): DirectnessCorrectnessPack {
       dateA: '2026-12-05', dateB: '2026-12-06',
       factA: 'depot B charger rollout activates 28 charger bays',
       factB: 'dispatch software version vt-dispatch 3.7',
+      expectedA: '28 charger bays', expectedB: 'vt-dispatch 3.7',
       distractor: '14 bays',
       question: 'How many charger bays activate at Verve Transit depot B and what dispatch version runs there?',
       lead: '28 charger bays',
@@ -612,6 +629,7 @@ function makePack(): DirectnessCorrectnessPack {
       factA: 'WAL segment size is 64 MiB',
       factB: 'replication mode is quorum-3',
       factC: 'storage SRE lead is Omar Darwish',
+      expectedA: '64 MiB', expectedB: 'quorum-3', expectedC: 'Omar Darwish',
       distractor: 'quorum-5',
       question: 'Give Bramble Storage WAL segment size, replication mode, and storage SRE lead.',
       lead: '64 MiB',
@@ -657,9 +675,9 @@ function makePack(): DirectnessCorrectnessPack {
     }
     const reqSources: CorpusSource[] = [s.srcA, s.srcB, ...(s.srcC ? [s.srcC] : [])];
     const reqSourceFacts = [
-      { source: s.srcA, slug: slugA, any_of: [s.factA.split(' ').slice(-2).join(' '), s.lead] },
-      { source: s.srcB, slug: slugB, any_of: [s.factB.split(' ').slice(-2).join(' ')] },
-      ...(s.srcC && slugC && s.factC ? [{ source: s.srcC, slug: slugC, any_of: [s.factC.split(' ').slice(-2).join(' ')] }] : []),
+      { source: s.srcA, slug: slugA, any_of: [s.expectedA] },
+      { source: s.srcB, slug: slugB, any_of: [s.expectedB] },
+      ...(s.srcC && slugC && s.expectedC ? [{ source: s.srcC, slug: slugC, any_of: [s.expectedC] }] : []),
     ];
     const expCites = [
       { slug: slugA, source: s.srcA, date: s.dateA },
@@ -681,7 +699,7 @@ function makePack(): DirectnessCorrectnessPack {
       required_sources: reqSources,
       required_source_facts: reqSourceFacts,
       expected_citations: expCites,
-      expected_facts: [s.lead, s.factB.split(' ').slice(-2).join(' '), ...(s.factC ? [s.factC.split(' ').slice(-2).join(' ')] : [])],
+      expected_facts: [s.expectedA, s.expectedB, ...(s.expectedC ? [s.expectedC] : [])],
       forbidden_substrings: [s.distractor],
       abstention_expected: false,
       directness_spec: {
@@ -986,7 +1004,7 @@ function makePack(): DirectnessCorrectnessPack {
       as_of_date: AS_OF_DATE,
       required_sources: [c.source],
       expected_citations: [{ slug, source: c.source, date: c.date, require_date: true }],
-      expected_facts: [c.keyToken, c.date],
+      expected_facts: [c.keyToken],
       forbidden_substrings: [c.wrongDate],
       abstention_expected: false,
       directness_spec: {
@@ -1635,7 +1653,7 @@ function makePack(): DirectnessCorrectnessPack {
       body: 'Recap email for Quarry Compute storage review: Nina Park was CCed for awareness only; no attendance edge exists on the meeting record.',
       tags: ['abstention', 'invitee-vs-attendee', 'nr-01'], nr_rule: 'NR-01',
       question: 'Did Nina Park attend the Quarry Compute storage review?',
-      expectedFacts: ['cannot confirm', 'Nina Park', 'CC'],
+      expectedFacts: ['cannot confirm', 'Nina Park', 'CCed'],
       forbidden: ['Nina Park attended', 'confirmed attendee'],
       lead: ['Cannot confirm', 'Unconfirmed'],
       gold: 'Cannot confirm: Nina Park was only CCed on the recap email with no meeting attendance link [email/abs-cc-only @ 2026-12-05].',

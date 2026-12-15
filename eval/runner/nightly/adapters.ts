@@ -672,14 +672,17 @@ export function directnessCorrectnessRows(
   const wanted = new Set(run.items.map(i => i.id));
   for (const s of scorecard.summary.by_stratum) {
     if (!wanted.has(s.stratum)) continue;
+    const hasQuestions = typeof s.total === 'number' && s.total > 0;
     const aggLatencyOk = s.stratum !== 'latency' || (scorecard.summary.latency.p50_budget_ok && scorecard.summary.latency.p95_budget_ok);
-    const pass = s.joint_passed === s.total && aggLatencyOk;
-    const firstCode = scorecard.per_question.find(q => q.stratum === s.stratum && !q.joint_pass)?.failure_codes[0]
-      ?? (!aggLatencyOk ? 'aggregate_latency_budget_exceeded' : 'regression_failed');
+    const pass = hasQuestions && s.joint_passed === s.total && aggLatencyOk;
+    const firstCode = !hasQuestions
+      ? 'empty_stratum'
+      : (scorecard.per_question.find(q => q.stratum === s.stratum && !q.joint_pass)?.failure_codes[0]
+          ?? (!aggLatencyOk ? 'aggregate_latency_budget_exceeded' : 'regression_failed'));
     rows.push(outcome(run, ctx, {
       item: s.stratum,
       pass,
-      score: s.joint_rate,
+      score: hasQuestions ? s.joint_rate : 0,
       stop: pass ? 'ok' : firstCode,
       operation: pass ? null : { step: s.stratum, error: firstCode },
       evidence: {
@@ -687,20 +690,23 @@ export function directnessCorrectnessRows(
         correctness_rate: s.correctness_rate,
         directness_rate: s.directness_rate,
         latency_pass_rate: s.latency_pass_rate,
-        joint_rate: s.joint_rate,
+        joint_rate: hasQuestions ? s.joint_rate : 0,
         p50_ms: s.p50_ms,
         p95_ms: s.p95_ms,
       },
     }));
   }
   if (wanted.has('selftest')) {
-    const failedId = selftest.checks?.find(c => !c.passed)?.id ?? 'selftest_failed';
+    const selftestValid = selftest.ok && typeof selftest.total === 'number' && selftest.total > 0 && selftest.passed === selftest.total;
+    const failedId = selftest.total <= 0
+      ? 'empty_selftest'
+      : (selftest.checks?.find(c => !c.passed)?.id ?? 'selftest_failed');
     rows.push(outcome(run, ctx, {
       item: 'selftest',
-      pass: selftest.ok,
+      pass: selftestValid,
       score: selftest.total > 0 ? selftest.passed / selftest.total : 0,
-      stop: selftest.ok ? 'ok' : failedId,
-      operation: selftest.ok ? null : { step: 'selftest', error: failedId },
+      stop: selftestValid ? 'ok' : failedId,
+      operation: selftestValid ? null : { step: 'selftest', error: failedId },
       evidence: { kind: 'smoke', passed: selftest.passed, total: selftest.total },
     }));
   }
@@ -725,7 +731,9 @@ export const directnessCorrectnessAdapter: Adapter = async (run, ctx) => {
     return null;
   };
 
-  let selftest = tryReadJson<DirectnessSelftestLike>(selftestOut, v => Boolean(v && typeof v.ok === 'boolean' && Array.isArray(v.checks)));
+  const isValidSelftest = (v: any): boolean =>
+    Boolean(v && typeof v.ok === 'boolean' && typeof v.total === 'number' && v.total > 0 && typeof v.passed === 'number' && Array.isArray(v.checks));
+  let selftest = tryReadJson<DirectnessSelftestLike>(selftestOut, isValidSelftest);
   if (!selftest) {
     const r = await runChild({
       cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--selftest', '--json-out', selftestOut),
@@ -733,18 +741,28 @@ export const directnessCorrectnessAdapter: Adapter = async (run, ctx) => {
       log: join(dir, 'selftest.log'),
       signal: ctx.signal,
     });
-    selftest = tryReadJson<DirectnessSelftestLike>(selftestOut, v => Boolean(v && typeof v.ok === 'boolean' && Array.isArray(v.checks)));
+    selftest = tryReadJson<DirectnessSelftestLike>(selftestOut, isValidSelftest);
     if (!selftest) {
       return { status: 'error', reason: `directness-correctness --selftest exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`, rows: missingRows(run, ctx, null, [], 'selftest did not write valid output') };
     }
   }
 
   const isValidScorecard = (v: any): boolean =>
-    Boolean(v && v.summary && Array.isArray(v.summary.by_stratum) && v.summary.latency && typeof v.summary.latency.p50_budget_ok === 'boolean' && typeof v.summary.latency.p95_budget_ok === 'boolean');
+    Boolean(
+      v &&
+      v.summary &&
+      Array.isArray(v.summary.by_stratum) &&
+      v.summary.by_stratum.length > 0 &&
+      v.summary.by_stratum.every((s: any) => s && typeof s.stratum === 'string' && typeof s.total === 'number' && s.total > 0 && typeof s.joint_passed === 'number') &&
+      Array.isArray(v.per_question) &&
+      v.summary.latency &&
+      typeof v.summary.latency.p50_budget_ok === 'boolean' &&
+      typeof v.summary.latency.p95_budget_ok === 'boolean',
+    );
   let scorecard = tryReadJson<DirectnessScorecardLike>(scorecardOut, isValidScorecard);
   if (!scorecard) {
     const r = await runChild({
-      cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--mode', 'release-check', '--gbrain-bin', ctx.overlayRoot, '--install-path', 'fresh', '--json-out', scorecardOut),
+      cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--mode', 'release-check', '--gbrain-bin', ctx.overlayRoot, '--install-path', 'fresh', '--work-dir', join(dir, 'work'), '--json-out', scorecardOut),
       env: keylessEnv(),
       log: join(dir, 'release-check.log'),
       signal: ctx.signal,

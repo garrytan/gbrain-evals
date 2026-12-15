@@ -6,8 +6,8 @@
  *      supporting fresh-install, upgrade, and read-only existing-brain paths under
  *      strict hermetic keylessEnv isolation ($0.00 live API spend, zero network calls).
  */
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { brainDirs, jsonOut, keylessEnv, type BrainDirs } from '../../runner/nightly/smokes/harness.ts';
@@ -71,11 +71,26 @@ function runResolvedGbrain(
     let stderr = '';
     let settled = false;
     const timeoutMs = opts.timeoutMs ?? 60_000;
-    const timer = setTimeout(() => {
+    const finishTimeout = () => {
       if (!settled) {
         settled = true;
+        res({
+          code: 124,
+          stdout: redactUrlPasswords(stdout),
+          stderr: redactUrlPasswords(`${stderr}\n[timeout after ${timeoutMs}ms]`),
+          ms: Number((performance.now() - t0).toFixed(2)),
+        });
+      }
+    };
+    let reapTimer: ReturnType<typeof setTimeout> | null = null;
+    const timer = setTimeout(() => {
+      if (!settled) {
         try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-        res({ code: 124, stdout, stderr: `${stderr}\n[timeout after ${timeoutMs}ms]`, ms: Number((performance.now() - t0).toFixed(2)) });
+        reapTimer = setTimeout(finishTimeout, 1_000);
+        proc.once('close', () => {
+          if (reapTimer) clearTimeout(reapTimer);
+          finishTimeout();
+        });
       }
     }, timeoutMs);
     proc.stdout.setEncoding('utf8');
@@ -87,6 +102,7 @@ function runResolvedGbrain(
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        if (reapTimer) clearTimeout(reapTimer);
         res({
           code: code ?? 1,
           stdout: redactUrlPasswords(stdout),
@@ -99,6 +115,7 @@ function runResolvedGbrain(
       if (!settled) {
         settled = true;
         clearTimeout(timer);
+        if (reapTimer) clearTimeout(reapTimer);
         res({
           code: 1,
           stdout: redactUrlPasswords(stdout),
@@ -114,11 +131,64 @@ function yamlEscape(s: string): string {
   return JSON.stringify(s);
 }
 
+function escapeMdCell(s: string): string {
+  return s.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
+}
+
+export type DirectnessGbrainHit = GbrainRawHit & {
+  effectiveDate?: string | null;
+};
+
+const HIT_DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})/;
+
+function extractHitDates(rawText: string): Map<string, string> {
+  const dates = new Map<string, string>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    const firstLine = rawText.split('\n').find(l => l.trim().startsWith('[') || l.trim().startsWith('{'));
+    if (!firstLine) return dates;
+    try { parsed = JSON.parse(firstLine); } catch { return dates; }
+  }
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === 'object'
+      ? (
+          Array.isArray((parsed as Record<string, unknown>).results)
+            ? (parsed as Record<string, unknown>).results as unknown[]
+            : Array.isArray((parsed as Record<string, unknown>).rows)
+              ? (parsed as Record<string, unknown>).rows as unknown[]
+              : Array.isArray((parsed as Record<string, unknown>).hits)
+                ? (parsed as Record<string, unknown>).hits as unknown[]
+                : []
+        )
+      : [];
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
+    const r = row as Record<string, unknown>;
+    const slug = String(r.slug ?? r.page_slug ?? '').trim().toLowerCase();
+    if (!slug || dates.has(slug)) continue;
+    const rawDate = typeof r.effective_date === 'string'
+      ? r.effective_date
+      : typeof r.date === 'string'
+        ? r.date
+        : typeof r.event_date === 'string'
+          ? r.event_date
+          : null;
+    if (rawDate) {
+      const m = HIT_DATE_PREFIX_RE.exec(rawDate.trim());
+      if (m) dates.set(slug, m[1]!);
+    }
+  }
+  return dates;
+}
+
 /**
  * Export CorpusDocuments to clean Markdown files whose relative paths match
  * their frontmatter slugs (e.g. calendar/nr01-sync-a.md -> slug: calendar/nr01-sync-a).
  */
-const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)+$/;
+const SAFE_SLUG_RE = /^[a-z][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 
 export function exportCorpusToDir(docs: readonly CorpusDocument[], outDir: string): number {
   const resolvedRoot = resolve(outDir);
@@ -136,7 +206,7 @@ export function exportCorpusToDir(docs: readonly CorpusDocument[], outDir: strin
     mkdirSync(dirname(filePath), { recursive: true });
     const fmLines = [
       '---',
-      `type: ${doc.type}`,
+      `type: ${yamlEscape(doc.type)}`,
       `title: ${yamlEscape(doc.title)}`,
       `slug: ${doc.slug}`,
       `source: ${doc.source}`,
@@ -148,10 +218,10 @@ export function exportCorpusToDir(docs: readonly CorpusDocument[], outDir: strin
     if (doc.superseded_by) fmLines.push(`superseded_by: ${doc.superseded_by}`);
     fmLines.push('---', '');
 
-    const sections = [`# ${doc.title}`, '', doc.body.trim()];
+    const sections = [`# ${doc.title.replace(/\r?\n/g, ' ')}`, '', doc.body.trim()];
     if (doc.facts && doc.facts.length > 0) {
       sections.push('', '<!--- gbrain:facts:begin -->');
-      for (const f of doc.facts) sections.push(`- ${f}`);
+      for (const f of doc.facts) sections.push(`- ${f.replace(/\r?\n/g, ' ')}`);
       sections.push('<!--- gbrain:facts:end -->');
     }
     if (doc.links && doc.links.length > 0) {
@@ -159,7 +229,7 @@ export function exportCorpusToDir(docs: readonly CorpusDocument[], outDir: strin
       sections.push('| Target | Relation | Note |');
       sections.push('|---|---|---|');
       for (const l of doc.links) {
-        sections.push(`| [[${l.target}]] | ${l.relation} | ${l.note ?? ''} |`);
+        sections.push(`| [[${escapeMdCell(l.target)}]] | ${escapeMdCell(l.relation)} | ${escapeMdCell(l.note ?? '')} |`);
       }
       sections.push('<!--- gbrain:links:end -->');
     }
@@ -203,8 +273,10 @@ class KeylessGbrainMcpSession {
     child.stdin.on('error', (err: Error) => {
       this.rejectAllPending(new Error(`gbrain MCP stdin error: ${err.message}`));
     });
-    child.stdout.on('data', (chunk: Buffer) => {
-      this.stdoutBuf += chunk.toString('utf8');
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk: string) => {
+      this.stdoutBuf += chunk;
       const lines = this.stdoutBuf.split('\n');
       this.stdoutBuf = lines.pop() ?? '';
       for (const line of lines) {
@@ -219,8 +291,8 @@ class KeylessGbrainMcpSession {
         }
       }
     });
-    child.stderr.on('data', (chunk: Buffer) => {
-      this.stderrBuf += chunk.toString('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      this.stderrBuf += chunk;
       if (this.stderrBuf.length > 16_384) this.stderrBuf = this.stderrBuf.slice(-8_192);
     });
     child.on('exit', (code, signal) => {
@@ -259,12 +331,18 @@ class KeylessGbrainMcpSession {
         resolve: v => { clearTimeout(timer); res(v); },
         reject: e => { clearTimeout(timer); rej(e); },
       });
-      this.proc!.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      try {
+        this.proc!.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      } catch (err) {
+        clearTimeout(timer);
+        this.pending.delete(id);
+        rej(err instanceof Error ? err : new Error(String(err)));
+      }
     });
   }
 
   async query(queryText: string, opts: { limit?: number; until?: string } = {}): Promise<{
-    hits: GbrainRawHit[];
+    hits: DirectnessGbrainHit[];
     latencyMs: number;
   }> {
     const t0 = performance.now();
@@ -278,7 +356,12 @@ class KeylessGbrainMcpSession {
     }
     const text = String(result?.content?.[0]?.text ?? '[]');
     const parsed = parseGbrainSearchPayload(text, result?._meta ?? null);
-    return { hits: parsed.hits, latencyMs };
+    const hitDates = extractHitDates(text);
+    const hits: DirectnessGbrainHit[] = parsed.hits.map(h => ({
+      ...h,
+      effectiveDate: hitDates.get(h.slug.toLowerCase()) ?? null,
+    }));
+    return { hits, latencyMs };
   }
 
   async addSupersedesLink(fromSlug: string, toSlug: string): Promise<void> {
@@ -304,10 +387,22 @@ class KeylessGbrainMcpSession {
       p.stdin.end();
       p.kill('SIGTERM');
     } catch { /* ignore */ }
-    await Promise.race([exited, new Promise<void>(r => setTimeout(r, 1_500))]);
-    try {
-      if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
-    } catch { /* ignore */ }
+    // Allow >= 6000ms for graceful PGLite checkpoint shutdown (exceeds gbrain's 5000ms deadline)
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    await Promise.race([
+      exited,
+      new Promise<void>(r => { graceTimer = setTimeout(r, 6_000); }),
+    ]);
+    if (graceTimer) clearTimeout(graceTimer);
+    if (p.exitCode === null && p.signalCode === null) {
+      try { p.kill('SIGKILL'); } catch { /* ignore */ }
+      let killTimer: ReturnType<typeof setTimeout> | null = null;
+      await Promise.race([
+        exited,
+        new Promise<void>(r => { killTimer = setTimeout(r, 2_000); }),
+      ]);
+      if (killTimer) clearTimeout(killTimer);
+    }
   }
 }
 
@@ -321,41 +416,66 @@ class KeylessGbrainMcpSession {
  */
 export function composeGroundedAnswer(
   question: BenchmarkQuestion,
-  hits: readonly GbrainRawHit[],
+  hits: readonly DirectnessGbrainHit[],
   corpusBySlug?: ReadonlyMap<string, CorpusDocument>,
 ): { answer: string; grounded: boolean; missingSlugs: string[]; missingSnippets: string[] } {
-  const hitBySlug = new Map<string, GbrainRawHit>();
-  const hitIndexBySlug = new Map<string, number>();
+  const hitBySlug = new Map<string, DirectnessGbrainHit>();
+  const bestRankBySlug = new Map<string, number>();
   hits.forEach((h, idx) => {
     const slug = h.slug.toLowerCase();
+    const hitRank = typeof h.rank === 'number' && Number.isFinite(h.rank) && h.rank >= 1 ? h.rank : idx + 1;
     if (!hitBySlug.has(slug)) {
       hitBySlug.set(slug, h);
-      hitIndexBySlug.set(slug, idx);
+      bestRankBySlug.set(slug, hitRank);
     } else {
-      // Combine multiple chunk hits for the same slug while preserving earliest rank
+      // Combine multiple chunk hits for the same slug while preserving best per-query rank
       const prev = hitBySlug.get(slug)!;
+      const prevRank = bestRankBySlug.get(slug)!;
+      bestRankBySlug.set(slug, Math.min(prevRank, hitRank));
       hitBySlug.set(slug, {
         ...prev,
+        rank: Math.min(prevRank, hitRank),
+        effectiveDate: prev.effectiveDate ?? h.effectiveDate ?? null,
         chunkText: `${prev.chunkText}\n${h.chunkText}`,
       });
     }
   });
 
+  // Always enforce as-of cutoff integrity BEFORE !spec early return so private opt-in
+  // and existing-brain packs cannot silently leak post-cutoff documents.
+  if (question.tags.includes('as-of-cutoff')) {
+    const leakedFuture = hits.find(h => {
+      const doc = corpusBySlug?.get(h.slug.toLowerCase());
+      if (doc) return doc.date > question.as_of_date || doc.status === 'future';
+      if (h.effectiveDate) return h.effectiveDate > question.as_of_date;
+      return h.slug.toLowerCase().includes('future');
+    });
+    if (leakedFuture) {
+      return {
+        answer: `Post-cutoff future draft leaked: ${leakedFuture.chunkText.slice(0, 120)} [${leakedFuture.slug}].`,
+        grounded: false,
+        missingSlugs: [],
+        missingSnippets: [`future_leak:${leakedFuture.slug}`],
+      };
+    }
+  }
+
   const spec = question.extract_spec;
   if (!spec) {
-    // Private opt-in pack without extract_spec: build concise grounded response from top retrieved hits
+    // Private opt-in pack without extract_spec: build label-blind concise grounded response with dates when available
     if (hits.length === 0) {
       return {
-        answer: question.abstention_expected
-          ? 'Insufficient evidence: no matching records were retrieved from the brain.'
-          : 'No matching records retrieved.',
+        answer: 'Insufficient evidence: no matching records retrieved.',
         grounded: false,
         missingSlugs: [],
         missingSnippets: [],
       };
     }
     const top = hits.slice(0, 2);
-    const citeStr = top.map(h => `[${h.slug}]`).join(' ');
+    const citeStr = top.map(h => {
+      const docDate = corpusBySlug?.get(h.slug.toLowerCase())?.date ?? h.effectiveDate ?? null;
+      return docDate ? `[${h.slug} @ ${docDate}]` : `[${h.slug}]`;
+    }).join(' ');
     const snippet = top[0]!.chunkText.replace(/\s+/g, ' ').trim().slice(0, 140);
     return { answer: `${snippet} ${citeStr}`, grounded: true, missingSlugs: [], missingSnippets: [] };
   }
@@ -376,35 +496,18 @@ export function composeGroundedAnswer(
     }
   }
 
-  // On as-of cutoff questions, fail honestly if a post-cutoff document leaked into hits
-  if (question.tags.includes('as-of-cutoff')) {
-    const leakedFuture = hits.find(h => {
-      const doc = corpusBySlug?.get(h.slug.toLowerCase());
-      if (doc) return doc.date > question.as_of_date || doc.status === 'future';
-      return h.slug.toLowerCase().includes('future');
-    });
-    if (leakedFuture) {
-      return {
-        answer: `Post-cutoff future draft leaked: ${leakedFuture.chunkText.slice(0, 120)} [${leakedFuture.slug}].`,
-        grounded: false,
-        missingSlugs,
-        missingSnippets: [...missingSnippets, `future_leak:${leakedFuture.slug}`],
-      };
-    }
-  }
-
   // Enforce supersession ranking before missing-slug checks: a superseded doc must
   // NEVER outrank the required active doc or sit un-superseded at rank 1.
   if (spec.superseded_slugs && spec.superseded_slugs.length > 0) {
-    const bestReqIndex = spec.required_retrieved_slugs.reduce((best, reqSlug) => {
-      const idx = hitIndexBySlug.get(reqSlug.toLowerCase());
-      return idx !== undefined && idx < best ? idx : best;
+    const bestReqRank = spec.required_retrieved_slugs.reduce((best, reqSlug) => {
+      const r = bestRankBySlug.get(reqSlug.toLowerCase());
+      return r !== undefined && r < best ? r : best;
     }, Number.POSITIVE_INFINITY);
     for (const supSlug of spec.superseded_slugs) {
       const supKey = supSlug.toLowerCase();
       const supHit = hitBySlug.get(supKey);
-      const supIdx = hitIndexBySlug.get(supKey);
-      if (supHit && supIdx !== undefined && (supIdx < bestReqIndex || (supIdx === 0 && !supHit.supersededBy))) {
+      const supRank = bestRankBySlug.get(supKey);
+      if (supHit && supRank !== undefined && (supRank < bestReqRank || (supRank === 1 && !supHit.supersededBy))) {
         const staleSnippet = supHit.chunkText.replace(/\s+/g, ' ').trim().slice(0, 140);
         return {
           answer: `Superseded record outranked active record: ${staleSnippet} [${supHit.slug}].`,
@@ -458,7 +561,7 @@ export function runSyntheticAdapter(pack: DirectnessCorrectnessPack): CandidateA
 
   return pack.questions.map(q => {
     const t0 = performance.now();
-    const hitMap = new Map<string, GbrainRawHit>();
+    const hitMap = new Map<string, DirectnessGbrainHit>();
     const useCutoff = q.tags.includes('as-of-cutoff');
 
     for (const rq of q.retrieval_queries) {
@@ -488,6 +591,7 @@ export function runSyntheticAdapter(pack: DirectnessCorrectnessPack): CandidateA
             score,
             supersededBy: doc.superseded_by ?? null,
             chunkText: doc.body,
+            effectiveDate: doc.date,
           });
         }
       });
@@ -572,67 +676,108 @@ export interface GbrainReleaseCheckResult {
  * under strict keylessEnv isolation, supporting fresh install, in-place upgrade,
  * and read-only existing-brain paths.
  */
+/**
+ * Verify a local PGLite datastore is not actively locked before snapshotting it.
+ * Fails closed on active .gbrain-lock, postmaster.pid, or held kernel flock.
+ */
+function assertPgliteUnlocked(rawDbPath: string): void {
+  if (existsSync(join(rawDbPath, '.gbrain-lock')) || existsSync(join(rawDbPath, 'postmaster.pid'))) {
+    throw new Error(`Refusing to snapshot live PGLite database at ${rawDbPath}: active lock or postmaster.pid detected (stop any running gbrain process first)`);
+  }
+  if (process.platform !== 'win32') {
+    const canonical = realpathSync(rawDbPath);
+    for (const lockSuffix of ['.gbrain-owner.lock', '.gbrain-migrations.lock']) {
+      const lockFile = `${canonical}${lockSuffix}`;
+      if (!existsSync(lockFile)) continue;
+      try {
+        execFileSync('flock', ['-n', lockFile, 'true'], { stdio: 'ignore', timeout: 2_000 });
+      } catch (err) {
+        const e = err as NodeJS.ErrnoException & { status?: number };
+        if (e.code === 'ENOENT') continue;
+        throw new Error(`Refusing to snapshot live PGLite database at ${rawDbPath}: kernel lock ${lockFile} is currently held by another process`);
+      }
+    }
+  }
+}
+
 export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Promise<GbrainReleaseCheckResult> {
   const targetBin = resolveGbrainCommand(opts.gbrainBin);
   const fromBin = opts.fromGbrainBin ? resolveGbrainCommand(opts.fromGbrainBin) : targetBin;
   const ownTemp = !opts.workDir;
-  const work = opts.workDir ? resolve(opts.workDir) : mkdtempSync(join(tmpdir(), 'dc-release-check-'));
+  const baseWork = opts.workDir ? resolve(opts.workDir) : mkdtempSync(join(tmpdir(), 'dc-release-check-'));
+  mkdirSync(baseWork, { recursive: true });
+  // Always isolate suite scratch inside a suite-owned subdirectory when --work-dir is caller-supplied
+  // so sibling directories (e.g. home/, tmp/) in a shared scratch directory are never touched.
+  const work = ownTemp ? baseWork : join(baseWork, 'dc-release-check-run');
+  rmSync(work, { recursive: true, force: true });
   mkdirSync(work, { recursive: true });
 
   let dirs: BrainDirs;
-  if (opts.installPath === 'existing') {
-    if (!opts.existingBrainHome || !existsSync(opts.existingBrainHome)) {
-      throw new Error('--install-path existing requires an existing --existing-brain-home <dir>');
+  try {
+    if (opts.installPath === 'existing') {
+      if (!opts.existingBrainHome || !existsSync(opts.existingBrainHome)) {
+        throw new Error('--install-path existing requires an existing --existing-brain-home <dir>');
+      }
+      const existingRoot = resolve(opts.existingBrainHome);
+      const existingCfgPath = join(existingRoot, '.gbrain', 'config.json');
+      if (!existsSync(existingCfgPath)) {
+        throw new Error(`--existing-brain-home missing .gbrain/config.json: ${existingCfgPath}`);
+      }
+      let existingCfg: Record<string, unknown>;
+      try {
+        existingCfg = JSON.parse(readFileSync(existingCfgPath, 'utf8')) as Record<string, unknown>;
+      } catch (err) {
+        throw new Error(`Failed to parse existing brain config.json: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      if (!existingCfg || typeof existingCfg !== 'object' || Array.isArray(existingCfg)) {
+        throw new Error('Existing brain config.json must be a JSON object');
+      }
+      if (
+        existingCfg.database_url ||
+        existingCfg.remote_url ||
+        existingCfg.sync_url ||
+        existingCfg.remote_mcp ||
+        (existingCfg.engine && existingCfg.engine !== 'pglite')
+      ) {
+        throw new Error('Keyless --install-path existing only permits local PGLite brains (refused remote/postgres/remote_mcp/non-local database config)');
+      }
+      const rawDbPath = typeof existingCfg.database_path === 'string' && existingCfg.database_path.trim().length > 0
+        ? (isAbsolute(existingCfg.database_path) ? resolve(existingCfg.database_path) : resolve(join(existingRoot, '.gbrain'), existingCfg.database_path))
+        : (existsSync(join(existingRoot, '.gbrain', 'brain.pglite'))
+          ? join(existingRoot, '.gbrain', 'brain.pglite')
+          : join(existingRoot, '.gbrain', 'pglite'));
+      if (!existsSync(rawDbPath)) {
+        throw new Error(`Existing local PGLite database path does not exist: ${rawDbPath}`);
+      }
+      // Refuse if locked and stage an isolated snapshot copy inside work so gbrain startup
+      // migrations, WAL checkpoints, or resident duties NEVER mutate the operator's live brain.
+      assertPgliteUnlocked(rawDbPath);
+      const isolatedWork = join(work, 'isolated-existing-home');
+      dirs = brainDirs(isolatedWork);
+      const snapshotDbPath = join(isolatedWork, 'pglite-snapshot');
+      cpSync(rawDbPath, snapshotDbPath, { recursive: true, errorOnExist: true });
+      // Re-check lock after copy to reject any concurrent writer that opened rawDbPath mid-copy.
+      assertPgliteUnlocked(rawDbPath);
+      const sanitizedCfgDir = join(dirs.home, '.gbrain');
+      mkdirSync(sanitizedCfgDir, { recursive: true });
+      const sanitizedCfg: Record<string, unknown> = {
+        engine: 'pglite',
+        database_path: snapshotDbPath,
+        ...(typeof existingCfg.schema_pack === 'string' ? { schema_pack: existingCfg.schema_pack } : {}),
+      };
+      writeFileSync(join(sanitizedCfgDir, 'config.json'), JSON.stringify(sanitizedCfg, null, 2) + '\n', 'utf8');
+    } else {
+      dirs = brainDirs(work);
     }
-    const existingRoot = resolve(opts.existingBrainHome);
-    const existingCfgPath = join(existingRoot, '.gbrain', 'config.json');
-    if (!existsSync(existingCfgPath)) {
-      throw new Error(`--existing-brain-home missing .gbrain/config.json: ${existingCfgPath}`);
-    }
-    let existingCfg: Record<string, unknown>;
-    try {
-      existingCfg = JSON.parse(readFileSync(existingCfgPath, 'utf8')) as Record<string, unknown>;
-    } catch (err) {
-      throw new Error(`Failed to parse existing brain config.json: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (!existingCfg || typeof existingCfg !== 'object' || Array.isArray(existingCfg)) {
-      throw new Error('Existing brain config.json must be a JSON object');
-    }
-    if (existingCfg.database_url || existingCfg.remote_url || existingCfg.sync_url || (existingCfg.engine && existingCfg.engine !== 'pglite')) {
-      throw new Error('Keyless --install-path existing only permits local PGLite brains (refused remote/postgres/non-local database config)');
-    }
-    const rawDbPath = typeof existingCfg.database_path === 'string' && existingCfg.database_path.trim().length > 0
-      ? (isAbsolute(existingCfg.database_path) ? resolve(existingCfg.database_path) : resolve(join(existingRoot, '.gbrain'), existingCfg.database_path))
-      : (existsSync(join(existingRoot, '.gbrain', 'brain.pglite'))
-        ? join(existingRoot, '.gbrain', 'brain.pglite')
-        : join(existingRoot, '.gbrain', 'pglite'));
-    if (!existsSync(rawDbPath)) {
-      throw new Error(`Existing local PGLite database path does not exist: ${rawDbPath}`);
-    }
-    // Build a sanitized isolated GBRAIN_HOME pointing ONLY at the local PGLite DB:
-    // strips .env secrets, API keys, provider_base_urls, and remote/sync settings.
-    const isolatedWork = join(work, 'isolated-existing-home');
-    rmSync(isolatedWork, { recursive: true, force: true });
-    dirs = brainDirs(isolatedWork);
-    const sanitizedCfgDir = join(dirs.home, '.gbrain');
-    mkdirSync(sanitizedCfgDir, { recursive: true });
-    const sanitizedCfg: Record<string, unknown> = {
-      engine: 'pglite',
-      database_path: rawDbPath,
-      ...(typeof existingCfg.schema_pack === 'string' ? { schema_pack: existingCfg.schema_pack } : {}),
-    };
-    writeFileSync(join(sanitizedCfgDir, 'config.json'), JSON.stringify(sanitizedCfg, null, 2) + '\n', 'utf8');
-  } else {
-    // Clean any stale subdirs when caller reuses --work-dir on fresh/upgrade runs
-    for (const sub of ['corpus-fresh', 'corpus-base', 'corpus-upgrade', 'gbrain-home', 'home', 'tmp', 'xdg-config', 'xdg-data', 'xdg-cache']) {
-      rmSync(join(work, sub), { recursive: true, force: true });
-    }
-    dirs = brainDirs(work);
+  } catch (err) {
+    if (ownTemp) rmSync(baseWork, { recursive: true, force: true });
+    throw err;
   }
 
   const env: Record<string, string> = {
     ...keylessEnv(dirs),
     GBRAIN_MODEL_DISCOVERY: 'off',
+    GBRAIN_SWEEP: '0',
     NO_PROXY: '',
     no_proxy: '',
   };
@@ -783,7 +928,7 @@ export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Pr
 
       const answers: CandidateAnswer[] = [];
       for (const q of opts.pack.questions) {
-        const combinedHits = new Map<string, GbrainRawHit>();
+        const combinedHits = new Map<string, DirectnessGbrainHit>();
         let totalQueryMs = 0;
         const useCutoff = q.tags.includes('as-of-cutoff');
 
@@ -798,7 +943,12 @@ export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Pr
             if (!combinedHits.has(k)) combinedHits.set(k, h);
             else {
               const prev = combinedHits.get(k)!;
-              combinedHits.set(k, { ...prev, chunkText: `${prev.chunkText}\n${h.chunkText}` });
+              combinedHits.set(k, {
+                ...prev,
+                rank: Math.min(prev.rank, h.rank),
+                effectiveDate: prev.effectiveDate ?? h.effectiveDate ?? null,
+                chunkText: `${prev.chunkText}\n${h.chunkText}`,
+              });
             }
           }
         }
@@ -835,7 +985,7 @@ export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Pr
     }
   } finally {
     if (ownTemp) {
-      rmSync(work, { recursive: true, force: true });
+      rmSync(baseWork, { recursive: true, force: true });
     }
   }
 }

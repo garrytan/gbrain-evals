@@ -73,25 +73,67 @@ function writeOut(filePath: string, content: string): void {
   renameSync(tmp, abs);
 }
 
+function validateSliceBaselineEntry(name: string, raw: unknown, sourcePath: string): SliceBaseline {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error(`Invalid baseline slice "${name}" in ${sourcePath}: expected an object`);
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.rate !== 'number' || !Number.isFinite(obj.rate) || obj.rate < 0 || obj.rate > 1) {
+    throw new Error(`Invalid baseline slice "${name}" in ${sourcePath}: rate must be a finite number in [0, 1]`);
+  }
+  if (typeof obj.n !== 'number' || !Number.isInteger(obj.n) || obj.n < 1) {
+    throw new Error(`Invalid baseline slice "${name}" in ${sourcePath}: n must be a positive integer`);
+  }
+  if (obj.mean_latency_ms !== undefined && (typeof obj.mean_latency_ms !== 'number' || !Number.isFinite(obj.mean_latency_ms) || obj.mean_latency_ms < 0)) {
+    throw new Error(`Invalid baseline slice "${name}" in ${sourcePath}: mean_latency_ms must be a non-negative finite number`);
+  }
+  return {
+    rate: obj.rate,
+    n: obj.n,
+    ...(obj.mean_latency_ms !== undefined ? { mean_latency_ms: obj.mean_latency_ms } : {}),
+  };
+}
+
 function loadBaseline(path: string): Record<string, SliceBaseline> {
-  const parsed = JSON.parse(readFileSync(resolve(path), 'utf8')) as Record<string, any>;
-  if (parsed?.summary?.by_stratum && Array.isArray(parsed.summary.by_stratum)) {
-    const out: Record<string, SliceBaseline> = {};
-    for (const row of parsed.summary.by_stratum) {
-      if (row && typeof row.stratum === 'string' && typeof row.total === 'number' && row.total > 0) {
-        out[row.stratum] = {
-          rate: row.joint_rate,
-          n: row.total,
-          mean_latency_ms: row.mean_ms,
-        };
-      }
+  const abs = resolve(path);
+  const parsed = JSON.parse(readFileSync(abs, 'utf8')) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Baseline file ${abs} must contain a JSON object`);
+  }
+  const obj = parsed as Record<string, any>;
+  const out: Record<string, SliceBaseline> = {};
+  if (obj.summary && typeof obj.summary === 'object' && !Array.isArray(obj.summary) && 'by_stratum' in obj.summary) {
+    if (!Array.isArray(obj.summary.by_stratum)) {
+      throw new Error(`Baseline file ${abs} has non-array summary.by_stratum`);
     }
-    return out;
+    for (let i = 0; i < obj.summary.by_stratum.length; i++) {
+      const row = obj.summary.by_stratum[i];
+      if (!row || typeof row !== 'object' || Array.isArray(row) || typeof row.stratum !== 'string' || row.stratum.trim().length === 0) {
+        throw new Error(`Baseline file ${abs} has malformed summary.by_stratum[${i}]`);
+      }
+      if (typeof row.total !== 'number' || !Number.isInteger(row.total) || row.total < 0) {
+        throw new Error(`Baseline file ${abs} has invalid total on stratum "${row.stratum}"`);
+      }
+      if (row.total === 0) continue;
+      out[row.stratum] = validateSliceBaselineEntry(
+        row.stratum,
+        { rate: row.joint_rate, n: row.total, mean_latency_ms: row.mean_ms },
+        abs,
+      );
+    }
+  } else {
+    const rawMap = 'slices' in obj ? obj.slices : obj;
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) {
+      throw new Error(`Baseline file ${abs} must define a plain object map of slices`);
+    }
+    for (const [k, v] of Object.entries(rawMap as Record<string, unknown>)) {
+      out[k] = validateSliceBaselineEntry(k, v, abs);
+    }
   }
-  if (parsed.slices && typeof parsed.slices === 'object' && !Array.isArray(parsed.slices)) {
-    return parsed.slices as Record<string, SliceBaseline>;
+  if (Object.keys(out).length === 0) {
+    throw new Error(`Baseline file ${abs} contains zero valid non-empty baseline slices`);
   }
-  return parsed as Record<string, SliceBaseline>;
+  return out;
 }
 
 async function main(): Promise<void> {
@@ -118,7 +160,7 @@ async function main(): Promise<void> {
     const { pack, digest } = loadDirectnessCorrectnessPack(resolve(validatePackPath), {
       enforceBuiltinCounts: false,
       verifyCommittedHash: false,
-      verifyGoldAnswers: false,
+      verifyGoldAnswers: true,
     });
     const out = JSON.stringify({
       ok: true,
@@ -172,7 +214,8 @@ async function main(): Promise<void> {
     if (!gbrainBin) {
       throw new Error('--mode release-check requires --gbrain-bin <path>');
     }
-    const installPathRaw = flagVal(args, '--install-path') ?? (pack.brain_mode === 'existing-brain' ? 'existing' : 'fresh');
+    const inferredExisting = pack.brain_mode === 'existing-brain' || (pack.brain_mode === undefined && pack.corpus.length === 0);
+    const installPathRaw = flagVal(args, '--install-path') ?? (inferredExisting ? 'existing' : 'fresh');
     if (installPathRaw !== 'fresh' && installPathRaw !== 'upgrade' && installPathRaw !== 'existing') {
       throw new Error(`--install-path must be fresh, upgrade, or existing (got ${installPathRaw})`);
     }
