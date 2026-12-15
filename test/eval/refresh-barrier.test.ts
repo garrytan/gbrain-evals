@@ -10,9 +10,9 @@ import { isCapStop, openBudgetItem } from '../../eval/runner/refresh-barrier/led
 import { B_KINDS, planJobs, runBlock, type RunArgs } from '../../eval/runner/refresh-barrier/run.ts';
 import { allOps, generateSchedule } from '../../eval/runner/refresh-barrier/schedule.ts';
 import { B2_BUDGET, CELLS, MARGIN, compare, compareLatency, ledgerEnv, runnerArgs } from '../../eval/runner/refresh-barrier/retrieval.ts';
-import { POLL_LIMIT_MS, classifyResult, foreignCommit, importHoldAt, sourceLastCommit, tickSourceCommits } from '../../eval/runner/refresh-barrier/runtime.ts';
+import { POLL_LIMIT_MS, classifyResult, foreignCommit, importHoldAt, runWriter, sourceLastCommit, tickSourceCommits } from '../../eval/runner/refresh-barrier/runtime.ts';
 import { cliWrapperScript, quiesce } from '../../eval/runner/refresh-barrier/trial.ts';
-import { allowedCode, clientView, ledgerCommits, removedByBlindPut, removerOf, verifyTrial } from '../../eval/runner/refresh-barrier/verify.ts';
+import { allowedCode, clientView, ledgerCommits, pendingImportWrongExpiry, removedByBlindPut, removerOf, verifyTrial } from '../../eval/runner/refresh-barrier/verify.ts';
 
 describe('refresh-barrier schedule', () => {
   test('a quiet schedule keeps the seed\'s writers and writes and drops every refresh, push, sync and fault', () => {
@@ -932,5 +932,160 @@ describe('refresh-barrier wrong_expiry verifier (GST-6967)', () => {
     // Falls back to sources table when an older gbrain build omits synced or last_commit.
     expect(await tickSourceCommits(engine, { status: 'completed' }, ids)).toEqual({ 'alpha-1': 'aaaa1111', 'beta-1': 'bbbb2222' });
     expect(dbReads).toBe(2);
+
+    // Non-empty synced entries omitting last_commit also fall back to the DB.
+    expect(await tickSourceCommits(engine, {
+      status: 'completed',
+      synced: [{ source_id: 'alpha-1', status: 'synced' }],
+    }, ids)).toEqual({ 'alpha-1': 'aaaa1111', 'beta-1': 'bbbb2222' });
+    expect(dbReads).toBe(3);
+  });
+
+  test('pendingImportWrongExpiry guards null timestamps and covers non-ancestor and resume source_commits branches', async () => {
+    await withTrialFixture(5073, async ({ schedule, paths, ids, t0Commit, f0Commit, verifyOp }) => {
+      const op = allOps(schedule).find(o => o.marker === 'RBM5073iaq')!;
+      const t0 = 1_797_326_239_136;
+
+      // null/non-number import_hold_at must not coerce to epoch 0 and replace createdAt as holdStart.
+      expect(pendingImportWrongExpiry({
+        root: null,
+        sourceId: ids.alpha,
+        sourceKey: 'alpha',
+        deferredImportFrom: t0Commit,
+        createdAt: t0 + 20_000,
+        committedAt: t0 + 29_000,
+        opEvents: [{ t: t0 + 22_000, ev: 'response', import_hold_at: null }],
+        completionEvents: [
+          { t: t0 + 10_000, ev: 'sync_result', source: 'alpha', status: 'synced' },
+          { t: null, ev: 'sync_result', source: 'alpha', status: 'synced' },
+        ],
+      })).toBe(false);
+
+      // root: null (commitMove === 'different') uses t > holdStart, not t > createdAt.
+      const diffArgs = {
+        root: null,
+        sourceId: ids.alpha,
+        sourceKey: 'alpha',
+        deferredImportFrom: t0Commit,
+        createdAt: t0 + 20_000,
+        committedAt: t0 + 29_000,
+        opEvents: [{ t: t0 + 22_500, ev: 'import_hold', import_hold_at: t0 + 22_400 }],
+      };
+      expect(pendingImportWrongExpiry({
+        ...diffArgs,
+        completionEvents: [{ t: t0 + 22_400, ev: 'sync_result', source: 'alpha', source_id: ids.alpha, status: 'synced', last_commit: f0Commit }],
+      })).toBe(false);
+      expect(pendingImportWrongExpiry({
+        ...diffArgs,
+        completionEvents: [{ t: t0 + 25_000, ev: 'sync_result', source: 'alpha', source_id: ids.alpha, status: 'synced', last_commit: f0Commit }],
+      })).toBe(true);
+
+      // mode: 'resume' tick_result with source_commits advancing alpha past T0 flags true; empty source_commits flags false.
+      const row = {
+        request_id: op.request_id,
+        source_id: ids.alpha,
+        state: 'failed',
+        error_code: 'pending_import_expired',
+        deferred_refresh_id: null,
+        deferred_import_from: t0Commit,
+        outcome: {},
+        created_at: new Date(t0 + 20_698).toISOString(),
+        updated_at: new Date(t0 + 29_277).toISOString(),
+        sequence: '71',
+        released_at: null,
+      };
+      expect((await verifyOp({
+        op,
+        row,
+        events: [{ t: t0 + 25_000, ev: 'tick_result', tick: 0, mode: 'resume', status: 'completed', source_commits: { [ids.alpha]: f0Commit } }],
+      })).wrong_expiry).toBe(true);
+      expect((await verifyOp({
+        op,
+        row,
+        events: [{ t: t0 + 25_000, ev: 'tick_result', tick: 0, mode: 'resume', status: 'nothing_to_resume', source_commits: {} }],
+      })).wrong_expiry).toBe(false);
+      expect(existsSync(paths.root)).toBe(true);
+    });
+  });
+
+  test('runWriter poll emits import_hold once per distinct pending_import updated_at and feeds pendingImportWrongExpiry', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const t0 = 1_797_326_239_136;
+    const held1 = t0 + 22_464;
+    const held2 = t0 + 24_000;
+    const responses = [
+      // Initial remember returns deferred on refresh (no pending_import yet)
+      { state: 'deferred', deferred: { refresh_id: 'r-1' }, updated_at: new Date(t0 + 20_698).toISOString(), retry_after_ms: 1 },
+      // Poll 1: entered import hold at held1
+      { state: 'deferred', deferred: { pending_import: true }, updated_at: new Date(held1).toISOString(), retry_after_ms: 1 },
+      // Poll 2: same held1 timestamp (must deduplicate and not emit a duplicate import_hold event)
+      { state: 'deferred', deferred: { pending_import: true }, updated_at: new Date(held1).toISOString(), retry_after_ms: 1 },
+      // Poll 3: newer import hold timestamp held2
+      { state: 'deferred', deferred: { pending_import: true }, updated_at: new Date(held2).toISOString(), retry_after_ms: 1 },
+      // Poll 4: terminal failure
+      { state: 'failed', write_error: 'pending_import_expired' },
+    ];
+    let idx = 0;
+    const session = {
+      g: {
+        dispatch: {
+          dispatchToolCall: async () => ({
+            isError: false,
+            content: [{ text: JSON.stringify(responses[Math.min(idx++, responses.length - 1)]) }],
+          }),
+        },
+        pageMutations: {},
+      },
+      engine: {},
+      paths: { root: '', repos: { alpha: '', beta: '' }, alpha: '', beta: '', remote: '' },
+      ids: { alpha: 'alpha-5073', beta: 'beta-5073', worktreeId: 'wt-5073' },
+      arm: 'on' as const,
+      log: (ev: Record<string, unknown>) => { events.push({ t: Date.now(), ...ev }); },
+      stopped: () => false,
+    };
+    const op = {
+      writer: 4,
+      index: 3,
+      at_ms: 0,
+      kind: 'remember_unattributed' as const,
+      source: 'alpha' as const,
+      slug: null,
+      marker: 'RBM5073poll',
+      request_id: '00000000-0000-4000-8000-000000005073',
+    };
+    await runWriter(session, 4, [op], Date.now());
+
+    const resp = events.find(e => e.ev === 'response');
+    expect(resp).toBeDefined();
+    expect(resp!.import_hold_at).toBeUndefined();
+
+    const holds = events.filter(e => e.ev === 'import_hold');
+    expect(holds.map(h => ({ request_id: h.request_id, import_hold_at: h.import_hold_at }))).toEqual([
+      { request_id: op.request_id, import_hold_at: held1 },
+      { request_id: op.request_id, import_hold_at: held2 },
+    ]);
+    expect(events.some(e => e.ev === 'final' && e.code === 'pending_import_expired')).toBe(true);
+
+    // Feed the emitted opEvents into pendingImportWrongExpiry: latest import_hold_at (held2) ignores an earlier tick at held1 + 500 ms.
+    expect(pendingImportWrongExpiry({
+      root: null,
+      sourceId: 'alpha-5073',
+      sourceKey: 'alpha',
+      deferredImportFrom: 'aaaa1111',
+      createdAt: t0 + 20_698,
+      committedAt: t0 + 29_277,
+      opEvents: events,
+      completionEvents: [{ t: held1 + 500, ev: 'tick_result', tick: 0, status: 'completed' }],
+    })).toBe(false);
+    expect(pendingImportWrongExpiry({
+      root: null,
+      sourceId: 'alpha-5073',
+      sourceKey: 'alpha',
+      deferredImportFrom: 'aaaa1111',
+      createdAt: t0 + 20_698,
+      committedAt: t0 + 29_277,
+      opEvents: events,
+      completionEvents: [{ t: held2 + 500, ev: 'tick_result', tick: 1, status: 'completed' }],
+    })).toBe(true);
   });
 });

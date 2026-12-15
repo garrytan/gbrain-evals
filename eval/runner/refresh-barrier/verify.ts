@@ -247,13 +247,13 @@ export function pendingImportWrongExpiry(args: {
   const cutoff = committedAt - 2_000;
   let importHoldAt: number | null = null;
   for (const e of opEvents) {
-    const h = Number(e.import_hold_at);
+    const h = typeof e.import_hold_at === 'number' ? e.import_hold_at : Number.NaN;
     if (Number.isFinite(h) && h <= committedAt && (importHoldAt === null || h > importHoldAt)) importHoldAt = h;
   }
   const holdStart = importHoldAt ?? createdAt;
 
   for (const e of completionEvents) {
-    const t = Number(e.t);
+    const t = typeof e.t === 'number' ? e.t : Number.NaN;
     if (!Number.isFinite(t) || t >= cutoff) continue;
     if (e.ev === 'sync_result') {
       if (!syncEventMatchesSource(e, sourceId, sourceKey)) continue;
