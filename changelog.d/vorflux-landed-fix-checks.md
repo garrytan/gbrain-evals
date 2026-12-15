@@ -1,0 +1,5 @@
+**New keyless checks prove that recent gbrain fixes stay fixed: each one fails on the build before its fix and passes on gbrain master.**
+
+### Added
+- `eval/runner/landed-fix-checks.ts` runs fail-first checks for landed gbrain fixes that no nightly check covered, on a scratch PGLite, Postgres or Rust brain, through gbrain's own modules or its command line. It exits 0 on pass, 1 on fail and 69 when the engine cannot run a check, and each result names the gbrain pull request, the fix commit and the pre-fix build it was proven against.
+- Coverage at gbrain master `90bbfb930efe`: 14 of 15 checks fail before their fix and pass after on PGLite, and 14 of 15 on Postgres. On the Rust engine only 3 checks run; the other 12 report NOT COVERED because the Rust engine refuses an operation the check needs. One check (#11626 duplicate check timeout) runs only on Postgres, and one (#11457 serve teardown) runs only on PGLite. The checks cover part of some pull requests: the writeback audience default of #11466, the Markdown fence fix of #11440, the detached-worktree backup of #11444, and the resolver part of #11450.
