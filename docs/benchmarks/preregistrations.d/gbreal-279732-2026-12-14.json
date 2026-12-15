@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "2026-12-14-gbreal-279732",
+      "preregistration": "docs/benchmarks/2026-12-14-gbreal-279732-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-14-gbreal-279732.md",
+        "docs/benchmarks/2026-12-14-gbreal-279732/**"
+      ],
+      "results_page": "docs/benchmarks/2026-12-14-gbreal-279732.md",
+      "registered": "2026-12-14",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "gbrain-v060844-query-voyage or gbrain-v060844-query-keyless achieves a verified crossover over gbrain-v060844-keyword at 10k-100k (delta >= +5.0 pp, lower 95% CI > 0, 4-scale Holm p < 0.05, 0% Q1 leakage) and remains within 5 pp of the #833 isolated prototype",
+          "then": "confirm shipping GBrain v0.60.844.0 on PostgreSQL 16 + pgvector as scale-capable on pre-cutoff histories, publish keyless vs Voyage cost-per-correct tradeoffs, and route the independent Q2 temporal-integrity fix and PGLite diagnosis to the gbrain team"
+        },
+        {
+          "if": "gbrain-v060844-query-voyage outperforms gbrain-v060844-keyword or query-keyless yet trails the #833 isolated prototype by more than 5 pp at 10k-100k",
+          "then": "attribute the shipping-vs-prototype gap via the 2x2 (Evidence Retrieved x Answer Correct) decomposition into retrieval misses versus reader reasoning failures and prioritize shipping targeted retrieval repairs plus Q2 temporal enforcement in gbrain"
+        },
+        {
+          "if": "shipping GBrain arms yield NO_CROSSOVER or INCONCLUSIVE across scales or hit hard product execution limits",
+          "then": "report exact intervals, failure modes, 2x2 retrieval-vs-reasoning breakdowns, Q2 temporal regression findings, and INCONCLUSIVE verdicts plainly without claiming shipping scale parity with #833"
+        }
+      ],
+      "arms": [
+        "no-memory",
+        "gbrain-v060844-keyword",
+        "gbrain-v060844-query-keyless",
+        "gbrain-v060844-query-voyage"
+      ],
+      "models": [
+        {
+          "model": "openai:gpt-6.3-astra",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "anthropic:claude-opus-5-5",
+          "role": "under-test"
+        },
+        {
+          "model": "voyage:voyage-4",
+          "role": "embedder"
+        },
+        {
+          "model": "voyage:rerank-2.5",
+          "role": "system-internal",
+          "system": "gbrain v0.60.844.0"
+        }
+      ],
+      "models_not_run": {
+        "particle:particle-1": "Out of scope for the #833-matched 3-model frontier replication (openai:gpt-6.3-astra, gemini:gemini-4-neon, anthropic:claude-opus-5-5); adding particle-1 requires a dated preregistration amendment."
+      },
+      "pilots": [
+        {
+          "arm": "no-memory",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Keyless planted-bug selftest plus 1-call per-provider live API preflights verify matched zero-memory prompt framing, JSON output parsing, and atomic SQLite lease settlement before Trial 1",
+          "judge_passes": "Deterministic network-disabled artifact verifier (gradeTrialArtifact) and 2x2 error decomposition invariants pass 100% of offline checks with zero LLM judge calls",
+          "units_supplied_at_rate": "All three subject models pass 1-call live API preflights with HTTP 200, valid non-empty JSON output, and matched output token floors"
+        },
+        {
+          "arm": "gbrain-v060844-keyword",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Keyless PG16 smoke ingest and warm MCP search(match=keyword) on pinned unmodified v0.60.844.0 verify exact page counts, purge/ACL enforcement, and zero cross-tenant or deleted/revoked leakage",
+          "judge_passes": "Deterministic verifier confirms 0% Q1 leakage, exact stats completeness, and independent Q2 temporal-integrity regression proof",
+          "units_supplied_at_rate": "Warm MCP stdio server returns bounded top-6 real-GBrain keyword packets within matched 4,096 retrieval token control and all three models pass live API preflight"
+        },
+        {
+          "arm": "gbrain-v060844-query-keyless",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "Keyless PG16 smoke ingest with native GBrain Links-fence supersedes projection and warm MCP query(until=cutoffIso) confirms applySupersedeDownrank lifts active successors over superseded records",
+          "judge_passes": "Deterministic verifier confirms 100% supersedes edge completeness, 0% Q1 leakage, and exact 2x2 retrieval-vs-reasoning classification",
+          "units_supplied_at_rate": "Warm MCP stdio server returns bounded top-6 real-GBrain query packets without harness re-ranking and all three models pass live API preflight"
+        },
+        {
+          "arm": "gbrain-v060844-query-voyage",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "1-call live Voyage embed (voyage-4, 1024 dims) and rerank (rerank-2.5) preflight through the loopback SQLite-leased proxy confirms real vector+rerank execution with _meta.vector_enabled=true and zero _meta.degraded entries",
+          "judge_passes": "Planted-bug selftest proves fail-closed refusal on degraded vector/rerank responses, HTTP 402 lease exhaustion, and exact Voyage token metering",
+          "units_supplied_at_rate": "Official gbrain init --force --embedding-model voyage:voyage-4 upgrade plus gbrain embed achieves 100% embedded_count parity before live query trials"
+        }
+      ],
+      "judge_check": {
+        "model_judge": false,
+        "reason": "All primary metrics (task accuracy, exact provenance citations, stale reuse, privacy/ACL leakage, truncation, and 2x2 Evidence Retrieved x Answer Correct decomposition) are computed 100% deterministically offline from frozen real-GBrain and LLM trial artifacts with zero LLM judge calls."
+      },
+      "interim_look": {
+        "at_units_fraction": 0.5,
+        "bounds": "futility-only",
+        "alpha": 0.05,
+        "futility_stop": "At 50% of live trials (864 of 1,728 trials: 18 of 36 paired tasks per scale across all 6 families and both density regimes), verify 0% Q1 leakage, <=2% infra error rate, zero silent Voyage degradation, and sufficient atomic SQLite lease headroom before dispatching Half 2; halt fail-closed on any safety violation or insufficient headroom and report incomplete cells honestly."
+      }
+    }
+  ]
+}

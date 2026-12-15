@@ -1,0 +1,99 @@
+{
+  "schema": "gbrain-evals/gbreal-preflight/v1",
+  "checkedAtUtc": "2026-12-14T23:20:47.850Z",
+  "headSha": "c23fb9c12c5558441bfce4ad25db904a15368e91",
+  "branchName": "gbreal-279732-real-gbrain-scale",
+  "gbrainPin": {
+    "headSha": "1e32a911667f843c13bf292b08332520c7e78e05",
+    "treeSha": "f33211135c1d6849200b74141e7d81d9c10759ee",
+    "dirtyFiles": [],
+    "cliVersion": "gbrain 0.60.844.0",
+    "verified": true
+  },
+  "preregistration_attestation": {
+    "preregistration": "docs/benchmarks/2026-12-14-gbreal-279732-preregistration.md",
+    "preregistration_commit": "dc0ec9f8dd1b3d44db070a87328b04de919394be",
+    "runner_commit": "c23fb9c12c5558441bfce4ad25db904a15368e91",
+    "worktree_clean_for_preregistration": true,
+    "on_origin": true,
+    "attested_at": "2026-12-14T23:20:46.460Z",
+    "judge_model_check": {
+      "model_judge": false,
+      "preregistered_judges": [],
+      "observed_judges": [],
+      "matched": true,
+      "checked_at": "2026-12-14T23:20:46.460Z",
+      "reason": "deterministic stage; no LLM judge",
+      "registry_path": "docs/benchmarks/preregistrations.d/gbreal-279732-2026-12-14.json",
+      "registry_sha256": "22ce2df6abc885bf8ab525c80a230f9c1f507aec6d774674b3b9a0f2bc97e950",
+      "registry_commit": "dc0ec9f8dd1b3d44db070a87328b04de919394be"
+    }
+  },
+  "selftest": {
+    "ok": true,
+    "checksPassed": 9,
+    "checksTotal": 9,
+    "durationMs": 1174.89
+  },
+  "liveProviderPreflight": {
+    "allOk": true,
+    "llmProviders": [
+      {
+        "model": "openai/gpt-6.3-astra",
+        "responseModel": "gpt-6.3-astra",
+        "httpStatus": 200,
+        "finishReason": "completed",
+        "inputTokens": 31,
+        "outputTokens": 9,
+        "reasoningTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "unitCallUsd": 0.000608,
+        "latencyMs": 2447.54,
+        "ok": true
+      },
+      {
+        "model": "google/gemini-4-neon",
+        "responseModel": "gemini-4-neon",
+        "httpStatus": 200,
+        "finishReason": "stop",
+        "inputTokens": 60,
+        "outputTokens": 6,
+        "reasoningTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "unitCallUsd": 0.00027,
+        "latencyMs": 1249.83,
+        "ok": true
+      },
+      {
+        "model": "anthropic/claude-opus-5-5",
+        "responseModel": "claude-opus-5-5",
+        "httpStatus": 200,
+        "finishReason": "end_turn",
+        "inputTokens": 46,
+        "outputTokens": 9,
+        "reasoningTokens": 0,
+        "cacheReadTokens": 0,
+        "cacheWriteTokens": 0,
+        "unitCallUsd": 0.000364,
+        "latencyMs": 1063.81,
+        "ok": true
+      }
+    ],
+    "voyagePreflight": {
+      "embedModel": "voyage:voyage-4",
+      "embedDimensions": 1024,
+      "rerankModel": "voyage:rerank-2.5",
+      "embedCalls": 3,
+      "rerankCalls": 1,
+      "embedTokens": 74,
+      "rerankTokens": 60,
+      "unitPreflightUsd": 0.00000744,
+      "vectorEnabled": true,
+      "degradedStages": [],
+      "top1Slug": "ev-pre-1",
+      "ok": true
+    }
+  }
+}

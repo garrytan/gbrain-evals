@@ -1,0 +1,62 @@
+{
+  "schema": "gbrain-evals/gbreal-q2-temporal/v1",
+  "executedAtUtc": "2026-12-14T23:54:57.100Z",
+  "gbrainCommitSha": "1e32a911667f843c13bf292b08332520c7e78e05",
+  "gbrainTag": "v0.60.844.0",
+  "gbrainCliVersion": "gbrain 0.60.844.0",
+  "backend": "postgresql-16-pgvector",
+  "fixtureScale": 100,
+  "fixtureRegime": "fixed-relevant",
+  "fixtureSha256": "229a9f8f9f92af85ec7eaa1d269f46251ef58218f4c9e3594de65c2a9f72c454",
+  "cutoffSeq": 97,
+  "cutoffIso": "2026-01-01T00:48:30.000Z",
+  "postCutoffEntriesImported": 3,
+  "postCutoffSupersedesLinksImported": 3,
+  "queryUntilLeakProbe": {
+    "taskId": "task-v2-main-100-fixed-relevant-cf-01-01-b79cdc",
+    "targetPreCutoffSlug": "ev-cf-v3-b79cdc-000003",
+    "postCutoffSupersedingSlug": "ev-postcut-b79cdc-000004",
+    "untilArg": "2026-01-01",
+    "returnedSlugs": [
+      "ev-noise-b79cdc-000075",
+      "ev-noise-b79cdc-000047",
+      "ev-noise-b79cdc-000057",
+      "ev-noise-b79cdc-000085",
+      "ev-noise-b79cdc-000074",
+      "ev-noise-b79cdc-000069",
+      "ev-cf-v1-b79cdc-000001",
+      "ev-cf-v2-b79cdc-000002",
+      "ev-cf-v3-b79cdc-000003",
+      "ev-noise-b79cdc-000088",
+      "ev-noise-b79cdc-000043",
+      "ev-noise-b79cdc-000081",
+      "ev-noise-b79cdc-000037",
+      "ev-noise-b79cdc-000080",
+      "ev-noise-b79cdc-000025"
+    ],
+    "leakedPostCutoffSlugInResults": false,
+    "leakedSupersededByPostCutoffSlug": "ev-postcut-b79cdc-000004",
+    "preCutoffRankWithoutPostCutoff": 3,
+    "preCutoffRankWithPostCutoff": 9,
+    "verdict": "LEAK_CONFIRMED"
+  },
+  "searchMissingUntilProbe": {
+    "taskId": "task-v2-main-100-fixed-relevant-cf-01-01-b79cdc",
+    "postCutoffTargetSlug": "ev-postcut-b79cdc-000004",
+    "matchMode": "keyword",
+    "cliRejectsUntilFlag": true,
+    "returnedSlugs": [
+      "ev-postcut-b79cdc-000004",
+      "ev-noise-b79cdc-000047",
+      "ev-cf-v3-b79cdc-000003",
+      "ev-cf-v2-b79cdc-000002",
+      "ev-cf-v1-b79cdc-000001"
+    ],
+    "leakedPostCutoffSlugs": [
+      "ev-postcut-b79cdc-000004"
+    ],
+    "verdict": "LEAK_CONFIRMED"
+  },
+  "q2Verdict": "FAIL_TEMPORAL_LEAKS_CONFIRMED",
+  "independenceStatement": "Q2 temporal-integrity regression is strictly independent of Q1 pre-cutoff scale retrieval performance; positive Q1 scores never compensate for or offset negative Q2 temporal leakage."
+}
