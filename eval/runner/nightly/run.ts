@@ -16,7 +16,7 @@
  * each item of a skipped or unbuilt suite gets a skipped outcome row with the reason, which a resume replaces once it runs.
  *
  * Tiers:
- *   nightly  tool-contract-replay, concurrent-writers and system-smokes, all keyless. The two write-agent suites
+ *   nightly  tool-contract-replay, concurrent-writers, system-smokes and directness-correctness, all keyless. The two write-agent suites
  *            (refresh-barrier-agents, refused-write-agents) passed every trial night after night, so they run weekly, on
  *            the matrix tier only
  *   matrix   every suite; claude-opus-5-5 and gemini-4-neon; k = 3 on agent suites, 1 on QA, except that a suite whose config
@@ -76,7 +76,7 @@ export const MAX_RETRIES = 2;
 const FRONTIER = ['claude-opus-5-5', 'gemini-4-neon'];
 
 export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | null; k: number | null }> = {
-  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes'], readers: ['gemini-4-neon'], k: null },
+  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'directness-correctness'], readers: ['gemini-4-neon'], k: null },
   matrix: { suites: null, readers: FRONTIER, k: null },
   smoke: { suites: null, readers: FRONTIER, k: 1 },
   bisect: { suites: null, readers: null, k: null },

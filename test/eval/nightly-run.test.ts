@@ -41,9 +41,9 @@ const suiteRun = (id: string, items?: string[], o: Partial<SuiteRun> = {}): Suit
 };
 
 describe('tiers and the ancestor check', () => {
-  test('nightly: the three keyless suites with no reader; the saturated write-agent suites run weekly, on the matrix tier only', () => {
+  test('nightly: the four keyless suites with no reader; the saturated write-agent suites run weekly, on the matrix tier only', () => {
     const p = plan('--tier', 'nightly');
-    expect(p.map(r => r.suite.id).sort()).toEqual(['concurrent-writers', 'system-smokes', 'tool-contract-replay']);
+    expect(p.map(r => r.suite.id).sort()).toEqual(['concurrent-writers', 'directness-correctness', 'system-smokes', 'tool-contract-replay']);
     expect(p.find(r => r.suite.id === 'concurrent-writers')).toMatchObject({ readers: [null], k: 1 });
     expect(p.every(r => r.readers.every(x => x === null))).toBe(true);
     const m = plan('--tier', 'matrix').map(r => r.suite.id);

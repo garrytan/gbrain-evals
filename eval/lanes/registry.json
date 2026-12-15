@@ -399,6 +399,54 @@
           }
         }
       }
+    },
+    {
+      "id": "directness-correctness-keyless",
+      "name": "Directness and correctness 100-question synthetic regression suite (keyless)",
+      "lane": "regression",
+      "status": "graduated",
+      "evidence_doc": "eval/suites/directness-correctness/README.md",
+      "gbrain_build": "v0.60.841.0",
+      "keyless_ci": true,
+      "metric": "Joint correctness, directness, and latency pass rate across 100 stratified clean-room synthetic questions (multi-source synthesis, citations, freshness, abstention, latency, NR-01..NR-06, split-population denominators)",
+      "graduation_threshold": 0.95,
+      "graduated_at": "2026-12-15",
+      "graduation_reason": "Deterministic keyless regression suite and planted-bug selftest passing 100/100 on real local gbrain v0.60.841.0 fresh and upgrade paths (p50 ~70 ms, p95 ~246 ms).",
+      "baseline": {
+        "rate": 1,
+        "numerator": 100,
+        "denominator": 100,
+        "model": "keyless-deterministic",
+        "usd_per_correct": 0,
+        "mean_latency_ms": 102,
+        "slices": {
+          "multi_source_synthesis": {
+            "rate": 1,
+            "n": 20,
+            "mean_latency_ms": 228
+          },
+          "citations": {
+            "rate": 1,
+            "n": 20,
+            "mean_latency_ms": 88
+          },
+          "freshness": {
+            "rate": 1,
+            "n": 20,
+            "mean_latency_ms": 74
+          },
+          "abstention": {
+            "rate": 1,
+            "n": 20,
+            "mean_latency_ms": 59
+          },
+          "latency": {
+            "rate": 1,
+            "n": 20,
+            "mean_latency_ms": 60
+          }
+        }
+      }
     }
   ]
 }

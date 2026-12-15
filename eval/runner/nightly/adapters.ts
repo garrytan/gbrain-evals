@@ -136,6 +136,7 @@ export const SUITE_FACTS: Record<string, Pick<Outcome, 'condition' | 'visibility
   'lme-s-hard': { condition: 'natural', visibility: 'public', agent_loop: false },
   'beam-1m-hard': { condition: 'natural', visibility: 'public', agent_loop: false },
   'tool-contract-replay': { condition: 'forced', visibility: 'synthetic', agent_loop: false },
+  'directness-correctness': { condition: 'forced', visibility: 'synthetic', agent_loop: false },
 };
 
 export function outcome(run: SuiteRun, ctx: Pick<NightContext, 'night' | 'ref' | 'sha'>, o: Partial<Outcome> & Pick<Outcome, 'item' | 'pass'>): Outcome {
@@ -627,9 +628,124 @@ export function smokeRows(run: SuiteRun, ctx: Pick<NightContext, 'night' | 'ref'
   });
 }
 
+// ─── Directness & Correctness keyless benchmark ─────────────────────
+
+export const DIRECTNESS_CORRECTNESS_CLI = join(REPO, 'eval/suites/directness-correctness/cli.ts');
+
+export interface DirectnessScorecardLike {
+  overall_passed: boolean;
+  summary: {
+    latency: { p50_ms: number; p95_ms: number; p50_budget_ok: boolean; p95_budget_ok: boolean };
+    by_stratum: Array<{
+      stratum: string;
+      total: number;
+      correctness_passed: number;
+      directness_passed: number;
+      latency_passed: number;
+      joint_passed: number;
+      correctness_rate: number;
+      directness_rate: number;
+      latency_pass_rate: number;
+      joint_rate: number;
+      p50_ms: number;
+      p95_ms: number;
+    }>;
+  };
+  per_question: Array<{ stratum: string; joint_pass: boolean; failure_codes: string[] }>;
+}
+
+export interface DirectnessSelftestLike {
+  ok: boolean;
+  total: number;
+  passed: number;
+  failed: number;
+  checks?: Array<{ id: string; passed: boolean }>;
+}
+
+export function directnessCorrectnessRows(
+  run: SuiteRun,
+  ctx: Pick<NightContext, 'night' | 'ref' | 'sha'>,
+  scorecard: DirectnessScorecardLike,
+  selftest: DirectnessSelftestLike,
+): Outcome[] {
+  const rows: Outcome[] = [];
+  const wanted = new Set(run.items.map(i => i.id));
+  for (const s of scorecard.summary.by_stratum) {
+    if (!wanted.has(s.stratum)) continue;
+    const aggLatencyOk = s.stratum !== 'latency' || (scorecard.summary.latency.p50_budget_ok && scorecard.summary.latency.p95_budget_ok);
+    const pass = s.joint_passed === s.total && aggLatencyOk;
+    const firstCode = scorecard.per_question.find(q => q.stratum === s.stratum && !q.joint_pass)?.failure_codes[0]
+      ?? (!aggLatencyOk ? 'aggregate_latency_budget_exceeded' : 'regression_failed');
+    rows.push(outcome(run, ctx, {
+      item: s.stratum,
+      pass,
+      score: s.joint_rate,
+      stop: pass ? 'ok' : firstCode,
+      operation: pass ? null : { step: s.stratum, error: firstCode },
+      evidence: {
+        kind: 'smoke',
+        correctness_rate: s.correctness_rate,
+        directness_rate: s.directness_rate,
+        latency_pass_rate: s.latency_pass_rate,
+        joint_rate: s.joint_rate,
+        p50_ms: s.p50_ms,
+        p95_ms: s.p95_ms,
+      },
+    }));
+  }
+  if (wanted.has('selftest')) {
+    const failedId = selftest.checks?.find(c => !c.passed)?.id ?? 'selftest_failed';
+    rows.push(outcome(run, ctx, {
+      item: 'selftest',
+      pass: selftest.ok,
+      score: selftest.total > 0 ? selftest.passed / selftest.total : 0,
+      stop: selftest.ok ? 'ok' : failedId,
+      operation: selftest.ok ? null : { step: 'selftest', error: failedId },
+      evidence: { kind: 'smoke', passed: selftest.passed, total: selftest.total },
+    }));
+  }
+  return rows;
+}
+
+export const directnessCorrectnessAdapter: Adapter = async (run, ctx) => {
+  if (!existsSync(DIRECTNESS_CORRECTNESS_CLI)) {
+    return { status: 'not_built', reason: 'eval/suites/directness-correctness/cli.ts is not in this checkout', rows: [] };
+  }
+  const dir = join(ctx.dir, 'suites', run.suite.id);
+  const selftestOut = join(dir, 'selftest.json');
+  const scorecardOut = join(dir, 'scorecard.json');
+  if (!existsSync(selftestOut)) {
+    const r = await runChild({
+      cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--selftest', '--json-out', selftestOut),
+      env: keylessEnv(),
+      log: join(dir, 'selftest.log'),
+      signal: ctx.signal,
+    });
+    if (!existsSync(selftestOut)) {
+      return { status: 'error', reason: `directness-correctness --selftest exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`, rows: missingRows(run, ctx, null, [], 'selftest did not write output') };
+    }
+  }
+  if (!existsSync(scorecardOut)) {
+    const r = await runChild({
+      cmd: bun(DIRECTNESS_CORRECTNESS_CLI, '--mode', 'release-check', '--gbrain-bin', ctx.overlayRoot, '--install-path', 'fresh', '--json-out', scorecardOut),
+      env: keylessEnv(),
+      log: join(dir, 'release-check.log'),
+      signal: ctx.signal,
+    });
+    if (!existsSync(scorecardOut)) {
+      return { status: 'error', reason: `directness-correctness release-check exited ${r.code ?? r.signal}: ${r.tail.split('\n').at(-1)}`, rows: missingRows(run, ctx, null, [], 'release-check did not write scorecard') };
+    }
+  }
+  const selftest = JSON.parse(readFileSync(selftestOut, 'utf8')) as DirectnessSelftestLike;
+  const scorecard = JSON.parse(readFileSync(scorecardOut, 'utf8')) as DirectnessScorecardLike;
+  const rows = directnessCorrectnessRows(run, ctx, scorecard, selftest);
+  return { status: 'ran', rows: [...rows, ...missingRows(run, ctx, null, rows, 'item missing from directness-correctness output')] };
+};
+
 export const ADAPTERS: Record<string, Adapter> = {
   'cat40-hard-m': cat40Adapter, 'refresh-barrier-agents': agentsAdapter, 'refused-write-agents': agentsAdapter, 'concurrent-writers': trialsAdapter,
   'system-smokes': smokesAdapter, 'lme-s-hard': qaAdapter, 'beam-1m-hard': qaAdapter, 'tool-contract-replay': replayAdapter,
+  'directness-correctness': directnessCorrectnessAdapter,
 };
 
 /** A Git worktree of sha under root with its dependencies installed, made once and reused. */
