@@ -1,0 +1,1081 @@
+/**
+ * Tests for the portable 100-question Directness & Correctness synthetic
+ * benchmark, fail-closed private opt-in pack contract, nightly integration,
+ * and offline real-gbrain fresh/upgrade release check (GST-6987).
+ */
+import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { classify, nightlyFailure } from '../../eval/runner/failure-causes/index.ts';
+import { directnessCorrectnessAdapter, directnessCorrectnessRows, SUITE_FACTS, type SuiteRun } from '../../eval/runner/nightly/adapters.ts';
+import { loadDevSet } from '../../eval/runner/nightly/devset.ts';
+import { checkDirectnessCorrectness } from '../../eval/runner/validate-data.ts';
+import {
+  composeGroundedAnswer,
+  exportCorpusToDir,
+  loadAnswersFile,
+  runGbrainReleaseCheck,
+  runSyntheticAdapter,
+} from '../../eval/suites/directness-correctness/adapter.ts';
+import { buildDataset } from '../../eval/suites/directness-correctness/build-dataset.ts';
+import {
+  BUILTIN_EXPECTED_COUNTS,
+  COMMITTED_DATASET_SHA256,
+  DEFAULT_DATASET_PATH,
+  DirectnessPackValidationError,
+  loadDirectnessCorrectnessPack,
+  validatePack,
+} from '../../eval/suites/directness-correctness/loader.ts';
+import { formatScorecardMarkdown, scoreAnswer, scorePackRun } from '../../eval/suites/directness-correctness/scorer.ts';
+import { runDirectnessCorrectnessSelftest } from '../../eval/suites/directness-correctness/selftest.ts';
+import {
+  NR_RULES,
+  PACK_SCHEMA_VERSION,
+  STRATA,
+  type DirectnessCorrectnessPack,
+} from '../../eval/suites/directness-correctness/types.ts';
+
+const ROOT = resolve(import.meta.dir, '../..');
+const CLI = join(ROOT, 'eval/suites/directness-correctness/cli.ts');
+const PINNED_GBRAIN = join(ROOT, 'node_modules/gbrain');
+
+describe('directness-correctness 100-question dataset integrity and clean-room hygiene', () => {
+  test('committed dataset matches buildDataset() byte-for-byte, passes pinned SHA-256 and validate-data', () => {
+    const built = buildDataset();
+    const committedRaw = readFileSync(DEFAULT_DATASET_PATH, 'utf8');
+    expect(committedRaw).toBe(JSON.stringify(built, null, 2) + '\n');
+
+    const { pack, digest } = loadDirectnessCorrectnessPack(DEFAULT_DATASET_PATH, {
+      enforceBuiltinCounts: true,
+      verifyCommittedHash: true,
+      verifyGoldAnswers: true,
+    });
+    expect(digest).toBe(COMMITTED_DATASET_SHA256);
+    expect(pack.questions.length).toBe(BUILTIN_EXPECTED_COUNTS.questions_total);
+    for (const s of STRATA) {
+      expect(pack.questions.filter(q => q.stratum === s).length).toBe(BUILTIN_EXPECTED_COUNTS.per_stratum);
+    }
+    for (const rule of NR_RULES) {
+      expect(pack.questions.filter(q => q.nr_rule === rule || q.tags.includes(rule.toLowerCase())).length).toBeGreaterThanOrEqual(2);
+    }
+    expect(pack.questions.filter(q => q.tags.includes('simpsons-paradox')).length).toBeGreaterThanOrEqual(3);
+
+    expect(checkDirectnessCorrectness()).toEqual({
+      check: 'directness-correctness',
+      failures: [],
+      warnings: [],
+    });
+  });
+
+  test('clean-room public hygiene: zero dollar strings and zero em/en dashes in README', () => {
+    const datasetRaw = readFileSync(DEFAULT_DATASET_PATH, 'utf8');
+    const readmeRaw = readFileSync(join(ROOT, 'eval/suites/directness-correctness/README.md'), 'utf8');
+    expect(/\$\s*\d/.test(datasetRaw)).toBe(false);
+    expect(/\$\s*\d/.test(readmeRaw)).toBe(false);
+    expect(/[\u2013\u2014]/.test(readmeRaw)).toBe(false);
+  });
+});
+
+describe('joint directness and correctness planted-bug --selftest', () => {
+  test('all 11 planted-bug and clean-baseline checks pass via API and CLI', () => {
+    const res = runDirectnessCorrectnessSelftest();
+    expect(res.ok).toBe(true);
+    expect(res.failed).toBe(0);
+    expect(res.passed).toBe(res.total);
+    expect(res.total).toBeGreaterThanOrEqual(11);
+
+    const cliOut = execFileSync('bun', ['--no-env-file', CLI, '--selftest'], { encoding: 'utf8' });
+    const parsed = JSON.parse(cliOut);
+    expect(parsed.ok).toBe(true);
+    expect(parsed.failed).toBe(0);
+  });
+
+  test('synthetic adapter passes 100/100 and --baseline catches accuracy drops and latency spikes', () => {
+    const { pack, digest } = loadDirectnessCorrectnessPack();
+    const answers = runSyntheticAdapter(pack);
+    const scorecard = scorePackRun(pack, answers, { packDigest: digest, mode: 'synthetic' });
+    expect(scorecard.overall_passed).toBe(true);
+    expect(scorecard.summary.correctness_passed).toBe(100);
+    expect(scorecard.summary.directness_passed).toBe(100);
+    expect(scorecard.summary.latency_passed).toBe(100);
+    expect(scorecard.summary.joint_passed).toBe(100);
+
+    // Regress one stratum's mean latency by >20% against a baseline and verify baseline_regression flags it
+    const baselines = Object.fromEntries(
+      scorecard.summary.by_stratum.map(s => [s.stratum, { rate: 1, n: s.total, mean_latency_ms: 10 }]),
+    );
+    const slowAnswers = answers.map(a => ({
+      ...a,
+      query_latency_ms: a.question_id.startsWith('DC-08') || a.question_id.startsWith('DC-09') || a.question_id === 'DC-100' ? 40 : 10,
+    }));
+    const regressed = scorePackRun(pack, slowAnswers, { packDigest: digest, mode: 'synthetic', baselines });
+    expect(regressed.baseline_regression?.passed).toBe(false);
+    expect(regressed.overall_passed).toBe(false);
+  });
+});
+
+describe('private opt-in pack contract (--pack) and --redact-summary', () => {
+  test('fail-closed validation rejects malformed packs, unknown citations, and invalid budgets', () => {
+    expect(() => validatePack(null)).toThrow(DirectnessPackValidationError);
+    expect(() => validatePack({ schema: 'bad', pack_id: 'ok', version: '1', visibility: 'private-opt-in', as_of_date: '2026-12-10', latency_budgets: { p50_ms: 500, p95_ms: 200, per_question_default_ms: 100 }, corpus: [], questions: [] })).toThrow(DirectnessPackValidationError);
+
+    const badCitationPack: DirectnessCorrectnessPack = {
+      schema: PACK_SCHEMA_VERSION,
+      pack_id: 'private-bad-cite',
+      version: '1.0.0',
+      visibility: 'private-opt-in',
+      as_of_date: '2026-12-10',
+      brain_mode: 'bundled-corpus',
+      latency_budgets: { p50_ms: 200, p95_ms: 500, per_question_default_ms: 1000 },
+      corpus: [{ slug: 'notes/real-01', source: 'notes', type: 'note', title: 'Real', date: '2026-12-08', body: 'Fact X.' }],
+      questions: [{
+        id: 'P1',
+        stratum: 'citations',
+        tags: ['private-opt-in'],
+        question: 'Cite fact X?',
+        as_of_date: '2026-12-10',
+        required_sources: ['notes'],
+        expected_citations: [{ slug: 'notes/does-not-exist', source: 'notes', date: '2026-12-08' }],
+        expected_facts: ['Fact X'],
+        forbidden_substrings: ['Fact Y'],
+        abstention_expected: false,
+        directness_spec: { max_words: 20, max_chars: 140, answer_first_window_chars: 60, must_lead_with_any_of: ['Fact X'] },
+        latency_budget_ms: 1000,
+        gold_answer: 'Fact X [notes/does-not-exist @ 2026-12-08].',
+        retrieval_queries: ['Real'],
+      }],
+    };
+    expect(() => validatePack(badCitationPack)).toThrow(/unknown corpus slug/);
+  });
+
+  test('CLI scores a local private pack with --answers and --redact-summary without leaking private text', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dc-private-pack-'));
+    try {
+      const sentinel = 'CONFIDENTIAL_TOKEN_7741';
+      const privatePack: DirectnessCorrectnessPack = {
+        schema: PACK_SCHEMA_VERSION,
+        pack_id: 'local-operator-pack',
+        version: '1.0.0',
+        visibility: 'private-opt-in',
+        as_of_date: '2026-12-10',
+        brain_mode: 'bundled-corpus',
+        latency_budgets: { p50_ms: 200, p95_ms: 500, per_question_default_ms: 1000 },
+        corpus: [{ slug: 'notes/private-entry-01', source: 'notes', type: 'note', title: 'Private Entry', date: '2026-12-09', body: `Value is ${sentinel}.` }],
+        questions: [{
+          id: 'LOC-01',
+          stratum: 'citations',
+          tags: ['private-opt-in'],
+          question: `Report ${sentinel} with citation.`,
+          as_of_date: '2026-12-10',
+          required_sources: ['notes'],
+          expected_citations: [{ slug: 'notes/private-entry-01', source: 'notes', date: '2026-12-09', require_date: true }],
+          expected_facts: [sentinel],
+          forbidden_substrings: ['WRONG_TOKEN'],
+          abstention_expected: false,
+          directness_spec: { max_words: 25, max_chars: 180, answer_first_window_chars: 80, must_lead_with_any_of: [sentinel] },
+          latency_budget_ms: 1000,
+          gold_answer: `${sentinel} [notes/private-entry-01 @ 2026-12-09].`,
+          retrieval_queries: ['Private Entry'],
+        }],
+      };
+      const packPath = join(dir, 'pack.json');
+      const ansPath = join(dir, 'answers.jsonl');
+      const jsonOut = join(dir, 'scorecard.json');
+      const mdOut = join(dir, 'scorecard.md');
+      writeFileSync(packPath, JSON.stringify(privatePack, null, 2));
+      writeFileSync(ansPath, JSON.stringify({ question_id: 'LOC-01', answer: `${sentinel} [notes/private-entry-01 @ 2026-12-09].`, query_latency_ms: 14 }) + '\n');
+
+      const valOut = execFileSync('bun', ['--no-env-file', CLI, '--validate-pack', packPath], { encoding: 'utf8' });
+      expect(JSON.parse(valOut).ok).toBe(true);
+
+      execFileSync('bun', [
+        '--no-env-file', CLI,
+        '--mode', 'synthetic',
+        '--pack', packPath,
+        '--answers', ansPath,
+        '--redact-summary',
+        '--json-out', jsonOut,
+        '--md-out', mdOut,
+      ], { encoding: 'utf8' });
+
+      const rawJson = readFileSync(jsonOut, 'utf8');
+      const rawMd = readFileSync(mdOut, 'utf8');
+      const card = JSON.parse(rawJson);
+      expect(card.overall_passed).toBe(true);
+      expect(card.redacted).toBe(true);
+      expect(rawJson).not.toContain(sentinel);
+      expect(rawJson).not.toContain('notes/private-entry-01');
+      expect(rawJson).not.toContain('local-operator-pack');
+      expect(rawJson).not.toContain('LOC-01');
+      expect(rawMd).not.toContain(sentinel);
+      expect(rawMd).not.toContain('notes/private-entry-01');
+      expect(rawMd).not.toContain('local-operator-pack');
+      expect(rawMd).not.toContain('LOC-01');
+      expect(card.pack_id).toBe('redacted-pack');
+      expect(card.pack_version).toBe('redacted');
+      expect(card.slice_matrix.label).toBe('redacted-pack@answers-file');
+      expect(card.per_question[0].question_id).toBe('Q-001');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('nightly runner wiring and failure-cause classification', () => {
+  test('devset-v2 includes keyless directness-correctness and outcomes classify deterministically', () => {
+    const devset = loadDevSet();
+    const suite = devset.suites.find(s => s.id === 'directness-correctness');
+    expect(suite).toBeDefined();
+    expect(suite!.kind).toBe('smoke');
+    expect(suite!.scoring).toBe('deterministic');
+    expect(SUITE_FACTS['directness-correctness']).toEqual({ condition: 'forced', visibility: 'synthetic', agent_loop: false });
+
+    const run: SuiteRun = { suite: suite!, digest: 'd', items: suite!.items, readers: [null], k: 1 };
+    const ctx = { night: '2026-12-15', ref: 'master', sha: 'a'.repeat(40) };
+    const fakeScorecard = {
+      overall_passed: false,
+      summary: {
+        latency: { p50_ms: 60, p95_ms: 210, p50_budget_ok: true, p95_budget_ok: true },
+        by_stratum: STRATA.map(st => ({
+          stratum: st,
+          total: 20,
+          correctness_passed: st === 'freshness' ? 19 : 20,
+          directness_passed: 20,
+          latency_passed: 20,
+          joint_passed: st === 'freshness' ? 19 : 20,
+          correctness_rate: st === 'freshness' ? 0.95 : 1,
+          directness_rate: 1,
+          latency_pass_rate: 1,
+          joint_rate: st === 'freshness' ? 0.95 : 1,
+          p50_ms: 50,
+          p95_ms: 120,
+        })),
+      },
+      per_question: [{ stratum: 'freshness', joint_pass: false, failure_codes: ['stale_fact_asserted'] }],
+    };
+    const rows = directnessCorrectnessRows(run, ctx, fakeScorecard, { ok: true, total: 11, passed: 11, failed: 0 });
+    expect(rows.length).toBe(6);
+    const freshRow = rows.find(r => r.item === 'freshness')!;
+    expect(freshRow.pass).toBe(false);
+    expect(freshRow.operation).toEqual({ step: 'freshness', error: 'stale_fact_asserted' });
+    const classified = classify(nightlyFailure(freshRow, 'nightly-directness', []));
+    expect(classified.cause).toBe('operations');
+    expect(classified.rule_id).toBe('operations.freshness');
+  });
+});
+
+describe('real local gbrain offline release-check (fresh and upgrade paths)', () => {
+  test('passes end-to-end on real pinned gbrain across fresh install and upgrade waves', async () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    // Representative 6-question stratified slice spanning all 5 strata + Simpson paradox + base->upgrade supersession
+    const pickIds = new Set(['DC-001', 'DC-004', 'DC-021', 'DC-045', 'DC-061', 'DC-081']);
+    const subsetQuestions = pack.questions.filter(q => pickIds.has(q.id));
+    const neededSlugs = new Set<string>([
+      'notes/nr04-gap-marcus-old', // base-wave doc superseded by upgrade-wave notes/nr04-gap-cleared
+      ...subsetQuestions.flatMap(q => q.extract_spec?.required_retrieved_slugs ?? []),
+      ...subsetQuestions.flatMap(q => q.expected_citations.map(c => c.slug)),
+    ]);
+    const miniPack: DirectnessCorrectnessPack = {
+      ...pack,
+      pack_id: 'directness-correctness-mini-ci',
+      corpus: pack.corpus.filter(d => neededSlugs.has(d.slug)),
+      questions: subsetQuestions,
+    };
+
+    const freshRes = await runGbrainReleaseCheck({
+      gbrainBin: PINNED_GBRAIN,
+      installPath: 'fresh',
+      pack: miniPack,
+    });
+    const freshCard = scorePackRun(miniPack, freshRes.answers, {
+      packDigest: 'f'.repeat(64),
+      mode: 'release-check',
+      installPath: 'fresh',
+      gbrainVersion: freshRes.gbrainVersion,
+    });
+    expect(freshCard.overall_passed).toBe(true);
+    expect(freshCard.summary.joint_passed).toBe(6);
+    expect(formatScorecardMarkdown(freshCard)).toContain('Verdict:** PASS');
+
+    const upgradeRes = await runGbrainReleaseCheck({
+      gbrainBin: PINNED_GBRAIN,
+      fromGbrainBin: PINNED_GBRAIN,
+      installPath: 'upgrade',
+      pack: miniPack,
+    });
+    const upgradeCard = scorePackRun(miniPack, upgradeRes.answers, {
+      packDigest: 'f'.repeat(64),
+      mode: 'release-check',
+      installPath: 'upgrade',
+      gbrainVersion: upgradeRes.gbrainVersion,
+    });
+    expect(upgradeCard.overall_passed).toBe(true);
+    expect(upgradeCard.summary.joint_passed).toBe(6);
+  }, 90_000);
+
+  test('upgrade succeeds on a custom pack without NR01 Morning Design Review', async () => {
+    const customPack: DirectnessCorrectnessPack = {
+      schema: PACK_SCHEMA_VERSION,
+      pack_id: 'custom-upgrade-pack',
+      version: '1.0.0',
+      visibility: 'private-opt-in',
+      as_of_date: '2026-12-10',
+      brain_mode: 'bundled-corpus',
+      latency_budgets: { p50_ms: 400, p95_ms: 1500, per_question_default_ms: 2500 },
+      corpus: [
+        {
+          slug: 'notes/custom-base',
+          source: 'notes',
+          type: 'note',
+          title: 'Zephyr Custom Rollout Baseline',
+          date: '2026-12-01',
+          wave: 'base',
+          status: 'active',
+          body: 'Zephyr Custom Rollout Baseline value is 42 widgets.',
+        },
+      ],
+      questions: [
+        {
+          id: 'CU-1',
+          stratum: 'citations',
+          tags: ['citations'],
+          question: 'What is the Zephyr Custom Rollout Baseline value?',
+          as_of_date: '2026-12-10',
+          required_sources: ['notes'],
+          expected_citations: [{ slug: 'notes/custom-base', source: 'notes', date: '2026-12-01' }],
+          expected_facts: ['42 widgets'],
+          forbidden_substrings: ['99 widgets'],
+          abstention_expected: false,
+          directness_spec: { max_words: 30, max_chars: 200, answer_first_window_chars: 80, must_lead_with_any_of: ['42 widgets'] },
+          latency_budget_ms: 2500,
+          gold_answer: '42 widgets [notes/custom-base @ 2026-12-01].',
+          retrieval_queries: ['Zephyr Custom Rollout Baseline'],
+          extract_spec: {
+            required_retrieved_slugs: ['notes/custom-base'],
+            required_evidence_snippets: [{ slug: 'notes/custom-base', snippet: '42 widgets' }],
+          },
+        },
+      ],
+    };
+    const res = await runGbrainReleaseCheck({
+      gbrainBin: PINNED_GBRAIN,
+      fromGbrainBin: PINNED_GBRAIN,
+      installPath: 'upgrade',
+      pack: customPack,
+    });
+    expect(res.answers.length).toBe(1);
+    const card = scorePackRun(customPack, res.answers, { packDigest: 'a'.repeat(64), mode: 'release-check', installPath: 'upgrade' });
+    expect(card.overall_passed).toBe(true);
+  }, 60_000);
+
+  test('existing-brain mode isolates .gbrain/.env and provider_base_urls, uses --access read-only, and refuses remote DBs', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-existing-iso-'));
+    let loopbackHits = 0;
+    const srv = createServer((_req, res) => {
+      loopbackHits++;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end('{}');
+    });
+    await new Promise<void>(r => srv.listen(0, '127.0.0.1', () => r()));
+    const addr = srv.address() as { port: number };
+    try {
+      // Seed a local PGLite brain via fresh workDir first
+      const seedPack: DirectnessCorrectnessPack = {
+        schema: PACK_SCHEMA_VERSION,
+        pack_id: 'existing-seed-pack',
+        version: '1.0.0',
+        visibility: 'private-opt-in',
+        as_of_date: '2026-12-10',
+        brain_mode: 'bundled-corpus',
+        latency_budgets: { p50_ms: 400, p95_ms: 1500, per_question_default_ms: 2500 },
+        corpus: [
+          {
+            slug: 'notes/iso-page',
+            source: 'notes',
+            type: 'note',
+            title: 'Orchid Hermetic Probe',
+            date: '2026-12-08',
+            status: 'active',
+            body: 'Orchid Hermetic Probe target value is 777 units.',
+          },
+        ],
+        questions: [
+          {
+            id: 'ISO-1',
+            stratum: 'citations',
+            tags: ['citations'],
+            question: 'What is the Orchid Hermetic Probe value?',
+            as_of_date: '2026-12-10',
+            required_sources: ['notes'],
+            expected_citations: [{ slug: 'notes/iso-page', source: 'notes', date: '2026-12-08' }],
+            expected_facts: ['777 units'],
+            forbidden_substrings: [],
+            abstention_expected: false,
+            directness_spec: { max_words: 30, max_chars: 200, answer_first_window_chars: 80, must_lead_with_any_of: ['777 units'] },
+            latency_budget_ms: 2500,
+            gold_answer: '777 units [notes/iso-page @ 2026-12-08].',
+            retrieval_queries: ['Orchid Hermetic Probe'],
+            extract_spec: {
+              required_retrieved_slugs: ['notes/iso-page'],
+              required_evidence_snippets: [{ slug: 'notes/iso-page', snippet: '777 units' }],
+            },
+          },
+        ],
+      };
+      const seedWork = join(tmp, 'seed-work');
+      // Pre-create unowned sibling directories inside --work-dir to prove B4 isolation never touches them
+      mkdirSync(join(seedWork, 'home'), { recursive: true });
+      mkdirSync(join(seedWork, 'tmp'), { recursive: true });
+      writeFileSync(join(seedWork, 'home', 'sentinel.txt'), 'keep-me', 'utf8');
+      writeFileSync(join(seedWork, 'tmp', 'sentinel.txt'), 'keep-me-too', 'utf8');
+
+      await runGbrainReleaseCheck({ gbrainBin: PINNED_GBRAIN, installPath: 'fresh', pack: seedPack, workDir: seedWork });
+      expect(readFileSync(join(seedWork, 'home', 'sentinel.txt'), 'utf8')).toBe('keep-me');
+      expect(readFileSync(join(seedWork, 'tmp', 'sentinel.txt'), 'utf8')).toBe('keep-me-too');
+
+      // Inject operator .env and provider_base_urls pointing to loopback server into existingBrainHome
+      const existingHome = join(seedWork, 'dc-release-check-run', 'gbrain-home');
+      const cfgPath = join(existingHome, '.gbrain', 'config.json');
+      const cfg = JSON.parse(readFileSync(cfgPath, 'utf8'));
+      cfg.provider_base_urls = {
+        openai: `http://127.0.0.1:${addr.port}/v1`,
+        ollama: `http://127.0.0.1:${addr.port}`,
+      };
+      writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+      const syntheticToken = ['test', 'synthetic', 'provider', 'token'].join('_');
+      writeFileSync(join(existingHome, '.gbrain', '.env'), `OPENAI_API_KEY=${syntheticToken}\n`);
+
+      // Hash every file inside live brain.pglite BEFORE existing-brain run to prove B1 zero in-place mutation
+      const hashTree = (dir: string): Record<string, string> => {
+        const out: Record<string, string> = {};
+        const walk = (d: string, rel: string) => {
+          for (const e of readdirSync(d, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+            const p = join(d, e.name);
+            const r = rel ? `${rel}/${e.name}` : e.name;
+            if (e.isDirectory()) walk(p, r);
+            else if (e.isFile()) out[r] = createHash('sha256').update(readFileSync(p)).digest('hex');
+          }
+        };
+        walk(dir, '');
+        return out;
+      };
+      const liveDbPath = join(existingHome, '.gbrain', 'brain.pglite');
+      const beforeHashes = hashTree(liveDbPath);
+
+      const existingPack: DirectnessCorrectnessPack = { ...seedPack, brain_mode: 'existing-brain', corpus: [] };
+      const existingRes = await runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: existingHome,
+        pack: existingPack,
+      });
+      expect(existingRes.answers[0]!.answer).toContain('777 units');
+      expect(loopbackHits).toBe(0);
+      expect(hashTree(liveDbPath)).toEqual(beforeHashes);
+
+      // Overlapping --work-dir pointing at parent of --existing-brain-home fails closed WITHOUT deleting source DB
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: existingHome,
+        workDir: seedWork,
+        pack: existingPack,
+      })).rejects.toThrow(/overlaps/i);
+      expect(hashTree(liveDbPath)).toEqual(beforeHashes);
+
+      // Dot-prefixed child directory (..gbrain-home) inside scratch dir must also be rejected as overlapping
+      const dotWork = join(tmp, 'dot-work');
+      const dotHome = join(dotWork, 'dc-release-check-run', '..gbrain-home');
+      mkdirSync(join(dotHome, '.gbrain', 'brain.pglite'), { recursive: true });
+      writeFileSync(join(dotHome, '.gbrain', 'config.json'), JSON.stringify({ engine: 'pglite' }));
+      writeFileSync(join(dotHome, '.gbrain', 'brain.pglite', 'sentinel.dat'), 'keep-dot', 'utf8');
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: dotHome,
+        workDir: dotWork,
+        pack: existingPack,
+      })).rejects.toThrow(/overlaps/i);
+      expect(readFileSync(join(dotHome, '.gbrain', 'brain.pglite', 'sentinel.dat'), 'utf8')).toBe('keep-dot');
+
+      // Active PGLite lock fails closed before copying
+      mkdirSync(join(liveDbPath, '.gbrain-lock'), { recursive: true });
+      try {
+        await expect(runGbrainReleaseCheck({
+          gbrainBin: PINNED_GBRAIN,
+          installPath: 'existing',
+          existingBrainHome: existingHome,
+          pack: existingPack,
+        })).rejects.toThrow(/active lock/i);
+      } finally {
+        rmSync(join(liveDbPath, '.gbrain-lock'), { recursive: true, force: true });
+      }
+
+      // Missing --existing-brain-home fails closed
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        pack: existingPack,
+      })).rejects.toThrow(/--existing-brain-home/);
+
+      // Remote/Postgres and remote_mcp configs fail closed in keyless existing mode
+      const remoteHome = join(tmp, 'remote-home');
+      mkdirSync(join(remoteHome, '.gbrain'), { recursive: true });
+      writeFileSync(join(remoteHome, '.gbrain', 'config.json'), JSON.stringify({ engine: 'postgres', database_url: 'postgres://example.invalid/db' }));
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: remoteHome,
+        pack: existingPack,
+      })).rejects.toThrow(/local PGLite/i);
+
+      const remoteMcpHome = join(tmp, 'remote-mcp-home');
+      mkdirSync(join(remoteMcpHome, '.gbrain', 'brain.pglite'), { recursive: true });
+      writeFileSync(join(remoteMcpHome, '.gbrain', 'config.json'), JSON.stringify({ engine: 'pglite', remote_mcp: { mcp_url: 'https://remote.example.invalid/mcp' } }));
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: remoteMcpHome,
+        pack: existingPack,
+      })).rejects.toThrow(/local PGLite/i);
+    } finally {
+      srv.close();
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test('KeylessGbrainMcpSession passes --access read-only and terminates child on initialize error', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-mcp-stub-'));
+    try {
+      const pidFile = join(tmp, 'child.pid');
+      const argsFile = join(tmp, 'child.args.json');
+      const stubBin = join(tmp, 'stub-gbrain.ts');
+      writeFileSync(stubBin, `
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args[0] === '--version') { console.log('gbrain 0.0.0-stub'); process.exit(0); }
+if (args[0] === 'init' || args[0] === 'import' || args[0] === 'doctor') { console.log('{}'); process.exit(0); }
+if (args[0] === 'serve') {
+  writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+  writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(args));
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    for (const line of String(chunk).split('\\n')) {
+      if (!line.trim()) continue;
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'forced init failure' } }) + '\\n');
+      }
+    }
+  });
+  setInterval(() => {}, 10_000);
+}
+`);
+      const { pack } = loadDirectnessCorrectnessPack();
+      const miniPack: DirectnessCorrectnessPack = {
+        ...pack,
+        pack_id: 'stub-init-fail',
+        corpus: [pack.corpus[0]!],
+        questions: [pack.questions[0]!],
+      };
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: stubBin,
+        installPath: 'fresh',
+        pack: miniPack,
+      })).rejects.toThrow(/MCP error -32000/);
+
+      const recordedArgs = JSON.parse(readFileSync(argsFile, 'utf8')) as string[];
+      expect(recordedArgs).toContain('--access');
+      expect(recordedArgs).toContain('read-only');
+
+      const childPid = Number(readFileSync(pidFile, 'utf8').trim());
+      let alive = true;
+      try { process.kill(childPid, 0); } catch { alive = false; }
+      expect(alive).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('hardening and negative-path contracts (Pass 1 review regressions)', () => {
+  test('rejects path-traversal slugs in validatePack and exportCorpusToDir without writing outside outDir', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-trav-'));
+    try {
+      const { pack } = loadDirectnessCorrectnessPack();
+      const badPack = structuredClone(pack);
+      badPack.corpus[0]!.slug = 'notes/../../escape';
+      delete badPack.digest;
+      expect(() => validatePack(badPack, { enforceBuiltinCounts: false })).toThrow(DirectnessPackValidationError);
+
+      const outDir = join(tmp, 'export-root');
+      expect(() => exportCorpusToDir([{
+        slug: 'notes/../../escape',
+        source: 'notes',
+        type: 'note',
+        title: 'T',
+        date: '2026-12-09',
+        body: 'B',
+      }], outDir)).toThrow();
+      expect(existsSync(join(tmp, 'escape.md'))).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('validatePack rejects malformed optional nested fields, invalid regexes, and non-string digest', () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    const base = structuredClone(pack);
+    base.visibility = 'private-opt-in';
+    base.questions = [structuredClone(pack.questions[0]!)];
+    delete base.digest;
+
+    const badPatches: Array<Record<string, unknown>> = [
+      { split_denominator_spec: {} },
+      { expected_any_of: ['not-nested'] },
+      { required_source_facts: [{ source: 'notes' }] },
+      { extract_spec: {} },
+      { forbidden_substrings: ['/[unterminated/'] },
+    ];
+    for (const patch of badPatches) {
+      const mutated = structuredClone(base);
+      Object.assign(mutated.questions[0]!, patch);
+      expect(() => validatePack(mutated, { enforceBuiltinCounts: false })).toThrow(DirectnessPackValidationError);
+    }
+    const nonStringDigest = { ...structuredClone(base), digest: 123 };
+    expect(() => validatePack(nonStringDigest, { enforceBuiltinCounts: false })).toThrow(DirectnessPackValidationError);
+  });
+
+  test('scorer normalizes newlines and en-dashes, catches 19 percent overall, and handles existing-brain multi-source packs', () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    const corpusBySlug = new Map(pack.corpus.map(d => [d.slug.toLowerCase(), d]));
+    const dc002 = pack.questions.find(q => q.id === 'DC-002')!;
+    const dc004 = pack.questions.find(q => q.id === 'DC-004')!;
+    const dc044 = pack.questions.find(q => q.id === 'DC-044')!;
+
+    // Newline-split forbidden phrase must NOT bypass forbidden_substrings
+    const bypass = scoreAnswer(dc044, {
+      question_id: 'DC-044',
+      answer: dc044.gold_answer.replace('.', ', going\ncold.'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(bypass.correctness_pass).toBe(false);
+
+    // En-dash and multiline variants of expected facts must still pass
+    const enDash = scoreAnswer(dc002, {
+      question_id: 'DC-002',
+      answer: dc002.gold_answer.replace('18-person', '18\u2013person'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(enDash.correctness_pass).toBe(true);
+
+    // DC-004 pooled words regex without literal 19% or 19/100
+    const pooledWords = scoreAnswer(dc004, {
+      question_id: 'DC-004',
+      answer: 'Individual meeting notes: 9/10 linked; org imports: 10/90 linked; 19 percent overall; 2 daily summaries excluded [notes/simpson-individual-notes @ 2026-12-08] [docs/simpson-org-imports @ 2026-12-08] [notes/simpson-daily-summaries @ 2026-12-08].',
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(pooledWords.correctness_pass).toBe(false);
+    expect(pooledWords.failure_codes).toContain('simpsons_pooled_denominator');
+
+    // Existing-brain multi-source pack with corpus: [] must pass its gold_answer
+    const existingMsPack: DirectnessCorrectnessPack = {
+      schema: PACK_SCHEMA_VERSION,
+      pack_id: 'existing-ms-pack',
+      version: '1.0.0',
+      visibility: 'private-opt-in',
+      as_of_date: '2026-12-10',
+      brain_mode: 'existing-brain',
+      latency_budgets: { p50_ms: 400, p95_ms: 1500, per_question_default_ms: 2500 },
+      corpus: [],
+      questions: [
+        {
+          id: 'EX-MS-1',
+          stratum: 'multi_source_synthesis',
+          tags: ['multi-source'],
+          question: 'Combine calendar and email status for Project Spruce.',
+          as_of_date: '2026-12-10',
+          required_sources: ['calendar', 'email'],
+          expected_citations: [
+            { slug: 'calendar/spruce-sync', source: 'calendar', date: '2026-12-08' },
+            { slug: 'email/spruce-signoff', source: 'email', date: '2026-12-09' },
+          ],
+          expected_facts: ['approved', '2026-12-09'],
+          forbidden_substrings: [],
+          abstention_expected: false,
+          directness_spec: { max_words: 35, max_chars: 240, answer_first_window_chars: 100, must_lead_with_any_of: ['Approved'] },
+          latency_budget_ms: 2500,
+          gold_answer: 'Approved on 2026-12-09 after the calendar review [calendar/spruce-sync @ 2026-12-08] [email/spruce-signoff @ 2026-12-09].',
+          retrieval_queries: ['Project Spruce'],
+        },
+      ],
+    };
+    const msCard = scorePackRun(existingMsPack, [
+      { question_id: 'EX-MS-1', answer: existingMsPack.questions[0]!.gold_answer, query_latency_ms: 12 },
+    ], { packDigest: 'a'.repeat(64), mode: 'release-check', installPath: 'existing' });
+    expect(msCard.overall_passed).toBe(true);
+    expect(msCard.per_question[0]!.correctness.missing_source_evidence).toEqual([]);
+
+    // Existing-brain answers without retrieved_slugs must still reject fabricated citations
+    const fabCard = scorePackRun(existingMsPack, [
+      { question_id: 'EX-MS-1', answer: `${existingMsPack.questions[0]!.gold_answer} [notes/invented-record @ 2026-12-09]`, query_latency_ms: 12 },
+    ], { packDigest: 'a'.repeat(64), mode: 'answers-file', installPath: 'existing' });
+    expect(fabCard.overall_passed).toBe(false);
+    expect(fabCard.per_question[0]!.correctness.citations_ok).toBe(false);
+    expect(fabCard.per_question[0]!.correctness.fabricated_citations.length).toBeGreaterThan(0);
+
+    // DC-035 must fail when only m=24 is corrupted while ef_construction=128 stays intact
+    const dc035 = pack.questions.find(q => q.id === 'DC-035')!;
+    const badM = scoreAnswer(dc035, {
+      question_id: 'DC-035',
+      answer: dc035.gold_answer.replace('m=24', 'm=999'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(badM.correctness_pass).toBe(false);
+    expect(badM.correctness.missing_expected_facts).toContain('m=24');
+  });
+
+  test('composeGroundedAnswer fails when a superseded slug outranks the active slug or a future doc leaks', () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    const corpusBySlug = new Map(pack.corpus.map(d => [d.slug.toLowerCase(), d]));
+    const dc047 = pack.questions.find(q => q.id === 'DC-047')!;
+    const oldDoc = corpusBySlug.get('docs/fr-api-limit-old')!;
+    const newDoc = corpusBySlug.get('email/fr-api-limit-new')!;
+
+    const outranked = composeGroundedAnswer(dc047, [
+      { rank: 1, slug: oldDoc.slug, title: oldDoc.title, score: 0.99, supersededBy: newDoc.slug, chunkText: oldDoc.body },
+      { rank: 2, slug: newDoc.slug, title: newDoc.title, score: 0.01, supersededBy: null, chunkText: newDoc.body },
+    ], corpusBySlug);
+    expect(outranked.grounded).toBe(false);
+    expect(outranked.answer).toContain('120 rpm');
+
+    // DC-060 future-doc leak guard (with and without extract_spec, and via effectiveDate without corpus)
+    const dc060 = pack.questions.find(q => q.id === 'DC-060')!;
+    const futureDoc = corpusBySlug.get('docs/fr-cutoff-future')!;
+    const leakedWithSpec = composeGroundedAnswer(dc060, [
+      { rank: 1, slug: futureDoc.slug, title: futureDoc.title, score: 1, supersededBy: null, chunkText: futureDoc.body },
+    ], corpusBySlug);
+    expect(leakedWithSpec.grounded).toBe(false);
+    expect(leakedWithSpec.missingSnippets.some(s => s.startsWith('future_leak:'))).toBe(true);
+
+    const dc060NoSpec = { ...dc060, extract_spec: undefined };
+    const leakedNoSpec = composeGroundedAnswer(dc060NoSpec, [
+      { rank: 1, slug: futureDoc.slug, title: futureDoc.title, score: 1, supersededBy: null, chunkText: futureDoc.body },
+    ], corpusBySlug);
+    expect(leakedNoSpec.grounded).toBe(false);
+    expect(leakedNoSpec.missingSnippets.some(s => s.startsWith('future_leak:'))).toBe(true);
+
+    const leakedViaEffectiveDate = composeGroundedAnswer(dc060NoSpec, [
+      { rank: 1, slug: 'docs/opaque-slug-name', title: 'Draft', score: 1, supersededBy: null, chunkText: 'Post-cutoff text', effectiveDate: '2026-12-20' },
+    ]);
+    expect(leakedViaEffectiveDate.grounded).toBe(false);
+    expect(leakedViaEffectiveDate.missingSnippets).toContain('future_leak:docs/opaque-slug-name');
+
+    // No extract_spec branch emits dated citation when corpus/effectiveDate has a date
+    const noSpecQ = { ...dc047, extract_spec: undefined };
+    expect(composeGroundedAnswer(noSpecQ, [], corpusBySlug).grounded).toBe(false);
+    const noSpecComposed = composeGroundedAnswer(noSpecQ, [
+      { rank: 1, slug: newDoc.slug, title: newDoc.title, score: 1, supersededBy: null, chunkText: newDoc.body },
+    ], corpusBySlug);
+    expect(noSpecComposed.grounded).toBe(true);
+    expect(noSpecComposed.answer).toContain(`[${newDoc.slug} @ ${newDoc.date}]`);
+  });
+
+  test('redactScorecard hides private tags and release_check_meta paths; scorePackRun rejects empty baselines and duplicate IDs', () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    const miniPack: DirectnessCorrectnessPack = {
+      ...pack,
+      pack_id: 'private-redact-test',
+      visibility: 'private-opt-in',
+      questions: [{ ...pack.questions[0]!, tags: ['nr-01', 'SECRET_CLIENT_TAG'] }],
+    };
+    expect(() => scorePackRun(miniPack, [
+      { question_id: miniPack.questions[0]!.id, answer: miniPack.questions[0]!.gold_answer, query_latency_ms: 10 },
+    ], {
+      packDigest: 'b'.repeat(64),
+      mode: 'synthetic',
+      baselines: {},
+    })).toThrow(/baselines/i);
+
+    const failingCard = scorePackRun(miniPack, [
+      { question_id: miniPack.questions[0]!.id, answer: 'Wrong answer mentioning filler and missing facts.', query_latency_ms: 50 },
+    ], {
+      packDigest: 'b'.repeat(64),
+      mode: 'release-check',
+      installPath: 'fresh',
+      redactSummary: true,
+      releaseCheckMeta: { gbrain_bin: '/Users/operator/private/gbrain', from_gbrain_bin: '/Users/operator/old/gbrain', keyless_isolation: true },
+    });
+    const serialized = JSON.stringify(failingCard);
+    expect(serialized).not.toContain('SECRET_CLIENT_TAG');
+    expect(serialized).not.toContain('/Users/operator');
+    expect(failingCard.per_question[0]!.tags).toEqual(['nr-01']);
+
+    // Unrounded baseline parity: 120.0025 ms observed vs 100 ms baseline (>20% threshold)
+    const twoQPack: DirectnessCorrectnessPack = {
+      ...pack,
+      pack_id: 'baseline-parity',
+      questions: [pack.questions[0]!, pack.questions[1]!],
+    };
+    const parityCard = scorePackRun(twoQPack, [
+      { question_id: twoQPack.questions[0]!.id, answer: twoQPack.questions[0]!.gold_answer, query_latency_ms: 120.01 },
+      { question_id: twoQPack.questions[1]!.id, answer: twoQPack.questions[1]!.gold_answer, query_latency_ms: 120.0 },
+    ], {
+      packDigest: 'c'.repeat(64),
+      mode: 'synthetic',
+      baselines: { multi_source_synthesis: { rate: 1, n: 2, mean_latency_ms: 100 } },
+    });
+    expect(parityCard.slice_matrix.passed).toBe(parityCard.baseline_regression!.passed);
+
+    // Duplicate candidate answer throws
+    expect(() => scorePackRun(miniPack, [
+      { question_id: miniPack.questions[0]!.id, answer: miniPack.questions[0]!.gold_answer, query_latency_ms: 10 },
+      { question_id: miniPack.questions[0]!.id, answer: miniPack.questions[0]!.gold_answer, query_latency_ms: 10 },
+    ], { packDigest: 'b'.repeat(64), mode: 'synthetic' })).toThrow(/Duplicate candidate answer/);
+  });
+
+  test('loadAnswersFile parses pretty JSON and JSONL and rejects missing latency; CLI rejects missing flag values; validate-data fails on tampered path', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-cli-ans-'));
+    try {
+      const prettyPath = join(tmp, 'pretty.json');
+      writeFileSync(prettyPath, JSON.stringify({ answers: [{ question_id: 'DC-001', answer: 'ok', query_latency_ms: 12 }] }, null, 2));
+      expect(loadAnswersFile(prettyPath)).toHaveLength(1);
+
+      const jsonlPath = join(tmp, 'lines.jsonl');
+      writeFileSync(jsonlPath, '{"question_id":"DC-001","answer":"a","query_latency_ms":5}\n{"question_id":"DC-002","answer":"b","query_latency_ms":8}\n');
+      expect(loadAnswersFile(jsonlPath)).toHaveLength(2);
+
+      const missingLatPath = join(tmp, 'missing-lat.json');
+      writeFileSync(missingLatPath, JSON.stringify([{ question_id: 'DC-001', answer: 'a' }]));
+      expect(() => loadAnswersFile(missingLatPath)).toThrow(/query_latency_ms/);
+
+      // CLI flag validation fails closed
+      expect(() => execFileSync('bun', ['--no-env-file', CLI, '--validate-pack'], { stdio: 'pipe' })).toThrow();
+      expect(() => execFileSync('bun', ['--no-env-file', CLI, '--pack', '--mode', 'synthetic'], { stdio: 'pipe' })).toThrow();
+      expect(() => execFileSync('bun', ['--no-env-file', CLI, '--unknown-flag'], { stdio: 'pipe' })).toThrow();
+
+      // checkDirectnessCorrectness fails on tampered dataset
+      const tamperedPath = join(tmp, 'tampered.json');
+      writeFileSync(tamperedPath, '{"broken":true}');
+      expect(checkDirectnessCorrectness(tamperedPath).failures.length).toBeGreaterThan(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('directnessCorrectnessAdapter recovers from corrupt cached selftest.json', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-nightly-recover-'));
+    try {
+      const suiteDir = join(tmp, 'suites', 'directness-correctness');
+      mkdirSync(suiteDir, { recursive: true });
+      // Write a truncated corrupt selftest.json and valid pre-seeded scorecard.json
+      writeFileSync(join(suiteDir, 'selftest.json'), '{"ok": tru');
+      writeFileSync(join(suiteDir, 'scorecard.json'), JSON.stringify({
+        overall_passed: true,
+        summary: {
+          total_questions: 100,
+          joint_passed: 100,
+          latency: { p50_ms: 40, p95_ms: 100, p50_budget_ok: true, p95_budget_ok: true },
+          by_stratum: STRATA.map(s => ({ stratum: s, total: 20, correctness_passed: 20, directness_passed: 20, latency_passed: 20, joint_passed: 20, correctness_rate: 1, directness_rate: 1, latency_pass_rate: 1, joint_rate: 1, p50_ms: 40, p95_ms: 100 })),
+        },
+        per_question: [],
+      }));
+      const devset = loadDevSet();
+      const suite = devset.suites.find(s => s.id === 'directness-correctness')!;
+      const run: SuiteRun = {
+        suite,
+        digest: 'd',
+        items: suite.items,
+        readers: [null],
+        k: 1,
+      };
+      const res = await directnessCorrectnessAdapter(run, {
+        dir: tmp,
+        night: '2026-12-15',
+        overlayRoot: PINNED_GBRAIN,
+        signal: new AbortController().signal,
+      } as any);
+      expect(res.status).toBe('ran');
+      expect(res.rows.length).toBe(6);
+      expect(res.rows.every(r => r.pass)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('B2 explicit fact tokens catch wrong values on DC-006/DC-007 and accept concise phrasing on DC-020', () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    const corpusBySlug = new Map(pack.corpus.map(d => [d.slug.toLowerCase(), d]));
+    const dc006 = pack.questions.find(q => q.id === 'DC-006')!;
+    const dc007 = pack.questions.find(q => q.id === 'DC-007')!;
+    const dc020 = pack.questions.find(q => q.id === 'DC-020')!;
+
+    // Wrong rollback error rate must FAIL DC-006
+    const bad006 = scoreAnswer(dc006, {
+      question_id: 'DC-006',
+      answer: dc006.gold_answer.replace('1.5%', '99%'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(bad006.correctness_pass).toBe(false);
+    expect(bad006.correctness.missing_expected_facts).toContain('1.5%');
+
+    // Hallucinated region must FAIL DC-007
+    const bad007 = scoreAnswer(dc007, {
+      question_id: 'DC-007',
+      answer: dc007.gold_answer.replace('eu-central-2', 'us-east-999'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(bad007.correctness_pass).toBe(false);
+    expect(bad007.correctness.missing_expected_facts).toContain('eu-central-2');
+
+    // Concise DC-020 phrasing ("quorum-3 replication") must PASS
+    const concise020 = scoreAnswer(dc020, {
+      question_id: 'DC-020',
+      answer: '64 MiB WAL segment, quorum-3 replication, and Omar Darwish as storage SRE lead [docs/ms-bramble-wal-a @ 2026-12-06] [chat/ms-bramble-wal-b @ 2026-12-07] [email/ms-bramble-wal-c @ 2026-12-08].',
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(concise020.joint_pass).toBe(true);
+  });
+
+  test('B3 README minimal private opt-in pack without extract_spec passes --validate-pack and --mode synthetic 100%', () => {
+    const readmeRaw = readFileSync(join(ROOT, 'eval/suites/directness-correctness/README.md'), 'utf8');
+    const jsonBlock = readmeRaw.match(/```json\n([\s\S]*?)\n```/);
+    expect(jsonBlock).not.toBeNull();
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-readme-ex-'));
+    try {
+      const packPath = join(tmp, 'example-pack.json');
+      writeFileSync(packPath, jsonBlock![1]!, 'utf8');
+      const valOut = JSON.parse(execFileSync('bun', ['--no-env-file', CLI, '--validate-pack', packPath], { encoding: 'utf8' }));
+      expect(valOut.ok).toBe(true);
+      const runOut = JSON.parse(execFileSync('bun', ['--no-env-file', CLI, '--mode', 'synthetic', '--pack', packPath], { encoding: 'utf8' }));
+      expect(runOut.overall_passed).toBe(true);
+      expect(runOut.per_question[0].answer).toContain('[notes/example-01 @ 2026-12-08]');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('B5 CLI --baseline fails closed on empty/malformed JSON; nightly rows fail closed on zero-total strata and empty selftest', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-baseline-fail-'));
+    try {
+      for (const [name, payload] of [
+        ['empty-obj.json', '{}'],
+        ['empty-slices.json', '{"slices":{}}'],
+        ['array.json', '[]'],
+        ['zero-stratum.json', JSON.stringify({ summary: { by_stratum: [{ stratum: 'citations', total: 0, joint_rate: 1, mean_ms: 0 }] } })],
+      ] as const) {
+        const p = join(tmp, name);
+        writeFileSync(p, payload, 'utf8');
+        expect(() => execFileSync('bun', ['--no-env-file', CLI, '--mode', 'synthetic', '--baseline', p], { stdio: 'pipe' })).toThrow();
+      }
+
+      const devset = loadDevSet();
+      const suite = devset.suites.find(s => s.id === 'directness-correctness')!;
+      const run: SuiteRun = { suite, digest: 'd', items: suite.items, readers: [null], k: 1 };
+      const ctx = { night: '2026-12-15', ref: 'main', sha: 'abc' };
+      const emptyCard = {
+        overall_passed: true,
+        summary: {
+          latency: { p50_ms: 10, p95_ms: 20, p50_budget_ok: true, p95_budget_ok: true },
+          by_stratum: STRATA.map(s => ({
+            stratum: s, total: 0, correctness_passed: 0, directness_passed: 0, latency_passed: 0, joint_passed: 0,
+            correctness_rate: 1, directness_rate: 1, latency_pass_rate: 1, joint_rate: 1, p50_ms: 0, p95_ms: 0,
+          })),
+        },
+        per_question: [],
+      };
+      const rows = directnessCorrectnessRows(run, ctx, emptyCard, { ok: true, total: 0, passed: 0, failed: 0 });
+      expect(rows.length).toBe(6);
+      expect(rows.every(r => !r.pass)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('strict schema parity, scorer citation/apostrophe precision, and YAML escaping', () => {
+    const { pack } = loadDirectnessCorrectnessPack();
+    const corpusBySlug = new Map(pack.corpus.map(d => [d.slug.toLowerCase(), d]));
+
+    // Unknown keys, invalid calendar dates, contradictory bounds, and broken rendered_answer all fail closed
+    const base = structuredClone(pack);
+    base.visibility = 'private-opt-in';
+    base.questions = [structuredClone(pack.questions[0]!)];
+    delete base.digest;
+
+    const typoQ = structuredClone(base);
+    (typoQ.questions[0] as any).stale_substring = ['old'];
+    expect(() => validatePack(typoQ, { enforceBuiltinCounts: false })).toThrow(/unknown property/i);
+
+    const badDate = structuredClone(base);
+    badDate.as_of_date = '2026-02-31';
+    expect(() => validatePack(badDate, { enforceBuiltinCounts: false })).toThrow(/calendar date/i);
+
+    const badBounds = structuredClone(base);
+    badBounds.questions[0]!.directness_spec.min_words = 50;
+    badBounds.questions[0]!.directness_spec.max_words = 20;
+    expect(() => validatePack(badBounds, { enforceBuiltinCounts: false })).toThrow(/min_words/i);
+
+    const badRendered = structuredClone(base);
+    badRendered.questions[0]!.extract_spec!.rendered_answer = 'Great question! Definitely completely wrong answer.';
+    expect(() => validatePack(badRendered, { enforceBuiltinCounts: false, verifyGoldAnswers: true })).toThrow(/rendered_answer/i);
+
+    // Bracketed numeric ratios like [9/10] must NOT trigger fabricated_citation
+    const dc004 = pack.questions.find(q => q.id === 'DC-004')!;
+    const bracketRatio = scoreAnswer(dc004, {
+      question_id: 'DC-004',
+      answer: dc004.gold_answer.replace('9/10', '[9/10]'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(bracketRatio.correctness.fabricated_citations).toEqual([]);
+
+    // Multi-citation require_date (DC-022) must require date on BOTH citations
+    const dc022 = pack.questions.find(q => q.id === 'DC-022')!;
+    const mutated022 = dc022.gold_answer.replace('[notes/nr05-candidate-nadia @ 2026-12-05]', '[notes/nr05-candidate-nadia]');
+    expect(mutated022).not.toBe(dc022.gold_answer);
+    const missingSecondDate = scoreAnswer(dc022, {
+      question_id: 'DC-022',
+      answer: mutated022,
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(missingSecondDate.correctness.citations_ok).toBe(false);
+
+    // Curly apostrophe normalization on abstention and filler detection
+    const dc078 = pack.questions.find(q => q.id === 'DC-078')!;
+    const curlyAbstain = scoreAnswer(dc078, {
+      question_id: 'DC-078',
+      answer: dc078.gold_answer.replace('Cannot confirm', 'Can\u2019t confirm'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(curlyAbstain.correctness.abstention_ok).toBe(true);
+
+    const curlyFiller = scoreAnswer(dc078, {
+      question_id: 'DC-078',
+      answer: `It\u2019s worth noting that ${dc078.gold_answer}`,
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(curlyFiller.directness.no_filler_ok).toBe(false);
+
+    // exportCorpusToDir escapes doc.type in YAML frontmatter
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-yaml-esc-'));
+    try {
+      exportCorpusToDir([{
+        slug: 'notes/yaml-safe',
+        source: 'notes',
+        type: 'note',
+        title: 'Safe',
+        date: '2026-12-09',
+        body: 'Body.',
+        links: [{ target: 'notes/other', relation: 'rel|pipe', note: 'a\nb' }],
+      }], tmp);
+      const md = readFileSync(join(tmp, 'notes/yaml-safe.md'), 'utf8');
+      expect(md).toContain('type: "note"');
+      expect(md).toContain('rel\\|pipe');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

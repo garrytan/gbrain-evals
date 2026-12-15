@@ -176,8 +176,18 @@ function toolContract(): Suite {
   };
 }
 
+function directnessCorrectness(): Suite {
+  const items = ['multi_source_synthesis', 'citations', 'freshness', 'abstention', 'latency', 'selftest'];
+  return {
+    id: 'directness-correctness', kind: 'smoke', scoring: 'deterministic',
+    about: 'Keyless 100-question Directness & Correctness clean-room synthetic benchmark (multi-source synthesis, citations, freshness, abstention, latency, NR-01..NR-06, split-population denominators) plus planted-bug selftest',
+    source: 'eval/suites/directness-correctness/dataset.json (built with the suite)',
+    items: items.map(id => ({ id, role: 'headroom' as const })),
+  };
+}
+
 export function buildDevSet(): DevSet {
-  const suites = [cat40(), refreshBarrier(), refusedWrite(), concurrencyTrials(), systemSmokes(), lme(), beam(), toolContract()];
+  const suites = [cat40(), refreshBarrier(), refusedWrite(), concurrencyTrials(), systemSmokes(), lme(), beam(), toolContract(), directnessCorrectness()];
   const body = { version: 2, readers: [...READERS], k: { agent: 3, qa: 1, replay: 1, trials: 1, smoke: 1 }, suites,
     reserved: [
       'paired exact and paraphrase forms on the same gold page (gap-map generator), after it passes the live-recall check',

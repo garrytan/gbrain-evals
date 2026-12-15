@@ -40,6 +40,7 @@ import { DEFAULT_DATASET_PATH as SESSION_START_DATASET_PATH, SessionStartDataset
 import { DEFAULT_DATASET_PATH as FIXED_CARD_DATASET_PATH, FixedCardDatasetValidationError, loadFixedCardDataset } from '../benchmarks/fixed-card-synthesize/loader.ts';
 import { DEFAULT_FIXTURE_DIR as HARNESS_LOADING_FIXTURE_DIR, FixtureValidationError as HarnessLoadingFixtureValidationError, loadFixture as loadHarnessLoadingFixture } from './harness-loading-registry.ts';
 import { STAGE0B_FIXTURE_DIR as HARNESS_LOADING_V2_FIXTURE_DIR } from './harness-loading-v2.ts';
+import { DEFAULT_DATASET_PATH as DIRECTNESS_CORRECTNESS_DATASET_PATH, DirectnessPackValidationError, loadDirectnessCorrectnessPack } from '../suites/directness-correctness/loader.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -374,8 +375,51 @@ export function checkHarnessLoadingRegistryV2(dir = join(REPO_ROOT, HARNESS_LOAD
 
 // ─── CLI ────────────────────────────────────────────────────────────
 
+// ─── 14. directness-correctness ─────────────────────────────────────
+
+export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET_PATH): CheckResult {
+  const failures: string[] = [];
+  try {
+    loadDirectnessCorrectnessPack(path, {
+      enforceBuiltinCounts: true,
+      verifyCommittedHash: true,
+      verifyGoldAnswers: true,
+    });
+  } catch (err) {
+    if (err instanceof DirectnessPackValidationError) {
+      failures.push(...err.problems);
+    } else {
+      failures.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  const suiteDir = join(REPO_ROOT, 'eval/suites/directness-correctness');
+  if (existsSync(suiteDir)) {
+    const scanDir = (dir: string, relPrefix: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = join(dir, entry.name);
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isDirectory()) {
+          scanDir(full, rel);
+          continue;
+        }
+        if (!entry.name.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>;
+          if (parsed?.visibility === 'private-opt-in') {
+            failures.push(`private-opt-in pack committed under eval/suites/directness-correctness/${rel}`);
+          }
+        } catch (err) {
+          failures.push(`invalid or unreadable JSON file under eval/suites/directness-correctness/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    };
+    scanDir(suiteDir, '');
+  }
+  return { check: 'directness-correctness', failures, warnings: [] };
+}
+
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry(), checkHarnessLoadingRegistryV2()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry(), checkHarnessLoadingRegistryV2(), checkDirectnessCorrectness()];
 }
 
 if (import.meta.main) {

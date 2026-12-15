@@ -29,6 +29,7 @@ checks that nothing changed.
 | `lme-s-hard` | LongMemEval-S questions a frontier reader on gbrain got wrong, plus canaries | judge |
 | `beam-1m-hard` | Every answerable question of the eight public BEAM-1M dev conversations whose items are support-checked: 126 questions, supported or partial in [the answerability classes](#the-sota-loop-answerability-attribution-and-the-fix-list) | judge |
 | `tool-contract-replay` | Each model family's recorded tool calls replayed keyless through gbrain's rollout, write-capture and MCP paths | deterministic |
+| `directness-correctness` | 100-question clean-room synthetic benchmark covering multi-source synthesis, citations, freshness, abstention, latency, NR-01..NR-06, split-population denominators, and planted-bug selftest ([suite README](../eval/suites/directness-correctness/README.md)) | deterministic |
 
 The seven system smokes cover the places where gbrain master broke in the 30 days before the check was built:
 upgrading from the previous night's commit, upgrading from an old release, an ingest retried across an upgrade,
@@ -42,8 +43,8 @@ why.
 
 Each invocation runs one gbrain ref (`--ref master`, `--ref stable` or a commit) at one tier:
 
-- **nightly** runs the keyless suites that are cheap to repeat every night: `tool-contract-replay`,
-  `concurrent-writers` and `system-smokes`.
+- **nightly** runs the four keyless suites that are cheap to repeat every night: `tool-contract-replay`,
+  `concurrent-writers`, `system-smokes` and `directness-correctness`.
 - **matrix** runs every suite with both frontier readers, `claude-opus-5-5` and `gemini-4-neon`, the two write-agent
   suites (`refresh-barrier-agents` and `refused-write-agents`) included, so those run once a week. On matrix nights the
   report also compares master with stable, unless stable is close to master: when gbrain has two or fewer release
@@ -53,8 +54,8 @@ Each invocation runs one gbrain ref (`--ref master`, `--ref stable` or a commit)
 - **bisect** reruns one suite's firing items on one commit. [`bisect.ts`](../eval/runner/nightly/bisect.ts) drives it
   (see [Find the commit that broke something](#find-the-commit-that-broke-something)).
 
-`--suites`, `--items`, `--readers` and `--k` narrow or override a tier's plan. Keyless suites (the replay, the trials
-and the smokes) never call a model, so they run without keys on every tier.
+`--suites`, `--items`, `--readers` and `--k` narrow or override a tier's plan. Keyless suites (the replay, the trials,
+the smokes and `directness-correctness`) never call a model, so they run without keys on every tier.
 
 `--ref stable` is gbrain's soaked release, the commit its `stable` tag points to (`latest-stable` is the alpha
 channel). The runner reads the tag from the gbrain clone's `origin` when a night starts, with `git ls-remote`, and
@@ -72,8 +73,8 @@ A reader is the model that answers or acts in a suite. The matrix and smoke tier
 reader. The dev set file still names `claude-opus-5-5` and `gpt-6.1-sol`, the readers its items were selected from,
 and a run with no tier readers (a bisect without `--reader`) falls back to them.
 
-k is the number of trials per item. Agent suites run each item 3 times; QA suites, the replay, the trials and the
-smokes run once, and the smoke tier runs everything once. One exception: Cat 40 world M's stable leg runs each item
+k is the number of trials per item. Agent suites run each item 3 times; QA suites, the replay, the trials, the
+smokes and `directness-correctness` run once, and the smoke tier runs everything once. One exception: Cat 40 world M's stable leg runs each item
 once (`stable_trials` in its suite config) while master keeps 3, so master and stable are compared at pass^1 over all
 trials and no strong flip is filed between them. The QA suites are judged across model families, so no judge
 grades its own family: GPT-6.3 Astra judges every family's answers except OpenAI's, which Claude Opus 5.5 judges (so
@@ -412,6 +413,12 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-15: Add keyless directness-correctness suite to the nightly tier
+
+Adds the deterministic keyless `directness-correctness` suite (5 stratified benchmark dimensions plus planted-bug
+`--selftest`, [suite README](../eval/suites/directness-correctness/README.md)) to `devset-v2.json` and the
+`nightly` tier, bringing the nightly tier to four keyless suites without changing any existing suite digest.
 
 ### 2026-12-11: Move nightly QA and Cat 40 world M cross-family OpenAI judge to gpt-6.3-astra
 

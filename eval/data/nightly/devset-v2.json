@@ -1624,6 +1624,39 @@
           "role": "headroom"
         }
       ]
+    },
+    {
+      "id": "directness-correctness",
+      "kind": "smoke",
+      "scoring": "deterministic",
+      "about": "Keyless 100-question Directness & Correctness clean-room synthetic benchmark (multi-source synthesis, citations, freshness, abstention, latency, NR-01..NR-06, split-population denominators) plus planted-bug selftest",
+      "source": "eval/suites/directness-correctness/dataset.json (built with the suite)",
+      "items": [
+        {
+          "id": "multi_source_synthesis",
+          "role": "headroom"
+        },
+        {
+          "id": "citations",
+          "role": "headroom"
+        },
+        {
+          "id": "freshness",
+          "role": "headroom"
+        },
+        {
+          "id": "abstention",
+          "role": "headroom"
+        },
+        {
+          "id": "latency",
+          "role": "headroom"
+        },
+        {
+          "id": "selftest",
+          "role": "headroom"
+        }
+      ]
     }
   ],
   "reserved": [
@@ -1631,5 +1664,5 @@
     "per-family tool-call shape fuzzer (gap-map generator), after the same check",
     "tasks mined from real misses"
   ],
-  "digest": "cd598f33a5a71d4b9fe1bc0631efadc1b19ba1b8ad4fb8cafdd2dcc8eb42edc4"
+  "digest": "f95fbdb8c3582a0e0a4f473e3d360f1ab87e02f8f99345b54336f20a3de2890c"
 }
