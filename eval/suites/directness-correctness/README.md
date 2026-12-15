@@ -10,7 +10,7 @@ The built-in dataset ([dataset.json](dataset.json)) holds exactly 100 questions 
 2. **`citations` (DC-021 to DC-040):** Verifies exact `[slug @ YYYY-MM-DD]` source and date provenance. Rejects missing citations, fabricated out-of-corpus slugs, and wrong-date provenance (including NR-01 ingestion-time vs actual meeting-date checks, NR-05 profile-gap ranking, and NR-06 `new` top-N entrant labels vs fabricated overnight gains).
 3. **`freshness` (DC-041 to DC-060):** Tests dated supersessions, valid-as-of cutoffs (excluding post-cutoff future drafts), NR-03 emerging recorded co-attendance positive and negative controls, NR-04 14-day attendance gap wording (`no shared meetings recorded in 14 days; other contact unknown`, rejecting `going cold` or `needs outreach`), and NR-06 intentionally retired ingestion partitions.
 4. **`abstention` (DC-061 to DC-080):** Tests unconfirmed calendar invitees and email CC recipients vs verified attendees, ambiguous same-name identity collisions flagged for identity review rather than auto-merged, group-chat noise, zero-denominator insufficient-evidence reporting, deleted/future/undated record exclusions, NR-05 empty-queue abstention and suppressed/contact-import exclusions, NR-06 unchanged-snapshot suppression, and absent facts.
-5. **`latency` (DC-081 to DC-100):** Tracks per-question and aggregate p50/p95 retrieval and evaluation latency budgets under strict word, character, line, mention, and unsolicited-dump caps.
+5. **`latency` (DC-081 to DC-100):** Enforces per-question and aggregate p50/p95 query latency budgets (while recording scorer evaluation overhead separately) under strict word, character, line, mention, and unsolicited-dump caps.
 
 ## Separate and joint scoring
 
@@ -27,7 +27,15 @@ Note on keyless `--mode release-check`: without a live LLM, the release-check ad
 Run the planted-bug self-test (proves the scorer catches bloated-but-correct answers, direct-but-stale answers, missing/fabricated/wrong-date citations, abstention guessing, single-source partial synthesis, latency breaches, Simpson's-paradox pooled denominators, NR-01 through NR-06 regressions, and private pack schema/redaction guards):
 
 ```bash
+bun run eval:directness-correctness -- --selftest
+# or directly:
 bun eval/suites/directness-correctness/cli.ts --selftest
+```
+
+Verify or regenerate the committed synthetic dataset deterministically:
+
+```bash
+bun eval/suites/directness-correctness/build-dataset.ts --check
 ```
 
 Run the offline synthetic benchmark or score pre-recorded candidate answers:
@@ -37,7 +45,7 @@ bun eval/suites/directness-correctness/cli.ts --mode synthetic --json-out eval/r
 bun eval/suites/directness-correctness/cli.ts --mode synthetic --answers /path/to/answers.jsonl --json-out eval/reports/dc-answers.json
 ```
 
-Run the fresh-install and upgrade release checks against a local `gbrain` binary or checkout (keyless, isolated `GBRAIN_HOME`, zero network calls):
+Run the fresh-install and upgrade release checks against a local `gbrain` binary or checkout (keyless, isolated `GBRAIN_HOME`, zero network calls; pass optional `--work-dir <dir>` to stage scratch under `<dir>/dc-release-check-run` instead of a temp directory):
 
 ```bash
 # Fresh install path
@@ -60,7 +68,7 @@ bun eval/suites/directness-correctness/cli.ts \
 
 ## Private opt-in pack contract (`--pack <path>`)
 
-Operators can evaluate a local private pack through the exact same fail-closed validator, scorer, and scorecard format without committing private data to git. Never commit a `visibility: "private-opt-in"` file to this repository; `bun run validate` rejects any tracked private pack under this directory.
+Operators can evaluate a local private pack through the exact same fail-closed validator, scorer, and scorecard format without committing private data to git. Never store a `visibility: "private-opt-in"` file inside this repository; `bun run validate` recursively rejects any `.json` private pack (or invalid JSON file) on disk under `eval/suites/directness-correctness/`.
 
 - **Schema:** [directness-correctness-pack.schema.json](../../schemas/directness-correctness-pack.schema.json) (`gbrain-evals/directness-correctness-pack/v1`).
 - **Validate locally before running:**
@@ -142,7 +150,7 @@ Clean-room synthetic example of a minimal private opt-in pack:
 
 ## CI and nightly integration
 
-- **CI validation:** [validate-data.ts](../../runner/validate-data.ts) checks dataset schema, 100-question stratified counts, pinned SHA-256 digest, clean-room hygiene, gold baseline pass, and absence of tracked private packs on every `bun run validate`.
+- **CI validation:** [validate-data.ts](../../runner/validate-data.ts) checks dataset schema, 100-question stratified counts, pinned SHA-256 digest, clean-room hygiene, gold baseline pass, and absence of any `.json` private pack on disk under `eval/suites/directness-correctness/` on every `bun run validate`.
 - **Regression lane:** Registered in [eval/lanes/registry.json](../../lanes/registry.json) as `directness-correctness-keyless` (`keyless_ci: true`).
 - **Nightly keyless check:** Registered in [eval/runner/nightly/select-devset.ts](../../runner/nightly/select-devset.ts) and [eval/runner/nightly/run.ts](../../runner/nightly/run.ts) (`TIERS.nightly`) as `directness-correctness`, running `--selftest` and `--mode release-check --install-path fresh` against the nightly `gbrain` overlay under strict `keylessEnv` isolation.
 
