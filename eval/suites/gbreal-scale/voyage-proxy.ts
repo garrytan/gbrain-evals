@@ -81,8 +81,8 @@ function estimateVoyageRequestTokens(endpoint: SupportedVoyageEndpoint, body: Re
 } | null {
   const model = typeof body.model === 'string' ? body.model.trim() : '';
   if (endpoint === '/embeddings') {
-    const ratePerMTok = KNOWN_EMBED_RATES[model];
-    if (ratePerMTok === undefined) return null;
+    if (!Object.hasOwn(KNOWN_EMBED_RATES, model)) return null;
+    const ratePerMTok = KNOWN_EMBED_RATES[model]!;
     const input = body.input;
     const arr = Array.isArray(input) ? input : typeof input === 'string' ? [input] : [];
     let chars = 0;
@@ -90,8 +90,8 @@ function estimateVoyageRequestTokens(endpoint: SupportedVoyageEndpoint, body: Re
     const estTokens = Math.max(64, Math.ceil(chars / 2));
     return { itemCount: arr.length, estTokens, ratePerMTok, model };
   }
-  const ratePerMTok = KNOWN_RERANK_RATES[model];
-  if (ratePerMTok === undefined) return null;
+  if (!Object.hasOwn(KNOWN_RERANK_RATES, model)) return null;
+  const ratePerMTok = KNOWN_RERANK_RATES[model]!;
   const q = typeof body.query === 'string' ? body.query : '';
   const docs = Array.isArray(body.documents) ? body.documents : [];
   let chars = q.length * Math.max(1, docs.length);

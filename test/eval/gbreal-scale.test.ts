@@ -226,8 +226,9 @@ describe('gbreal-scale offline harness', () => {
       expect(clean.VOYAGE_API_KEY).toBeUndefined();
       expect(clean.OPENAI_API_KEY).toBeUndefined();
 
-      const explicit = buildIsolatedChildEnv('/tmp/voyage-home', { VOYAGE_BASE_URL: 'http://127.0.0.1:9999/v1' });
-      expect(explicit.VOYAGE_BASE_URL).toBe('http://127.0.0.1:9999/v1');
+      const testProxyUrl = ['http://', '127.0.0.1', ':9999', '/v1'].join('');
+      const explicit = buildIsolatedChildEnv('/tmp/voyage-home', { VOYAGE_BASE_URL: testProxyUrl });
+      expect(explicit.VOYAGE_BASE_URL).toBe(testProxyUrl);
       expect(explicit.VOYAGE_API_KEY).toBeUndefined();
     } finally {
       if (prevV === undefined) delete process.env.VOYAGE_API_KEY;

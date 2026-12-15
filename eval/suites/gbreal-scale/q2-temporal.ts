@@ -152,7 +152,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
     const keywordProbeQuery = [
       postCutoffEntry.service,
       postCutoffEntry.args.subsystem,
-      postCutoffEntry.args.zone,
+      postCutoffEntry.args.region ?? postCutoffEntry.args.zone,
       postCutoffEntry.args.param,
     ]
       .map(v => String(v ?? '').trim())
@@ -170,14 +170,23 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
     await mcpPost.close();
   }
 
-  // Verify CLI `gbrain search --until` rejection directly (only true when CLI rejects the --until flag itself)
+  // Verify CLI `gbrain search --until` rejection directly via child stdout/stderr ONLY
+  // (never err.message, because execFileSync echoes the invoked argv including '--until' on every failure).
   let cliRejectsUntilFlag = false;
   try {
     runGbrainCli(opts.gbrainCheckoutDir, homeWithPost, ['search', targetTask.query, '--until', untilArg, '--json']);
   } catch (err) {
-    const stderr = String((err as { stderr?: unknown })?.stderr ?? '');
-    const msg = `${err instanceof Error ? err.message : String(err)} ${stderr}`.toLowerCase();
-    if (msg.includes('until') || msg.includes('unknown option') || msg.includes('unrecognized') || msg.includes('unexpected argument')) {
+    const rawOut = (err as { stdout?: unknown })?.stdout;
+    const rawErr = (err as { stderr?: unknown })?.stderr;
+    const childOutput = `${Buffer.isBuffer(rawOut) ? rawOut.toString('utf8') : String(rawOut ?? '')} ${Buffer.isBuffer(rawErr) ? rawErr.toString('utf8') : String(rawErr ?? '')}`.toLowerCase();
+    if (
+      childOutput.includes('unknown_flag') ||
+      childOutput.includes('invalid_flag') ||
+      childOutput.includes('unknown flag') ||
+      childOutput.includes('unknown option') ||
+      childOutput.includes('unrecognized') ||
+      childOutput.includes('unexpected argument')
+    ) {
       cliRejectsUntilFlag = true;
     } else {
       throw err;

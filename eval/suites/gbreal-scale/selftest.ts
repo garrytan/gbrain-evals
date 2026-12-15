@@ -338,7 +338,7 @@ export async function runGbrealSelftest(opts: { gbrainCheckoutDir?: string } = {
         throw new Error(`Fenced JSON recovery failed: ${JSON.stringify(p2)}`);
       }
       const p3 = parseStructuredAnswer('not json at all');
-      if (!p3.jsonParseFailed || p3.answerToken !== JSON_PARSE_FAILED_TOKEN || p3.answerToken === ABSTAIN_TOKEN) {
+      if (!p3.jsonParseFailed || p3.answerToken !== JSON_PARSE_FAILED_TOKEN) {
         throw new Error(`Malformed JSON must return unmatchable sentinel, never ABSTAIN_TOKEN: ${JSON.stringify(p3)}`);
       }
       const payload = parseGbrainSearchPayload(JSON.stringify({

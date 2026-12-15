@@ -5,7 +5,7 @@
  *
  * Re-reads frozen compressed trial records (records/trials.jsonl.gz), verifies
  * SHA-256 integrity, enforces 1,728/1,728 unique (model, gbrainArm, taskId)
- * tuples (864 Half 1 + 864 Half 2), cross-arm corpusHash parity, 0 leakage /
+ * tuples (864 Half 1 + 864 Half 2), 100% cross-model retrieval packet parity, 0 leakage /
  * 0 cutoff violations, non-degraded Voyage vector+rerank execution on every
  * query-voyage trial, regenerates all 8 locked v2 main fixtures, re-grades
  * every trial via gradeTrialArtifact(), and asserts exact parity with
@@ -165,7 +165,7 @@ for (const scale of HISTORY_SCALES) {
   }
 }
 
-// 2. Enforce 1,728/1,728 tuple uniqueness, corpusHash parity, non-degraded Voyage, and exact deterministic re-grading
+// 2. Enforce 1,728/1,728 tuple uniqueness, cross-model retrieval packet parity, non-degraded Voyage, and exact deterministic re-grading
 const seenTuples = new Set<string>();
 const corpusHashByKey = new Map<string, string>();
 let regradedMatches = 0;
