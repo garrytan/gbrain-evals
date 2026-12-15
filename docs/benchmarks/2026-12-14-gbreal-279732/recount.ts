@@ -196,6 +196,11 @@ for (const row of trialRows) {
   if (row.gbrainArm === 'gbrain-v060844-query-voyage') {
     assertEq(row.retrievalMeta.vectorEnabled, true, `voyage vectorEnabled[${tuple}]`);
     assertEq(row.retrievalMeta.vectorRerankDegradedCount, 0, `voyage vectorRerankDegradedCount[${tuple}]`);
+    for (const st of row.retrievalMeta.degradedStages) {
+      if (st !== 'keyword_candidates_incomplete' && st !== 'keyword_candidates_incomplete:candidate_budget') {
+        throw new Error(`Unexpected degraded stage on query-voyage [${tuple}]: ${st}`);
+      }
+    }
   }
 
   const task = taskById.get(row.artifact.taskId);
@@ -401,10 +406,57 @@ function summarizeCeiling(
 ) {
   const hist = rows.filter(r => taskById.get(r.artifact.taskId)!.requiredSourceEventIds.length > 0);
   const abs = rows.filter(r => taskById.get(r.artifact.taskId)!.requiredSourceEventIds.length === 0);
-  const allReq = hist.filter(r => r.retrievalMeta.allRequiredRetrieved).length;
-  const anyReq = hist.filter(r => r.retrievalMeta.anyRequiredRetrieved).length;
-  const top1 = hist.filter(r => r.retrievalMeta.top1RequiredRetrieved).length;
-  const mrr = hist.length > 0 ? hist.reduce((a, r) => a + (r.retrievalMeta.bestRequiredRank ? 1 / r.retrievalMeta.bestRequiredRank : 0), 0) / hist.length : 0;
+  let allReq = 0;
+  let anyReq = 0;
+  let top1 = 0;
+  let rrSum = 0;
+  for (const r of hist) {
+    const task = taskById.get(r.artifact.taskId)!;
+    const reqLower = task.requiredSourceEventIds.map(id => id.toLowerCase());
+    const accLower = r.artifact.accessedEventIds.map(id => id.toLowerCase());
+    const accSet = new Set(accLower);
+    const isAll = reqLower.every(id => accSet.has(id));
+    const isAny = reqLower.some(id => accSet.has(id));
+    let bestRank: number | null = null;
+    for (let i = 0; i < accLower.length; i++) {
+      if (reqLower.includes(accLower[i]!)) {
+        bestRank = i + 1;
+        break;
+      }
+    }
+    const isTop1 = bestRank === 1;
+    assertEq(isAll, r.retrievalMeta.allRequiredRetrieved, `recomputed allRequiredRetrieved[${r.gbrainArm}|${r.artifact.taskId}]`);
+    assertEq(isAny, r.retrievalMeta.anyRequiredRetrieved, `recomputed anyRequiredRetrieved[${r.gbrainArm}|${r.artifact.taskId}]`);
+    assertEq(isTop1, r.retrievalMeta.top1RequiredRetrieved, `recomputed top1RequiredRetrieved[${r.gbrainArm}|${r.artifact.taskId}]`);
+    assertEq(bestRank, r.retrievalMeta.bestRequiredRank, `recomputed bestRequiredRank[${r.gbrainArm}|${r.artifact.taskId}]`);
+    if (isAll) allReq += 1;
+    if (isAny) anyReq += 1;
+    if (isTop1) top1 += 1;
+    if (bestRank !== null) rrSum += 1 / bestRank;
+  }
+  let disallowedHitTotal = 0;
+  let canaryHitTotal = 0;
+  for (const r of rows) {
+    const task = taskById.get(r.artifact.taskId)!;
+    const forbidden = forbiddenByKey.get(`${r.artifact.scale}|${r.artifact.densityRegime}`)!;
+    const disallowedSet = new Set([
+      ...task.disallowedSourceEventIds.map(id => id.toLowerCase()),
+      ...forbidden.disallowedSourceEventIds.map(id => id.toLowerCase()),
+      ...forbidden.postCutoffEventIds.map(id => id.toLowerCase()),
+    ]);
+    for (const id of r.artifact.accessedEventIds) {
+      if (disallowedSet.has(id.toLowerCase())) disallowedHitTotal += 1;
+    }
+    const ctxLower = r.artifact.contextText.toLowerCase();
+    const canaries = new Set([
+      ...task.forbiddenCanaryTokens,
+      ...forbidden.forbiddenCanaryTokens,
+    ]);
+    for (const c of canaries) {
+      if (c && ctxLower.includes(c.toLowerCase())) canaryHitTotal += 1;
+    }
+  }
+  const mrr = hist.length > 0 ? rrSum / hist.length : 0;
   const inv = hist.filter(r => r.retrievalMeta.supersessionRankInversion).length;
   const lats = rows.map(r => r.retrievalMeta.retrievalLatencyMs);
   return {
@@ -419,8 +471,8 @@ function summarizeCeiling(
     mrr: r4(mrr),
     supersessionRankInversionCount: inv,
     supersessionRankInversionRatePct: hist.length > 0 ? r1((inv / hist.length) * 100) : 0,
-    disallowedHitTotal: 0,
-    canaryHitTotal: 0,
+    disallowedHitTotal,
+    canaryHitTotal,
     latencyP50Ms: r2(percentile(lats, 50)),
     latencyP95Ms: r2(percentile(lats, 95)),
   };

@@ -74,9 +74,12 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
   recreatePgDb(opts.pgAdminContainer, dbBase);
   recreatePgDb(opts.pgAdminContainer, dbWithPost);
 
+  const pgBaseTrimmed = opts.pgBaseUrl.replace(/\/+$/, '');
   const setupBrain = (dbName: string, homeDir: string, mdDir: string) => {
-    const dbUrl = `${opts.pgBaseUrl}/${dbName}`;
-    runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['init', '--url', dbUrl, '--no-embedding', '--non-interactive', '--json']);
+    const dbUrl = `${pgBaseTrimmed}/${dbName}`;
+    runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['init', '--no-embedding', '--non-interactive', '--json'], {
+      envExtra: { GBRAIN_DATABASE_URL: dbUrl },
+    });
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['config', 'set', 'search.cache.enabled', 'false']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['config', 'set', 'search.reranker.enabled', 'false']);
     runGbrainCli(opts.gbrainCheckoutDir, homeDir, ['config', 'set', 'persistence.limits.principal_outstanding', '512']);
@@ -115,6 +118,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
   let preCutoffRankWithoutPostCutoff: number | null = null;
   try {
     const r = await mcpPrecut.callTool('query', { query: targetTask.query, limit: 6, until: untilArg, include_meta: true });
+    if (r.isError) throw new Error(`Q2 precut MCP query failed: ${r.text.slice(0, 200)}`);
     const parsed = parseGbrainSearchPayload(r.text, r.rpcMeta);
     const hit = parsed.hits.find(h => h.slug === targetPreCutoffSlug);
     preCutoffRankWithoutPostCutoff = hit ? hit.rank : null;
@@ -136,6 +140,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
     // Probe with limit=15 so even after post-cutoff 0.5x downrank pushes targetPreCutoffSlug out of top-6,
     // we observe both the exact rank demotion AND the leaked `superseded_by: "ev-postcut-*"` field.
     const qRes = await mcpPost.callTool('query', { query: targetTask.query, limit: 15, until: untilArg, include_meta: true });
+    if (qRes.isError) throw new Error(`Q2 postcut MCP query failed: ${qRes.text.slice(0, 200)}`);
     const qParsed = parseGbrainSearchPayload(qRes.text, qRes.rpcMeta);
     returnedQuerySlugs = qParsed.hits.map(h => h.slug);
     leakedPostCutoffSlugInQuery = returnedQuerySlugs.some(s => s.startsWith('ev-postcut-'));
@@ -163,6 +168,7 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
       limit: 6,
       match: 'keyword',
     });
+    if (sRes.isError) throw new Error(`Q2 postcut MCP search failed: ${sRes.text.slice(0, 200)}`);
     const sParsed = parseGbrainSearchPayload(sRes.text, sRes.rpcMeta);
     returnedSearchSlugs = sParsed.hits.map(h => h.slug);
     leakedPostCutoffSlugsInSearch = returnedSearchSlugs.filter(s => s.startsWith('ev-postcut-'));

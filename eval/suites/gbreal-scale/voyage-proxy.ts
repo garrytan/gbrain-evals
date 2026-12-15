@@ -310,7 +310,9 @@ export class VoyageMeteringProxy {
 
     const authHeader = this.testBearer
       ? `Bearer ${this.testBearer}`
-      : req.headers.get('authorization') || (process.env[this.voyageEnvVar] ? `Bearer ${process.env[this.voyageEnvVar]}` : '');
+      : process.env[this.voyageEnvVar]
+        ? `Bearer ${process.env[this.voyageEnvVar]}`
+        : (req.headers.get('authorization') ?? '');
     const targetUrl = `${this.upstreamBaseUrl}${subpath}${url.search}`;
 
     let upstreamResp: Response | null = null;
@@ -386,15 +388,44 @@ export class VoyageMeteringProxy {
       });
     }
 
-    let totalTokens = estTokens;
+    let totalTokens: number | null = null;
+    let parseErr: string | null = null;
     try {
       const respObj = JSON.parse(respText) as { usage?: { total_tokens?: number } };
-      if (typeof respObj.usage?.total_tokens === 'number' && Number.isFinite(respObj.usage.total_tokens) && respObj.usage.total_tokens > 0) {
+      if (typeof respObj?.usage?.total_tokens === 'number' && Number.isFinite(respObj.usage.total_tokens) && respObj.usage.total_tokens > 0) {
         totalTokens = respObj.usage.total_tokens;
+      } else {
+        parseErr = 'MISSING_USAGE';
       }
     } catch {
-      // Keep conservative estTokens on malformed JSON
+      parseErr = 'MALFORMED_USAGE_JSON';
     }
+
+    if (totalTokens === null) {
+      // Fail closed per AtomicFailClosedLease: never substitute pre-call estimates as verified provider billing.
+      this.lease.chargeReservation(reservationId);
+      this.recordEntry({
+        callId,
+        atUtc: new Date().toISOString(),
+        tag,
+        endpoint,
+        model,
+        itemCount,
+        estimatedWorstCaseTokens: estTokens,
+        actualTokens: 0,
+        actualUsd: reservedUsd,
+        reservedUsd,
+        httpStatus: upstreamResp.status,
+        latencyMs,
+        refusedByLease: false,
+        error: parseErr ?? 'MISSING_USAGE',
+      });
+      return new Response(respText, {
+        status: upstreamResp.status,
+        headers: { 'content-type': upstreamResp.headers.get('content-type') ?? 'application/json' },
+      });
+    }
+
     const actualUsd = Number(((totalTokens / 1_000_000) * ratePerMTok).toFixed(8));
     this.lease.settle(reservationId, actualUsd);
 

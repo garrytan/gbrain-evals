@@ -6,12 +6,19 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildIsolatedChildEnv } from '../../eval/suites/gbreal-scale/gbrain-client.ts';
+import {
+  assertNonDegradedVoyageQuery,
+  buildIsolatedChildEnv,
+  formatGbrainHitsToContext,
+  parseGbrainSearchPayload,
+  runGbrainCli,
+} from '../../eval/suites/gbreal-scale/gbrain-client.ts';
 import {
   JSON_PARSE_FAILED_TOKEN,
   computeModelCallCostUsd,
   executeLeasedModelCall,
   parseStructuredAnswer,
+  runLiveLlmPreflights,
 } from '../../eval/suites/gbreal-scale/live-llm.ts';
 import { runGbrealSelftest } from '../../eval/suites/gbreal-scale/selftest.ts';
 import { computeRetrievalCeilingSummary } from '../../eval/suites/gbreal-scale/stats.ts';
@@ -215,27 +222,215 @@ describe('gbreal-scale offline harness', () => {
     }
   });
 
-  test('buildIsolatedChildEnv strips ambient LLM and Voyage keys unless explicitly passed', () => {
-    const prevV = process.env.VOYAGE_API_KEY;
-    const prevO = process.env.OPENAI_API_KEY;
-    process.env.VOYAGE_API_KEY = ['dummy', 'voyage', 'ambient'].join('_');
-    process.env.OPENAI_API_KEY = ['dummy', 'openai', 'ambient'].join('_');
+  test('VoyageMeteringProxy charges full reservation fail-closed on HTTP 200 missing or malformed usage', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbreal-vproxy-missing-'));
+    const lease = new AtomicFailClosedLease({
+      leaseId: 'test-vproxy-missing-usage',
+      leaseCeilingUsd: 1,
+      statePath: join(dir, 'lease.sqlite'),
+    });
+    let callNum = 0;
+    const proxy = new VoyageMeteringProxy({
+      lease,
+      mockUpstream: async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          return new Response(JSON.stringify({ data: [{ embedding: [0.1] }] }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response('not-json{{{', { status: 200, headers: { 'content-type': 'application/json' } });
+      },
+    });
+    const baseUrl = proxy.start();
+    try {
+      const r1 = await fetch(`${baseUrl}/embeddings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'voyage-4', input: ['missing-usage-check'] }),
+      });
+      expect(r1.status).toBe(200);
+      const e1 = proxy.getEntries()[0]!;
+      expect(e1.actualTokens).toBe(0);
+      expect(e1.actualUsd).toBe(e1.reservedUsd);
+      expect(e1.error).toBe('MISSING_USAGE');
+      expect(lease.snapshot().settledActualUsd).toBeCloseTo(e1.reservedUsd, 8);
+      expect(lease.snapshot().activeReservedUsd).toBe(0);
+
+      const r2 = await fetch(`${baseUrl}/embeddings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'voyage-4', input: ['malformed-usage-check'] }),
+      });
+      expect(r2.status).toBe(200);
+      const e2 = proxy.getEntries()[1]!;
+      expect(e2.actualTokens).toBe(0);
+      expect(e2.actualUsd).toBe(e2.reservedUsd);
+      expect(e2.error).toBe('MALFORMED_USAGE_JSON');
+      expect(lease.snapshot().settledActualUsd).toBeCloseTo(e1.reservedUsd + e2.reservedUsd, 8);
+      expect(lease.snapshot().activeReservedUsd).toBe(0);
+    } finally {
+      proxy.stop();
+      lease.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('executeLeasedModelCall charges HTTP 503 fail-closed, does not retry length-truncated empty 200, and preflight validates all keys pre-dispatch', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'gbreal-llm-503-'));
+    const lease = new AtomicFailClosedLease({
+      leaseId: 'test-503-len',
+      leaseCeilingUsd: 10,
+      statePath: join(dir, 'lease.sqlite'),
+    });
+    const saved = {
+      OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+      GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.OPENAI_API_KEY = ['fake', 'openai', 'k'].join('_');
+    process.env.GEMINI_API_KEY = ['fake', 'gemini', 'k'].join('_');
+    delete process.env.ANTHROPIC_API_KEY;
+    try {
+      // Preflight with 1 missing key must abort pre-dispatch with $0.00 spend and 0 HTTP calls
+      let preflightHttpCalls = 0;
+      await expect(
+        runLiveLlmPreflights(lease, {
+          fetcher: async () => {
+            preflightHttpCalls += 1;
+            return new Response('{}', { status: 200 });
+          },
+        }),
+      ).rejects.toThrow(/ANTHROPIC_API_KEY/);
+      expect(preflightHttpCalls).toBe(0);
+      expect(lease.snapshot().settledActualUsd).toBe(0);
+      expect(lease.snapshot().activeReservedUsd).toBe(0);
+
+      // HTTP 503 charges reservation fail-closed (never $0)
+      const r503 = await executeLeasedModelCall({
+        lease,
+        callId: 'http-503',
+        cellKey: 'test',
+        model: 'openai/gpt-6.3-astra',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxRetries: 0,
+        fetcher: async () => new Response('service unavailable', { status: 503 }),
+      });
+      expect(r503.infraError).toBe(true);
+      expect(r503.actualCostUsd).toBeGreaterThan(0);
+      expect(lease.snapshot().settledActualUsd).toBeCloseTo(r503.actualCostUsd, 8);
+
+      // Length-truncated empty 200 is NOT classified as infraError and NOT retried
+      let lenCalls = 0;
+      const rLen = await executeLeasedModelCall({
+        lease,
+        callId: 'len-empty-200',
+        cellKey: 'test',
+        model: 'google/gemini-4-neon',
+        systemPrompt: 'sys',
+        userPrompt: 'usr',
+        maxRetries: 3,
+        retryDelayMs: 1,
+        fetcher: async () => {
+          lenCalls += 1;
+          return new Response(
+            JSON.stringify({
+              model: 'gemini-4-neon',
+              choices: [{ message: { content: '' }, finish_reason: 'length' }],
+              usage: { prompt_tokens: 100, completion_tokens: 0, total_tokens: 500 },
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        },
+      });
+      expect(lenCalls).toBe(1);
+      expect(rLen.retries).toBe(0);
+      expect(rLen.stopReason).toBe('length');
+      expect(rLen.empty200).toBe(false);
+      expect(rLen.infraError).toBe(false);
+      expect(lease.snapshot().activeReservedUsd).toBe(0);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      lease.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('buildIsolatedChildEnv pins GBRAIN_HOME, strips ambient creds/DB vars, and runGbrainCli redacts URL passwords', () => {
+    const keys = [
+      'VOYAGE_API_KEY',
+      'OPENAI_API_KEY',
+      'GBRAIN_HOME',
+      'GBRAIN_DATABASE_URL',
+      'GBRAIN_DECIDE_SLOTS',
+      'TYPESAFE_API_KEY',
+      'GOOGLE_GENERATIVE_AI_API_KEY',
+      'DATABASE_URL',
+    ] as const;
+    const saved = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+    for (const k of keys) process.env[k] = ['dummy', k.toLowerCase(), 'val'].join('_');
     try {
       const clean = buildIsolatedChildEnv('/tmp/isolated-home');
       expect(clean.HOME).toBe('/tmp/isolated-home');
-      expect(clean.VOYAGE_API_KEY).toBeUndefined();
-      expect(clean.OPENAI_API_KEY).toBeUndefined();
+      expect(clean.GBRAIN_HOME).toBe('/tmp/isolated-home');
+      for (const k of keys) {
+        if (k === 'GBRAIN_HOME') continue;
+        expect(clean[k]).toBeUndefined();
+      }
 
       const testProxyUrl = ['http://', '127.0.0.1', ':9999', '/v1'].join('');
       const explicit = buildIsolatedChildEnv('/tmp/voyage-home', { VOYAGE_BASE_URL: testProxyUrl });
       expect(explicit.VOYAGE_BASE_URL).toBe(testProxyUrl);
+      expect(explicit.GBRAIN_HOME).toBe('/tmp/voyage-home');
       expect(explicit.VOYAGE_API_KEY).toBeUndefined();
+
+      // runGbrainCli must redact basic-auth passwords in thrown error messages
+      const secretWord = ['pg', 'secret', '999'].join('_');
+      const fakePgUrl = ['postgres://', 'evaluser:', secretWord, '@127.0.0.1:54329/db'].join('');
+      let caughtMsg = '';
+      try {
+        runGbrainCli('/nonexistent-gbrain-dir', '/tmp/isolated-home-err', ['init', '--url', fakePgUrl]);
+      } catch (e) {
+        caughtMsg = e instanceof Error ? e.message : String(e);
+      }
+      expect(caughtMsg.length).toBeGreaterThan(0);
+      expect(caughtMsg).not.toContain(secretWord);
     } finally {
-      if (prevV === undefined) delete process.env.VOYAGE_API_KEY;
-      else process.env.VOYAGE_API_KEY = prevV;
-      if (prevO === undefined) delete process.env.OPENAI_API_KEY;
-      else process.env.OPENAI_API_KEY = prevO;
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
     }
+  });
+
+  test('gbrain-client allowlists only keyword_candidates_incomplete, rejects unrecognized payloads, and enforces first-hit context cap', () => {
+    expect(() =>
+      assertNonDegradedVoyageQuery(
+        { vectorEnabled: true, degraded: [{ stage: 'keyword_candidates_incomplete', reason: 'candidate_budget' }], expansionApplied: false, rawMeta: {} },
+        'ok-task',
+      ),
+    ).not.toThrow();
+    expect(() =>
+      assertNonDegradedVoyageQuery(
+        { vectorEnabled: true, degraded: [{ stage: 'voyage', reason: 'http_402' }], expansionApplied: false, rawMeta: {} },
+        'bad-voyage',
+      ),
+    ).toThrow(/Silent Voyage degradation/);
+    expect(() =>
+      assertNonDegradedVoyageQuery(
+        { vectorEnabled: true, degraded: ['reranker_skipped' as unknown as { stage?: string }], expansionApplied: false, rawMeta: {} },
+        'bad-str',
+      ),
+    ).toThrow(/Unrecognized Voyage degradation/);
+    expect(() => parseGbrainSearchPayload(JSON.stringify({ detail: 'unexpected error shape' }))).toThrow(/Unrecognized GBrain MCP search payload/);
+
+    const huge = formatGbrainHitsToContext([{ rank: 1, slug: 'ev-1', title: null, score: 1, supersededBy: null, chunkText: 'x'.repeat(200) }], 20);
+    expect(huge.contextText.length).toBeLessThanOrEqual(60);
   });
 
   test('retrieval ceiling summary separates history-dependent recall/MRR/inversions from abstention tasks', () => {

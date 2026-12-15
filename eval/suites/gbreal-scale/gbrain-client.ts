@@ -13,6 +13,11 @@ import { createHash } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
+  HERMETIC_KEY_PATTERN,
+  HERMETIC_STRIPPED_KEYS,
+  redactUrlPasswords,
+} from '../../runner/hermetic-env.ts';
+import {
   GBREAL_PIN,
   type GbrainQueryMeta,
   type GbrainRawHit,
@@ -49,32 +54,47 @@ export function verifyPinnedGbrainCheckout(checkoutDir: string): GbrainPinVerifi
   return { checkoutDir, headSha, treeSha, dirtyFiles, cliVersion, verified: true };
 }
 
-const SENSITIVE_AMBIENT_ENV_KEYS = [
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'GEMINI_API_KEY',
-  'VOYAGE_API_KEY',
+const EXTRA_STRIPPED_KEYS = new Set<string>([
+  ...HERMETIC_STRIPPED_KEYS,
   'VOYAGE_BASE_URL',
-  'OPENROUTER_API_KEY',
   'PARTICLE_API_KEY',
-  'EXA_API_KEY',
   'AGENTRUN_API_KEY',
+  'AGENTRUN_BASE_URL',
   'UBICLOUD_API_KEY',
-] as const;
+  'DATABASE_URL',
+  'GH_TOKEN',
+  'GITHUB_TOKEN',
+  'SUPABASE_ACCESS_TOKEN',
+  'XDG_CONFIG_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_CACHE_HOME',
+]);
+
+const EXTRA_STRIPPED_PATTERNS = [
+  HERMETIC_KEY_PATTERN,
+  /^GBRAIN_/,
+  /^PG(HOST|PORT|USER|PASSWORD|DATABASE|PASSFILE|SERVICE|OPTIONS|SSL)/,
+  /(_BASE_URL|_TOKEN|_SECRET)$/,
+];
 
 /**
- * Build an isolated subprocess environment that strips ambient LLM/embedding API keys
- * unless explicitly passed in `envExtra`, so keyless GBrain runs never inherit parent keys.
+ * Build an isolated subprocess environment that strips all ambient provider credentials,
+ * database URLs, and GBRAIN_* overrides, pinning both HOME and GBRAIN_HOME to homeDir
+ * before applying explicit `envExtra`.
  */
 export function buildIsolatedChildEnv(
   homeDir: string,
   envExtra?: Record<string, string>,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of SENSITIVE_AMBIENT_ENV_KEYS) {
-    delete env[k];
+  for (const k of Object.keys(env)) {
+    if (EXTRA_STRIPPED_KEYS.has(k) || EXTRA_STRIPPED_PATTERNS.some(re => re.test(k))) {
+      delete env[k];
+    }
   }
   env.HOME = homeDir;
+  env.GBRAIN_HOME = homeDir;
   if (envExtra) {
     for (const [k, v] of Object.entries(envExtra)) {
       env[k] = v;
@@ -93,14 +113,27 @@ export function runGbrainCli(
   const cliPath = join(checkoutDir, 'src/cli.ts');
   const started = performance.now();
   const env = buildIsolatedChildEnv(homeDir, opts.envExtra);
-  const stdout = execFileSync('bun', [cliPath, ...args], {
-    env,
-    encoding: 'utf8',
-    maxBuffer: 128 * 1024 * 1024,
-    timeout: opts.timeoutMs ?? 3_600_000,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  return { stdout, stderr: '', wallMs: Number((performance.now() - started).toFixed(2)) };
+  try {
+    const stdout = execFileSync('bun', [cliPath, ...args], {
+      env,
+      encoding: 'utf8',
+      maxBuffer: 128 * 1024 * 1024,
+      timeout: opts.timeoutMs ?? 3_600_000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { stdout, stderr: '', wallMs: Number((performance.now() - started).toFixed(2)) };
+  } catch (err) {
+    if (err instanceof Error) {
+      err.message = redactUrlPasswords(err.message);
+      if (err.stack) err.stack = redactUrlPasswords(err.stack);
+      const e = err as { stdout?: unknown; stderr?: unknown };
+      if (typeof e.stdout === 'string') e.stdout = redactUrlPasswords(e.stdout);
+      else if (Buffer.isBuffer(e.stdout)) e.stdout = redactUrlPasswords(e.stdout.toString('utf8'));
+      if (typeof e.stderr === 'string') e.stderr = redactUrlPasswords(e.stderr);
+      else if (Buffer.isBuffer(e.stderr)) e.stderr = redactUrlPasswords(e.stderr.toString('utf8'));
+    }
+    throw err;
+  }
 }
 
 export async function runGbrainCliAsync(
@@ -203,12 +236,16 @@ export function parseGbrainSearchPayload(rawText: string, rpcMeta?: Record<strin
     rows = parsed;
   } else if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
-    if (typeof obj.error === 'string') {
-      throw new Error(`GBrain MCP tool returned error "${obj.error}": ${String(obj.message ?? '')}`);
+    if (obj.error !== undefined && obj.error !== null && obj.error !== false) {
+      const errDesc = typeof obj.error === 'string' ? obj.error : JSON.stringify(obj.error);
+      throw new Error(`GBrain MCP tool returned error "${errDesc}": ${String(obj.message ?? '')}`);
     }
     if (Array.isArray(obj.results)) rows = obj.results;
     else if (Array.isArray(obj.rows)) rows = obj.rows;
     else if (Array.isArray(obj.hits)) rows = obj.hits;
+    else {
+      throw new Error(`Unrecognized GBrain MCP search payload shape (keys=${Object.keys(obj).join(',')})`);
+    }
     if (!rawMeta) {
       if (obj._meta && typeof obj._meta === 'object') {
         rawMeta = obj._meta as Record<string, unknown>;
@@ -216,6 +253,8 @@ export function parseGbrainSearchPayload(rawText: string, rpcMeta?: Record<strin
         rawMeta = obj.meta as Record<string, unknown>;
       }
     }
+  } else {
+    throw new Error(`Unrecognized GBrain MCP search payload type: ${typeof parsed}`);
   }
 
   const hits: GbrainRawHit[] = rows.map((row, idx) => {
@@ -252,21 +291,19 @@ export function parseGbrainSearchPayload(rawText: string, rpcMeta?: Record<strin
  * Fail-closed guard for Arm 4 (gbrain-v060844-query-voyage): refuses any silent vector
  * or reranker degradation so Voyage results can never silently fall back to keyless FTS.
  */
+const ALLOWED_NON_VOYAGE_DEGRADED_STAGES = new Set(['keyword_candidates_incomplete']);
+
 export function assertNonDegradedVoyageQuery(meta: GbrainQueryMeta, taskId: string): void {
   if (meta.vectorEnabled !== true) {
     throw new Error(`Voyage arm vector_enabled is not true on ${taskId} (got ${String(meta.vectorEnabled)})`);
   }
   for (const d of meta.degraded) {
+    if (!d || typeof d !== 'object') {
+      throw new Error(`Unrecognized Voyage degradation entry on ${taskId}: ${String(d)}`);
+    }
     const stage = String(d.stage ?? '').toLowerCase();
     const reason = String(d.reason ?? '').toLowerCase();
-    if (
-      stage.includes('rerank') ||
-      stage.includes('vector') ||
-      stage.includes('embed') ||
-      reason.includes('rerank') ||
-      reason.includes('vector') ||
-      reason.includes('embed')
-    ) {
+    if (!ALLOWED_NON_VOYAGE_DEGRADED_STAGES.has(stage)) {
       throw new Error(`Silent Voyage degradation detected on ${taskId}: stage="${stage}" reason="${reason}"`);
     }
   }
@@ -289,8 +326,12 @@ export function formatGbrainHitsToContext(
   for (const h of hits) {
     const sup = h.supersededBy ? ` superseded_by=${h.supersededBy}` : '';
     const scoreStr = h.score !== null ? ` score=${h.score.toFixed(4)}` : '';
-    const block = `[rank=${h.rank} ${h.slug}${scoreStr}${sup}]\n${h.chunkText.trim()}`;
-    if (chars + block.length + 2 > maxChars && blocks.length > 0) break;
+    let block = `[rank=${h.rank} ${h.slug}${scoreStr}${sup}]\n${h.chunkText.trim()}`;
+    if (blocks.length === 0 && block.length > maxChars) {
+      block = block.slice(0, maxChars);
+    } else if (chars + block.length + 2 > maxChars && blocks.length > 0) {
+      break;
+    }
     blocks.push(block);
     chars += block.length + 2;
     if (h.slug) accessed.push(h.slug);
@@ -361,6 +402,12 @@ export class WarmGbrainMcpClient {
       if (this.stderrBuf.length > 16_384) this.stderrBuf = this.stderrBuf.slice(-8_192);
     });
 
+    child.stdin.on('error', (stdinErr) => {
+      const err = new Error(`Warm GBrain MCP stdin error: ${stdinErr.message}`);
+      for (const [, p] of this.pending) p.reject(err);
+      this.pending.clear();
+    });
+
     child.on('error', (spawnErr) => {
       const err = new Error(`Warm GBrain MCP spawn error: ${spawnErr.message}`);
       for (const [, p] of this.pending) p.reject(err);
@@ -375,12 +422,17 @@ export class WarmGbrainMcpClient {
       this.proc = null;
     });
 
-    await this.request('initialize', {
-      protocolVersion: '2024-11-05',
-      capabilities: {},
-      clientInfo: { name: 'gbreal-279732', version: '1.0.0' },
-    });
-    this.notify('notifications/initialized', {});
+    try {
+      await this.request('initialize', {
+        protocolVersion: '2024-11-05',
+        capabilities: {},
+        clientInfo: { name: 'gbreal-279732', version: '1.0.0' },
+      });
+      this.notify('notifications/initialized', {});
+    } catch (initErr) {
+      await this.close();
+      throw initErr;
+    }
   }
 
   private notify(method: string, params: Record<string, unknown>): void {
@@ -429,12 +481,27 @@ export class WarmGbrainMcpClient {
     if (!this.proc) return;
     const p = this.proc;
     this.proc = null;
+    const exited = new Promise<void>((resolve) => {
+      if (p.exitCode !== null || p.signalCode !== null) {
+        resolve();
+        return;
+      }
+      p.once('exit', () => resolve());
+    });
     try {
       p.stdin.end();
       p.kill('SIGTERM');
     } catch {
       // ignore
     }
-    await new Promise<void>(r => setTimeout(r, 150));
+    const timer = setTimeout(() => {
+      try {
+        if (p.exitCode === null && p.signalCode === null) p.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+    }, 1_000);
+    await Promise.race([exited, new Promise<void>(r => setTimeout(r, 1_500))]);
+    clearTimeout(timer);
   }
 }

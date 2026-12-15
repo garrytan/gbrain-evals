@@ -262,7 +262,7 @@ async function callSingleProviderOnce(
     const actualCostUsd = hasUsage
       ? computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens })
       : 0;
-    const empty200 = rawText.trim().length === 0;
+    const empty200 = rawText.trim().length === 0 && stopReason !== 'length' && stopReason !== 'error';
     const missingUsage = !hasUsage || (inputTokens === 0 && outputTokens === 0);
     return {
       model,
@@ -347,7 +347,7 @@ async function callSingleProviderOnce(
     const reasoningTokens = Math.max(detailsReasoning, Math.max(0, outputTokens - visibleCompletionTokens));
     const stopReason = normalizeStopReason(finishRaw);
     const actualCostUsd = hasUsage ? computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens }) : 0;
-    const empty200 = rawText.trim().length === 0;
+    const empty200 = rawText.trim().length === 0 && stopReason !== 'length' && stopReason !== 'error';
     const missingUsage = !hasUsage || (inputTokens === 0 && outputTokens === 0);
     return {
       model,
@@ -428,7 +428,7 @@ async function callSingleProviderOnce(
   const actualCostUsd = hasUsage
     ? computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens })
     : 0;
-  const empty200 = rawText.trim().length === 0;
+  const empty200 = rawText.trim().length === 0 && stopReason !== 'length' && stopReason !== 'error';
   const missingUsage = !hasUsage || (inputTokens === 0 && outputTokens === 0);
   return {
     model,
@@ -567,11 +567,11 @@ export async function executeLeasedModelCall(params: {
     }
 
     // Error or missing usage / empty 200: settle exact billed USD ONLY when HTTP 200 reported valid usage;
-    // settle $0 only on explicit unbilled 429/503 rejections; fail-closed charge on everything else.
+    // settle $0 ONLY on explicit unbilled HTTP 429 rate-limit rejections; fail-closed charge on HTTP 503 and all other errors.
     if (attemptRes.httpStatus === 200 && attemptRes.infraErrorCode !== 'MISSING_USAGE' && attemptRes.actualCostUsd > 0) {
       params.lease.settle(reservation.reservationId, attemptRes.actualCostUsd);
       attemptSettledUsd = attemptRes.actualCostUsd;
-    } else if (attemptRes.httpStatus === 429 || attemptRes.httpStatus === 503) {
+    } else if (attemptRes.httpStatus === 429) {
       params.lease.settle(reservation.reservationId, 0);
       attemptSettledUsd = 0;
     } else {
@@ -592,7 +592,7 @@ export async function executeLeasedModelCall(params: {
       retries: attempt,
     };
 
-    const retryable = attemptRes.httpStatus === 429 || attemptRes.httpStatus >= 500 || attemptRes.empty200;
+    const retryable = attemptRes.httpStatus === 429 || attemptRes.httpStatus >= 500 || attemptRes.infraErrorCode === 'EMPTY_200';
     if (!retryable || attempt === maxRetries) return lastRes;
     await new Promise(r => setTimeout(r, params.retryDelayMs ?? Math.min(20_000, 1_500 * (attempt + 1))));
   }
@@ -603,7 +603,10 @@ export async function executeLeasedModelCall(params: {
  * 1-call live API preflight per subject model: verifies HTTP 200, non-empty JSON reply,
  * and valid usage accounting before starting any full wave.
  */
-export async function runLiveLlmPreflights(lease: AtomicFailClosedLease): Promise<{
+export async function runLiveLlmPreflights(
+  lease: AtomicFailClosedLease,
+  opts: { fetcher?: LiveProviderFetcher } = {},
+): Promise<{
   allOk: boolean;
   providers: Array<{
     model: EvalSubjectModel;
@@ -621,7 +624,13 @@ export async function runLiveLlmPreflights(lease: AtomicFailClosedLease): Promis
     error: string | null;
   }>;
 }> {
-  const results = await Promise.all(
+  // Validate all required API keys BEFORE dispatching any provider call so partial missing keys spend $0.00.
+  const missingKeys = EVAL_SUBJECT_MODELS.map(requiredApiKeyEnvVar).filter(k => !process.env[k]);
+  if (missingKeys.length > 0) {
+    throw new Error(`Missing required provider API key(s): ${missingKeys.join(', ')} (aborted pre-dispatch with $0.00 lease charge)`);
+  }
+
+  const settled = await Promise.allSettled(
     EVAL_SUBJECT_MODELS.map(async (model) => {
       const res = await executeLeasedModelCall({
         lease,
@@ -631,6 +640,7 @@ export async function runLiveLlmPreflights(lease: AtomicFailClosedLease): Promis
         systemPrompt: 'Reply ONLY with valid JSON: {"ok":true}',
         userPrompt: 'Health check. Reply with {"ok":true}.',
         maxRetries: 1,
+        fetcher: opts.fetcher,
       });
       const ok = !res.infraError && res.httpStatus === 200 && res.rawText.trim().length > 0;
       return {
@@ -650,6 +660,11 @@ export async function runLiveLlmPreflights(lease: AtomicFailClosedLease): Promis
       };
     }),
   );
+  const firstErr = settled.find(s => s.status === 'rejected');
+  if (firstErr && firstErr.status === 'rejected') {
+    throw firstErr.reason;
+  }
+  const results = settled.map(s => (s as PromiseFulfilledResult<any>).value);
   return {
     allOk: results.every(r => r.ok),
     providers: results,
