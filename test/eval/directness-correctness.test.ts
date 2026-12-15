@@ -487,6 +487,21 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
       })).rejects.toThrow(/overlaps/i);
       expect(hashTree(liveDbPath)).toEqual(beforeHashes);
 
+      // Dot-prefixed child directory (..gbrain-home) inside scratch dir must also be rejected as overlapping
+      const dotWork = join(tmp, 'dot-work');
+      const dotHome = join(dotWork, 'dc-release-check-run', '..gbrain-home');
+      mkdirSync(join(dotHome, '.gbrain', 'brain.pglite'), { recursive: true });
+      writeFileSync(join(dotHome, '.gbrain', 'config.json'), JSON.stringify({ engine: 'pglite' }));
+      writeFileSync(join(dotHome, '.gbrain', 'brain.pglite', 'sentinel.dat'), 'keep-dot', 'utf8');
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: dotHome,
+        workDir: dotWork,
+        pack: existingPack,
+      })).rejects.toThrow(/overlaps/i);
+      expect(readFileSync(join(dotHome, '.gbrain', 'brain.pglite', 'sentinel.dat'), 'utf8')).toBe('keep-dot');
+
       // Active PGLite lock fails closed before copying
       mkdirSync(join(liveDbPath, '.gbrain-lock'), { recursive: true });
       try {

@@ -9,7 +9,7 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { brainDirs, jsonOut, keylessEnv, type BrainDirs } from '../../runner/nightly/smokes/harness.ts';
 import { parseGbrainSearchPayload } from '../gbreal-scale/gbrain-client.ts';
 import type { GbrainRawHit } from '../gbreal-scale/types.ts';
@@ -711,13 +711,15 @@ function canonicalExistingPath(p: string): string {
   }
 }
 
+function isSameOrInside(parent: string, child: string): boolean {
+  const rel = relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
 function pathsOverlap(a: string, b: string): boolean {
   const ca = canonicalExistingPath(a);
   const cb = canonicalExistingPath(b);
-  if (ca === cb) return true;
-  const relAB = relative(ca, cb);
-  const relBA = relative(cb, ca);
-  return (!relAB.startsWith('..') && !isAbsolute(relAB)) || (!relBA.startsWith('..') && !isAbsolute(relBA));
+  return isSameOrInside(ca, cb) || isSameOrInside(cb, ca);
 }
 
 export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Promise<GbrainReleaseCheckResult> {
