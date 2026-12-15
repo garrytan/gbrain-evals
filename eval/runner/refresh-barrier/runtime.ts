@@ -33,6 +33,42 @@ export const sleep = (ms: number) => new Promise<void>(resolve => setTimeout(res
 export type FirstClass = 'committed' | 'pending' | 'refused_retryable' | 'refused' | 'timeout' | 'harness_error';
 export interface Classified { cls: FirstClass; code: string | null; state: string | null; retry_after_ms: number | null; deferred: boolean; body: Record<string, any> }
 
+/** Epoch ms when `holdForImport` placed the write in an import hold (`receipt.updated_at` while `deferred.pending_import` is set), or null. */
+export function importHoldAt(body: Record<string, any>): number | null {
+  const receipt = body?.receipt ?? body?.write_request ?? body;
+  const def = body?.deferred ?? receipt?.deferred;
+  if (!def || typeof def !== 'object' || def.pending_import !== true) return null;
+  const raw = receipt?.updated_at ?? body?.updated_at;
+  const parsed = typeof raw === 'string' ? Date.parse(raw) : NaN;
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** Current `sources.last_commit` for one source id, or null when unset. */
+export async function sourceLastCommit(engine: any, sourceId: string): Promise<string | null> {
+  const rows = await engine.executeRaw('SELECT last_commit FROM sources WHERE id=$1', [sourceId]) as Array<{ last_commit?: string | null }>;
+  return typeof rows[0]?.last_commit === 'string' ? rows[0].last_commit : null;
+}
+
+/** Per-source post-sync `last_commit` for a `tick_result` event, keyed by `source_id`. */
+export async function tickSourceCommits(engine: any, result: Record<string, unknown>, ids: BrainIds): Promise<Record<string, string | null>> {
+  const synced = result.synced;
+  if (Array.isArray(synced)) {
+    const out: Record<string, string | null> = {};
+    let hasLastCommit = false;
+    for (const member of synced as Array<{ source_id?: unknown; last_commit?: unknown }>) {
+      if (typeof member?.source_id !== 'string') continue;
+      if ('last_commit' in member) hasLastCommit = true;
+      out[member.source_id] = typeof member.last_commit === 'string' ? member.last_commit : null;
+    }
+    if (synced.length === 0 || hasLastCommit) return out;
+  }
+  const sourceIds = [ids.alpha, ids.beta];
+  const rows = await engine.executeRaw('SELECT id, last_commit FROM sources WHERE id = ANY($1::text[])', [sourceIds]) as Array<{ id: string; last_commit?: string | null }>;
+  const out: Record<string, string | null> = Object.fromEntries(sourceIds.map(id => [id, null]));
+  for (const row of rows) out[row.id] = typeof row.last_commit === 'string' ? row.last_commit : null;
+  return out;
+}
+
 export const FROZEN_VERB_CODES = new Set(['scope_denied', 'invalid_params', 'unavailable']);
 
 /** How the spec client reads one MCP result. */
@@ -105,8 +141,9 @@ function opParams(op: ScheduledOp, content: string | null, revision: string | nu
 }
 
 /** Polls a pending receipt until it is final, the session is stopped, or POLL_LIMIT_MS passes. */
-async function poll(s: Session, sourceId: string, op: ScheduledOp, writer: number, firstAt: number, hintMs: number | null, surface: Surface): Promise<void> {
+async function poll(s: Session, sourceId: string, op: ScheduledOp, writer: number, firstAt: number, hintMs: number | null, surface: Surface, initialHoldAt: number | null = null): Promise<void> {
   let wait = Math.min(Math.max(hintMs ?? 500, RETRY_FLOOR_MS), 2_000);
+  let lastHoldAt = initialHoldAt;
   while (!s.stopped() && Date.now() - firstAt < POLL_LIMIT_MS) {
     await sleep(wait);
     const res = await call(s, sourceId, 'get_write_request', { request_id: op.request_id }, surface);
@@ -116,7 +153,15 @@ async function poll(s: Session, sourceId: string, op: ScheduledOp, writer: numbe
       s.log({ ev: 'final', writer, op: op.index, request_id: op.request_id, state, code: res.body.write_error ?? res.body.write_error_reason ?? null, after_ms: Date.now() - firstAt });
       return;
     }
-    if (res.isError) { s.log({ ev: 'poll_error', writer, op: op.index, request_id: op.request_id, code: res.body.code ?? res.body.error ?? null }); }
+    if (res.isError) {
+      s.log({ ev: 'poll_error', writer, op: op.index, request_id: op.request_id, code: res.body.code ?? res.body.error ?? null });
+    } else {
+      const holdAt = importHoldAt(res.body);
+      if (holdAt !== null && holdAt !== lastHoldAt) {
+        lastHoldAt = holdAt;
+        s.log({ ev: 'import_hold', writer, op: op.index, request_id: op.request_id, import_hold_at: holdAt });
+      }
+    }
     wait = Math.min(Math.max(Number(res.body.retry_after_ms ?? wait), RETRY_FLOOR_MS), 2_000);
   }
   s.log({ ev: 'poll_gave_up', writer, op: op.index, request_id: op.request_id });
@@ -150,12 +195,14 @@ export async function runWriter(s: Session, writer: number, ops: ScheduledOp[], 
       const res = await call(s, sourceId, name, params, surface);
       if (res === 'timeout') { s.log({ ev: 'call_timeout', writer, op: op.index, request_id: op.request_id, name, attempt }); break; }
       const c = classifyResult(res.isError, res.body);
+      const holdAt = importHoldAt(res.body);
       s.log({ ev: 'response', writer, op: op.index, request_id: op.request_id, kind: op.kind, name, attempt, cls: c.cls, code: c.code, state: c.state,
         retry_after_ms: c.retry_after_ms, deferred: c.deferred, ms: Math.round(res.ms), message: res.isError ? String(res.body.message ?? '').slice(0, 400) : undefined,
         wire_code: res.isError ? res.body.code ?? res.body.error ?? null : undefined,
+        ...(holdAt !== null ? { import_hold_at: holdAt } : {}),
         ...(attempt === 1 ? { slip_ms: firstAt - (t0 + op.at_ms) } : {}) });
       if (c.cls === 'committed' || c.cls === 'refused' || c.cls === 'harness_error') break;
-      if (c.cls === 'pending') { polls.push(poll(s, sourceId, op, writer, firstAt, c.retry_after_ms, surface)); break; }
+      if (c.cls === 'pending') { polls.push(poll(s, sourceId, op, writer, firstAt, c.retry_after_ms, surface, holdAt)); break; }
       if (attempt === MAX_ATTEMPTS) { s.log({ ev: 'retries_exhausted', writer, op: op.index, request_id: op.request_id }); break; }
       await sleep(Math.min(Math.max(c.retry_after_ms ?? 1_000, RETRY_FLOOR_MS), RETRY_CEIL_MS));
     }

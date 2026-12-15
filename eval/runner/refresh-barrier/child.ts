@@ -14,7 +14,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { loadGbrain, type BrainIds, type BrainPaths } from './fixture.ts';
-import { jsonlLogger, logSwitch, runConverge, runSync, runTick, runWriter, sleep, type Session } from './runtime.ts';
+import { jsonlLogger, logSwitch, runConverge, runSync, runTick, runWriter, sleep, sourceLastCommit, tickSourceCommits, type Session } from './runtime.ts';
 import { PROVIDER_KEYS } from './fixture.ts';
 import type { TrialSchedule } from './schedule.ts';
 
@@ -62,12 +62,13 @@ try {
     const result = await runTick(session, tick, mode === 'resume' ? 'resume' : 'tick', () => {
       if (tick.crash && mode !== 'resume') setTimeout(() => { log({ ev: 'tick_killed', tick: tick.index }); process.kill(process.pid, 'SIGKILL'); }, tick.pause_ms);
     });
-    log({ ev: 'tick_result', tick: tick.index, mode, status: result.status ?? null, ms: Date.now() - started, attempts: (result as any).attempts ?? 1, paused: (result as any).paused ?? false });
+    log({ ev: 'tick_result', tick: tick.index, mode, status: result.status ?? null, source_commits: await tickSourceCommits(engine, result, brain.ids), ms: Date.now() - started, attempts: (result as any).attempts ?? 1, paused: (result as any).paused ?? false });
     await finish(0);
   } else if (role === 'sync') {
     const started = Date.now();
-    const result = await runSync(session, arg as 'alpha' | 'beta');
-    log({ ev: 'sync_result', source: arg, status: (result as any).status ?? null, ms: Date.now() - started });
+    const source = arg as 'alpha' | 'beta';
+    const result = await runSync(session, source);
+    log({ ev: 'sync_result', source, source_id: brain.ids[source], status: (result as any).status ?? null, last_commit: await sourceLastCommit(engine, brain.ids[source]), ms: Date.now() - started });
     await finish(0);
   } else if (role === 'converge') {
     const started = Date.now();

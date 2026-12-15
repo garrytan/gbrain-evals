@@ -14,7 +14,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { countedRunIn, git, gitHead, harnessDigest, insertTopLine, notePage } from './fixture.ts';
 import { failureClasses } from './analyze.ts';
-import { jsonlLogger, logSwitch, runWriter, sleep, type Session } from './runtime.ts';
+import { jsonlLogger, logSwitch, runWriter, sleep, sourceLastCommit, type Session } from './runtime.ts';
 import { B_KINDS, type Engine, type OpKind, type ScheduledOp, type TrialSchedule } from './schedule.ts';
 import { checkCommonArgs, integerArg, openBrain, quiesce } from './trial.ts';
 import { readEvents, verifyTrial } from './verify.ts';
@@ -59,7 +59,7 @@ export async function runNamedCase(a: NamedArgs): Promise<Record<string, unknown
     const started = Date.now();
     try {
       const r = await g.syncRun.performManagedSync(engine, { sourceId: ids.alpha, noPull: true, noEmbed: true }, slice);
-      log({ ev: 'sync_result', status: (r as { status?: string }).status ?? null, slice: Boolean(slice), ms: Date.now() - started });
+      log({ ev: 'sync_result', source: 'alpha', source_id: ids.alpha, status: (r as { status?: string }).status ?? null, last_commit: await sourceLastCommit(engine, ids.alpha), slice: Boolean(slice), ms: Date.now() - started });
       return (r as { status?: string }).status ?? null;
     } catch (error) {
       log({ ev: 'child_error', role: 'sync', code: (error as { code?: string })?.code ?? null, message: String((error as Error)?.message ?? error).slice(0, 400) });
