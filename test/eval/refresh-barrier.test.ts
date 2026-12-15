@@ -1053,7 +1053,7 @@ describe('refresh-barrier wrong_expiry verifier (GST-6967)', () => {
       marker: 'RBM5073poll',
       request_id: '00000000-0000-4000-8000-000000005073',
     };
-    await runWriter(session, 4, [op], Date.now());
+    await runWriter(session as unknown as Parameters<typeof runWriter>[0], 4, [op], Date.now());
 
     const resp = events.find(e => e.ev === 'response');
     expect(resp).toBeDefined();
