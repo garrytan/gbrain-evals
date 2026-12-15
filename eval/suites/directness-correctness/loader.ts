@@ -29,7 +29,7 @@ import {
 export const DEFAULT_DATASET_PATH = join(import.meta.dir, 'dataset.json');
 
 /** Updated and verified against eval/suites/directness-correctness/dataset.json. */
-export const COMMITTED_DATASET_SHA256 = 'b7adbed1540f73c902569a0513d5c80369ca5c231eb46dafa9d8fdef19bf9d49';
+export const COMMITTED_DATASET_SHA256 = '45524677fb1771b0794e9e83c88b05b23921c572f745763ca64f2331c93599bc';
 
 export const BUILTIN_EXPECTED_COUNTS = Object.freeze({
   questions_total: 100,

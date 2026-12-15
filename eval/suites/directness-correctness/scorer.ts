@@ -251,9 +251,9 @@ export function scoreAnswer(
   const missingCitations: string[] = [];
   const fabricatedCitations: string[] = [];
   const wrongDateCitations: string[] = [];
-  const knownExistingSlugs = corpusBySlug.size === 0 && candidate.retrieved_slugs && candidate.retrieved_slugs.length > 0
+  const knownExistingSlugs = corpusBySlug.size === 0
     ? new Set<string>([
-        ...candidate.retrieved_slugs.map(s => s.toLowerCase()),
+        ...(candidate.retrieved_slugs ?? []).map(s => s.toLowerCase()),
         ...question.expected_citations.map(ec => ec.slug.toLowerCase()),
       ])
     : null;
@@ -792,8 +792,8 @@ function redactReleaseCheckMeta(meta: Record<string, unknown> | undefined): Reco
 }
 
 export function redactScorecard(scorecard: DirectnessCorrectnessScorecard): DirectnessCorrectnessScorecard {
-  const redactedQuestions: QuestionScore[] = scorecard.per_question.map(q => ({
-    question_id: q.question_id,
+  const redactedQuestions: QuestionScore[] = scorecard.per_question.map((q, idx) => ({
+    question_id: `Q-${String(idx + 1).padStart(3, '0')}`,
     stratum: q.stratum,
     tags: q.tags.filter(t => REDACTED_PUBLIC_TAGS.has(t.toLowerCase())),
     nr_rule: q.nr_rule,
@@ -849,7 +849,13 @@ export function redactScorecard(scorecard: DirectnessCorrectnessScorecard): Dire
 
   return {
     ...scorecard,
+    pack_id: 'redacted-pack',
+    pack_version: 'redacted',
     redacted: true,
+    slice_matrix: {
+      ...scorecard.slice_matrix,
+      label: `redacted-pack@${scorecard.mode}`,
+    },
     per_question: redactedQuestions,
     ...(scorecard.release_check_meta ? { release_check_meta: redactReleaseCheckMeta(scorecard.release_check_meta) } : {}),
   };

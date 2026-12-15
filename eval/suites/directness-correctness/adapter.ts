@@ -70,6 +70,7 @@ function runResolvedGbrain(
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timedOut = false;
     const timeoutMs = opts.timeoutMs ?? 60_000;
     const finishTimeout = () => {
       if (!settled) {
@@ -85,6 +86,7 @@ function runResolvedGbrain(
     let reapTimer: ReturnType<typeof setTimeout> | null = null;
     const timer = setTimeout(() => {
       if (!settled) {
+        timedOut = true;
         try { proc.kill('SIGKILL'); } catch { /* ignore */ }
         reapTimer = setTimeout(finishTimeout, 1_000);
         proc.once('close', () => {
@@ -99,7 +101,7 @@ function runResolvedGbrain(
     proc.stderr.on('data', (c: string) => { if (stderr.length < 4_000_000) stderr += c; });
     proc.stdin.end();
     proc.on('close', code => {
-      if (!settled) {
+      if (!settled && !timedOut) {
         settled = true;
         clearTimeout(timer);
         if (reapTimer) clearTimeout(reapTimer);
@@ -700,21 +702,38 @@ function assertPgliteUnlocked(rawDbPath: string): void {
   }
 }
 
+function canonicalExistingPath(p: string): string {
+  const abs = resolve(p);
+  try { return realpathSync(abs); } catch {
+    const parent = dirname(abs);
+    if (parent === abs) return abs;
+    return join(canonicalExistingPath(parent), relative(parent, abs));
+  }
+}
+
+function pathsOverlap(a: string, b: string): boolean {
+  const ca = canonicalExistingPath(a);
+  const cb = canonicalExistingPath(b);
+  if (ca === cb) return true;
+  const relAB = relative(ca, cb);
+  const relBA = relative(cb, ca);
+  return (!relAB.startsWith('..') && !isAbsolute(relAB)) || (!relBA.startsWith('..') && !isAbsolute(relBA));
+}
+
 export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Promise<GbrainReleaseCheckResult> {
   const targetBin = resolveGbrainCommand(opts.gbrainBin);
   const fromBin = opts.fromGbrainBin ? resolveGbrainCommand(opts.fromGbrainBin) : targetBin;
   const ownTemp = !opts.workDir;
   const baseWork = opts.workDir ? resolve(opts.workDir) : mkdtempSync(join(tmpdir(), 'dc-release-check-'));
-  mkdirSync(baseWork, { recursive: true });
   // Always isolate suite scratch inside a suite-owned subdirectory when --work-dir is caller-supplied
   // so sibling directories (e.g. home/, tmp/) in a shared scratch directory are never touched.
   const work = ownTemp ? baseWork : join(baseWork, 'dc-release-check-run');
-  rmSync(work, { recursive: true, force: true });
-  mkdirSync(work, { recursive: true });
 
   let dirs: BrainDirs;
   try {
     if (opts.installPath === 'existing') {
+      // Validate existingBrainHome and verify zero overlap with scratch BEFORE cleaning work
+      // so reusing a --work-dir that holds the source brain can never delete the source database.
       if (!opts.existingBrainHome || !existsSync(opts.existingBrainHome)) {
         throw new Error('--install-path existing requires an existing --existing-brain-home <dir>');
       }
@@ -749,9 +768,14 @@ export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Pr
       if (!existsSync(rawDbPath)) {
         throw new Error(`Existing local PGLite database path does not exist: ${rawDbPath}`);
       }
-      // Refuse if locked and stage an isolated snapshot copy inside work so gbrain startup
-      // migrations, WAL checkpoints, or resident duties NEVER mutate the operator's live brain.
+      if (!ownTemp && (pathsOverlap(work, existingRoot) || pathsOverlap(work, rawDbPath))) {
+        throw new Error(`Refusing --work-dir "${opts.workDir}": scratch directory "${work}" overlaps with --existing-brain-home or its PGLite database (use a separate --work-dir)`);
+      }
+      // Refuse if locked before staging snapshot
       assertPgliteUnlocked(rawDbPath);
+      mkdirSync(baseWork, { recursive: true });
+      rmSync(work, { recursive: true, force: true });
+      mkdirSync(work, { recursive: true });
       const isolatedWork = join(work, 'isolated-existing-home');
       dirs = brainDirs(isolatedWork);
       const snapshotDbPath = join(isolatedWork, 'pglite-snapshot');
@@ -767,6 +791,9 @@ export async function runGbrainReleaseCheck(opts: GbrainReleaseCheckOptions): Pr
       };
       writeFileSync(join(sanitizedCfgDir, 'config.json'), JSON.stringify(sanitizedCfg, null, 2) + '\n', 'utf8');
     } else {
+      mkdirSync(baseWork, { recursive: true });
+      rmSync(work, { recursive: true, force: true });
+      mkdirSync(work, { recursive: true });
       dirs = brainDirs(work);
     }
   } catch (err) {

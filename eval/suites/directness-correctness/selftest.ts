@@ -338,8 +338,12 @@ export function runDirectnessCorrectnessSelftest(): SelftestResult {
       redactedCard.redacted === true &&
       !redactedJson.includes(secretMarker) &&
       !redactedJson.includes('notes/priv-sentinel-01') &&
+      !redactedJson.includes('synthetic-private-selftest') &&
+      !redactedJson.includes('PRIV-01') &&
       !redactedMd.includes(secretMarker) &&
-      !redactedMd.includes('notes/priv-sentinel-01');
+      !redactedMd.includes('notes/priv-sentinel-01') &&
+      !redactedMd.includes('synthetic-private-selftest') &&
+      !redactedMd.includes('PRIV-01');
 
     record(
       'bug_i_private_pack_fail_closed_and_redaction',

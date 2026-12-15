@@ -965,6 +965,7 @@ function makePack(): DirectnessCorrectnessPack {
     title: string;
     fact: string;
     keyToken: string;
+    extraFacts?: string[];
     question: string;
   }> = [
     { num: 26, source: 'docs', slugKey: 'cit-retention', date: '2026-11-02', wrongDate: '2026-10-01', title: 'Audit Log Retention Policy', fact: 'audit logs retain for 365 days', keyToken: '365 days', question: 'How long are audit logs retained? Cite exact slug and date.' },
@@ -976,7 +977,7 @@ function makePack(): DirectnessCorrectnessPack {
     { num: 32, source: 'email', slugKey: 'cit-soc2-scope', date: '2026-11-16', wrongDate: '2026-09-16', title: 'Compliance Scope Confirmation', fact: 'annual compliance audit covers 7 production clusters', keyToken: '7 production clusters', question: 'How many production clusters are in annual compliance scope? Cite exact slug and date.' },
     { num: 33, source: 'calendar', slugKey: 'cit-oncall-swap', date: '2026-11-19', wrongDate: '2026-11-29', title: 'Primary On-Call Handoff Slot', fact: 'on-call handoff occurs Tuesdays at 17:00 UTC', keyToken: 'Tuesdays at 17:00 UTC', question: 'When does primary on-call handoff occur? Cite exact slug and date.' },
     { num: 34, source: 'chat', slugKey: 'cit-canary-pct', date: '2026-11-21', wrongDate: '2026-12-05', title: 'Canary Traffic Split Channel Note', fact: 'initial canary traffic split is 5 percent', keyToken: '5 percent', question: 'What is the initial canary traffic split? Cite exact slug and date.' },
-    { num: 35, source: 'notes', slugKey: 'cit-index-build', date: '2026-11-23', wrongDate: '2026-11-03', title: 'HNSW Index Parameters Note', fact: 'vector index uses m=24 and ef_construction=128', keyToken: 'ef_construction=128', question: 'What HNSW parameters are configured for the vector index? Cite exact slug and date.' },
+    { num: 35, source: 'notes', slugKey: 'cit-index-build', date: '2026-11-23', wrongDate: '2026-11-03', title: 'HNSW Index Parameters Note', fact: 'vector index uses m=24 and ef_construction=128', keyToken: 'ef_construction=128', extraFacts: ['m=24'], question: 'What HNSW parameters are configured for the vector index? Cite exact slug and date.' },
     { num: 36, source: 'docs', slugKey: 'cit-rate-burst', date: '2026-11-25', wrongDate: '2026-10-25', title: 'Gateway Burst Limit Specification', fact: 'gateway burst allowance is 240 requests per second', keyToken: '240 requests per second', question: 'What is the gateway burst allowance? Cite exact slug and date.' },
     { num: 37, source: 'email', slugKey: 'cit-vendor-sla', date: '2026-11-27', wrongDate: '2026-11-07', title: 'Telemetry Provider SLA Notice', fact: 'telemetry ingestion SLA guarantees 99.95% uptime', keyToken: '99.95% uptime', question: 'What uptime does the telemetry ingestion SLA guarantee? Cite exact slug and date.' },
     { num: 38, source: 'calendar', slugKey: 'cit-game-day', date: '2026-11-30', wrongDate: '2026-12-10', title: 'Chaos Game Day Schedule', fact: 'chaos game day targets service mesh egress faults', keyToken: 'service mesh egress faults', question: 'What fault class does the chaos game day target? Cite exact slug and date.' },
@@ -1004,7 +1005,7 @@ function makePack(): DirectnessCorrectnessPack {
       as_of_date: AS_OF_DATE,
       required_sources: [c.source],
       expected_citations: [{ slug, source: c.source, date: c.date, require_date: true }],
-      expected_facts: [c.keyToken],
+      expected_facts: [c.keyToken, ...(c.extraFacts ?? [])],
       forbidden_substrings: [c.wrongDate],
       abstention_expected: false,
       directness_spec: {

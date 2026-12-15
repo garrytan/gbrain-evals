@@ -209,8 +209,16 @@ describe('private opt-in pack contract (--pack) and --redact-summary', () => {
       expect(card.redacted).toBe(true);
       expect(rawJson).not.toContain(sentinel);
       expect(rawJson).not.toContain('notes/private-entry-01');
+      expect(rawJson).not.toContain('local-operator-pack');
+      expect(rawJson).not.toContain('LOC-01');
       expect(rawMd).not.toContain(sentinel);
       expect(rawMd).not.toContain('notes/private-entry-01');
+      expect(rawMd).not.toContain('local-operator-pack');
+      expect(rawMd).not.toContain('LOC-01');
+      expect(card.pack_id).toBe('redacted-pack');
+      expect(card.pack_version).toBe('redacted');
+      expect(card.slice_matrix.label).toBe('redacted-pack@answers-file');
+      expect(card.per_question[0].question_id).toBe('Q-001');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -469,6 +477,16 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
       expect(loopbackHits).toBe(0);
       expect(hashTree(liveDbPath)).toEqual(beforeHashes);
 
+      // Overlapping --work-dir pointing at parent of --existing-brain-home fails closed WITHOUT deleting source DB
+      await expect(runGbrainReleaseCheck({
+        gbrainBin: PINNED_GBRAIN,
+        installPath: 'existing',
+        existingBrainHome: existingHome,
+        workDir: seedWork,
+        pack: existingPack,
+      })).rejects.toThrow(/overlaps/i);
+      expect(hashTree(liveDbPath)).toEqual(beforeHashes);
+
       // Active PGLite lock fails closed before copying
       mkdirSync(join(liveDbPath, '.gbrain-lock'), { recursive: true });
       try {
@@ -686,6 +704,24 @@ describe('hardening and negative-path contracts (Pass 1 review regressions)', ()
     ], { packDigest: 'a'.repeat(64), mode: 'release-check', installPath: 'existing' });
     expect(msCard.overall_passed).toBe(true);
     expect(msCard.per_question[0]!.correctness.missing_source_evidence).toEqual([]);
+
+    // Existing-brain answers without retrieved_slugs must still reject fabricated citations
+    const fabCard = scorePackRun(existingMsPack, [
+      { question_id: 'EX-MS-1', answer: `${existingMsPack.questions[0]!.gold_answer} [notes/invented-record @ 2026-12-09]`, query_latency_ms: 12 },
+    ], { packDigest: 'a'.repeat(64), mode: 'answers-file', installPath: 'existing' });
+    expect(fabCard.overall_passed).toBe(false);
+    expect(fabCard.per_question[0]!.correctness.citations_ok).toBe(false);
+    expect(fabCard.per_question[0]!.correctness.fabricated_citations.length).toBeGreaterThan(0);
+
+    // DC-035 must fail when only m=24 is corrupted while ef_construction=128 stays intact
+    const dc035 = pack.questions.find(q => q.id === 'DC-035')!;
+    const badM = scoreAnswer(dc035, {
+      question_id: 'DC-035',
+      answer: dc035.gold_answer.replace('m=24', 'm=999'),
+      query_latency_ms: 10,
+    }, corpusBySlug);
+    expect(badM.correctness_pass).toBe(false);
+    expect(badM.correctness.missing_expected_facts).toContain('m=24');
   });
 
   test('composeGroundedAnswer fails when a superseded slug outranks the active slug or a future doc leaks', () => {

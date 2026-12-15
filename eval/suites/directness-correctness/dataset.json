@@ -4223,7 +4223,8 @@
         }
       ],
       "expected_facts": [
-        "ef_construction=128"
+        "ef_construction=128",
+        "m=24"
       ],
       "forbidden_substrings": [
         "2026-11-03"
@@ -8068,5 +8069,5 @@
       }
     }
   ],
-  "digest": "b7adbed1540f73c902569a0513d5c80369ca5c231eb46dafa9d8fdef19bf9d49"
+  "digest": "45524677fb1771b0794e9e83c88b05b23921c572f745763ca64f2331c93599bc"
 }
