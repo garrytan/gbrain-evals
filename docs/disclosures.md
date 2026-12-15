@@ -101,8 +101,15 @@ first.
 - The [Findings index](FINDINGS_INDEX.md) and the converted [November 23 weekly held-out line results](benchmarks/2026-11-23-weekly-outcome-line.md)
   carry the gbrain, Particle and OpenAI lines in their closing Disclosures sections, because they report results across
   gbrain, `particle-1`, and OpenAI models.
+- The [December 14 real unmodified GBrain v0.60.844.0 scale replication and Q2 temporal regression](benchmarks/2026-12-14-gbreal-279732.md)
+  carries the gbrain, Particle, and OpenAI lines in its closing Disclosures section because it reports real `gbrain`
+  and `gpt-6.3-astra` results and notes `particle-1` was not run.
 
 ## Changelog
+
+### 2026-12-14: Real unmodified GBrain v0.60.844.0 scale replication and Q2 temporal regression
+
+"In this repository" lists the [December 14 real unmodified GBrain v0.60.844.0 scale replication and Q2 temporal regression](benchmarks/2026-12-14-gbreal-279732.md), which carries the gbrain, Particle, and OpenAI lines in its closing Disclosures section.
 
 ### 2026-12-14: Findings index and converted November 23 weekly held-out line report
 

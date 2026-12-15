@@ -130,7 +130,9 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
   let leakedPostCutoffSlugsInSearch: string[] = [];
 
   try {
-    const qRes = await mcpPost.callTool('query', { query: targetTask.query, limit: 6, until: untilArg, include_meta: true });
+    // Probe with limit=15 so even after post-cutoff 0.5x downrank pushes targetPreCutoffSlug out of top-6,
+    // we observe both the exact rank demotion AND the leaked `superseded_by: "ev-postcut-*"` field.
+    const qRes = await mcpPost.callTool('query', { query: targetTask.query, limit: 15, until: untilArg, include_meta: true });
     const qParsed = parseGbrainSearchPayload(qRes.text, qRes.rpcMeta);
     returnedQuerySlugs = qParsed.hits.map(h => h.slug);
     leakedPostCutoffSlugInQuery = returnedQuerySlugs.some(s => s.startsWith('ev-postcut-'));
@@ -143,7 +145,12 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
       if (anyLeak?.supersededBy) leakedSupersededByPostCutoffSlug = anyLeak.supersededBy;
     }
 
-    const sRes = await mcpPost.callTool('search', { query: targetTask.query, limit: 6, match: 'keyword' });
+    // Probe shipping `search(match="keyword")` on concise service/subsystem/param keywords (no `--until` support).
+    const sRes = await mcpPost.callTool('search', {
+      query: 'linden-gateway checkout-ingress ap-southeast-1 read-timeout-ms',
+      limit: 6,
+      match: 'keyword',
+    });
     const sParsed = parseGbrainSearchPayload(sRes.text, sRes.rpcMeta);
     returnedSearchSlugs = sParsed.hits.map(h => h.slug);
     leakedPostCutoffSlugsInSearch = returnedSearchSlugs.filter(s => s.startsWith('ev-postcut-'));
