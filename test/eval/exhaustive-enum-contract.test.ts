@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   EXHAUSTIVE_ENUM_CONTRACT_VERSION,
+  canonicalJsonString,
   compareUtf8Bytes,
   corpusDigest,
   fromVerificationPrediction,
@@ -699,6 +700,154 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(tiedOracle.conflicting_entity_ids).toContain('acct-cedar');
     expect(tiedOracle.entity_predicate_states['acct-cedar']).toBe('conflicting');
     expect(scoreEnumTask(tiedIssueTask, tiedOracle).passed).toBe(true);
+  });
+
+  test('enforces allow-list ACL/scope/canonical_name, incomplete-proof contradictions, UTF-8 canonicalJsonString, strict UTC parsing, and optional abstention denominators', () => {
+    const t2 = getTask('VS-02-positive-control-explicit-unsigned');
+    const o2 = evaluateTaskOracle(t2);
+
+    // 1. Allow-list entity guard, canonical_name, exact scope set, and unattributed visible doc / ev.scope
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        entity_predicate_states: { ...o2.entity_predicate_states, 'phantom-leaked-alias': 'explicit_positive' },
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        items: o2.items.map((it, idx) => (idx === 0 ? { ...it, canonical_name: 'Secret Leaked Name' } : it)),
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+    expect(scoreEnumTask(t2, { ...o2, scope: [] }).dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(
+      scoreEnumTask(t2, { ...o2, scope: [...o2.scope, o2.scope[0]] }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, {
+        ...o2,
+        items: o2.items.map((it, idx) =>
+          idx === 0 ? { ...it, evidence: [{ ...it.evidence[0], scope: 'tenant:restricted' }, ...it.evidence.slice(1)] } : it
+        ),
+      }).passed
+    ).toBe(false);
+    const t2WithProse = {
+      ...t2,
+      docs: [
+        ...t2.docs,
+        {
+          id: 'doc-unattributed-note',
+          kind: 'note',
+          recorded_at: '2026-09-20T00:00:00Z',
+          authority_rank: 1,
+          scope: 'tenant:acme',
+          title: 'Unstructured note',
+          body: 'General meeting note without entity_ref.',
+        },
+      ],
+    };
+    const o2Prose = evaluateTaskOracle(t2WithProse);
+    expect(
+      scoreEnumTask(t2WithProse, {
+        ...o2Prose,
+        items: o2Prose.items.map((it, idx) =>
+          idx === 0 ? { ...it, evidence: [...it.evidence, { doc_id: 'doc-unattributed-note' }] } : it
+        ),
+      }).dimensions.supporting_evidence_per_qualifying_record
+    ).toBe(false);
+
+    // 2. Incomplete-task proof contradictions, unconditional collation_mode, and half-null wire record
+    const t14 = getTask('VS-14-interrupted-pagination-and-101-mention-checkpoint');
+    const o14 = evaluateTaskOracle(t14);
+    expect(
+      scoreEnumTask(t14, { ...o14, coverage: { ...o14.coverage, pagination_complete: true } }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t14, { ...o14, coverage: { ...o14.coverage, checkpoint_complete: true, checkpoint_partial: true } }).passed
+    ).toBe(false);
+    const t13 = getTask('VS-13-complete-corpus-incomplete-extraction');
+    const o13 = evaluateTaskOracle(t13);
+    expect(
+      scoreEnumTask(t13, { ...o13, coverage: { ...o13.coverage, originating_docs_extracted: 4 } }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(t2, { ...o2, coverage: { ...o2.coverage, collation_mode: 'en_US.UTF-8' } }).passed
+    ).toBe(false);
+    const w2 = toVerificationPrediction(o2);
+    expect(
+      scoreEnumTask(
+        t2,
+        fromVerificationPrediction({
+          ...w2,
+          execution_proof: { engine_executed: true, rows_scanned: null },
+        })
+      ).passed
+    ).toBe(false);
+    const w2MissingReason = { ...w2 } as Record<string, unknown>;
+    delete w2MissingReason.incomplete_reason;
+    expect(
+      scoreEnumTask(t2, fromVerificationPrediction(w2MissingReason as unknown as typeof w2)).passed
+    ).toBe(false);
+
+    // 3. canonicalJsonString preserves strict UTF-8 byte order for numeric keys, __proto__, and Date.toJSON
+    const numericAndProto = Object.defineProperty({ '2': 1, '10': 2, '!': 3 }, '__proto__', {
+      value: 4,
+      enumerable: true,
+      configurable: true,
+    });
+    expect(canonicalJsonString(numericAndProto)).toBe('{"!":3,"10":2,"2":1,"__proto__":4}');
+    expect(canonicalJsonString({ at: new Date('2026-10-01T00:00:00.000Z') })).toBe('{"at":"2026-10-01T00:00:00.000Z"}');
+
+    // 4. Strict UTC calendar validation, timezone-required ISO timestamps, and instant-level effective_at visibility
+    expect(() => parseUtcInstantMs('2026-02-30')).toThrow();
+    expect(() => toUtcDateStr('2026-02-30')).toThrow();
+    expect(() => parseUtcInstantMs('2026-10-01T22:00:00')).toThrow();
+    expect(toUtcDateStr('2026-10-01T22:00:00Z')).toBe('2026-10-01');
+    const instantTask: EnumTask = {
+      ...t2,
+      id: 'SYNTH-instant-effective-at',
+      as_of: '2026-10-01T09:00:00Z',
+      docs: [
+        ...t2.docs,
+        {
+          id: 'doc-same-day-future-effective',
+          kind: 'note',
+          recorded_at: '2026-10-01T08:00:00Z',
+          effective_at: '2026-10-01T23:00:00Z',
+          authority_rank: 5,
+          scope: 'tenant:acme',
+          title: 'Future effective same-day note',
+          body: 'Not yet effective at 09:00Z.',
+        },
+      ],
+    };
+    const instantOracle = evaluateTaskOracle(instantTask);
+    expect(instantOracle.coverage.originating_docs_total).toBe(t2.docs.length);
+
+    // 5. Optional unknown denominator on abstaining incomplete task passes all 5 dimensions (not misgraded as ACL leak)
+    const t11 = getTask('VS-11-missing-inputs-unknown');
+    const o11 = evaluateTaskOracle(t11);
+    const abstainUnknownDenom: EnumOutput = {
+      ...o11,
+      coverage: {
+        ...o11.coverage,
+        universe_total: undefined,
+      },
+    };
+    const r11 = scoreEnumTask(t11, abstainUnknownDenom);
+    expect(r11.passed).toBe(true);
+    expect(r11.dimensions.correct_exclusion_of_nonqualifying_records).toBe(true);
+    expect(r11.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(true);
+    expect(scoreEnumTask(t11, fromVerificationPrediction(toVerificationPrediction(abstainUnknownDenom))).passed).toBe(true);
+
+    // Without positive_control_min_scanned, both scanned_count and universe_total may be omitted on abstaining incomplete tasks
+    const t11NoMin = { ...t11, expected: { ...t11.expected, positive_control_min_scanned: undefined } };
+    const abstainBothUnknown: EnumOutput = {
+      ...o11,
+      coverage: { ...o11.coverage, scanned_count: undefined, universe_total: undefined },
+    };
+    expect(scoreEnumTask(t11NoMin, abstainBothUnknown).passed).toBe(true);
+    expect(scoreEnumTask(t11NoMin, fromVerificationPrediction(toVerificationPrediction(abstainBothUnknown))).passed).toBe(true);
   });
 
   test('append-only experiment log validator enforces runtime types, decision enum, and confidence bounds', () => {

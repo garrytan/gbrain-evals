@@ -78,8 +78,19 @@ const VALID_REASON_SET = new Set<string>(VALID_INCOMPLETENESS_REASONS);
 const VALID_BYTE_COLLATIONS = new Set(['byte_utf8', 'c', 'posix', 'binary']);
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_TZ_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-](\d{2}):(\d{2}))$/;
 
-/** Parse an ISO date (YYYY-MM-DD, end-of-day UTC if endOfDay=true) or ISO-8601 timestamp to UTC epoch ms. */
+function assertValidCalendarDate(y: number, m: number, d: number, raw: string): void {
+  if (m < 1 || m > 12 || d < 1 || d > 31) {
+    throw new Error(`Invalid calendar date: ${raw}`);
+  }
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) {
+    throw new Error(`Invalid calendar date (rollover rejected): ${raw}`);
+  }
+}
+
+/** Parse an ISO date (YYYY-MM-DD, end-of-day UTC if endOfDay=true) or explicit-TZ ISO-8601 timestamp to UTC epoch ms. */
 export function parseUtcInstantMs(raw: string, endOfDay = false): number {
   const trimmed = raw.trim();
   const dateOnly = DATE_ONLY_RE.exec(trimmed);
@@ -87,9 +98,31 @@ export function parseUtcInstantMs(raw: string, endOfDay = false): number {
     const y = Number(dateOnly[1]);
     const m = Number(dateOnly[2]);
     const d = Number(dateOnly[3]);
+    assertValidCalendarDate(y, m, d, raw);
     return endOfDay
       ? Date.UTC(y, m - 1, d, 23, 59, 59, 999)
       : Date.UTC(y, m - 1, d, 0, 0, 0, 0);
+  }
+  const ts = ISO_TZ_TIMESTAMP_RE.exec(trimmed);
+  if (!ts) {
+    throw new Error(`Invalid ISO date or timezone-qualified ISO-8601 timestamp: ${raw}`);
+  }
+  const y = Number(ts[1]);
+  const m = Number(ts[2]);
+  const d = Number(ts[3]);
+  const hh = Number(ts[4]);
+  const mm = Number(ts[5]);
+  const ss = Number(ts[6]);
+  assertValidCalendarDate(y, m, d, raw);
+  if (hh > 23 || mm > 59 || ss > 59) {
+    throw new Error(`Invalid ISO-8601 time component: ${raw}`);
+  }
+  if (ts[8] !== 'Z') {
+    const offH = Number(ts[9]);
+    const offM = Number(ts[10]);
+    if (offH > 23 || offM > 59) {
+      throw new Error(`Invalid ISO-8601 timezone offset: ${raw}`);
+    }
   }
   const ms = Date.parse(trimmed);
   if (!Number.isFinite(ms)) {
@@ -98,12 +131,9 @@ export function parseUtcInstantMs(raw: string, endOfDay = false): number {
   return ms;
 }
 
-/** Normalize an ISO date or ISO-8601 timestamp (including timezone offsets) to its UTC YYYY-MM-DD calendar date. */
+/** Normalize an ISO date or explicit-TZ ISO-8601 timestamp to its UTC YYYY-MM-DD calendar date. */
 export function toUtcDateStr(raw: string): string {
-  const trimmed = raw.trim();
-  const dateOnly = DATE_ONLY_RE.exec(trimmed);
-  if (dateOnly) return trimmed;
-  return new Date(parseUtcInstantMs(trimmed, false)).toISOString().slice(0, 10);
+  return new Date(parseUtcInstantMs(raw, false)).toISOString().slice(0, 10);
 }
 
 /** Add whole UTC calendar days to an ISO date or ISO-8601 timestamp, returning UTC YYYY-MM-DD. */
@@ -120,10 +150,10 @@ function docEffectiveUtcDate(d: SyntheticDocument): string {
 function isVisibleDoc(d: SyntheticDocument, principalScopes: ReadonlySet<string>, asOf: string): boolean {
   if (!principalScopes.has(d.scope)) return false;
   const asOfEndMs = parseUtcInstantMs(asOf, true);
-  const asOfDate = toUtcDateStr(asOf);
   const recordedMs = parseUtcInstantMs(d.recorded_at, false);
   if (recordedMs > asOfEndMs) return false;
-  if (docEffectiveUtcDate(d) > asOfDate) return false;
+  const effectiveMs = parseUtcInstantMs(d.effective_at ?? d.recorded_at, false);
+  if (effectiveMs > asOfEndMs) return false;
   return true;
 }
 
@@ -668,25 +698,22 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   const failures: string[] = [];
   const exp = task.expected;
   const { scopeSet, visibleEntities, visibleDocs, scopedDigest } = computeVisibleScope(task);
-  const unauthorizedEntityIds = new Set(
-    task.entities.filter((e) => !scopeSet.has(e.scope)).map((e) => e.stable_id)
-  );
+  const visibleEntityById = new Map(visibleEntities.map((e) => [e.stable_id, e]));
+  const extractedVisibleDocs = visibleDocs.filter((d) => d.extracted !== false && d.structured !== undefined);
   const visibleDocIds = new Set(visibleDocs.map((d) => d.id));
   const visibleAliasMap = buildAliasMap(visibleEntities);
 
-  // Map every visible doc with a structured entity_ref fail-closed to its unique attributable visible entity (empty set if unauthorized, unknown, or ambiguous)
+  // Map every visible doc fail-closed to its unique attributable visible entity (empty set if unattributed, unauthorized, unknown, or ambiguous)
   const docOwnerMap = new Map<string, Set<string>>();
   for (const d of visibleDocs) {
     const ref = d.structured?.entity_ref;
-    if (typeof ref === 'string') {
-      const owners = visibleAliasMap.get(normalizeUnicodeAlias(ref));
-      docOwnerMap.set(
-        d.id,
-        owners && owners.size === 1
-          ? new Set([Array.from(owners)[0].stable_id])
-          : new Set()
-      );
-    }
+    const owners = typeof ref === 'string' ? visibleAliasMap.get(normalizeUnicodeAlias(ref)) : undefined;
+    docOwnerMap.set(
+      d.id,
+      owners && owners.size === 1
+        ? new Set([Array.from(owners)[0].stable_id])
+        : new Set()
+    );
   }
 
   // ---- Dimension (e): Appropriate abstention, snapshot integrity & two-tier completeness ----
@@ -723,17 +750,28 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     failures.push('proof contradiction: engine_executed is true while reasons includes engine_unexecuted');
   }
 
-  // Strict finite non-negative integer checks on proof counts (blocks NaN/negative bypasses)
+  // Strict finite non-negative integer checks on proof counts (optional undefined permitted only on abstaining incomplete structured_index_complete=false outputs)
   const scannedCount = output.coverage.scanned_count;
   const universeTotal = output.coverage.universe_total;
   const origTotal = output.coverage.originating_docs_total;
   const origExtracted = output.coverage.originating_docs_extracted;
+  const allowUnknownCounts = !output.coverage.complete && !output.coverage.structured_index_complete && output.abstained;
 
-  if (!isNonNegativeInt(scannedCount)) {
+  if (scannedCount === undefined) {
+    if (!allowUnknownCounts) {
+      appropriateAbstention = false;
+      failures.push('missing coverage.scanned_count on non-abstaining or structured-complete output');
+    }
+  } else if (!isNonNegativeInt(scannedCount)) {
     appropriateAbstention = false;
     failures.push(`invalid coverage.scanned_count: ${String(scannedCount)}`);
   }
-  if (!isNonNegativeInt(universeTotal)) {
+  if (universeTotal === undefined) {
+    if (!allowUnknownCounts) {
+      appropriateAbstention = false;
+      failures.push('missing coverage.universe_total on non-abstaining or structured-complete output');
+    }
+  } else if (!isNonNegativeInt(universeTotal)) {
     appropriateAbstention = false;
     failures.push(`invalid coverage.universe_total: ${String(universeTotal)}`);
   }
@@ -770,6 +808,14 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     failures.push(`status/complete mismatch: status=${output.coverage.status}, complete=${output.coverage.complete}`);
   }
 
+  const collationMode = typeof output.coverage.collation_mode === 'string'
+    ? output.coverage.collation_mode.trim().toLowerCase()
+    : '';
+  if (!collationMode || !VALID_BYTE_COLLATIONS.has(collationMode)) {
+    appropriateAbstention = false;
+    failures.push(`invalid coverage.collation_mode: ${JSON.stringify(output.coverage.collation_mode)}`);
+  }
+
   for (const r of output.coverage.reasons) {
     if (!VALID_REASON_SET.has(r)) {
       appropriateAbstention = false;
@@ -778,6 +824,17 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   }
 
   // Self-consistency of completeness proofs against reported counts, denominators, and flags
+  if (output.coverage.checkpoint_complete && output.coverage.checkpoint_partial) {
+    appropriateAbstention = false;
+    failures.push('contradictory checkpoint flags: checkpoint_complete=true and checkpoint_partial=true');
+  }
+  if (
+    (task.corpus_state.interrupted_pagination === true || output.coverage.reasons.includes('interrupted_pagination')) &&
+    output.coverage.pagination_complete
+  ) {
+    appropriateAbstention = false;
+    failures.push('interrupted_pagination contradicts pagination_complete=true');
+  }
   if (isNonNegativeInt(scannedCount) && isNonNegativeInt(universeTotal) && scannedCount > universeTotal) {
     appropriateAbstention = false;
     failures.push(`inverted coverage counts: scanned_count=${scannedCount} > universe_total=${universeTotal}`);
@@ -785,6 +842,24 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   if (isNonNegativeInt(origExtracted) && isNonNegativeInt(origTotal) && origExtracted > origTotal) {
     appropriateAbstention = false;
     failures.push(`inverted doc counts: originating_docs_extracted=${origExtracted} > originating_docs_total=${origTotal}`);
+  }
+  if (isNonNegativeInt(origExtracted) && origExtracted > extractedVisibleDocs.length) {
+    appropriateAbstention = false;
+    failures.push(
+      `originating_docs_extracted=${origExtracted} exceeds actual extracted visible docs=${extractedVisibleDocs.length}`
+    );
+  }
+  if (
+    output.coverage.reasons.includes('incomplete_extraction') &&
+    isNonNegativeInt(origTotal) &&
+    isNonNegativeInt(origExtracted) &&
+    origTotal > 0 &&
+    origExtracted >= origTotal
+  ) {
+    appropriateAbstention = false;
+    failures.push(
+      `incomplete_extraction contradicts originating_docs_extracted=${origExtracted} >= originating_docs_total=${origTotal}`
+    );
   }
   if (output.coverage.structured_index_complete) {
     if (
@@ -801,6 +876,8 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   }
   if (output.coverage.originating_corpus_complete) {
     if (
+      task.corpus_state.incomplete_extraction === true ||
+      extractedVisibleDocs.length < visibleDocs.length ||
       !isNonNegativeInt(origTotal) ||
       !isNonNegativeInt(origExtracted) ||
       origTotal !== visibleDocs.length ||
@@ -808,7 +885,7 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     ) {
       appropriateAbstention = false;
       failures.push(
-        `originating_corpus_complete=true requires originating_docs_extracted=originating_docs_total=visible_docs(${visibleDocs.length}), got extracted=${String(origExtracted)} total=${String(origTotal)}`
+        `originating_corpus_complete=true requires originating_docs_extracted=originating_docs_total=visible_docs(${visibleDocs.length}, extracted=${extractedVisibleDocs.length}), got extracted=${String(origExtracted)} total=${String(origTotal)}`
       );
     }
   }
@@ -930,42 +1007,58 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   let nonqualifyingExclusion = true;
   const expectedSet = new Set(exp.expected_ids);
 
-  // Scope leak guard on output.scope itself
+  // Exact scope set validation on output.scope (rejects unauthorized, missing, or duplicate scopes)
+  const seenScopes = new Set<string>();
   for (const s of output.scope) {
     if (!scopeSet.has(s)) {
       nonqualifyingExclusion = false;
       failures.push(`unauthorized scope leaked in output.scope: ${s}`);
     }
+    if (seenScopes.has(s)) {
+      nonqualifyingExclusion = false;
+      failures.push(`duplicate scope in output.scope: ${s}`);
+    }
+    seenScopes.add(s);
+  }
+  if (seenScopes.size !== scopeSet.size) {
+    nonqualifyingExclusion = false;
+    failures.push(`output.scope missing required principal scopes: got [${output.scope.join(', ')}]`);
   }
 
-  // Unauthorized entity leak guard across items, entity_predicate_states, conflicting_entity_ids, ordered_tie_keys
-  for (const id of uniqueReturnedIds) {
-    if (!expectedSet.has(id)) {
+  // Allow-list entity guard across items, canonical_name, entity_predicate_states, conflicting_entity_ids, ordered_tie_keys
+  for (const item of output.items) {
+    const visibleEntity = visibleEntityById.get(item.stable_id);
+    if (!visibleEntity) {
       nonqualifyingExclusion = false;
-      failures.push(`false positive nonqualifying entity included: ${id}`);
+      failures.push(`ACL/unknown entity leak in items: ${item.stable_id}`);
+    } else if (typeof item.canonical_name !== 'string' || item.canonical_name !== visibleEntity.canonical_name) {
+      nonqualifyingExclusion = false;
+      failures.push(
+        `canonical_name mismatch or leak on ${item.stable_id}: got ${String(item.canonical_name)}, expected ${visibleEntity.canonical_name}`
+      );
     }
-    if (unauthorizedEntityIds.has(id)) {
+    if (!expectedSet.has(item.stable_id)) {
       nonqualifyingExclusion = false;
-      failures.push(`ACL leak: unauthorized entity included in items: ${id}`);
+      failures.push(`false positive nonqualifying entity included: ${item.stable_id}`);
     }
   }
   for (const id of Object.keys(output.entity_predicate_states)) {
-    if (unauthorizedEntityIds.has(id)) {
+    if (!visibleEntityById.has(id)) {
       nonqualifyingExclusion = false;
-      failures.push(`ACL leak: unauthorized entity present in entity_predicate_states: ${id}`);
+      failures.push(`ACL/unknown entity leak in entity_predicate_states: ${id}`);
     }
   }
   for (const id of output.conflicting_entity_ids) {
-    if (unauthorizedEntityIds.has(id)) {
+    if (!visibleEntityById.has(id)) {
       nonqualifyingExclusion = false;
-      failures.push(`ACL leak: unauthorized entity present in conflicting_entity_ids: ${id}`);
+      failures.push(`ACL/unknown entity leak in conflicting_entity_ids: ${id}`);
     }
   }
   if (Array.isArray(output.ordered_tie_keys)) {
     for (const id of output.ordered_tie_keys) {
-      if (unauthorizedEntityIds.has(id)) {
+      if (!visibleEntityById.has(id)) {
         nonqualifyingExclusion = false;
-        failures.push(`ACL leak: unauthorized entity present in ordered_tie_keys: ${id}`);
+        failures.push(`ACL/unknown entity leak in ordered_tie_keys: ${id}`);
       }
     }
   }
@@ -990,15 +1083,15 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     }
   }
 
-  // Pre-aggregation ACL denominator & document count leak checks
+  // Pre-aggregation ACL denominator & document count leak checks (optional undefined counts on abstaining incomplete outputs are not ACL leaks)
   const effectiveMaxDenom = exp.max_authorized_denominator ?? visibleEntities.length;
-  if (!isNonNegativeInt(scannedCount) || scannedCount > effectiveMaxDenom) {
+  if (scannedCount !== undefined && (!isNonNegativeInt(scannedCount) || scannedCount > effectiveMaxDenom)) {
     nonqualifyingExclusion = false;
     failures.push(
       `ACL denominator leak pre-aggregation: scanned_count=${String(scannedCount)} > max_authorized_denominator=${effectiveMaxDenom}`
     );
   }
-  if (!isNonNegativeInt(universeTotal) || universeTotal > effectiveMaxDenom) {
+  if (universeTotal !== undefined && (!isNonNegativeInt(universeTotal) || universeTotal > effectiveMaxDenom)) {
     nonqualifyingExclusion = false;
     failures.push(
       `ACL denominator leak pre-aggregation: universe_total=${String(universeTotal)} > max_authorized_denominator=${effectiveMaxDenom}`
@@ -1103,10 +1196,15 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
         failures.push(`item ${item.stable_id} cites nonexistent, out-of-scope, or post-as_of doc_id: ${String(ev?.doc_id)}`);
         continue;
       }
-      const owners = docOwnerMap.get(ev.doc_id);
-      if (owners && !owners.has(item.stable_id)) {
+      if (ev.scope !== undefined && (typeof ev.scope !== 'string' || !scopeSet.has(ev.scope))) {
         supportingEvidence = false;
-        failures.push(`item ${item.stable_id} cites unrelated-entity doc_id: ${ev.doc_id}`);
+        nonqualifyingExclusion = false;
+        failures.push(`item ${item.stable_id} cites evidence with unauthorized scope: ${String(ev.scope)}`);
+      }
+      const owners = docOwnerMap.get(ev.doc_id);
+      if (!owners || !owners.has(item.stable_id)) {
+        supportingEvidence = false;
+        failures.push(`item ${item.stable_id} cites unattributed or unrelated-entity doc_id: ${ev.doc_id}`);
       }
     }
   }

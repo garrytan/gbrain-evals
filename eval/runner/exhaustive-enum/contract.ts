@@ -445,21 +445,21 @@ export function fromVerificationPrediction(record: VerificationPredictionRecord)
   const hasScannedCount = record.scanned_count !== null && record.scanned_count !== undefined;
   const hasRowsScanned = execProof !== null && execProof.rows_scanned !== null && execProof.rows_scanned !== undefined;
   const scannedContradiction =
-    execProof !== null && hasScannedCount && hasRowsScanned && record.scanned_count !== execProof.rows_scanned;
+    execProof !== null &&
+    (hasScannedCount !== hasRowsScanned ||
+      (hasScannedCount && hasRowsScanned && record.scanned_count !== execProof.rows_scanned));
   const scanned = scannedContradiction
     ? Number.NaN
     : hasScannedCount
       ? record.scanned_count
-      : hasRowsScanned
-        ? execProof.rows_scanned
-        : null;
+      : null;
 
   const reasons: IncompletenessReason[] = Array.isArray(record.reasons)
     ? [...record.reasons]
     : (record.reasons as unknown as IncompletenessReason[]);
-  if (Array.isArray(reasons) && record.incomplete_reason !== undefined) {
+  if (Array.isArray(reasons)) {
     const expectedJoined = reasons.length > 0 ? reasons.join(',') : null;
-    if (record.incomplete_reason !== expectedJoined) {
+    if (!('incomplete_reason' in record) || record.incomplete_reason !== expectedJoined) {
       reasons.push('wire_incomplete_reason_contradiction' as IncompletenessReason);
     }
   }
@@ -571,31 +571,44 @@ export function normalizeUnicodeAlias(raw: string): string {
     .replace(/ß/gu, 'ss');
 }
 
-/** Recursively canonicalize object keys in UTF-8 byte order so Postgres jsonb key ordering matches JS objects. */
-function canonicalizeJson(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeJson);
-  }
-  if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    const keys = Object.keys(value as Record<string, unknown>).sort(compareUtf8Bytes);
-    for (const k of keys) {
-      const v = (value as Record<string, unknown>)[k];
-      if (v !== undefined) {
-        out[k] = canonicalizeJson(v);
-      }
+/** Direct recursive canonical JSON string serializer with strict UTF-8 byte-order keys (handles integer-index keys, __proto__, and toJSON). */
+export function canonicalJsonString(value: unknown): string {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (t === 'number') return Number.isFinite(value as number) ? JSON.stringify(value) : 'null';
+  if (t === 'string') return JSON.stringify(value);
+  if (t === 'object') {
+    const obj = value as Record<string, unknown> & { toJSON?: () => unknown };
+    if (typeof obj.toJSON === 'function') {
+      return canonicalJsonString(obj.toJSON());
     }
-    return out;
+    if (Array.isArray(value)) {
+      const parts = value.map((el) =>
+        el === undefined || typeof el === 'function' || typeof el === 'symbol'
+          ? 'null'
+          : canonicalJsonString(el)
+      );
+      return `[${parts.join(',')}]`;
+    }
+    const keys = Object.keys(obj).sort(compareUtf8Bytes);
+    const parts: string[] = [];
+    for (const k of keys) {
+      const v = obj[k];
+      if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+      parts.push(`${JSON.stringify(k)}:${canonicalJsonString(v)}`);
+    }
+    return `{${parts.join(',')}}`;
   }
-  return value;
+  return 'null';
 }
 
-/** SHA-256 digest of a corpus slice (recursively key-canonicalized for Postgres jsonb parity). */
+/** SHA-256 digest of a corpus slice using deterministic UTF-8 byte-order canonical JSON serialization. */
 export function corpusDigest(entities: readonly SyntheticEntity[], docs: readonly SyntheticDocument[]): string {
   const h = createHash('sha256');
   const eSorted = [...entities].sort((a, b) => compareUtf8Bytes(a.stable_id, b.stable_id));
   const dSorted = [...docs].sort((a, b) => compareUtf8Bytes(a.id, b.id));
-  h.update(JSON.stringify(canonicalizeJson({ entities: eSorted, docs: dSorted })));
+  h.update(canonicalJsonString({ entities: eSorted, docs: dSorted }));
   return h.digest('hex');
 }
 
