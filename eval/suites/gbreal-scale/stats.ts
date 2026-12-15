@@ -1,5 +1,5 @@
 /**
- * Deterministic grading wrapper, Wintermute 2x2 (Evidence Retrieved x Answer Correct)
+ * Deterministic grading wrapper, 2x2 (Evidence Retrieved x Answer Correct)
  * error decomposition, $0 retrieval-ceiling metrics, and paired inference helpers for GBREAL-279732.
  *
  * Reuses `gradeTrialArtifact`, `comparePairedArms`, `holmBonferroniAdjustAcrossAllScales`,
@@ -49,7 +49,7 @@ export function isAllRequiredEvidenceRetrieved(
 }
 
 /**
- * Compute Wintermute's 2x2 (Evidence Retrieved x Answer Correct) error decomposition
+ * Compute the 2x2 (Evidence Retrieved x Answer Correct) error decomposition
  * on history-dependent tasks PLUS explicit clean-abstention vs false-positive vs privacy-leak
  * accounting on abstention tasks so abstention passes are never conflated with guessing.
  */

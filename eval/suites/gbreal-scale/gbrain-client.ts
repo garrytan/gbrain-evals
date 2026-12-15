@@ -49,6 +49,40 @@ export function verifyPinnedGbrainCheckout(checkoutDir: string): GbrainPinVerifi
   return { checkoutDir, headSha, treeSha, dirtyFiles, cliVersion, verified: true };
 }
 
+const SENSITIVE_AMBIENT_ENV_KEYS = [
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GEMINI_API_KEY',
+  'VOYAGE_API_KEY',
+  'VOYAGE_BASE_URL',
+  'OPENROUTER_API_KEY',
+  'PARTICLE_API_KEY',
+  'EXA_API_KEY',
+  'AGENTRUN_API_KEY',
+  'UBICLOUD_API_KEY',
+] as const;
+
+/**
+ * Build an isolated subprocess environment that strips ambient LLM/embedding API keys
+ * unless explicitly passed in `envExtra`, so keyless GBrain runs never inherit parent keys.
+ */
+export function buildIsolatedChildEnv(
+  homeDir: string,
+  envExtra?: Record<string, string>,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const k of SENSITIVE_AMBIENT_ENV_KEYS) {
+    delete env[k];
+  }
+  env.HOME = homeDir;
+  if (envExtra) {
+    for (const [k, v] of Object.entries(envExtra)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
 export function runGbrainCli(
   checkoutDir: string,
   homeDir: string,
@@ -58,11 +92,7 @@ export function runGbrainCli(
   mkdirSync(homeDir, { recursive: true });
   const cliPath = join(checkoutDir, 'src/cli.ts');
   const started = performance.now();
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: homeDir,
-    ...(opts.envExtra ?? {}),
-  };
+  const env = buildIsolatedChildEnv(homeDir, opts.envExtra);
   const stdout = execFileSync('bun', [cliPath, ...args], {
     env,
     encoding: 'utf8',
@@ -82,11 +112,7 @@ export async function runGbrainCliAsync(
   mkdirSync(homeDir, { recursive: true });
   const cliPath = join(checkoutDir, 'src/cli.ts');
   const started = performance.now();
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    HOME: homeDir,
-    ...(opts.envExtra ?? {}),
-  };
+  const env = buildIsolatedChildEnv(homeDir, opts.envExtra);
   return new Promise((resolve, reject) => {
     const child = spawn('bun', [cliPath, ...args], { env });
     let stdout = '';
@@ -150,7 +176,7 @@ export function parseTrailingJson<T = unknown>(raw: string): T {
 
 /**
  * Parse raw MCP JSON payload returned by real GBrain `query` or `search` into structured hits + _meta.
- * Zero re-ranking or filtering — preserves GBrain's exact order, scores, snippets, and superseded_by tags.
+ * Zero re-ranking or filtering: preserves GBrain's exact order, scores, snippets, and superseded_by tags.
  */
 export function parseGbrainSearchPayload(rawText: string, rpcMeta?: Record<string, unknown> | null): {
   hits: GbrainRawHit[];
@@ -302,11 +328,7 @@ export class WarmGbrainMcpClient {
     if (this.opts.stdioMember) {
       args.push('--stdio-member', this.opts.stdioMember);
     }
-    const env: NodeJS.ProcessEnv = {
-      ...process.env,
-      HOME: this.homeDir,
-      ...(this.opts.envExtra ?? {}),
-    };
+    const env = buildIsolatedChildEnv(this.homeDir, this.opts.envExtra);
     const child = spawn('bun', args, { env });
     this.proc = child;
 
@@ -337,6 +359,13 @@ export class WarmGbrainMcpClient {
     child.stderr.on('data', (chunk: Buffer) => {
       this.stderrBuf += chunk.toString('utf8');
       if (this.stderrBuf.length > 16_384) this.stderrBuf = this.stderrBuf.slice(-8_192);
+    });
+
+    child.on('error', (spawnErr) => {
+      const err = new Error(`Warm GBrain MCP spawn error: ${spawnErr.message}`);
+      for (const [, p] of this.pending) p.reject(err);
+      this.pending.clear();
+      this.proc = null;
     });
 
     child.on('exit', (code, signal) => {

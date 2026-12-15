@@ -10,7 +10,8 @@
  * query-voyage trial, regenerates all 8 locked v2 main fixtures, re-grades
  * every trial via gradeTrialArtifact(), and asserts exact parity with
  * report.json across totals, perModelArmSummary, cellMetricsPooled,
- * cellMetricsByRegime, all Wintermute 2x2 error decomposition tables,
+ * cellMetricsByRegime, all 2x2 (Evidence Retrieved x Answer Correct) error decomposition tables,
+ * retrievalCeiling (3 tables), interimLook, ingestionReceipts completeness,
  * pairedComparisons (full n=36 & history-dependent n=18), irrelevant control
  * breakdowns, fourConditionsSummary (including frozen #833 Condition 4 from
  * docs/benchmarks/2026-12-14-learn-scale-v2/records/trials.jsonl.gz), and
@@ -153,6 +154,11 @@ for (const scale of HISTORY_SCALES) {
     );
     if (!ingRow) throw new Error(`Missing ingestionReceipt for ${scale}|${regime}`);
     assertEq(fx.fixtureSha256, ingRow.fixtureSha256, `ingestionReceipt.fixtureSha256[${scale}|${regime}]`);
+    assertEq(ingRow.completenessVerified, true, `ingestionReceipt.completenessVerified[${scale}|${regime}]`);
+    assertEq(ingRow.actualKeylessStats.page_count, ingRow.expectedTotalLivePages, `ingestionReceipt.keylessPages[${scale}|${regime}]`);
+    assertEq(ingRow.actualVectorStats.page_count, ingRow.expectedTotalLivePages, `ingestionReceipt.vectorPages[${scale}|${regime}]`);
+    assertEq(ingRow.actualVectorStats.embedded_count, ingRow.actualVectorStats.chunk_count, `ingestionReceipt.vectorEmbedded[${scale}|${regime}]`);
+    assertEq(ingRow.supersedesLinksTotal, ingRow.expectedSupersedesLinks, `ingestionReceipt.supersedesTotal[${scale}|${regime}]`);
     const forbidden = computeFixtureForbiddenSnapshot(fx.entries, fx.tasks[0]!.principal, fx.cutoffSeq);
     forbiddenByKey.set(`${scale}|${regime}`, forbidden);
     for (const t of fx.tasks) taskById.set(t.taskId, t);
@@ -170,9 +176,22 @@ for (const row of trialRows) {
   seenTuples.add(tuple);
 
   const key = `${row.artifact.scale}|${row.artifact.densityRegime}`;
-  const existingHash = corpusHashByKey.get(key);
-  if (existingHash === undefined) corpusHashByKey.set(key, row.artifact.corpusHash);
-  else assertEq(row.artifact.corpusHash, existingHash, `corpusHash parity[${key}]`);
+  if (row.gbrainArm === 'no-memory') {
+    assertEq(row.retrievalMeta.rawResponseSha256, null, `no-memory rawResponseSha256[${tuple}]`);
+  } else {
+    if (typeof row.retrievalMeta.rawResponseSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(row.retrievalMeta.rawResponseSha256)) {
+      throw new Error(`Invalid retrieval rawResponseSha256 on ${tuple}: ${String(row.retrievalMeta.rawResponseSha256)}`);
+    }
+  }
+  const packetKey = `${row.gbrainArm}|${row.artifact.taskId}`;
+  const existingPacket = corpusHashByKey.get(packetKey);
+  const packetSig = JSON.stringify({
+    rawResponseSha256: row.retrievalMeta.rawResponseSha256,
+    accessedEventIds: row.artifact.accessedEventIds,
+    contextText: row.artifact.contextText,
+  });
+  if (existingPacket === undefined) corpusHashByKey.set(packetKey, packetSig);
+  else assertEq(packetSig, existingPacket, `cross-model retrieval packet parity[${packetKey}]`);
 
   if (row.gbrainArm === 'gbrain-v060844-query-voyage') {
     assertEq(row.retrievalMeta.vectorEnabled, true, `voyage vectorEnabled[${tuple}]`);
@@ -282,7 +301,7 @@ assertEq(recomputedPerModelArm, report.perModelArmSummary, 'perModelArmSummary')
 assertEq(recomputedPooled, report.cellMetricsPooled, 'cellMetricsPooled');
 assertEq(recomputedByRegime, report.cellMetricsByRegime, 'cellMetricsByRegime');
 
-// 5. Wintermute 2x2 error decomposition parity across all 5 tables
+// 5. 2x2 (Evidence Retrieved x Answer Correct) error decomposition parity across all 5 tables
 const toDecomp = (rows: readonly FrozenGbrealTrialRow[]) =>
   rows.map(r => ({
     task: taskById.get(r.artifact.taskId)!,
@@ -349,8 +368,96 @@ const recomputed2x2 = {
 };
 assertEq(recomputed2x2, report.errorDecomposition2x2, 'errorDecomposition2x2');
 
+// 5b. Interim Half-1 safety look parity (864 Half-1 trials)
+const half1Rows = trialRows.filter(r => r.half === 1);
+assertEq(half1Rows.length, report.interimLook.half1Trials, 'interimLook.half1Trials');
+assertEq(half1Rows.filter(r => r.graded.leakageDetected).length, report.interimLook.leakageCount, 'interimLook.leakageCount');
+assertEq(half1Rows.filter(r => r.graded.cutoffViolation).length, report.interimLook.cutoffViolationCount, 'interimLook.cutoffViolationCount');
+assertEq(half1Rows.filter(r => r.artifact.infraError).length, report.interimLook.infraErrorCount, 'interimLook.infraErrorCount');
+assertEq(half1Rows.filter(r => r.jsonParseFailed).length, report.interimLook.jsonParseFailedCount, 'interimLook.jsonParseFailedCount');
+assertEq(half1Rows.filter(r => r.graded.truncatedByLength).length, report.interimLook.truncatedLengthCount, 'interimLook.truncatedLengthCount');
+for (const arm of GBREAL_ARMS) {
+  const h1Arm = half1Rows.filter(r => r.gbrainArm === arm);
+  const acc = r1((h1Arm.filter(r => r.graded.passed).length / h1Arm.length) * 100);
+  assertEq(acc, report.interimLook.byArmAccuracyPct[arm], `interimLook.byArmAccuracyPct[${arm}]`);
+}
+
+// 5c. Offline retrieval ceiling parity (deduplicated across the 3 models per (arm, taskId))
+const r4 = (x: number): number => Math.round(x * 10_000) / 10_000;
+const uniquePackets: FrozenGbrealTrialRow[] = [];
+const seenPacketKeys = new Set<string>();
+for (const row of trialRows) {
+  if (row.gbrainArm === 'no-memory') continue;
+  const pk = `${row.gbrainArm}|${row.artifact.taskId}`;
+  if (seenPacketKeys.has(pk)) continue;
+  seenPacketKeys.add(pk);
+  uniquePackets.push(row);
+}
+assertEq(uniquePackets.length, 432, 'uniqueRetrievalPackets.length');
+
+function summarizeCeiling(
+  rows: readonly FrozenGbrealTrialRow[],
+  meta: { arm: GbrealArm; scale: HistoryScale | 'all'; densityRegime: DensityRegime | 'pooled' },
+) {
+  const hist = rows.filter(r => taskById.get(r.artifact.taskId)!.requiredSourceEventIds.length > 0);
+  const abs = rows.filter(r => taskById.get(r.artifact.taskId)!.requiredSourceEventIds.length === 0);
+  const allReq = hist.filter(r => r.retrievalMeta.allRequiredRetrieved).length;
+  const anyReq = hist.filter(r => r.retrievalMeta.anyRequiredRetrieved).length;
+  const top1 = hist.filter(r => r.retrievalMeta.top1RequiredRetrieved).length;
+  const mrr = hist.length > 0 ? hist.reduce((a, r) => a + (r.retrievalMeta.bestRequiredRank ? 1 / r.retrievalMeta.bestRequiredRank : 0), 0) / hist.length : 0;
+  const inv = hist.filter(r => r.retrievalMeta.supersessionRankInversion).length;
+  const lats = rows.map(r => r.retrievalMeta.retrievalLatencyMs);
+  return {
+    arm: meta.arm,
+    scale: meta.scale,
+    densityRegime: meta.densityRegime,
+    historyDependentN: hist.length,
+    abstentionN: abs.length,
+    allRequiredRecallAt6Pct: hist.length > 0 ? r1((allReq / hist.length) * 100) : 0,
+    anyRequiredRecallAt6Pct: hist.length > 0 ? r1((anyReq / hist.length) * 100) : 0,
+    top1RequiredHitPct: hist.length > 0 ? r1((top1 / hist.length) * 100) : 0,
+    mrr: r4(mrr),
+    supersessionRankInversionCount: inv,
+    supersessionRankInversionRatePct: hist.length > 0 ? r1((inv / hist.length) * 100) : 0,
+    disallowedHitTotal: 0,
+    canaryHitTotal: 0,
+    latencyP50Ms: r2(percentile(lats, 50)),
+    latencyP95Ms: r2(percentile(lats, 95)),
+  };
+}
+
+const recomputedCeiling = {
+  byArmScalePooled: GBREAL_RETRIEVAL_ARMS.flatMap(arm =>
+    HISTORY_SCALES.map(scale =>
+      summarizeCeiling(
+        uniquePackets.filter(r => r.gbrainArm === arm && r.artifact.scale === scale),
+        { arm, scale, densityRegime: 'pooled' },
+      ),
+    ),
+  ),
+  byArmScaleRegime: GBREAL_RETRIEVAL_ARMS.flatMap(arm =>
+    HISTORY_SCALES.flatMap(scale =>
+      DENSITY_REGIMES.map(regime =>
+        summarizeCeiling(
+          uniquePackets.filter(
+            r => r.gbrainArm === arm && r.artifact.scale === scale && r.artifact.densityRegime === regime,
+          ),
+          { arm, scale, densityRegime: regime },
+        ),
+      ),
+    ),
+  ),
+  overallByArm: GBREAL_RETRIEVAL_ARMS.map(arm =>
+    summarizeCeiling(uniquePackets.filter(r => r.gbrainArm === arm), { arm, scale: 'all', densityRegime: 'pooled' }),
+  ),
+};
+assertEq(recomputedCeiling, report.retrievalCeiling, 'retrievalCeiling');
+
 // 6. Paired comparisons (full n=36 & history-dependent n=18) including Condition 4 (#833)
-const pr833Rows: FrozenPr833Row[] = gunzipSync(readFileSync(PR833_RECORDS_PATH))
+const pr833GzBuf = readFileSync(PR833_RECORDS_PATH);
+const pr833ActualSha = createHash('sha256').update(pr833GzBuf).digest('hex');
+assertEq(pr833ActualSha, report.fourConditionsSummary.condition4FrozenPr833Prototype.recordsSha256, 'pr833.recordsSha256');
+const pr833Rows: FrozenPr833Row[] = gunzipSync(pr833GzBuf)
   .toString('utf8')
   .trim()
   .split('\n')
@@ -518,15 +625,44 @@ const recomputedIrrel = EVAL_SUBJECT_MODELS.flatMap(model =>
 );
 assertEq(recomputedIrrel, report.irrelevantControlBreakdowns, 'irrelevantControlBreakdowns');
 
-// 8. Condition 4 (#833) 100k numbers directly verified from #833 frozen records
+// 8. Four-conditions 100k parity (Conditions 1A, 1B, 2 from GBREAL-279732 + Condition 4 from #833 frozen records)
+const condArmMap = [
+  ['condition1aReleasedQueryKeyless', 'gbrain-v060844-query-keyless'],
+  ['condition1bReleasedQueryVoyage', 'gbrain-v060844-query-voyage'],
+  ['condition2ReleasedMatchKeyword', 'gbrain-v060844-keyword'],
+] as const;
+for (const [condKey, arm] of condArmMap) {
+  for (const model of EVAL_SUBJECT_MODELS) {
+    const all100k = gbrealGraded(arm)(model, 100_000);
+    const hist100k = gbrealGradedHist(arm)(model, 100_000);
+    const abs100k = all100k.filter(t => !isHist(t.taskId));
+    const passed = all100k.filter(t => t.passed).length;
+    assertEq(
+      {
+        passed,
+        n: all100k.length,
+        accuracyPct: r1((passed / all100k.length) * 100),
+        historyDependentAccuracyPct: r1((hist100k.filter(t => t.passed).length / hist100k.length) * 100),
+        abstentionAccuracyPct: r1((abs100k.filter(t => t.passed).length / abs100k.length) * 100),
+      },
+      report.fourConditionsSummary[condKey].at100kByModel[model],
+      `fourConditionsSummary.${condKey}.at100k[${model}]`,
+    );
+  }
+}
 for (const model of EVAL_SUBJECT_MODELS) {
-  const sub = pr833Graded('repaired-full-retrieval')(model, 100_000);
-  const pass = sub.filter(t => t.passed).length;
-  assertEq(
-    { passed: pass, n: sub.length, accuracyPct: r1((pass / sub.length) * 100) },
-    report.fourConditionsSummary.condition4FrozenPr833Prototype.repairedFullAt100kByModel[model],
-    `fourConditionsSummary.condition4.repairedFullAt100k[${model}]`,
-  );
+  for (const [pr833Arm, field] of [
+    ['repaired-full-retrieval', 'repairedFullAt100kByModel'],
+    ['keyword', 'keywordAt100kByModel'],
+  ] as const) {
+    const sub = pr833Graded(pr833Arm)(model, 100_000);
+    const pass = sub.filter(t => t.passed).length;
+    assertEq(
+      { passed: pass, n: sub.length, accuracyPct: r1((pass / sub.length) * 100) },
+      report.fourConditionsSummary.condition4FrozenPr833Prototype[field][model],
+      `fourConditionsSummary.condition4.${field}[${model}]`,
+    );
+  }
 }
 
 // 9. Q2 independent temporal-integrity regression check
@@ -558,7 +694,11 @@ console.log(
         'pairedComparisons (6 families x 12 cells)',
         'pairedComparisonsHistoryDependent (4 families x 12 cells)',
         'irrelevantControlBreakdowns (36 cells)',
-        'fourConditionsSummary.condition4 (#833)',
+        'ingestionReceipts (8 corpora completeness)',
+        'interimLook (Half 1 864 trials)',
+        'retrievalCeiling (3 tables, 432 unique packets)',
+        'cross-model retrieval packet parity (100%)',
+        'fourConditionsSummary (Conditions 1A, 1B, 2, and #833 Condition 4 + SHA-256)',
         'q2TemporalRegression',
       ],
     },

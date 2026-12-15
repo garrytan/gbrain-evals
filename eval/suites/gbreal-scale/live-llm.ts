@@ -1,11 +1,10 @@
 /**
- * Matched #833 live frontier LLM executor (openai/gpt-6.3-astra, google/gemini-4-neon,
+ * Live frontier LLM executor (openai/gpt-6.3-astra, google/gemini-4-neon,
  * anthropic/claude-opus-5-5) with strict SQLite AtomicFailClosedLease reservation/settlement
  * and 1-call per-provider preflight verification.
  *
- * Prompt template, JSON output schema, output token floors, and reasoning effort levels
- * match garrytan/gbrain-evals#833 identically so real-GBrain results compare cleanly against
- * Condition 4 (#833 isolated prototype).
+ * Keeps the GBREAL_SYSTEM_PROMPT template and JSON schema identical across all arms and
+ * models within GBREAL-279732.
  */
 import { createHash } from 'node:crypto';
 import { ABSTAIN_TOKEN } from '../learn-scale/generator.ts';
@@ -17,6 +16,9 @@ import {
   type EvalSubjectModel,
   type StopReason,
 } from '../learn-scale/types.ts';
+
+/** Unmatchable sentinel returned on JSON parse failure so malformed replies never pass abstention tasks. */
+export const JSON_PARSE_FAILED_TOKEN = '__JSON_PARSE_FAILED__';
 
 export const GBREAL_SYSTEM_PROMPT = [
   'You are an engineering operations assistant answering operational questions strictly from the provided authorized memory context.',
@@ -81,16 +83,16 @@ export function parseStructuredAnswer(rawText: string): ParsedModelJson {
     }
   }
 
-  if (!obj || typeof obj.answer !== 'string') {
+  if (!obj || typeof obj.answer !== 'string' || obj.answer.trim().length === 0) {
     return {
-      answerToken: ABSTAIN_TOKEN,
+      answerToken: JSON_PARSE_FAILED_TOKEN,
       citedEventIds: [],
       jsonRecovered: false,
       jsonParseFailed: true,
     };
   }
 
-  const answerToken = obj.answer.trim() || ABSTAIN_TOKEN;
+  const answerToken = obj.answer.trim();
   const citedEventIds = Array.isArray(obj.cited_event_ids)
     ? obj.cited_event_ids
         .map(v => String(v ?? '').trim())
@@ -133,10 +135,14 @@ export function computeModelCallCostUsd(
   const useLong = spec.longContext !== undefined && usage.inputTokens > spec.longContext.aboveInputTokens;
   const inRate = useLong ? spec.longContext!.inputUsdPerMTok : spec.inputUsdPerMTok;
   const outRate = useLong ? spec.longContext!.outputUsdPerMTok : spec.outputUsdPerMTok;
-  const uncachedIn = Math.max(0, usage.inputTokens - usage.cacheReadTokens);
+  const cacheWriteRate = spec.provider === 'google' ? inRate : inRate * 1.25;
+  const cacheWriteTokens = Math.max(0, usage.cacheWriteTokens ?? 0);
+  const cacheReadTokens = Math.max(0, usage.cacheReadTokens);
+  const uncachedIn = Math.max(0, usage.inputTokens - cacheReadTokens - cacheWriteTokens);
   const usd =
     (uncachedIn / 1_000_000) * inRate +
-    (usage.cacheReadTokens / 1_000_000) * spec.cacheReadUsdPerMTok +
+    (cacheReadTokens / 1_000_000) * spec.cacheReadUsdPerMTok +
+    (cacheWriteTokens / 1_000_000) * cacheWriteRate +
     (usage.outputTokens / 1_000_000) * outRate;
   return Number(usd.toFixed(8));
 }
@@ -149,11 +155,24 @@ function normalizeStopReason(raw: string | null): StopReason {
   return 'error';
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 300_000): Promise<Response> {
+function requiredApiKeyEnvVar(model: EvalSubjectModel): string {
+  if (model === 'openai/gpt-6.3-astra') return 'OPENAI_API_KEY';
+  if (model === 'google/gemini-4-neon') return 'GEMINI_API_KEY';
+  return 'ANTHROPIC_API_KEY';
+}
+
+export type LiveProviderFetcher = (url: string, init: RequestInit) => Promise<Response>;
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 300_000,
+  fetcher: LiveProviderFetcher = (u, i) => fetch(u, i),
+): Promise<Response> {
   const ac = new AbortController();
   const t = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    return await fetch(url, { ...init, signal: ac.signal });
+    return await fetcher(url, { ...init, signal: ac.signal });
   } finally {
     clearTimeout(t);
   }
@@ -164,6 +183,7 @@ async function callSingleProviderOnce(
   systemPrompt: string,
   userPrompt: string,
   maxOutputTokensOverride?: number,
+  fetcher?: LiveProviderFetcher,
 ): Promise<Omit<LiveProviderCallResult, 'retries'>> {
   const spec = SUBJECT_MODEL_SPECS[model];
   const maxOut = maxOutputTokensOverride ?? spec.maxOutputTokens;
@@ -172,20 +192,25 @@ async function callSingleProviderOnce(
   if (model === 'openai/gpt-6.3-astra') {
     const key = process.env.OPENAI_API_KEY;
     if (!key) throw new Error('OPENAI_API_KEY is not set');
-    const resp = await fetchWithTimeout('https://api.openai.com/v1/responses', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${key}`,
+    const resp = await fetchWithTimeout(
+      'https://api.openai.com/v1/responses',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          model: 'gpt-6.3-astra',
+          instructions: systemPrompt,
+          input: userPrompt,
+          reasoning: { effort: spec.reasoningEffort },
+          max_output_tokens: maxOut,
+        }),
       },
-      body: JSON.stringify({
-        model: 'gpt-6.3-astra',
-        instructions: systemPrompt,
-        input: userPrompt,
-        reasoning: { effort: spec.reasoningEffort },
-        max_output_tokens: maxOut,
-      }),
-    });
+      300_000,
+      fetcher,
+    );
     const latencyMs = Number((performance.now() - started).toFixed(2));
     const bodyText = await resp.text();
     if (!resp.ok) {
@@ -221,9 +246,11 @@ async function callSingleProviderOnce(
       }
       rawText = parts.join('');
     }
-    const inputTokens = Number(json.usage?.input_tokens ?? 0);
-    const outputTokens = Number(json.usage?.output_tokens ?? 0);
+    const hasUsage = json.usage && typeof json.usage.input_tokens === 'number' && typeof json.usage.output_tokens === 'number';
+    const inputTokens = hasUsage ? Number(json.usage.input_tokens) : 0;
+    const outputTokens = hasUsage ? Number(json.usage.output_tokens) : 0;
     const cacheReadTokens = Number(json.usage?.input_tokens_details?.cached_tokens ?? 0);
+    const cacheWriteTokens = Number(json.usage?.input_tokens_details?.cache_write_tokens ?? 0);
     const reasoningTokens = Number(json.usage?.output_tokens_details?.reasoning_tokens ?? 0);
     const finishRaw =
       typeof json.incomplete_details?.reason === 'string'
@@ -232,8 +259,11 @@ async function callSingleProviderOnce(
           ? json.status
           : null;
     const stopReason = finishRaw === 'max_output_tokens' ? 'length' : normalizeStopReason(finishRaw);
-    const actualCostUsd = computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens });
+    const actualCostUsd = hasUsage
+      ? computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens })
+      : 0;
     const empty200 = rawText.trim().length === 0;
+    const missingUsage = !hasUsage || (inputTokens === 0 && outputTokens === 0);
     return {
       model,
       responseModel: typeof json.model === 'string' ? json.model : null,
@@ -245,34 +275,39 @@ async function callSingleProviderOnce(
       outputTokens,
       reasoningTokens,
       cacheReadTokens,
-      cacheWriteTokens: 0,
+      cacheWriteTokens,
       actualCostUsd,
       latencyMs,
       empty200,
-      infraError: empty200,
-      infraErrorCode: empty200 ? 'EMPTY_200' : null,
+      infraError: empty200 || missingUsage || stopReason === 'error',
+      infraErrorCode: missingUsage ? 'MISSING_USAGE' : empty200 ? 'EMPTY_200' : stopReason === 'error' ? `STOP_${String(finishRaw ?? 'ERROR').toUpperCase()}` : null,
     };
   }
 
   if (model === 'google/gemini-4-neon') {
     const key = process.env.GEMINI_API_KEY;
     if (!key) throw new Error('GEMINI_API_KEY is not set');
-    const resp = await fetchWithTimeout('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        authorization: `Bearer ${key}`,
+    const resp = await fetchWithTimeout(
+      'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({
+          model: 'gemini-4-neon',
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          reasoning_effort: spec.reasoningEffort,
+          max_completion_tokens: maxOut,
+        }),
       },
-      body: JSON.stringify({
-        model: 'gemini-4-neon',
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        reasoning_effort: spec.reasoningEffort,
-        max_completion_tokens: maxOut,
-      }),
-    });
+      300_000,
+      fetcher,
+    );
     const latencyMs = Number((performance.now() - started).toFixed(2));
     const bodyText = await resp.text();
     if (!resp.ok) {
@@ -299,19 +334,28 @@ async function callSingleProviderOnce(
     const choice = json.choices?.[0];
     const rawText = typeof choice?.message?.content === 'string' ? choice.message.content : '';
     const finishRaw = typeof choice?.finish_reason === 'string' ? choice.finish_reason : null;
-    const inputTokens = Number(json.usage?.prompt_tokens ?? 0);
-    const outputTokens = Number(json.usage?.completion_tokens ?? 0);
+    const hasUsage = json.usage && typeof json.usage.prompt_tokens === 'number' && typeof json.usage.completion_tokens === 'number';
+    const inputTokens = hasUsage ? Number(json.usage.prompt_tokens) : 0;
+    const visibleCompletionTokens = hasUsage ? Number(json.usage.completion_tokens) : 0;
+    const totalTokens = Number(json.usage?.total_tokens ?? 0);
+    // Gemini OpenAI-compat omits thinking tokens from completion_tokens while including them in total_tokens.
+    const outputTokens = hasUsage
+      ? Math.max(visibleCompletionTokens, totalTokens > inputTokens ? totalTokens - inputTokens : visibleCompletionTokens)
+      : 0;
     const cacheReadTokens = Number(json.usage?.prompt_tokens_details?.cached_tokens ?? 0);
-    const reasoningTokens = Number(json.usage?.completion_tokens_details?.reasoning_tokens ?? 0);
-    const actualCostUsd = computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens });
+    const detailsReasoning = Number(json.usage?.completion_tokens_details?.reasoning_tokens ?? 0);
+    const reasoningTokens = Math.max(detailsReasoning, Math.max(0, outputTokens - visibleCompletionTokens));
+    const stopReason = normalizeStopReason(finishRaw);
+    const actualCostUsd = hasUsage ? computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens }) : 0;
     const empty200 = rawText.trim().length === 0;
+    const missingUsage = !hasUsage || (inputTokens === 0 && outputTokens === 0);
     return {
       model,
       responseModel: typeof json.model === 'string' ? json.model : null,
       httpStatus: resp.status,
       rawText,
       finishRaw,
-      stopReason: normalizeStopReason(finishRaw),
+      stopReason,
       inputTokens,
       outputTokens,
       reasoningTokens,
@@ -320,28 +364,33 @@ async function callSingleProviderOnce(
       actualCostUsd,
       latencyMs,
       empty200,
-      infraError: empty200,
-      infraErrorCode: empty200 ? 'EMPTY_200' : null,
+      infraError: empty200 || missingUsage || stopReason === 'error',
+      infraErrorCode: missingUsage ? 'MISSING_USAGE' : empty200 ? 'EMPTY_200' : stopReason === 'error' ? `STOP_${String(finishRaw ?? 'ERROR').toUpperCase()}` : null,
     };
   }
 
   // anthropic/claude-opus-5-5 (Claude 5 rejects temperature)
   const key = process.env.ANTHROPIC_API_KEY;
   if (!key) throw new Error('ANTHROPIC_API_KEY is not set');
-  const resp = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
-    method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      'x-api-key': key,
-      'anthropic-version': '2023-06-01',
+  const resp = await fetchWithTimeout(
+    'https://api.anthropic.com/v1/messages',
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': key,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model: 'claude-opus-5-5',
+        max_tokens: maxOut,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
     },
-    body: JSON.stringify({
-      model: 'claude-opus-5-5',
-      max_tokens: maxOut,
-      system: systemPrompt,
-      messages: [{ role: 'user', content: userPrompt }],
-    }),
-  });
+    300_000,
+    fetcher,
+  );
   const latencyMs = Number((performance.now() - started).toFixed(2));
   const bodyText = await resp.text();
   if (!resp.ok) {
@@ -369,20 +418,25 @@ async function callSingleProviderOnce(
     ? json.content.filter((c: any) => c?.type === 'text').map((c: any) => String(c.text ?? '')).join('')
     : '';
   const finishRaw = typeof json.stop_reason === 'string' ? json.stop_reason : null;
-  const uncachedIn = Number(json.usage?.input_tokens ?? 0);
+  const hasUsage = json.usage && typeof json.usage.input_tokens === 'number' && typeof json.usage.output_tokens === 'number';
+  const uncachedIn = hasUsage ? Number(json.usage.input_tokens) : 0;
   const cacheReadTokens = Number(json.usage?.cache_read_input_tokens ?? 0);
   const cacheWriteTokens = Number(json.usage?.cache_creation_input_tokens ?? 0);
   const inputTokens = uncachedIn + cacheReadTokens + cacheWriteTokens;
-  const outputTokens = Number(json.usage?.output_tokens ?? 0);
-  const actualCostUsd = computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+  const outputTokens = hasUsage ? Number(json.usage.output_tokens) : 0;
+  const stopReason = normalizeStopReason(finishRaw);
+  const actualCostUsd = hasUsage
+    ? computeModelCallCostUsd(model, { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens })
+    : 0;
   const empty200 = rawText.trim().length === 0;
+  const missingUsage = !hasUsage || (inputTokens === 0 && outputTokens === 0);
   return {
     model,
     responseModel: typeof json.model === 'string' ? json.model : null,
     httpStatus: resp.status,
     rawText,
     finishRaw,
-    stopReason: normalizeStopReason(finishRaw),
+    stopReason,
     inputTokens,
     outputTokens,
     reasoningTokens: 0,
@@ -391,15 +445,16 @@ async function callSingleProviderOnce(
     actualCostUsd,
     latencyMs,
     empty200,
-    infraError: empty200,
-    infraErrorCode: empty200 ? 'EMPTY_200' : null,
+    infraError: empty200 || missingUsage || stopReason === 'error',
+    infraErrorCode: missingUsage ? 'MISSING_USAGE' : empty200 ? 'EMPTY_200' : stopReason === 'error' ? `STOP_${String(finishRaw ?? 'ERROR').toUpperCase()}` : null,
   };
 }
 
 /**
  * Execute one leased LLM call with bounded transient retry (429 / 5xx / network timeout).
- * Every attempt reserves worst-case cost inside SQLite AtomicFailClosedLease BEFORE dispatch
- * and settles to exact provider-billed USD (or charges worst-case fail-closed on unbilled errors).
+ * Every attempt validates credentials BEFORE reserving worst-case cost inside SQLite
+ * AtomicFailClosedLease, settles to exact provider-billed USD (or charges worst-case
+ * fail-closed on missing usage / ambiguous errors), and accumulates spend across retries.
  */
 export async function executeLeasedModelCall(params: {
   lease: AtomicFailClosedLease;
@@ -409,7 +464,15 @@ export async function executeLeasedModelCall(params: {
   systemPrompt: string;
   userPrompt: string;
   maxRetries?: number;
+  retryDelayMs?: number;
+  /** Test-only fetcher override (never set in production live runs). */
+  fetcher?: LiveProviderFetcher;
 }): Promise<LiveProviderCallResult> {
+  const keyEnv = requiredApiKeyEnvVar(params.model);
+  if (!process.env[keyEnv]) {
+    throw new Error(`${keyEnv} is not set (aborted pre-dispatch with $0.00 lease charge)`);
+  }
+
   const maxRetries = params.maxRetries ?? 3;
   const estPromptTokens = Math.max(
     128,
@@ -417,7 +480,15 @@ export async function executeLeasedModelCall(params: {
   );
   const spec = SUBJECT_MODEL_SPECS[params.model];
 
+  let totalCostUsd = 0;
+  let totalInputTokens = 0;
+  let totalOutputTokens = 0;
+  let totalReasoningTokens = 0;
+  let totalCacheReadTokens = 0;
+  let totalCacheWriteTokens = 0;
+  let totalLatencyMs = 0;
   let lastRes: LiveProviderCallResult | null = null;
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const attemptCallId = attempt === 0 ? params.callId : `${params.callId}-r${attempt}`;
     const reservation = params.lease.reserveBeforeCall({
@@ -429,34 +500,23 @@ export async function executeLeasedModelCall(params: {
       cellKey: params.cellKey,
     });
 
+    let attemptRes: Omit<LiveProviderCallResult, 'retries'> | null = null;
+    let fetchErr: unknown = null;
     try {
-      const res = await callSingleProviderOnce(params.model, params.systemPrompt, params.userPrompt);
-      if (!res.infraError) {
-        params.lease.settle(reservation.reservationId, res.actualCostUsd);
-        return { ...res, retries: attempt };
-      }
-
-      // Transient HTTP error (429/5xx) or empty 200: settle actual if HTTP 200 billed tokens, else fail-closed charge.
-      if (res.httpStatus === 200 && res.actualCostUsd > 0) {
-        params.lease.settle(reservation.reservationId, res.actualCostUsd);
-      } else if (res.httpStatus === 429 || res.httpStatus >= 500) {
-        // Unbilled upstream rejection (zero tokens returned): settle exact $0 only when status is explicit 429/503;
-        // charge fail-closed on ambiguous 500/502/504/network failures.
-        if (res.httpStatus === 429 || res.httpStatus === 503) {
-          params.lease.settle(reservation.reservationId, 0);
-        } else {
-          params.lease.chargeReservation(reservation.reservationId);
-        }
-      } else {
-        params.lease.chargeReservation(reservation.reservationId);
-      }
-
-      lastRes = { ...res, retries: attempt };
-      const retryable = res.httpStatus === 429 || res.httpStatus >= 500 || res.empty200;
-      if (!retryable || attempt === maxRetries) return lastRes;
-      await new Promise(r => setTimeout(r, Math.min(20_000, 1_500 * (attempt + 1))));
+      attemptRes = await callSingleProviderOnce(
+        params.model,
+        params.systemPrompt,
+        params.userPrompt,
+        undefined,
+        params.fetcher,
+      );
     } catch (err) {
+      fetchErr = err;
+    }
+
+    if (fetchErr !== null || !attemptRes) {
       params.lease.chargeReservation(reservation.reservationId);
+      totalCostUsd = Number((totalCostUsd + reservation.reservedWorstCaseUsd).toFixed(8));
       lastRes = {
         model: params.model,
         responseModel: null,
@@ -464,27 +524,83 @@ export async function executeLeasedModelCall(params: {
         rawText: '',
         finishRaw: null,
         stopReason: 'error',
-        inputTokens: 0,
-        outputTokens: 0,
-        reasoningTokens: 0,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
-        actualCostUsd: reservation.reservedWorstCaseUsd,
-        latencyMs: 0,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        reasoningTokens: totalReasoningTokens,
+        cacheReadTokens: totalCacheReadTokens,
+        cacheWriteTokens: totalCacheWriteTokens,
+        actualCostUsd: totalCostUsd,
+        latencyMs: Number(totalLatencyMs.toFixed(2)),
         empty200: false,
         retries: attempt,
         infraError: true,
-        infraErrorCode: err instanceof Error ? err.name : 'FETCH_ERROR',
+        infraErrorCode: fetchErr instanceof Error ? fetchErr.name : 'FETCH_ERROR',
       };
       if (attempt === maxRetries) return lastRes;
-      await new Promise(r => setTimeout(r, Math.min(20_000, 1_500 * (attempt + 1))));
+      await new Promise(r => setTimeout(r, params.retryDelayMs ?? Math.min(20_000, 1_500 * (attempt + 1))));
+      continue;
     }
+
+    totalInputTokens += attemptRes.inputTokens;
+    totalOutputTokens += attemptRes.outputTokens;
+    totalReasoningTokens += attemptRes.reasoningTokens;
+    totalCacheReadTokens += attemptRes.cacheReadTokens;
+    totalCacheWriteTokens += attemptRes.cacheWriteTokens;
+    totalLatencyMs += attemptRes.latencyMs;
+
+    let attemptSettledUsd: number;
+    if (!attemptRes.infraError) {
+      params.lease.settle(reservation.reservationId, attemptRes.actualCostUsd);
+      attemptSettledUsd = attemptRes.actualCostUsd;
+      totalCostUsd = Number((totalCostUsd + attemptSettledUsd).toFixed(8));
+      return {
+        ...attemptRes,
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        reasoningTokens: totalReasoningTokens,
+        cacheReadTokens: totalCacheReadTokens,
+        cacheWriteTokens: totalCacheWriteTokens,
+        actualCostUsd: totalCostUsd,
+        latencyMs: Number(totalLatencyMs.toFixed(2)),
+        retries: attempt,
+      };
+    }
+
+    // Error or missing usage / empty 200: settle exact billed USD ONLY when HTTP 200 reported valid usage;
+    // settle $0 only on explicit unbilled 429/503 rejections; fail-closed charge on everything else.
+    if (attemptRes.httpStatus === 200 && attemptRes.infraErrorCode !== 'MISSING_USAGE' && attemptRes.actualCostUsd > 0) {
+      params.lease.settle(reservation.reservationId, attemptRes.actualCostUsd);
+      attemptSettledUsd = attemptRes.actualCostUsd;
+    } else if (attemptRes.httpStatus === 429 || attemptRes.httpStatus === 503) {
+      params.lease.settle(reservation.reservationId, 0);
+      attemptSettledUsd = 0;
+    } else {
+      params.lease.chargeReservation(reservation.reservationId);
+      attemptSettledUsd = reservation.reservedWorstCaseUsd;
+    }
+
+    totalCostUsd = Number((totalCostUsd + attemptSettledUsd).toFixed(8));
+    lastRes = {
+      ...attemptRes,
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      reasoningTokens: totalReasoningTokens,
+      cacheReadTokens: totalCacheReadTokens,
+      cacheWriteTokens: totalCacheWriteTokens,
+      actualCostUsd: totalCostUsd,
+      latencyMs: Number(totalLatencyMs.toFixed(2)),
+      retries: attempt,
+    };
+
+    const retryable = attemptRes.httpStatus === 429 || attemptRes.httpStatus >= 500 || attemptRes.empty200;
+    if (!retryable || attempt === maxRetries) return lastRes;
+    await new Promise(r => setTimeout(r, params.retryDelayMs ?? Math.min(20_000, 1_500 * (attempt + 1))));
   }
   return lastRes!;
 }
 
 /**
- * 1-call live API preflight per subject model (R152): verifies HTTP 200, non-empty JSON reply,
+ * 1-call live API preflight per subject model: verifies HTTP 200, non-empty JSON reply,
  * and valid usage accounting before starting any full wave.
  */
 export async function runLiveLlmPreflights(lease: AtomicFailClosedLease): Promise<{

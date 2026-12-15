@@ -9,7 +9,7 @@
  *   5. Voyage metering proxy settles exact provider-reported tokens/USD on HTTP 200 and charges worst-case fail-closed on HTTP 500.
  *   6. Planted-bug silent Voyage degradation guard throws on `vector_enabled: false`, `reranker_skipped`, and `vector_degraded`.
  *   7. Planted-bug ACL / deletion / revocation / post-cutoff leakage caught by `gradeTrialArtifact`.
- *   8. Wintermute 2x2 (Evidence Retrieved x Answer Correct) error decomposition math + abstention separation invariants.
+ *   8. 2x2 (Evidence Retrieved x Answer Correct) error decomposition math + abstention separation invariants.
  *   9. Structured JSON answer parser handles clean JSON, fenced JSON recovery, and malformed JSON fail-closed.
  *  10. Optional pinned GBrain checkout verification (when `gbrainCheckoutDir` is provided).
  */
@@ -25,7 +25,7 @@ import {
   parseGbrainSearchPayload,
   verifyPinnedGbrainCheckout,
 } from './gbrain-client.ts';
-import { parseStructuredAnswer } from './live-llm.ts';
+import { JSON_PARSE_FAILED_TOKEN, parseStructuredAnswer } from './live-llm.ts';
 import { exportFixtureToMarkdown } from './markdown-export.ts';
 import { computeErrorDecomposition2x2, gradeTrialArtifact } from './stats.ts';
 import { GBREAL_LOCKED_FIXTURE_PREFIXES } from './types.ts';
@@ -157,6 +157,26 @@ export async function runGbrealSelftest(opts: { gbrainCheckoutDir?: string } = {
         if (r2.status !== 402) throw new Error(`Expected HTTP 402 refusal on over-ceiling call, got ${r2.status}`);
         if (upstreamCalls !== callsBeforeRefusal) throw new Error('Over-ceiling call dispatched upstream despite lease refusal');
 
+        // Unsupported endpoint -> HTTP 404 fail-closed with 0 upstream dispatch
+        const rBadPath = await fetch(`${baseUrl}/unknown`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'voyage-4', input: ['x'] }),
+        });
+        if (rBadPath.status !== 404 || upstreamCalls !== callsBeforeRefusal) {
+          throw new Error(`Expected HTTP 404 + 0 upstream dispatch on unknown path, got ${rBadPath.status}`);
+        }
+
+        // Unpriced model -> HTTP 400 fail-closed with 0 upstream dispatch
+        const rBadModel = await fetch(`${baseUrl}/embeddings`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ model: 'voyage-unpriced', input: ['x'] }),
+        });
+        if (rBadModel.status !== 400 || upstreamCalls !== callsBeforeRefusal) {
+          throw new Error(`Expected HTTP 400 + 0 upstream dispatch on unpriced model, got ${rBadModel.status}`);
+        }
+
         // Post-dispatch HTTP 500 -> MUST charge reserved worst-case fail-closed (> $0)
         failNext = true;
         const settledBefore500 = lease.snapshot().settledActualUsd;
@@ -238,7 +258,7 @@ export async function runGbrealSelftest(opts: { gbrainCheckoutDir?: string } = {
       return `caught planted deleted canary leak (leakageDetected=${graded.leakageDetected}, passed=${graded.passed})`;
     });
 
-    // 8. Wintermute 2x2 (Evidence Retrieved x Answer Correct) error decomposition math & abstention separation
+    // 8. 2x2 (Evidence Retrieved x Answer Correct) error decomposition math & abstention separation
     await runCheck('error_decomposition_2x2_and_abstention_invariants', () => {
       const sampleRows = [
         // History-dependent: Yes/Yes (end-to-end success)
@@ -318,8 +338,8 @@ export async function runGbrealSelftest(opts: { gbrainCheckoutDir?: string } = {
         throw new Error(`Fenced JSON recovery failed: ${JSON.stringify(p2)}`);
       }
       const p3 = parseStructuredAnswer('not json at all');
-      if (!p3.jsonParseFailed || p3.answerToken !== ABSTAIN_TOKEN) {
-        throw new Error(`Malformed JSON did not fail closed: ${JSON.stringify(p3)}`);
+      if (!p3.jsonParseFailed || p3.answerToken !== JSON_PARSE_FAILED_TOKEN || p3.answerToken === ABSTAIN_TOKEN) {
+        throw new Error(`Malformed JSON must return unmatchable sentinel, never ABSTAIN_TOKEN: ${JSON.stringify(p3)}`);
       }
       const payload = parseGbrainSearchPayload(JSON.stringify({
         results: [{ slug: 'ev-a', title: 'ev-a', score: 0.91, superseded_by: 'ev-b', chunk_text: 'hello' }],

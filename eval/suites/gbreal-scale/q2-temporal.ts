@@ -39,8 +39,11 @@ export interface RunQ2TemporalRegressionOptions {
 }
 
 function recreatePgDb(container: string, dbName: string): void {
-  execFileSync('docker', ['exec', container, 'psql', '-U', 'gbrain', '-d', 'postgres', '-c', `DROP DATABASE IF EXISTS ${dbName} WITH (FORCE);`], { stdio: 'ignore' });
-  execFileSync('docker', ['exec', container, 'psql', '-U', 'gbrain', '-d', 'postgres', '-c', `CREATE DATABASE ${dbName};`], { stdio: 'ignore' });
+  if (!/^[a-z0-9_]+$/.test(dbName)) {
+    throw new Error(`Refusing unsafe PostgreSQL database name: ${dbName}`);
+  }
+  execFileSync('docker', ['exec', container, 'psql', '-U', 'gbrain', '-d', 'postgres', '-c', `DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE);`], { stdio: 'ignore' });
+  execFileSync('docker', ['exec', container, 'psql', '-U', 'gbrain', '-d', 'postgres', '-c', `CREATE DATABASE "${dbName}";`], { stdio: 'ignore' });
 }
 
 export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptions): Promise<Q2TemporalRegressionReceipt> {
@@ -145,9 +148,18 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
       if (anyLeak?.supersededBy) leakedSupersededByPostCutoffSlug = anyLeak.supersededBy;
     }
 
-    // Probe shipping `search(match="keyword")` on concise service/subsystem/param keywords (no `--until` support).
+    // Probe shipping `search(match="keyword")` on concise fixture-derived service/subsystem/zone/param keywords (no `--until` support).
+    const keywordProbeQuery = [
+      postCutoffEntry.service,
+      postCutoffEntry.args.subsystem,
+      postCutoffEntry.args.zone,
+      postCutoffEntry.args.param,
+    ]
+      .map(v => String(v ?? '').trim())
+      .filter(Boolean)
+      .join(' ') || targetTask.query;
     const sRes = await mcpPost.callTool('search', {
-      query: 'linden-gateway checkout-ingress ap-southeast-1 read-timeout-ms',
+      query: keywordProbeQuery,
       limit: 6,
       match: 'keyword',
     });
@@ -158,12 +170,18 @@ export async function runQ2TemporalRegression(opts: RunQ2TemporalRegressionOptio
     await mcpPost.close();
   }
 
-  // Verify CLI `gbrain search --until` rejection directly
+  // Verify CLI `gbrain search --until` rejection directly (only true when CLI rejects the --until flag itself)
   let cliRejectsUntilFlag = false;
   try {
     runGbrainCli(opts.gbrainCheckoutDir, homeWithPost, ['search', targetTask.query, '--until', untilArg, '--json']);
-  } catch {
-    cliRejectsUntilFlag = true;
+  } catch (err) {
+    const stderr = String((err as { stderr?: unknown })?.stderr ?? '');
+    const msg = `${err instanceof Error ? err.message : String(err)} ${stderr}`.toLowerCase();
+    if (msg.includes('until') || msg.includes('unknown option') || msg.includes('unrecognized') || msg.includes('unexpected argument')) {
+      cliRejectsUntilFlag = true;
+    } else {
+      throw err;
+    }
   }
 
   const queryLeakConfirmed = leakedPostCutoffSlugInQuery || leakedSupersededByPostCutoffSlug !== null;

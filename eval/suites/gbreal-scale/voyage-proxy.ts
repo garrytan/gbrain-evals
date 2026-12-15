@@ -3,10 +3,11 @@
  * bound strictly to 127.0.0.1 and enforced by the shared SQLite AtomicFailClosedLease.
  *
  * Guarantees:
+ *   - Rejects unknown paths (non-/embeddings, non-/rerank) and unpriced models fail-closed.
  *   - Reserves worst-case call cost inside SQLite BEFORE forwarding any request to api.voyageai.com.
  *   - Returns HTTP 402 fail-closed with ZERO upstream dispatch if headroom is insufficient.
  *   - Settles to exact provider-reported `usage.total_tokens` upon HTTP 200.
- *   - Charges worst-case fail-closed via `chargeReservation()` on any post-dispatch failure.
+ *   - Charges worst-case fail-closed via `chargeReservation()` on any post-dispatch failure or timeout.
  *   - Never alters, filters, or injects vectors or rerank scores (pure passthrough metering).
  *   - Supports an offline mock upstream handler strictly for keyless `--selftest`.
  */
@@ -16,11 +17,13 @@ import type { AtomicFailClosedLease } from '../learn-scale/ledger.ts';
 import { LeaseRefusedError } from '../learn-scale/ledger.ts';
 import { VOYAGE_UNIT_USD_PER_MTOK } from './types.ts';
 
+export type SupportedVoyageEndpoint = '/embeddings' | '/rerank';
+
 export interface VoyageMeterEntry {
   callId: string;
   atUtc: string;
   tag: string;
-  endpoint: '/embeddings' | '/rerank' | 'other';
+  endpoint: SupportedVoyageEndpoint | 'other';
   model: string;
   itemCount: number;
   estimatedWorstCaseTokens: number;
@@ -57,36 +60,44 @@ export interface VoyageMeteringProxyOptions {
   upstreamBaseUrl?: string;
   logPath?: string;
   retryMarginMultiplier?: number;
+  upstreamTimeoutMs?: number;
   /** Offline mock fetcher used strictly by keyless --selftest (never set in live runs). */
   mockUpstream?: VoyageUpstreamFetcher;
 }
 
-function estimateVoyageRequestTokens(endpoint: '/embeddings' | '/rerank' | 'other', body: Record<string, unknown>): {
+const KNOWN_EMBED_RATES: Readonly<Record<string, number>> = {
+  'voyage-4': VOYAGE_UNIT_USD_PER_MTOK['voyage-4'],
+};
+
+const KNOWN_RERANK_RATES: Readonly<Record<string, number>> = {
+  'rerank-2.5': VOYAGE_UNIT_USD_PER_MTOK['rerank-2.5'],
+};
+
+function estimateVoyageRequestTokens(endpoint: SupportedVoyageEndpoint, body: Record<string, unknown>): {
   itemCount: number;
   estTokens: number;
   ratePerMTok: number;
   model: string;
-} {
-  const model = typeof body.model === 'string' ? body.model : 'voyage-4';
+} | null {
+  const model = typeof body.model === 'string' ? body.model.trim() : '';
   if (endpoint === '/embeddings') {
+    const ratePerMTok = KNOWN_EMBED_RATES[model];
+    if (ratePerMTok === undefined) return null;
     const input = body.input;
     const arr = Array.isArray(input) ? input : typeof input === 'string' ? [input] : [];
     let chars = 0;
     for (const item of arr) chars += typeof item === 'string' ? item.length : JSON.stringify(item).length;
-    // Conservative BPE upper bound: ~1 token per 2 chars + 64 token floor
     const estTokens = Math.max(64, Math.ceil(chars / 2));
-    const ratePerMTok = model.includes('rerank') ? VOYAGE_UNIT_USD_PER_MTOK['rerank-2.5'] : VOYAGE_UNIT_USD_PER_MTOK['voyage-4'];
     return { itemCount: arr.length, estTokens, ratePerMTok, model };
   }
-  if (endpoint === '/rerank') {
-    const q = typeof body.query === 'string' ? body.query : '';
-    const docs = Array.isArray(body.documents) ? body.documents : [];
-    let chars = q.length * Math.max(1, docs.length);
-    for (const d of docs) chars += typeof d === 'string' ? d.length : JSON.stringify(d).length;
-    const estTokens = Math.max(128, Math.ceil(chars / 2));
-    return { itemCount: docs.length, estTokens, ratePerMTok: VOYAGE_UNIT_USD_PER_MTOK['rerank-2.5'], model };
-  }
-  return { itemCount: 0, estTokens: 512, ratePerMTok: VOYAGE_UNIT_USD_PER_MTOK['voyage-4'], model };
+  const ratePerMTok = KNOWN_RERANK_RATES[model];
+  if (ratePerMTok === undefined) return null;
+  const q = typeof body.query === 'string' ? body.query : '';
+  const docs = Array.isArray(body.documents) ? body.documents : [];
+  let chars = q.length * Math.max(1, docs.length);
+  for (const d of docs) chars += typeof d === 'string' ? d.length : JSON.stringify(d).length;
+  const estTokens = Math.max(128, Math.ceil(chars / 2));
+  return { itemCount: docs.length, estTokens, ratePerMTok, model };
 }
 
 export class VoyageMeteringProxy {
@@ -100,6 +111,7 @@ export class VoyageMeteringProxy {
   private readonly upstreamBaseUrl: string;
   private readonly logPath: string | null;
   private readonly retryMargin: number;
+  private readonly upstreamTimeoutMs: number;
   private readonly upstreamFetch: VoyageUpstreamFetcher;
 
   constructor(opts: VoyageMeteringProxyOptions) {
@@ -109,6 +121,7 @@ export class VoyageMeteringProxy {
     this.upstreamBaseUrl = (opts.upstreamBaseUrl ?? 'https://api.voyageai.com/v1').replace(/\/+$/, '');
     this.logPath = opts.logPath ?? null;
     this.retryMargin = opts.retryMarginMultiplier ?? 1.4;
+    this.upstreamTimeoutMs = opts.upstreamTimeoutMs ?? 60_000;
     this.upstreamFetch = opts.mockUpstream ?? ((url, init) => fetch(url, init));
     if (this.logPath) {
       mkdirSync(dirname(this.logPath), { recursive: true });
@@ -177,6 +190,7 @@ export class VoyageMeteringProxy {
     let rerankTokens = 0;
     let embedUsd = 0;
     let rerankUsd = 0;
+    let otherUsd = 0;
     const byTag: Record<string, { calls: number; embedTokens: number; rerankTokens: number; usd: number }> = {};
 
     for (const e of this.entries) {
@@ -190,6 +204,8 @@ export class VoyageMeteringProxy {
         rerankCalls += 1;
         rerankTokens += e.actualTokens;
         rerankUsd += e.actualUsd;
+      } else {
+        otherUsd += e.actualUsd;
       }
       const b = byTag[e.tag] ?? { calls: 0, embedTokens: 0, rerankTokens: 0, usd: 0 };
       b.calls += 1;
@@ -209,7 +225,7 @@ export class VoyageMeteringProxy {
       totalTokens: embedTokens + rerankTokens,
       embedUsd: Number(embedUsd.toFixed(8)),
       rerankUsd: Number(rerankUsd.toFixed(8)),
-      totalUsd: Number((embedUsd + rerankUsd).toFixed(8)),
+      totalUsd: Number((embedUsd + rerankUsd + otherUsd).toFixed(8)),
       byTag,
     };
   }
@@ -218,23 +234,42 @@ export class VoyageMeteringProxy {
     const started = performance.now();
     const url = new URL(req.url);
     const subpath = url.pathname.replace(/^\/v1/, '');
-    const endpoint: '/embeddings' | '/rerank' | 'other' =
-      subpath === '/embeddings' ? '/embeddings' : subpath === '/rerank' ? '/rerank' : 'other';
+    if (subpath !== '/embeddings' && subpath !== '/rerank') {
+      return new Response(JSON.stringify({ detail: `Unsupported Voyage proxy endpoint: ${subpath}` }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const endpoint: SupportedVoyageEndpoint = subpath;
     const tag = this.currentTag;
     const callId = `voyage-${++this.callSeq}-${Date.now()}`;
 
     const rawBody = await req.text();
-    let parsedBody: Record<string, unknown> = {};
+    let parsedRaw: unknown;
     try {
-      parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+      parsedRaw = JSON.parse(rawBody);
     } catch {
       return new Response(JSON.stringify({ detail: 'invalid JSON body' }), {
         status: 400,
         headers: { 'content-type': 'application/json' },
       });
     }
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      return new Response(JSON.stringify({ detail: 'JSON body must be an object' }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    const parsedBody = parsedRaw as Record<string, unknown>;
 
-    const { itemCount, estTokens, ratePerMTok, model } = estimateVoyageRequestTokens(endpoint, parsedBody);
+    const estimate = estimateVoyageRequestTokens(endpoint, parsedBody);
+    if (!estimate) {
+      return new Response(
+        JSON.stringify({ detail: `Unsupported or unpriced Voyage model for ${endpoint}: ${String(parsedBody.model ?? '')}` }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      );
+    }
+    const { itemCount, estTokens, ratePerMTok, model } = estimate;
     const estBaseUsd = Number(((estTokens / 1_000_000) * ratePerMTok).toFixed(8));
 
     let reservationId: string;
@@ -273,85 +308,38 @@ export class VoyageMeteringProxy {
       });
     }
 
-    const envVal = this.testBearer || (process.env[this.voyageEnvVar] ?? '');
-    const authHeader = req.headers.get('authorization') || (envVal ? `Bearer ${envVal}` : '');
+    const authHeader = this.testBearer
+      ? `Bearer ${this.testBearer}`
+      : req.headers.get('authorization') || (process.env[this.voyageEnvVar] ? `Bearer ${process.env[this.voyageEnvVar]}` : '');
     const targetUrl = `${this.upstreamBaseUrl}${subpath}${url.search}`;
 
+    let upstreamResp: Response | null = null;
+    let respText = '';
+    let upstreamErr: unknown = null;
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), this.upstreamTimeoutMs);
     try {
-      const upstreamResp = await this.upstreamFetch(targetUrl, {
+      upstreamResp = await this.upstreamFetch(targetUrl, {
         method: req.method,
         headers: {
           'content-type': 'application/json',
           ...(authHeader ? { authorization: authHeader } : {}),
         },
         body: rawBody,
+        signal: ac.signal,
       });
-      const respText = await upstreamResp.text();
-      const latencyMs = Number((performance.now() - started).toFixed(2));
-
-      if (!upstreamResp.ok) {
-        // Post-dispatch non-2xx: charge reserved worst-case fail-closed.
-        this.lease.chargeReservation(reservationId);
-        this.recordEntry({
-          callId,
-          atUtc: new Date().toISOString(),
-          tag,
-          endpoint,
-          model,
-          itemCount,
-          estimatedWorstCaseTokens: estTokens,
-          actualTokens: 0,
-          actualUsd: reservedUsd,
-          reservedUsd,
-          httpStatus: upstreamResp.status,
-          latencyMs,
-          refusedByLease: false,
-          error: `HTTP ${upstreamResp.status}: ${respText.slice(0, 200)}`,
-        });
-        return new Response(respText, {
-          status: upstreamResp.status,
-          headers: { 'content-type': upstreamResp.headers.get('content-type') ?? 'application/json' },
-        });
-      }
-
-      let totalTokens = estTokens;
-      try {
-        const respObj = JSON.parse(respText) as { usage?: { total_tokens?: number } };
-        if (typeof respObj.usage?.total_tokens === 'number' && Number.isFinite(respObj.usage.total_tokens)) {
-          totalTokens = respObj.usage.total_tokens;
-        }
-      } catch {
-        // Keep conservative estTokens on malformed JSON
-      }
-      const actualUsd = Number(((totalTokens / 1_000_000) * ratePerMTok).toFixed(8));
-      this.lease.settle(reservationId, actualUsd);
-
-      this.recordEntry({
-        callId,
-        atUtc: new Date().toISOString(),
-        tag,
-        endpoint,
-        model,
-        itemCount,
-        estimatedWorstCaseTokens: estTokens,
-        actualTokens: totalTokens,
-        actualUsd,
-        reservedUsd,
-        httpStatus: upstreamResp.status,
-        latencyMs,
-        refusedByLease: false,
-        error: null,
-      });
-
-      return new Response(respText, {
-        status: upstreamResp.status,
-        headers: { 'content-type': upstreamResp.headers.get('content-type') ?? 'application/json' },
-      });
+      respText = await upstreamResp.text();
     } catch (err) {
-      // Network/timeout after dispatch: charge reserved worst-case fail-closed.
+      upstreamErr = err;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const latencyMs = Number((performance.now() - started).toFixed(2));
+
+    if (upstreamErr !== null || !upstreamResp) {
       this.lease.chargeReservation(reservationId);
-      const latencyMs = Number((performance.now() - started).toFixed(2));
-      const errMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = upstreamErr instanceof Error ? upstreamErr.message : String(upstreamErr);
       this.recordEntry({
         callId,
         atUtc: new Date().toISOString(),
@@ -373,5 +361,63 @@ export class VoyageMeteringProxy {
         headers: { 'content-type': 'application/json' },
       });
     }
+
+    if (!upstreamResp.ok) {
+      this.lease.chargeReservation(reservationId);
+      this.recordEntry({
+        callId,
+        atUtc: new Date().toISOString(),
+        tag,
+        endpoint,
+        model,
+        itemCount,
+        estimatedWorstCaseTokens: estTokens,
+        actualTokens: 0,
+        actualUsd: reservedUsd,
+        reservedUsd,
+        httpStatus: upstreamResp.status,
+        latencyMs,
+        refusedByLease: false,
+        error: `HTTP ${upstreamResp.status}: ${respText.slice(0, 200)}`,
+      });
+      return new Response(respText, {
+        status: upstreamResp.status,
+        headers: { 'content-type': upstreamResp.headers.get('content-type') ?? 'application/json' },
+      });
+    }
+
+    let totalTokens = estTokens;
+    try {
+      const respObj = JSON.parse(respText) as { usage?: { total_tokens?: number } };
+      if (typeof respObj.usage?.total_tokens === 'number' && Number.isFinite(respObj.usage.total_tokens) && respObj.usage.total_tokens > 0) {
+        totalTokens = respObj.usage.total_tokens;
+      }
+    } catch {
+      // Keep conservative estTokens on malformed JSON
+    }
+    const actualUsd = Number(((totalTokens / 1_000_000) * ratePerMTok).toFixed(8));
+    this.lease.settle(reservationId, actualUsd);
+
+    this.recordEntry({
+      callId,
+      atUtc: new Date().toISOString(),
+      tag,
+      endpoint,
+      model,
+      itemCount,
+      estimatedWorstCaseTokens: estTokens,
+      actualTokens: totalTokens,
+      actualUsd,
+      reservedUsd,
+      httpStatus: upstreamResp.status,
+      latencyMs,
+      refusedByLease: false,
+      error: null,
+    });
+
+    return new Response(respText, {
+      status: upstreamResp.status,
+      headers: { 'content-type': upstreamResp.headers.get('content-type') ?? 'application/json' },
+    });
   }
 }
