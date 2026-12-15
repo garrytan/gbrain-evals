@@ -20,7 +20,8 @@
  *               blind put that read the page before this write landed may legitimately drop it (last writer wins); a
  *               blind put admitted earlier that lands later breaks FIFO order (GBRA-347's finding on #8705).
  *   wrong_expiry a write expired after its hold was released: refresh_barrier_expired after its refresh's release, or
- *               pending_import_expired more than 2 s after a sync or refresh tick had completed.
+ *               pending_import_expired more than 2 s after a sync or refresh tick moved its source's last_commit past
+ *               deferred_import_from.
  *   unindexed   committed and present in its page's current content, but keyword search for its marker returns no chunk
  *               that holds it (a write the search index never saw).
  *   unpublished committed and at the managed checkout's HEAD, but absent from the tracking remote's main after every Git
@@ -170,13 +171,123 @@ export function clientView(ev: Array<Record<string, any>>, row: Record<string, a
   return { responses, first, finals, firstT, committed_ms, issued, clientReasons };
 }
 
+const LEGACY_COMPLETION_STATUSES = new Set(['completed', 'synced', 'ok', 'up_to_date', 'imported']);
+const GIT_SHA = /^[0-9a-f]{4,64}$/i;
+
+function isGitAncestor(root: string, ancestor: string, descendant: string, cache: Map<string, boolean | null>): boolean | null {
+  if (ancestor === descendant) return true;
+  if (!GIT_SHA.test(ancestor) || !GIT_SHA.test(descendant)) return null;
+  const key = `${ancestor}\0${descendant}`;
+  if (cache.has(key)) return cache.get(key)!;
+  let out: boolean | null = null;
+  try {
+    execFileSync('git', ['-C', root, 'merge-base', '--is-ancestor', ancestor, descendant], { stdio: 'ignore' });
+    out = true;
+  } catch (error) {
+    out = (error as { status?: number })?.status === 1 ? false : null;
+  }
+  cache.set(key, out);
+  return out;
+}
+
+type CommitMove = 'same_or_older' | 'past' | 'different';
+
+function commitMove(root: string | null, fromCommit: string, postCommit: string | null, cache: Map<string, boolean | null>): CommitMove {
+  if (postCommit === null || postCommit === '' || postCommit === fromCommit) return 'same_or_older';
+  if (fromCommit === '') return 'past';
+  if (root) {
+    if (isGitAncestor(root, postCommit, fromCommit, cache) === true) return 'same_or_older';
+    if (isGitAncestor(root, fromCommit, postCommit, cache) === true) return 'past';
+  }
+  return 'different';
+}
+
+function syncEventMatchesSource(e: Record<string, any>, sourceId: string | null, sourceKey: string): boolean {
+  if (typeof e.source_id === 'string' && e.source_id.length > 0) {
+    if (sourceId !== null) return e.source_id === sourceId;
+    return typeof e.source === 'string' ? e.source === sourceKey : false;
+  }
+  if (typeof e.source === 'string' && e.source.length > 0) return e.source === sourceKey;
+  return true;
+}
+
+function tickEventCommit(e: Record<string, any>, sourceId: string | null, sourceKey: string): { present: boolean; commit: string | null } {
+  const sc = e.source_commits;
+  if (!sc || typeof sc !== 'object' || Array.isArray(sc)) return { present: false, commit: null };
+  if (sourceId !== null && Object.hasOwn(sc, sourceId)) {
+    const c = (sc as Record<string, unknown>)[sourceId];
+    return { present: true, commit: typeof c === 'string' ? c : null };
+  }
+  if (Object.hasOwn(sc, sourceKey)) {
+    const c = (sc as Record<string, unknown>)[sourceKey];
+    return { present: true, commit: typeof c === 'string' ? c : null };
+  }
+  return { present: false, commit: null };
+}
+
+/**
+ * Whether a `pending_import_expired` row expired more than 2 s after a completion actually released its import hold.
+ * Uses per-source post-sync `last_commit` (`sync_result.last_commit` / `tick_result.source_commits`) against
+ * `deferred_import_from` when present, and falls back cleanly for legacy traces that omitted commit fields.
+ */
+export function pendingImportWrongExpiry(args: {
+  root: string | null;
+  sourceId: string | null;
+  sourceKey: string;
+  deferredImportFrom: string | null;
+  createdAt: number | null;
+  committedAt: number | null;
+  opEvents: Array<Record<string, any>>;
+  completionEvents: Array<Record<string, any>>;
+  ancestryCache?: Map<string, boolean | null>;
+}): boolean {
+  const { root, sourceId, sourceKey, deferredImportFrom, createdAt, committedAt, opEvents, completionEvents } = args;
+  if (deferredImportFrom === null || createdAt === null || committedAt === null) return false;
+  const cache = args.ancestryCache ?? new Map<string, boolean | null>();
+  const cutoff = committedAt - 2_000;
+  let importHoldAt: number | null = null;
+  for (const e of opEvents) {
+    const h = Number(e.import_hold_at);
+    if (Number.isFinite(h) && h <= committedAt && (importHoldAt === null || h > importHoldAt)) importHoldAt = h;
+  }
+  const holdStart = importHoldAt ?? createdAt;
+
+  for (const e of completionEvents) {
+    const t = Number(e.t);
+    if (!Number.isFinite(t) || t >= cutoff) continue;
+    if (e.ev === 'sync_result') {
+      if (!syncEventMatchesSource(e, sourceId, sourceKey)) continue;
+      if (Object.hasOwn(e, 'last_commit') && (e.last_commit === null || typeof e.last_commit === 'string')) {
+        const move = commitMove(root, deferredImportFrom, e.last_commit, cache);
+        if (move === 'same_or_older') continue;
+        if (move === 'past' ? t > createdAt : t > holdStart) return true;
+        continue;
+      }
+      if (LEGACY_COMPLETION_STATUSES.has(String(e.status)) && t > holdStart) return true;
+      continue;
+    }
+    if (e.ev === 'tick_result') {
+      if (e.source_commits != null && typeof e.source_commits === 'object' && !Array.isArray(e.source_commits)) {
+        const member = tickEventCommit(e, sourceId, sourceKey);
+        if (!member.present) continue;
+        const move = commitMove(root, deferredImportFrom, member.commit, cache);
+        if (move === 'same_or_older') continue;
+        if (move === 'past' ? t > createdAt : t > holdStart) return true;
+        continue;
+      }
+      if (e.mode !== 'resume' && LEGACY_COMPLETION_STATUSES.has(String(e.status)) && t > holdStart) return true;
+    }
+  }
+  return false;
+}
+
 export async function verifyTrial(engine: any, schedule: TrialSchedule, paths: BrainPaths, ids: BrainIds, dir: string): Promise<{ ops: OpRecord[]; upstream: { pushed: number; missing_head: number; removed_by_blind_put: number }; ledger_present: boolean }> {
   const ops = allOps(schedule);
   const events = readEvents(dir);
   const byReq = new Map<string, Array<Record<string, any>>>();
   for (const e of events) if (e.request_id) (byReq.get(e.request_id) ?? byReq.set(e.request_id, []).get(e.request_id)!).push(e);
   const reqIds = ops.map(o => o.request_id);
-  const rows = await engine.executeRaw(`SELECT r.request_id::text AS request_id, r.state, r.error_code, r.deferred_refresh_id::text AS deferred_refresh_id,
+  const rows = await engine.executeRaw(`SELECT r.request_id::text AS request_id, r.source_id, r.state, r.error_code, r.deferred_refresh_id::text AS deferred_refresh_id,
     r.deferred_import_from, r.outcome, r.created_at, r.updated_at, r.sequence::text AS sequence, f.released_at
     FROM persistence_requests r LEFT JOIN persistence_worktree_refreshes f ON f.id=r.deferred_refresh_id WHERE r.request_id::text = ANY($1::text[])`, [reqIds]);
   const rowsBy = new Map<string, any[]>();
@@ -188,8 +299,8 @@ export async function verifyTrial(engine: any, schedule: TrialSchedule, paths: B
     UNION ALL SELECT p.id, 9223372036854775807, coalesce(p.compiled_truth,'') || E'\\n' || coalesce(p.timeline,'') FROM pages p WHERE p.deleted_at IS NULL ORDER BY 1, 2`);
   const pageContents = new Map<number, string[]>();
   for (const h of history) (pageContents.get(Number(h.page_id)) ?? pageContents.set(Number(h.page_id), []).get(Number(h.page_id))!).push(h.body as string);
-  const completions = events.filter(e => (e.ev === 'sync_result' || (e.ev === 'tick_result' && e.mode !== 'resume')) && ['completed', 'synced', 'ok', 'up_to_date', 'imported'].includes(String(e.status)))
-    .map(e => Number(e.t));
+  const completionEvents = events.filter(e => e.ev === 'sync_result' || e.ev === 'tick_result');
+  const ancestryCache = new Map<string, boolean | null>();
   const markers = ops.map(o => o.marker);
   const upMarkers = schedule.ticks.flatMap(t => t.pushes.map(p => p.marker));
   const git = gitMarkers(paths.root, [...markers, ...upMarkers]);
@@ -238,8 +349,19 @@ export async function verifyTrial(engine: any, schedule: TrialSchedule, paths: B
       ...(state === 'cancelled' || (state && TERMINAL.has(state) && state !== 'committed' && !allowedCode(String(row?.error_code), { ...ctx, final: true })) ? [`final:${state}:${row?.error_code ?? ''}`] : []),
       ...clientReasons,
     ];
+    const sourceId = typeof row?.source_id === 'string' && row.source_id ? row.source_id : ids?.[op.source] ?? null;
     const wrong_expiry = (row?.error_code === 'refresh_barrier_expired' && row.released_at != null && committedAt !== null && new Date(row.released_at).getTime() < committedAt)
-      || (row?.error_code === 'pending_import_expired' && createdAt !== null && committedAt !== null && completions.some(t => t > createdAt && t < committedAt - 2_000));
+      || (row?.error_code === 'pending_import_expired' && pendingImportWrongExpiry({
+        root: paths.root,
+        sourceId,
+        sourceKey: op.source,
+        deferredImportFrom: row?.deferred_import_from != null ? String(row.deferred_import_from) : null,
+        createdAt,
+        committedAt,
+        opEvents: ev,
+        completionEvents,
+        ancestryCache,
+      }));
     return {
       writer: op.writer, op: op.index, kind: op.kind, source: op.source, slug: op.slug, marker: m, request_id: op.request_id,
       issued, attempts: responses.length,

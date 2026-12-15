@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PROVIDER_KEYS, brainPaths, countedRunIn, createRepos, gitHead, harnessDigest, hermeticGit, loadGbrain, registerBrain } from './fixture.ts';
-import { KNOWN_SYNC_STATUSES, KNOWN_TICK_STATUSES, foreignCommit, jsonlLogger, logSwitch, pushTick, runConverge, runSync, runTick, runWriter, sleep, type Session } from './runtime.ts';
+import { KNOWN_SYNC_STATUSES, KNOWN_TICK_STATUSES, foreignCommit, jsonlLogger, logSwitch, pushTick, runConverge, runSync, runTick, runWriter, sleep, sourceLastCommit, tickSourceCommits, type Session } from './runtime.ts';
 import { failureClasses } from './analyze.ts';
 import { generateSchedule, type Engine, type TrialSchedule } from './schedule.ts';
 import { readEvents, verifyTrial } from './verify.ts';
@@ -229,7 +229,7 @@ export async function runTrial(a: TrialArgs): Promise<Record<string, unknown>> {
         const tStart = Date.now();
         try {
           const result = await timed(() => runTick({ ...session, log: jsonlLogger(join(dir, `events-tick${tick.index}-tick.jsonl`)) }, tick, 'tick'));
-          log({ ev: 'tick_result', tick: tick.index, status: result.status ?? null, ms: Date.now() - tStart, attempts: (result as any).attempts, paused: (result as any).paused });
+          log({ ev: 'tick_result', tick: tick.index, status: result.status ?? null, source_commits: await tickSourceCommits(engine, result, ids), ms: Date.now() - tStart, attempts: (result as any).attempts, paused: (result as any).paused });
         } catch (error) { log({ ev: 'child_error', role: 'tick', arg: tick.index, code: (error as any)?.code ?? null, attempts: (error as any)?.attempts ?? null, paused: (error as any)?.paused ?? null, message: String((error as any)?.message ?? error).slice(0, 400) }); }
       }
     })();
@@ -237,7 +237,7 @@ export async function runTrial(a: TrialArgs): Promise<Record<string, unknown>> {
       await sleep(t0 + f.at_ms - Date.now());
       try { log({ ev: 'foreign_commit', index: i, ...await foreignCommit(paths, f) }); } catch (error) { log({ ev: 'foreign_commit_error', index: i, message: String(error).slice(0, 400) }); }
       await sleep(f.sync_after_ms);
-      try { const r = await timed(() => runSync(session, 'alpha')); log({ ev: 'sync_result', status: (r as any).status ?? null }); }
+      try { const r = await timed(() => runSync(session, 'alpha')); log({ ev: 'sync_result', source: 'alpha', source_id: ids.alpha, status: (r as any).status ?? null, last_commit: await sourceLastCommit(engine, ids.alpha) }); }
       catch (error) { log({ ev: 'child_error', role: 'sync', code: (error as any)?.code ?? null, message: String((error as any)?.message ?? error).slice(0, 400) }); }
     }));
     const deadline = sleep(schedule.ops_window_ms + WRITER_OPS_LIMIT_MS + STARTUP_MS).then(() => 'deadline' as const);
