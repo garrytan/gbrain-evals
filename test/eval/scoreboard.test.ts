@@ -8,22 +8,22 @@
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { checkPinTable, checkReceipt, checkSize, checkSums, DEFAULT_PUBLICATION_PATH, derive, deriveAll, explain, FRONTIER_REDO_FILE, parseCliArgs, README_BEGIN, README_END, receiptAtCommit, renderAll, renderHeadline, renderReport, loadCampaign, SUMS_FILE, type CampaignManifest, type Scoreboard } from '../../eval/runner/scoreboard.ts';
+import { checkPinTable, checkReceipt, checkSize, checkSums, DEFAULT_PUBLICATION_PATH, derive, deriveAll, explain, FRONTIER_REDO_FILE, README_BEGIN, README_END, receiptAtCommit, renderAll, renderHeadline, renderReport, loadCampaign, SUMS_FILE, type CampaignManifest, type Scoreboard } from '../../eval/runner/scoreboard.ts';
 import { classify, classifyV3, CLASSIFIER_VERSION, CLASSIFIER_VERSION_V3, RULES_SHA256, RULES_SHA256_V3 } from '../../eval/runner/q1/hedge.ts';
 import { defaultCells, fieldCells, READERS, writeSyntheticReceipt, type SyntheticOptions } from './fixtures/scoreboard/synthetic.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 
-function fresh(o: SyntheticOptions = {}): { dir: string; sb: Scoreboard } {
+function fresh(o: SyntheticOptions = {}, root?: string): { dir: string; sb: Scoreboard } {
   const dir = mkdtempSync(join(tmpdir(), 'scoreboard-'));
   writeSyntheticReceipt(dir, o);
   const { campaign } = loadCampaign(dir);
   const d = deriveAll(dir);
-  for (const f of renderAll(dir, d, campaign).files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+  for (const f of renderAll(dir, d, campaign, undefined, root).files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
   return { dir, sb: d.scoreboard };
 }
 
@@ -139,13 +139,13 @@ describe('derivation chain and check', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'scoreboard-readme-'));
     const readme = join(tmp, 'README.md');
     writeFileSync(readme, `# Title\n\n${README_BEGIN}\nold\n${README_END}\n\nAfter.\n`);
-    const { dir } = fresh({ renderTargets: [readme] });
+    const { dir } = fresh({ renderTargets: [readme] }, tmp);
     const text = readFileSync(readme, 'utf8');
     expect(text).toContain('| Kind and configuration | BEAM-10M accuracy at 8k, three-reader mean |');
     expect(text.endsWith(`${README_END}\n\nAfter.\n`)).toBe(true);
-    expect(checkReceipt(dir, {}).messages).toEqual([]);
+    expect(checkReceipt(dir, {}, { root: tmp }).messages).toEqual([]);
     writeFileSync(readme, text.replace('three-reader mean |', 'three-reader mean (edited) |'));
-    expect(codes(dir)).toContain('SCOREBOARD_STALE');
+    expect(checkReceipt(dir, {}, { root: tmp }).messages.map(m => m.code)).toContain('SCOREBOARD_STALE');
     rmSync(dir, { recursive: true }); rmSync(tmp, { recursive: true });
   });
 });
@@ -897,13 +897,14 @@ describe('sealed ids never reach a public file; aggregate publication', () => {
     });
     return dir;
   };
-  const render = (dir: string) => { const d = deriveAll(dir); const files = renderAll(dir, d, loadCampaign(dir).campaign).files; for (const f of files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); } return files; };
+  const render = (dir: string, root?: string) => { const d = deriveAll(dir); const files = renderAll(dir, d, loadCampaign(dir).campaign, undefined, root).files; for (const f of files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); } return files; };
 
   test('exclusion, preregistered and view lists print counts by reason, and no sealed question id appears in any public file', () => {
-    const readme = join(mkdtempSync(join(tmpdir(), 'readme-')), 'README.md');
+    const readmeDir = mkdtempSync(join(tmpdir(), 'readme-'));
+    const readme = join(readmeDir, 'README.md');
     writeFileSync(readme, 'x\n' + README_BEGIN + '\n' + README_END + '\n');
     const dir = sealedReceipt([readme]);
-    const files = render(dir);
+    const files = render(dir, readmeDir);
     const ids = loadCampaign(dir).campaign.sets.find(s => s.id === 'S1')!.scheduled.map(q => q.question_id);
     const pub = files.filter(f => f.path.endsWith('.md'));
     expect(pub.map(f => f.path).sort()).toEqual([readme, join(dir, 'scoreboard.md')].sort());
@@ -914,8 +915,9 @@ describe('sealed ids never reach a public file; aggregate publication', () => {
     expect(md).toContain('Excluded: 3 questions.');
     expect(md).toMatch(/- .s1-file-agent. \(\d+\): \d+ baseline-file-agent: harness: reader_error/);
     expect(readFileSync(join(dir, 'scoreboard.json'), 'utf8')).toContain(ids[2]);
-    expect(checkReceipt(dir, {}).messages).toEqual([]);
+    expect(checkReceipt(dir, {}, { root: readmeDir }).messages).toEqual([]);
     rmSync(dir, { recursive: true });
+    rmSync(readmeDir, { recursive: true });
   });
 
   test('a render that would print a sealed id is refused without naming it, and nothing is written', () => {
@@ -939,7 +941,7 @@ describe('sealed ids never reach a public file; aggregate publication', () => {
     writeFileSync(readme, 'intro\n' + README_BEGIN + '\n' + README_END + '\nrest\n');
     const dir = sealedReceipt([readme, tables]);
     editJson(join(dir, 'campaign.json'), c => { c.receipt_base = 'https://example.invalid/receipt'; });
-    render(dir);
+    render(dir, work);
     const sums = readFileSync(join(dir, SUMS_FILE), 'utf8');
     const lines = sums.trimEnd().split('\n').map(l => l.split('  '));
     const sha = (x: string | Buffer) => createHash('sha256').update(x).digest('hex');
@@ -952,19 +954,19 @@ describe('sealed ids never reach a public file; aggregate publication', () => {
     const copy = join(work, SUMS_FILE);
     writeFileSync(copy, sums);
     published(sha(sums));
-    expect(checkSums(copy, pub)).toMatchObject({ ok: true, messages: [], notes: ['2 rendered public file(s) match SHA256SUMS'] });
+    expect(checkSums(copy, pub, work)).toMatchObject({ ok: true, messages: [], notes: ['2 rendered public file(s) match SHA256SUMS'] });
     writeFileSync(readme, readFileSync(readme, 'utf8').replace('intro', 'edited intro'));
-    expect(checkSums(copy, pub).ok).toBe(true);
+    expect(checkSums(copy, pub, work).ok).toBe(true);
     writeFileSync(tables, readFileSync(tables, 'utf8') + 'hand edit\n');
-    expect(checkSums(copy, pub).messages.map(m => [m.code, m.message])).toEqual([['SCOREBOARD_STALE', tables + ' does not match the published SHA256SUMS']]);
+    expect(checkSums(copy, pub, work).messages.map(m => [m.code, m.message])).toEqual([['SCOREBOARD_STALE', tables + ' does not match the published SHA256SUMS']]);
     published('0'.repeat(64));
-    expect(checkSums(copy, pub).messages.map(m => m.code)).toEqual(['RECEIPT_INVALID', 'SCOREBOARD_STALE']);
-    render(dir);
+    expect(checkSums(copy, pub, work).messages.map(m => m.code)).toEqual(['RECEIPT_INVALID', 'SCOREBOARD_STALE']);
+    render(dir, work);
     writeFileSync(join(dir, 'big.bin'), '');
     truncateSync(join(dir, 'big.bin'), 61 * 1024 * 1024);
-    render(dir);
-    expect(codes(dir)).toEqual(['RECEIPT_TOO_LARGE', 'RECEIPT_TOO_LARGE']);
-    const custody = checkReceipt(dir, {}, { custody: true });
+    render(dir, work);
+    expect(checkReceipt(dir, {}, { root: work }).messages.map(m => m.code)).toEqual(['RECEIPT_TOO_LARGE', 'RECEIPT_TOO_LARGE']);
+    const custody = checkReceipt(dir, {}, { custody: true, root: work });
     expect(custody.messages).toEqual([]);
     expect(custody.notes[0]).toStartWith('size budget not applied');
     rmSync(dir, { recursive: true });
@@ -981,7 +983,7 @@ describe('aggregates-only links', () => {
     const dir = mkdtempSync(join(tmpdir(), 'scoreboard-agg-'));
     writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
     editJson(join(dir, 'campaign.json'), c => { c.receipt_base = 'https://example.invalid/receipt'; c.tables = tables; });
-    const files = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign).files;
+    const files = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, undefined, work).files;
     for (const f of files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
     const block = readFileSync(readme, 'utf8');
     expect(block).toContain('[cell](docs/scoreboard.md#cells)');
@@ -994,7 +996,7 @@ describe('aggregates-only links', () => {
     expect(md).toContain('\n## Cells\n');
     expect(md).not.toContain('example.invalid');
     expect(readFileSync(join(dir, 'scoreboard.md'), 'utf8')).toContain("from this directory's rows");
-    expect(checkReceipt(dir, {}).messages).toEqual([]);
+    expect(checkReceipt(dir, {}, { root: work }).messages).toEqual([]);
     rmSync(dir, { recursive: true });
     rmSync(work, { recursive: true });
   });
@@ -1015,7 +1017,7 @@ describe('archived_render_targets', () => {
       c.tables = tables;
       c.archived_render_targets = { [readme]: archive };
     });
-    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign);
+    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, undefined, work);
     for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
     expect(readFileSync(readme, 'utf8')).toBe('# README with no scoreboard markers\n');
     expect(readFileSync(archive, 'utf8')).toContain('[cell](bench/scoreboard.md#cells)');
@@ -1028,9 +1030,9 @@ describe('archived_render_targets', () => {
     }));
     const copy = join(work, SUMS_FILE);
     writeFileSync(copy, sums);
-    expect(checkSums(copy, pub)).toMatchObject({ ok: true, messages: [], notes: ['2 rendered public file(s) match SHA256SUMS'] });
+    expect(checkSums(copy, pub, work)).toMatchObject({ ok: true, messages: [], notes: ['2 rendered public file(s) match SHA256SUMS'] });
     writeFileSync(archive, readFileSync(archive, 'utf8').replace('BEAM-10M', 'BEAM-99M'));
-    expect(checkSums(copy, pub).messages.map(m => [m.code, m.message])).toEqual([
+    expect(checkSums(copy, pub, work).messages.map(m => [m.code, m.message])).toEqual([
       ['SCOREBOARD_STALE', readme + '#scoreboard:headline does not match the published SHA256SUMS'],
     ]);
     // Sealed id check still covers archived non-.md targets.
@@ -1039,7 +1041,7 @@ describe('archived_render_targets', () => {
       c.sets.find(s => s.id === 'S1')!.sealed = true;
       c.disclosures = [...c.disclosures, 'leak ' + sealedId];
     });
-    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/SEALED_ID_IN_PUBLIC_FILE/);
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, undefined, work)).toThrow(/SEALED_ID_IN_PUBLIC_FILE/);
     rmSync(dir, { recursive: true });
     rmSync(work, { recursive: true });
   });
@@ -1051,17 +1053,16 @@ describe('archived_render_targets', () => {
     mkdirSync(dirname(tables), { recursive: true });
     writeFileSync(readme, '# README\n');
     writeFileSync(tables, README_BEGIN + '\n' + README_END + '\n');
-    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-collide-'));
+    const dir = mkdtempSync(join(work, 'scoreboard-collide-'));
     writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
     editJson(join(dir, 'campaign.json'), c => {
       c.archived_render_targets = { [readme]: tables };
     });
-    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/collides with another rendered output/);
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, undefined, work)).toThrow(/collides with another rendered output/);
     editJson(join(dir, 'campaign.json'), c => {
       c.archived_render_targets = { [readme]: join(dir, 'campaign.json') };
     });
-    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign)).toThrow(/collides with another rendered output/);
-    rmSync(dir, { recursive: true });
+    expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, undefined, work)).toThrow(/collides with another rendered output/);
     rmSync(work, { recursive: true });
   });
 
@@ -1082,12 +1083,49 @@ describe('archived_render_targets', () => {
       c.tables = tables;
       delete c.archived_render_targets;
     });
-    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub);
+    const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub, work);
     for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
     expect(readFileSync(readme, 'utf8')).toBe('# README with no scoreboard markers\n');
     expect(readFileSync(archive, 'utf8')).toContain('[cell](bench/scoreboard.md#cells)');
     rmSync(dir, { recursive: true });
     rmSync(work, { recursive: true });
+  });
+
+  test('renderAll and checkSums honor publication.json archived_render_targets for non-q1 campaigns too', () => {
+    const work = mkdtempSync(join(tmpdir(), 'archived-nonq1-'));
+    try {
+      const readme = join(work, 'README.md');
+      const archive = join(work, 'bench', 'readme-headline-archive.txt');
+      const tables = join(work, 'bench', 'scoreboard.md');
+      const pub = join(work, 'bench', 'publication.json');
+      mkdirSync(dirname(archive), { recursive: true });
+      writeFileSync(readme, '# README with no scoreboard markers\n');
+      writeFileSync(archive, 'Archived\n\n' + README_BEGIN + '\n' + README_END + '\n');
+      writeFileSync(pub, JSON.stringify({ published: { commit: null, sha256: null }, archived_render_targets: { [readme]: archive } }));
+      const dir = mkdtempSync(join(tmpdir(), 'scoreboard-nonq1-'));
+      try {
+        writeSyntheticReceipt(dir, { renderTargets: [readme, tables] });
+        editJson(join(dir, 'campaign.json'), c => {
+          c.campaign_id = 'q1-scoreboard-f6-test';
+          c.tables = tables;
+          delete c.archived_render_targets;
+        });
+        const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub, work);
+        for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+        expect(readFileSync(readme, 'utf8')).toBe('# README with no scoreboard markers\n');
+        expect(readFileSync(archive, 'utf8')).toContain('[cell](bench/scoreboard.md#cells)');
+        const sums = readFileSync(join(dir, SUMS_FILE), 'utf8');
+        const sumsSha = createHash('sha256').update(sums).digest('hex');
+        writeFileSync(pub, JSON.stringify({ published: { commit: null, sha256: sumsSha }, archived_render_targets: { [readme]: archive } }));
+        const copy = join(work, SUMS_FILE);
+        writeFileSync(copy, sums);
+        expect(checkSums(copy, pub, work)).toMatchObject({ ok: true, messages: [], notes: ['2 rendered public file(s) match SHA256SUMS'] });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 
   test('committed October publication.json archived_render_targets keeps the byte-exact published headline block', () => {
@@ -1111,21 +1149,29 @@ describe('CLI --publication flag and render verification command (#350)', () => 
     return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
   };
 
+  const makeRepoWork = (prefix: string) => {
+    const base = join(ROOT, 'eval/reports');
+    mkdirSync(base, { recursive: true });
+    return mkdtempSync(join(base, prefix));
+  };
+
   test('check --sums and sums-only --receipt pass with --publication <path> / --publication=<path>, fail against default Q1 pin when omitted, and catch stale tables', () => {
-    const work = mkdtempSync(join(tmpdir(), 'cli-pub-'));
+    const work = makeRepoWork('scoreboard-cli-pub-');
     try {
-      const tables = join(work, 'bench', 'scoreboard.md');
+      const relTables = join(work.slice(ROOT.length + 1), 'bench', 'scoreboard.md');
+      const tables = join(ROOT, relTables);
       const sumsDir = join(work, 'sums-only');
       mkdirSync(dirname(tables), { recursive: true });
       mkdirSync(sumsDir, { recursive: true });
       const dir = mkdtempSync(join(tmpdir(), 'scoreboard-cli-pub-'));
       try {
-        writeSyntheticReceipt(dir, { renderTargets: [tables] });
+        writeSyntheticReceipt(dir, { renderTargets: [relTables] });
         editJson(join(dir, 'campaign.json'), c => {
           c.campaign_id = 'q1-scoreboard-f6-test';
-          c.tables = tables;
+          c.tables = relTables;
         });
-        const pub = join(work, 'bench', 'publication.json');
+        const relPub = join(work.slice(ROOT.length + 1), 'bench', 'publication.json');
+        const pub = join(ROOT, relPub);
         writeFileSync(pub, JSON.stringify({ published: { branch: 'b', path: 'p', url: 'u', commit: null, sha256: null } }));
         const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub);
         for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
@@ -1140,7 +1186,7 @@ describe('CLI --publication flag and render verification command (#350)', () => 
         expect(passSpace.code).toBe(0);
         expect(JSON.parse(passSpace.out)).toMatchObject({ ok: true, pin_table: 'ok', receipts: [{ ok: true, messages: [] }] });
 
-        const passEquals = runCli(['check', '--sums', sumsCopy, `--publication=${pub}`, '--json']);
+        const passEquals = runCli(['check', '--sums', sumsCopy, `--publication=${relPub}`, '--json']);
         expect(passEquals.code).toBe(0);
         expect(JSON.parse(passEquals.out).ok).toBe(true);
 
@@ -1149,8 +1195,8 @@ describe('CLI --publication flag and render verification command (#350)', () => 
         expect(passBeforeCmd.code).toBe(0);
         expect(JSON.parse(passBeforeCmd.out).ok).toBe(true);
 
-        // Repeated identical --publication is accepted idempotently.
-        const passRepeatSame = runCli(['check', '--sums', sumsCopy, '--publication', pub, `--publication=${pub}`, '--json']);
+        // Repeated identical --publication (absolute + relative to same file) is accepted idempotently.
+        const passRepeatSame = runCli(['check', '--sums', sumsCopy, '--publication', pub, `--publication=${relPub}`, '--json']);
         expect(passRepeatSame.code).toBe(0);
         expect(JSON.parse(passRepeatSame.out).ok).toBe(true);
 
@@ -1171,14 +1217,20 @@ describe('CLI --publication flag and render verification command (#350)', () => 
         expect(omittedDir.code).toBe(2);
         expect(JSON.parse(omittedDir.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_INVALID']);
 
-        // Stale rendered table fails closed with SCOREBOARD_STALE and preserves --publication in fix.verify.
+        // Stale rendered table fails closed with SCOREBOARD_STALE and preserves --publication in fix.verify (both checkSums and checkReceipt).
         writeFileSync(tables, readFileSync(tables, 'utf8') + 'hand edit\n');
         const stale = runCli(['check', '--sums', sumsCopy, '--publication', pub, '--json']);
         expect(stale.code).toBe(2);
         const staleParsed = JSON.parse(stale.out) as { ok: boolean; receipts: Array<{ messages: Array<{ code: string; fix: { verify?: string[] } }> }> };
         expect(staleParsed.ok).toBe(false);
         expect(staleParsed.receipts[0].messages.map(m => m.code)).toEqual(['SCOREBOARD_STALE']);
-        expect(staleParsed.receipts[0].messages[0].fix.verify).toEqual(['bun', 'eval/runner/scoreboard.ts', 'check', '--sums', expect.any(String), '--publication', pub]);
+        expect(staleParsed.receipts[0].messages[0].fix.verify).toEqual(['bun', 'eval/runner/scoreboard.ts', 'check', '--sums', expect.any(String), '--publication', relPub]);
+
+        const staleFull = checkReceipt(dir, {}, { publicationPath: pub });
+        expect(staleFull.ok).toBe(false);
+        const staleMsg = staleFull.messages.find(m => m.code === 'SCOREBOARD_STALE')!;
+        expect(staleMsg.fix.argv).toEqual(['bun', 'eval/runner/scoreboard.ts', 'render', '--receipt', expect.any(String), '--publication', relPub]);
+        expect(staleMsg.fix.verify).toEqual(['bun', 'eval/runner/scoreboard.ts', 'check', '--receipt', expect.any(String), '--publication', relPub]);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -1187,14 +1239,50 @@ describe('CLI --publication flag and render verification command (#350)', () => 
     }
   });
 
-  test('missing, empty, conflicting, missing-file, or invalid-JSON --publication arguments fail closed', () => {
+  test('check --commit honors --publication via CLI and rejects commits not recorded in that publication.json', () => {
+    const { dir } = fresh();
+    const idxDir = mkdtempSync(join(tmpdir(), 'cli-commit-pub-'));
+    try {
+      const prefix = 'published/f6-test';
+      cpSync(dir, join(idxDir, prefix), { recursive: true });
+      const env = { ...process.env, GIT_INDEX_FILE: join(idxDir, 'index') };
+      const gitDir = spawnSync('git', ['-C', ROOT, 'rev-parse', '--absolute-git-dir'], { encoding: 'utf8' }).stdout.trim();
+      const git = (args: string[]) => {
+        const r = spawnSync('git', ['--git-dir', gitDir, '--work-tree', idxDir, ...args], { cwd: idxDir, env, encoding: 'utf8' });
+        expect(r.stderr).toBe('');
+        expect(r.status).toBe(0);
+        return r.stdout.trim();
+      };
+      git(['add', '-f', 'published']);
+      const tree = git(['write-tree']);
+      const sha = createHash('sha256').update(readFileSync(join(dir, SUMS_FILE))).digest('hex');
+      const pub = join(idxDir, 'publication.json');
+      writeFileSync(pub, JSON.stringify({ published: { branch: 'no-such-results-branch', path: prefix, url: 'u', commit: tree, sha256: sha } }));
+
+      const pass = runCli(['check', '--commit', tree, '--publication', pub, '--json']);
+      expect(pass.code).toBe(0);
+      expect(JSON.parse(pass.out)).toMatchObject({ ok: true, pin_table: 'ok', receipts: [{ ok: true, messages: [] }] });
+
+      // Without --publication, default Q1 publication.json rejects the non-Q1 commit.
+      const wrongPub = runCli(['check', '--commit', tree, '--json']);
+      expect(wrongPub.code).toBe(2);
+      expect(JSON.parse(wrongPub.out).code).toBe('RECEIPT_INVALID');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(idxDir, { recursive: true, force: true });
+    }
+  });
+
+  test('missing, empty, conflicting, unknown, positional, missing-file, or invalid-JSON CLI flags fail closed', () => {
     const work = mkdtempSync(join(tmpdir(), 'cli-pub-err-'));
+    const { dir } = fresh();
     try {
       const sums = join(work, SUMS_FILE);
       writeFileSync(sums, '');
       const pubA = join(work, 'a-publication.json');
       const pubB = join(work, 'b-publication.json');
       const badJson = join(work, 'bad-publication.json');
+      const missingPubPath = join(work, 'missing.json');
       writeFileSync(pubA, JSON.stringify({ published: { sha256: null } }));
       writeFileSync(pubB, JSON.stringify({ published: { sha256: null } }));
       writeFileSync(badJson, '{not-json');
@@ -1205,48 +1293,82 @@ describe('CLI --publication flag and render verification command (#350)', () => 
         ['check', '--sums', sums, '--publication=', '--json'],
         ['check', '--sums', sums, '--publication', pubA, '--publication', pubB, '--json'],
         ['check', '--sums', sums, '--publication', pubA, `--publication=${pubB}`, '--json'],
+        ['check', '--sums=', '--json'],
+        ['check', '--receipt', '--json'],
+        ['check', '--commit', '--json'],
+        ['check', '--unknown-flag', '--json'],
+        ['check', '-x', '--json'],
+        ['check', 'unexpected-arg', '--json'],
+        ['render', 'unexpected-arg', '--json'],
+        ['explain', 'row', 'col', 'extra', '--json'],
       ]) {
         const res = runCli(badArgs);
         expect(res.code).toBe(2);
         expect(JSON.parse(res.out).code).toBe('USAGE');
       }
 
-      // Direct unit check on parseCliArgs when --publication is the trailing argument.
-      expect(() => parseCliArgs(['check', '--sums', sums, '--publication'])).toThrow(/USAGE: --publication requires a path/);
+      // Trailing --publication without --json still fails closed with USAGE.
+      const trailingPub = runCli(['check', '--sums', sums, '--publication']);
+      expect(trailingPub.code).toBe(2);
+      expect(trailingPub.err).toContain('[USAGE] --publication requires a path');
 
-      const missingPub = runCli(['check', '--sums', sums, '--publication', join(work, 'missing.json'), '--json']);
-      expect(missingPub.code).toBe(2);
-      expect(JSON.parse(missingPub.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_MISSING']);
+      // Explicit --publication is validated upfront across bare check, check --sums, check --receipt, and render.
+      for (const args of [
+        ['check', '--publication', missingPubPath, '--json'],
+        ['check', '--sums', sums, '--publication', missingPubPath, '--json'],
+        ['check', '--receipt', dir, '--publication', missingPubPath, '--json'],
+        ['render', '--receipt', dir, '--publication', missingPubPath, '--json'],
+      ]) {
+        const res = runCli(args);
+        expect(res.code).toBe(2);
+        expect(JSON.parse(res.out).code).toBe('RECEIPT_MISSING');
+      }
 
-      const invalidJsonPub = runCli(['check', '--sums', sums, '--publication', badJson, '--json']);
-      expect(invalidJsonPub.code).toBe(2);
-      expect(JSON.parse(invalidJsonPub.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_INVALID']);
+      for (const args of [
+        ['check', '--publication', badJson, '--json'],
+        ['check', '--sums', sums, '--publication', badJson, '--json'],
+        ['check', '--receipt', dir, '--publication', badJson, '--json'],
+        ['render', '--receipt', dir, '--publication', badJson, '--json'],
+      ]) {
+        const res = runCli(args);
+        expect(res.code).toBe(2);
+        expect(JSON.parse(res.out).code).toBe('RECEIPT_INVALID');
+      }
+
+      // Programmatic checkSums and checkReceipt also report missing/invalid publication.json cleanly.
+      expect(checkSums(sums, missingPubPath).messages.map(m => m.code)).toEqual(['RECEIPT_MISSING']);
+      expect(checkSums(sums, badJson).messages.map(m => m.code)).toEqual(['RECEIPT_INVALID']);
+      expect(checkReceipt(dir, {}, { publicationPath: missingPubPath }).messages.map(m => m.code)).toEqual(['RECEIPT_MISSING']);
+      expect(checkReceipt(dir, {}, { publicationPath: badJson }).messages.map(m => m.code)).toEqual(['RECEIPT_INVALID']);
     } finally {
+      rmSync(dir, { recursive: true, force: true });
       rmSync(work, { recursive: true, force: true });
     }
   });
 
   test('render prints --publication <path> for non-Q1 custody publications and omits it for the default Q1 publication', () => {
-    const work = mkdtempSync(join(tmpdir(), 'render-pub-'));
+    const work = makeRepoWork('scoreboard-render-pub-');
     try {
-      const tables = join(work, 'bench', 'scoreboard.md');
-      const siblingPub = join(work, 'bench', 'publication.json');
+      const relTables = join(work.slice(ROOT.length + 1), 'bench', 'scoreboard.md');
+      const tables = join(ROOT, relTables);
+      const relSiblingPub = join(work.slice(ROOT.length + 1), 'bench', 'publication.json');
+      const siblingPub = join(ROOT, relSiblingPub);
       mkdirSync(dirname(tables), { recursive: true });
       writeFileSync(siblingPub, JSON.stringify({ published: { sha256: null } }));
 
       const dir = mkdtempSync(join(tmpdir(), 'scoreboard-render-pub-'));
       try {
-        writeSyntheticReceipt(dir, { renderTargets: [tables] });
+        writeSyntheticReceipt(dir, { renderTargets: [relTables] });
         editJson(join(dir, 'campaign.json'), c => {
           c.campaign_id = 'q1-scoreboard-f6-test';
-          c.tables = tables;
+          c.tables = relTables;
         });
 
-        // Explicit non-default publication via CLI render includes --publication <path> and matches checkReceipt.
+        // Explicit non-default publication via CLI render includes --publication <repo-relative path> and matches checkReceipt.
         const renderRes = runCli(['render', '--receipt', dir, '--publication', siblingPub]);
         expect(renderRes.code).toBe(0);
         const md = readFileSync(tables, 'utf8');
-        expect(md).toContain(`\`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS> --publication ${siblingPub}\``);
+        expect(md).toContain(`\`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS> --publication ${relSiblingPub}\``);
         expect(checkReceipt(dir, {}, { publicationPath: siblingPub }).messages).toEqual([]);
         // Sibling publication.json auto-discovery matches byte-for-byte without needing --publication on checkReceipt.
         expect(checkReceipt(dir, {}).messages).toEqual([]);
@@ -1265,6 +1387,81 @@ describe('CLI --publication flag and render verification command (#350)', () => 
       }
     } finally {
       rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test('security hardening: rejects git option/refspec injection, path traversal, .git targets, symlinks, non-regular files, and prototype keys', () => {
+    const work = mkdtempSync(join(tmpdir(), 'scoreboard-sec-'));
+    const outside = mkdtempSync(join(tmpdir(), 'scoreboard-outside-'));
+    try {
+      const outsideFile = join(outside, 'secret.txt');
+      writeFileSync(outsideFile, 'do not touch\n');
+      const liveEscapeLink = join(work, 'escape-link.md');
+      symlinkSync(outsideFile, liveEscapeLink);
+      const danglingEscapeLink = join(work, 'dangling-link.md');
+      symlinkSync(join(outside, 'would-create.txt'), danglingEscapeLink);
+      const dirTarget = join(work, 'dir-as-file.md');
+      mkdirSync(dirTarget, { recursive: true });
+      const gitConfig = join(work, '.git', 'config');
+      mkdirSync(dirname(gitConfig), { recursive: true });
+      writeFileSync(gitConfig, '[core]\n');
+
+      // 1. receiptAtCommit rejects git option injection, refspec injection, and invalid published.path.
+      const fakeSha = 'a'.repeat(40);
+      const writePub = (name: string, obj: unknown) => {
+        const p = join(work, name);
+        writeFileSync(p, JSON.stringify(obj));
+        return p;
+      };
+      expect(() => receiptAtCommit('--output=/tmp/pwn', writePub('pub-opt-commit.json', { published: { branch: 'main', path: 'p', commit: '--output=/tmp/pwn', sha256: '0'.repeat(64) } }), work)).toThrow(/invalid commit/);
+      expect(() => receiptAtCommit(fakeSha, writePub('pub-refspec.json', { published: { branch: 'HEAD:refs/heads/pwn', path: 'p', commit: fakeSha, sha256: '0'.repeat(64) } }), work)).toThrow(/missing or invalid published\.branch/);
+      expect(() => receiptAtCommit(fakeSha, writePub('pub-opt-branch.json', { published: { branch: '--upload-pack=evil', path: 'p', commit: fakeSha, sha256: '0'.repeat(64) } }), work)).toThrow(/missing or invalid published\.branch/);
+      expect(() => receiptAtCommit(fakeSha, writePub('pub-opt-path.json', { published: { branch: 'main', path: '--format=zip', commit: fakeSha, sha256: '0'.repeat(64) } }), work)).toThrow(/missing or invalid published\.path/);
+      expect(() => receiptAtCommit(fakeSha, writePub('pub-abs-path.json', { published: { branch: 'main', path: '/etc/passwd', commit: fakeSha, sha256: '0'.repeat(64) } }), work)).toThrow(/missing or invalid published\.path/);
+      expect(() => receiptAtCommit(fakeSha, writePub('pub-dotdot-path.json', { published: { branch: 'main', path: '../escape', commit: fakeSha, sha256: '0'.repeat(64) } }), work)).toThrow(/missing or invalid published\.path/);
+
+      // 2. readPublicationConfig / checkSums rejects invalid archived_render_targets shapes and escapes.
+      const sums = join(work, SUMS_FILE);
+      writeFileSync(sums, '0'.repeat(64) + '  render/toString\n');
+      for (const badTargets of [
+        'not-an-object',
+        ['array'],
+        { 'README.md': 123 },
+        { 'README.md': '../outside.md' },
+        { 'README.md': outsideFile },
+        { 'README.md': '.git/config' },
+        { 'README.md': 'escape-link.md' },
+        { 'README.md': 'dangling-link.md' },
+      ]) {
+        const pub = writePub('pub-bad-targets.json', { published: { sha256: '0'.repeat(64) }, archived_render_targets: badTargets });
+        expect(checkSums(sums, pub, work).messages[0]?.code).toBe('RECEIPT_INVALID');
+      }
+
+      // 3. committedRender via checkSums rejects prototype keys, traversal, .git, symlinks, and non-regular files.
+      const validPub = writePub('pub-valid.json', { published: { sha256: '0'.repeat(64) }, archived_render_targets: {} });
+      for (const badRenderName of ['render/toString', 'render/../escape.md', 'render/.git/config', 'render/escape-link.md', 'render/dir-as-file.md']) {
+        const content = '0'.repeat(64) + '  ' + badRenderName + '\n';
+        writeFileSync(sums, content);
+        const h = createHash('sha256').update(content).digest('hex');
+        writeFileSync(validPub, JSON.stringify({ published: { sha256: h }, archived_render_targets: {} }));
+        const res = checkSums(sums, validPub, work);
+        expect(res.ok).toBe(false);
+        expect(res.messages.some(m => m.code === 'RECEIPT_INVALID' || m.code === 'SCOREBOARD_STALE')).toBe(true);
+      }
+
+      // 4. renderAll rejects escaping targets, .git targets, live/dangling symlinks, and directory targets.
+      const dir = mkdtempSync(join(tmpdir(), 'scoreboard-sec-rcpt-'));
+      try {
+        for (const badTarget of [outsideFile, '../outside.md', '.git/config', 'escape-link.md', 'dangling-link.md', 'dir-as-file.md']) {
+          writeSyntheticReceipt(dir, { renderTargets: [badTarget] });
+          expect(() => renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, undefined, work)).toThrow(/RECEIPT_INVALID/);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });
