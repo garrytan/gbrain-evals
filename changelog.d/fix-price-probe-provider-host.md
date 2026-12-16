@@ -1,0 +1,1 @@
+- The scoreboard doctor prices a campaign model from any OpenAI-compatible provider at that provider's own host, so `groq:openai/gpt-oss-120b` no longer fails preflight with a false `MODEL_UNPRICED` ([#355](https://github.com/garrytan/gbrain-evals/issues/355)).

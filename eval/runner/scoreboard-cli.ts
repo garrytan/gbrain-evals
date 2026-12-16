@@ -44,7 +44,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { BudgetRun, closeLedgers, ledgerPaths, priceRequest } from './budget-ledger.ts';
+import { BudgetRun, closeLedgers, ledgerPaths, priceRequest, providerHost } from './budget-ledger.ts';
 import { AdmissionController, DEFAULT_ROUTE_CAPS, MeteringProxy, usageSplit } from './metering-proxy.ts';
 import { Campaign, DEFAULT_ROUTE_CLASSES, isQ1, loadCampaign, mintLeaseId, planWaves, resolveRunner, ownerTag, ubiRunner, vcpuOf, type LeaseState, type Runner } from './shootout-cell.ts';
 import { costSpeed, loadCell, renderCostSpeed, renderProgress } from './cost-speed.ts';
@@ -105,8 +105,8 @@ export function priceProbe(id: string): { url: string; body: Record<string, unkn
   if (prov === 'voyage') return { url: 'https://api.voyageai.com/v1/embeddings', body: { model, input: ['x'] } };
   if (/embedding/.test(model)) return { url: 'https://api.openai.com/v1/embeddings', body: { model, input: ['x'] } };
   if (prov === 'anthropic') return { url: 'https://api.anthropic.com/v1/messages', body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
-  if (prov === 'particle') return { url: 'https://api.particle.ai/v1/chat/completions', body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
-  return { url: 'https://api.openai.com/v1/chat/completions', body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
+  // OpenAI-compatible providers (particle, groq, ...) are priced by their own host, so probe that host, not OpenAI's.
+  return { url: `https://${providerHost(prov) ?? 'api.openai.com'}/v1/chat/completions`, body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
 }
 
 /** Models a campaign resolves: its `models` list (readers, judges, extraction, gbrain internals). */

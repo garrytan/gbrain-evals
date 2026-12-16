@@ -172,6 +172,15 @@ describe('doctor', () => {
     expect(priceRequest(particle.url, particle.body)).toMatchObject({ provider: 'particle', model: 'particle-1' });
   });
 
+  // Value: protects=the doctor prices a campaign model from any OpenAI-compatible provider the ledger prices, not only particle; fails_when=priceProbe sends groq:openai/gpt-oss-120b to api.openai.com, where priceRequest finds no openai: price, so the doctor reports a false MODEL_UNPRICED; why_new=#355 asked for the fix to cover every OpenAI-compatible provider, and only particle was covered; seam=priceProbe then priceRequest, as the doctor runs them, keyless; no_claim=a provider call, or the prices themselves
+  test('priceProbe sends an OpenAI-compatible provider\'s model to that provider\'s host (#355)', () => {
+    const groq = priceProbe('groq:openai/gpt-oss-120b');
+    expect(new URL(groq.url).hostname).toBe('api.groq.com');
+    expect(priceRequest(groq.url, groq.body)).toMatchObject({ provider: 'groq', model: 'openai/gpt-oss-120b' });
+    expect(new URL(priceProbe('particle:particle-1').url).hostname).toBe('api.particle.ai');
+    expect(new URL(priceProbe('gpt-5.5').url).hostname).toBe('api.openai.com');
+  });
+
   test('dataset checks cover only the named cells, and a dev smoke only its own conversations\' files', async () => {
     const empty = join(tmp, 'no-datasets');
     mkdirSync(empty, { recursive: true });

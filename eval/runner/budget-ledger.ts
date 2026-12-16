@@ -1143,6 +1143,9 @@ const PAID_HOSTS: Record<string, 'openai' | 'anthropic' | 'voyage' | 'openrouter
 /** A request host's provider; a host named like an Object.prototype member is not one. */
 export const paidProvider = (hostname: string) => Object.hasOwn(PAID_HOSTS, hostname) ? PAID_HOSTS[hostname] : undefined;
 
+/** The first host PAID_HOSTS names for a provider, so a price probe for its model reaches the host priceRequest prices it by. */
+export const providerHost = (provider: string) => Object.keys(PAID_HOSTS).find(h => PAID_HOSTS[h] === provider);
+
 /** The metering proxies, local fakes and shims listen here; they bill nothing themselves. IPv4-mapped 127/8 reaches URL as [::ffff:7fXX:XXXX]. */
 const isLoopback = (hostname: string) => hostname === 'localhost' || hostname === '[::1]' || hostname === '0.0.0.0'
   || /^127(\.\d{1,3}){3}$/.test(hostname) || /^\[::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}\]$/.test(hostname);
