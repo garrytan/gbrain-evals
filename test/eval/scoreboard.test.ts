@@ -12,7 +12,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, wri
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { checkPinTable, checkReceipt, checkSize, checkSums, derive, deriveAll, explain, FRONTIER_REDO_FILE, README_BEGIN, README_END, receiptAtCommit, renderAll, renderHeadline, loadCampaign, SUMS_FILE, type CampaignManifest, type Scoreboard } from '../../eval/runner/scoreboard.ts';
+import { checkPinTable, checkReceipt, checkSize, checkSums, DEFAULT_PUBLICATION_PATH, derive, deriveAll, explain, FRONTIER_REDO_FILE, README_BEGIN, README_END, receiptAtCommit, renderAll, renderHeadline, renderReport, loadCampaign, SUMS_FILE, type CampaignManifest, type Scoreboard } from '../../eval/runner/scoreboard.ts';
 import { classify, classifyV3, CLASSIFIER_VERSION, CLASSIFIER_VERSION_V3, RULES_SHA256, RULES_SHA256_V3 } from '../../eval/runner/q1/hedge.ts';
 import { defaultCells, fieldCells, READERS, writeSyntheticReceipt, type SyntheticOptions } from './fixtures/scoreboard/synthetic.ts';
 
@@ -1102,5 +1102,138 @@ describe('archived_render_targets', () => {
     expect(b).toBeGreaterThan(a);
     const block = text.slice(a + README_BEGIN.length + 1, b);
     expect(createHash('sha256').update(block).digest('hex')).toBe('46437a17c9d02e43acd759352e224b23e495bd90ec1884d3d833cf1674051657');
+  });
+});
+
+describe('CLI --publication flag and render verification command (#350)', () => {
+  const runCli = (args: string[], cwd = ROOT) => {
+    const r = Bun.spawnSync(['bun', resolve(ROOT, 'eval/runner/scoreboard.ts'), ...args], { cwd, stdout: 'pipe', stderr: 'pipe' });
+    return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+  };
+
+  test('check --sums and sums-only --receipt pass with --publication, fail on default Q1 pin when omitted, and catch stale tables', () => {
+    const work = mkdtempSync(join(tmpdir(), 'cli-pub-'));
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-cli-pub-'));
+    try {
+      const tables = join(work, 'bench', 'scoreboard.md');
+      const sumsDir = join(work, 'sums-only');
+      mkdirSync(dirname(tables), { recursive: true });
+      mkdirSync(sumsDir, { recursive: true });
+      writeSyntheticReceipt(dir, { renderTargets: [tables] });
+      editJson(join(dir, 'campaign.json'), c => { c.campaign_id = 'q1-scoreboard-f6-test'; c.tables = tables; });
+      const pub = join(work, 'bench', 'publication.json');
+      const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub);
+      for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+      const sums = readFileSync(join(dir, SUMS_FILE), 'utf8');
+      const sumsCopy = join(sumsDir, SUMS_FILE);
+      writeFileSync(sumsCopy, sums);
+      const sumsSha = createHash('sha256').update(sums).digest('hex');
+      writeFileSync(pub, JSON.stringify({ published: { branch: 'b', path: 'p', url: 'u', commit: null, sha256: sumsSha } }));
+
+      for (const args of [
+        ['check', '--sums', sumsCopy, '--publication', pub, '--json'],
+        ['check', '--sums', sumsCopy, `--publication=${pub}`, '--json'],
+        ['--publication', pub, 'check', '--sums', sumsCopy, '--json'],
+        ['check', '--receipt', sumsDir, '--publication', pub, '--json'],
+      ]) {
+        const res = runCli(args);
+        expect(res.code).toBe(0);
+        expect(JSON.parse(res.out)).toMatchObject({ ok: true, pin_table: 'ok', receipts: [{ ok: true, messages: [] }] });
+      }
+
+      const omitted = runCli(['check', '--sums', sumsCopy, '--json']);
+      expect(omitted.code).toBe(2);
+      expect(JSON.parse(omitted.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_INVALID']);
+
+      writeFileSync(tables, readFileSync(tables, 'utf8') + 'hand edit\n');
+      const stale = runCli(['check', '--sums', sumsCopy, '--publication', pub, '--json']);
+      expect(stale.code).toBe(2);
+      const staleParsed = JSON.parse(stale.out) as { ok: boolean; receipts: Array<{ messages: Array<{ code: string; fix: { verify?: string[] } }> }> };
+      expect(staleParsed.ok).toBe(false);
+      expect(staleParsed.receipts[0].messages.map(m => m.code)).toEqual(['SCOREBOARD_STALE']);
+      expect(staleParsed.receipts[0].messages[0].fix.verify).toEqual(['bun', 'eval/runner/scoreboard.ts', 'check', '--sums', expect.any(String), '--publication', pub]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test('missing, empty, duplicate, missing-file, invalid-JSON, or unsupported --publication arguments fail closed', () => {
+    const work = mkdtempSync(join(tmpdir(), 'cli-pub-err-'));
+    try {
+      const sums = join(work, SUMS_FILE);
+      writeFileSync(sums, '');
+      const pubA = join(work, 'a-publication.json');
+      const pubB = join(work, 'b-publication.json');
+      const badJson = join(work, 'bad-publication.json');
+      const missingPub = join(work, 'missing.json');
+      writeFileSync(pubA, JSON.stringify({ published: { sha256: null } }));
+      writeFileSync(pubB, JSON.stringify({ published: { sha256: null } }));
+      writeFileSync(badJson, '{not-json');
+
+      for (const badArgs of [
+        ['check', '--sums', sums, '--publication', '--json'],
+        ['check', '--publication', '--sums', sums, '--json'],
+        ['check', '--sums', sums, '--publication=', '--json'],
+        ['check', '--sums', sums, '--publication', pubA, '--publication', pubA, '--json'],
+        ['check', '--sums', sums, '--publication', pubA, `--publication=${pubB}`, '--json'],
+        ['check', '--commit', '0'.repeat(40), '--publication', pubA, '--json'],
+        ['explain', 'gbrain-defaults', 'accuracy', '--publication', pubA, '--json'],
+      ]) {
+        const res = runCli(badArgs);
+        expect(res.code).toBe(2);
+        expect(JSON.parse(res.out).code).toBe('USAGE');
+      }
+
+      const trailing = runCli(['check', '--sums', sums, '--publication']);
+      expect(trailing.code).toBe(2);
+      expect(trailing.err).toContain('[USAGE] --publication requires a path');
+
+      const missingSums = runCli(['check', '--sums', sums, '--publication', missingPub, '--json']);
+      expect(missingSums.code).toBe(2);
+      expect(JSON.parse(missingSums.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_MISSING']);
+
+      const badJsonSums = runCli(['check', '--sums', sums, '--publication', badJson, '--json']);
+      expect(badJsonSums.code).toBe(2);
+      expect(JSON.parse(badJsonSums.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_INVALID']);
+
+      const bareMissing = runCli(['check', '--publication', missingPub, '--json']);
+      expect(bareMissing.code).toBe(2);
+      expect(JSON.parse(bareMissing.out).code).toBe('RECEIPT_MISSING');
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test('render prints --publication relative to ROOT (including when cwd !== ROOT) for non-Q1 and omits it for default Q1', () => {
+    const work = mkdtempSync(join(tmpdir(), 'render-pub-'));
+    const dir = mkdtempSync(join(tmpdir(), 'scoreboard-render-pub-'));
+    const origCwd = process.cwd();
+    try {
+      const tables = join(work, 'bench', 'scoreboard.md');
+      const pub = join(work, 'bench', 'publication.json');
+      mkdirSync(dirname(tables), { recursive: true });
+      writeFileSync(pub, JSON.stringify({ published: { sha256: null } }));
+      writeSyntheticReceipt(dir, { renderTargets: [tables] });
+      editJson(join(dir, 'campaign.json'), c => { c.campaign_id = 'q1-scoreboard-f6-test'; c.tables = tables; });
+
+      const renderRes = runCli(['render', '--receipt', dir, '--publication', pub]);
+      expect(renderRes.code).toBe(0);
+      expect(readFileSync(tables, 'utf8')).toContain(`\`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS> --publication ${pub}\``);
+      expect(checkReceipt(dir, {}, { publicationPath: pub }).messages).toEqual([]);
+
+      const sb = derive(dir);
+      const q1Md = renderReport(sb, '.', 'scoreboard.md', DEFAULT_PUBLICATION_PATH);
+      expect(q1Md).toContain('`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS>` verifies these tables against it.');
+      expect(q1Md).not.toContain('--publication');
+
+      process.chdir(join(ROOT, 'test'));
+      const f6Md = renderReport(sb, '.', 'scoreboard.md', 'docs/benchmarks/2026-10-29-f6-current-master/publication.json');
+      expect(f6Md).toContain('`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS> --publication docs/benchmarks/2026-10-29-f6-current-master/publication.json`');
+    } finally {
+      process.chdir(origCwd);
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 });
