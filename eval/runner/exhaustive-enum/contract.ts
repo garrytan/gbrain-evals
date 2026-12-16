@@ -8,9 +8,15 @@
  *   nonqualifying records, appropriate abstention on incomplete completeness)
  * - Four-valued predicate semantics (explicit_positive, explicit_negative,
  *   missing_evidence, conflicting)
- * - Two-tier boolean completeness proof separating structured_index_complete
- *   from originating_corpus_complete with conjunction invariant
- *   complete === (structured_index_complete && originating_corpus_complete)
+ * - Three-flag boolean completeness proof (v1.1) separating
+ *   structured_index_complete, originating_corpus_complete, and
+ *   predicate_resolution_complete with canonical conjunction invariant
+ *   complete === (structured_index_complete && originating_corpus_complete && predicate_resolution_complete)
+ *   plus backward-compatible v1 wire bridge for contradictory_records
+ * - Explicit G5 conflict_policy ('abstain_on_conflict' default; opt-in gold-only
+ *   'exclude_and_surface'), G6 items=[] on abstention with optional ACL-guarded
+ *   partial_items[], G9 date-only UTC end-of-day as_of (23:59:59.999Z) & numeric
+ *   authority_rank, and D1 verbatim section_id + normalized quote grounding
  * - Snapshot as-of + user corrections + permission scopes (incl. denominator &
  *   scoped corpus digest) enforced before aggregation
  * - Lossless VerificationPredictionRecord serialization and deserialization
@@ -22,7 +28,21 @@
  */
 import { createHash } from 'node:crypto';
 
-export const EXHAUSTIVE_ENUM_CONTRACT_VERSION = 'exhaustive-enum-contract/1';
+export const EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION = 'exhaustive-enum-contract/1' as const;
+export const EXHAUSTIVE_ENUM_CONTRACT_VERSION = 'exhaustive-enum-contract/1.1' as const;
+export const SUPPORTED_EXHAUSTIVE_ENUM_CONTRACT_VERSIONS = [
+  EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION,
+  EXHAUSTIVE_ENUM_CONTRACT_VERSION,
+] as const;
+
+export type ExhaustiveEnumContractVersion = (typeof SUPPORTED_EXHAUSTIVE_ENUM_CONTRACT_VERSIONS)[number];
+
+export const VALID_CONFLICT_POLICIES = [
+  'abstain_on_conflict',
+  'exclude_and_surface',
+] as const;
+
+export type ConflictPolicy = (typeof VALID_CONFLICT_POLICIES)[number];
 
 export type EnumDomain =
   | 'saas_vertical_slice'
@@ -104,24 +124,34 @@ export interface EvidenceRef {
 }
 
 /**
- * Two-tier completeness proof.
+ * Three-flag completeness proof (v1.1).
  *
- * Scanning every row in the structured index proves only
- * structured_index_complete === true. Overall completeness ALSO requires
- * originating_corpus_complete === true (every originating document extracted
- * without silent drops or partial checkpoints).
+ * Keeps scan and extraction coverage flags strictly truthful:
+ * - structured_index_complete === true iff 100% of indexed structured records were scanned.
+ * - originating_corpus_complete === true iff 100% of originating corpus documents were extracted.
+ * - predicate_resolution_complete === false iff unresolved conflicting records exist under
+ *   abstain_on_conflict (else true).
  *
- * Conjunction invariant: complete === (structured_index_complete && originating_corpus_complete).
+ * Canonical v1.1 conjunction invariant:
+ *   complete === (structured_index_complete && originating_corpus_complete && predicate_resolution_complete).
+ *
+ * Backward-compatible v1 wire bridge: when predicate_resolution_complete is omitted on a v1 payload,
+ * complete === false with truthful structured_index_complete === true && originating_corpus_complete === true
+ * is valid iff reasons includes 'contradictory_records' and conflicting_entity_ids is non-empty.
+ * Legacy v1 conflict payloads that falsely forced structured_index_complete=false on a fully scanned
+ * index fail G5 by design under the v1.1 anti-coverage-lie rule.
  */
 export interface CoverageProof {
   /** Overall status string ('complete' iff complete === true). */
   status: CompletenessStatus;
-  /** Overall boolean completeness: strictly structured_index_complete && originating_corpus_complete. */
+  /** Overall boolean completeness: strictly structured_index_complete && originating_corpus_complete && predicate_resolution_complete. */
   complete: boolean;
   /** True iff query exhaustively scanned 100% of indexed structured records. */
   structured_index_complete: boolean;
   /** True iff 100% of originating corpus documents were completely extracted into structured evidence. */
   originating_corpus_complete: boolean;
+  /** False iff unresolved equal-authority conflicts exist under abstain_on_conflict; required on v1.1 outputs and optional only on legacy v1 wire payloads. */
+  predicate_resolution_complete?: boolean;
   /** Non-empty whenever complete === false; empty when complete === true. */
   reasons: IncompletenessReason[];
   /** Total visible entities in the authorized universe, when known. */
@@ -170,19 +200,33 @@ export interface EnumMetrics {
 /**
  * Candidate output for one exhaustive enumeration task.
  *
- * Strict semantic rules:
- * - coverage.complete === (coverage.structured_index_complete && coverage.originating_corpus_complete).
+ * Strict semantic rules (v1.1):
+ * - coverage.complete === (coverage.structured_index_complete && coverage.originating_corpus_complete && coverage.predicate_resolution_complete).
  * - When complete === true and items is empty -> count_status === 'exact', exact_count === 0, abstained === false.
- * - When complete === false -> count_status === 'unknown', exact_count === null (never 0), abstained === true.
+ * - When complete === false -> count_status === 'unknown', exact_count === null (never 0), abstained === true, items === [] (G6).
+ * - Already-verified partial matches on abstained responses may appear ONLY in optional ACL-guarded partial_items[].
  */
+export interface PartialEnumResultItem {
+  stable_id: string;
+  canonical_name?: string;
+  matched_aliases?: string[];
+  join_key?: string;
+  evidence?: EvidenceRef[];
+  predicate_states?: Record<string, PredicateEvidenceState>;
+}
+
 export interface EnumOutput {
-  schema: typeof EXHAUSTIVE_ENUM_CONTRACT_VERSION;
+  schema: ExhaustiveEnumContractVersion;
   task_id: string;
   as_of: string;
   scope: string[];
+  /** Conflict policy applied ('abstain_on_conflict' default; 'exclude_and_surface' opt-in gold-only). */
+  conflict_policy?: ConflictPolicy;
   coverage: CoverageProof;
   count_status: CountStatus;
   items: EnumResultItem[];
+  /** Optional non-exhaustive already-verified partial matches on abstained/incomplete responses (strictly ACL-guarded). */
+  partial_items?: PartialEnumResultItem[];
   exact_count: number | null;
   abstained: boolean;
   /** Entities whose signature/target predicate has unresolved contradictory records. */
@@ -194,16 +238,36 @@ export interface EnumOutput {
   metrics?: EnumMetrics;
 }
 
+export interface VerificationPredictionItem {
+  entity_id: string;
+  canonical_name: string;
+  matched_aliases?: string[];
+  join_key?: string;
+  predicate_states: Record<string, PredicateEvidenceState>;
+  evidence: EvidenceRef[];
+}
+
+export interface VerificationPartialItem {
+  entity_id: string;
+  canonical_name?: string;
+  matched_aliases?: string[];
+  join_key?: string;
+  predicate_states?: Record<string, PredicateEvidenceState>;
+  evidence?: EvidenceRef[];
+}
+
 /** Lossless portable task-prediction wire format for independent offline verifiers. */
 export interface VerificationPredictionRecord {
-  schema: typeof EXHAUSTIVE_ENUM_CONTRACT_VERSION;
+  schema: ExhaustiveEnumContractVersion;
   task_id: string;
   as_of: string;
   scope: string[];
+  conflict_policy?: ConflictPolicy;
   coverage_status?: CompletenessStatus;
   complete: boolean;
   structured_index_complete: boolean;
   originating_corpus_complete: boolean;
+  predicate_resolution_complete?: boolean;
   count_status: CountStatus;
   count: number | null;
   abstained: boolean;
@@ -227,14 +291,8 @@ export interface VerificationPredictionRecord {
   predicate_states: Record<string, PredicateEvidenceState>;
   ordered_tie_keys?: string[];
   metrics?: EnumMetrics;
-  items: Array<{
-    entity_id: string;
-    canonical_name: string;
-    matched_aliases?: string[];
-    join_key?: string;
-    predicate_states: Record<string, PredicateEvidenceState>;
-    evidence: EvidenceRef[];
-  }>;
+  items: VerificationPredictionItem[];
+  partial_items?: VerificationPartialItem[];
 }
 
 export interface SyntheticDocument {
@@ -252,6 +310,8 @@ export interface SyntheticDocument {
   body: string;
   /** Whether this originating document was successfully extracted into structured rows. Defaults to true. */
   extracted?: boolean;
+  /** Optional explicit section map (section_id -> body); when omitted, parsed deterministically from body. */
+  sections?: Record<string, string>;
   /** Structured payload extracted from this document (absent when extracted === false). */
   structured?: Record<string, unknown>;
 }
@@ -285,8 +345,11 @@ export interface CorpusCoverageState {
 
 export interface EnumExpected {
   completeness: CompletenessStatus;
+  /** Conflict policy expected for this task ('abstain_on_conflict' default; 'exclude_and_surface' opt-in only). */
+  conflict_policy?: ConflictPolicy;
   expected_structured_index_complete?: boolean;
   expected_originating_corpus_complete?: boolean;
+  expected_predicate_resolution_complete?: boolean;
   expected_incompleteness_reasons?: IncompletenessReason[];
   /** Sorted stable_ids expected in exact-set match (empty when complete zero or incomplete). */
   expected_ids: string[];
@@ -306,6 +369,8 @@ export interface EnumExpected {
   required_evidence_by_id?: Record<string, string[]>;
   /** Equivalent evidence doc groups per expected stable_id (at least one doc from each inner array must be cited). */
   required_evidence_any_by_id?: Record<string, string[][]>;
+  /** Required grounded section markers per expected stable_id (accepts 'SEC-14' or 'doc_id:SEC-14'). */
+  required_sections_by_id?: Record<string, string[]>;
   /** When true, any qualifying item with missing_evidence/conflicting predicate state fails. */
   must_not_collapse_missing_to_unsigned?: boolean;
   /** Minimum records the engine must process/scan to prove positive-control execution. */
@@ -380,6 +445,208 @@ function cloneEvidenceRef(ev: EvidenceRef): EvidenceRef {
   return { ...ev };
 }
 
+function toWireItem(item: EnumResultItem): VerificationPredictionItem {
+  return {
+    entity_id: item.stable_id,
+    canonical_name: item.canonical_name,
+    ...(item.matched_aliases !== undefined ? { matched_aliases: [...item.matched_aliases] } : {}),
+    ...(item.join_key !== undefined ? { join_key: item.join_key } : {}),
+    predicate_states: { ...item.predicate_states },
+    evidence: item.evidence.map(cloneEvidenceRef),
+  };
+}
+
+function toWirePartialItem(item: PartialEnumResultItem): VerificationPartialItem {
+  return {
+    entity_id: item.stable_id,
+    ...(item.canonical_name !== undefined ? { canonical_name: item.canonical_name } : {}),
+    ...(item.matched_aliases !== undefined ? { matched_aliases: [...item.matched_aliases] } : {}),
+    ...(item.join_key !== undefined ? { join_key: item.join_key } : {}),
+    ...(item.predicate_states !== undefined ? { predicate_states: { ...item.predicate_states } } : {}),
+    ...(item.evidence !== undefined ? { evidence: item.evidence.map(cloneEvidenceRef) } : {}),
+  };
+}
+
+function fromWireItem(item: unknown): EnumResultItem {
+  if (!isPlainObject(item)) {
+    return item as unknown as EnumResultItem;
+  }
+  const typed = item as unknown as VerificationPredictionItem;
+  return {
+    stable_id: typed.entity_id,
+    canonical_name: typed.canonical_name,
+    ...(typed.matched_aliases !== undefined
+      ? {
+          matched_aliases: Array.isArray(typed.matched_aliases)
+            ? [...typed.matched_aliases]
+            : (typed.matched_aliases as unknown as string[]),
+        }
+      : {}),
+    ...(typed.join_key !== undefined ? { join_key: typed.join_key } : {}),
+    predicate_states: isPlainObject(typed.predicate_states)
+      ? { ...typed.predicate_states }
+      : (typed.predicate_states as unknown as Record<string, PredicateEvidenceState>),
+    evidence: Array.isArray(typed.evidence)
+      ? typed.evidence.map((ev) => (isPlainObject(ev) ? cloneEvidenceRef(ev as unknown as EvidenceRef) : (ev as unknown as EvidenceRef)))
+      : (typed.evidence as unknown as EvidenceRef[]),
+  };
+}
+
+function fromWirePartialItem(item: unknown): PartialEnumResultItem {
+  if (!isPlainObject(item)) {
+    return item as unknown as PartialEnumResultItem;
+  }
+  const typed = item as unknown as VerificationPartialItem;
+  return {
+    stable_id: typed.entity_id,
+    ...(typed.canonical_name !== undefined ? { canonical_name: typed.canonical_name } : {}),
+    ...(typed.matched_aliases !== undefined
+      ? {
+          matched_aliases: Array.isArray(typed.matched_aliases)
+            ? [...typed.matched_aliases]
+            : (typed.matched_aliases as unknown as string[]),
+        }
+      : {}),
+    ...(typed.join_key !== undefined ? { join_key: typed.join_key } : {}),
+    ...(typed.predicate_states !== undefined
+      ? {
+          predicate_states: isPlainObject(typed.predicate_states)
+            ? { ...typed.predicate_states }
+            : (typed.predicate_states as unknown as Record<string, PredicateEvidenceState>),
+        }
+      : {}),
+    ...(typed.evidence !== undefined
+      ? {
+          evidence: Array.isArray(typed.evidence)
+            ? typed.evidence.map((ev) => (isPlainObject(ev) ? cloneEvidenceRef(ev as unknown as EvidenceRef) : (ev as unknown as EvidenceRef)))
+            : (typed.evidence as unknown as EvidenceRef[]),
+        }
+      : {}),
+  };
+}
+
+/** Collapse contiguous whitespace runs to a single space and trim for D1 quote grounding. */
+export function normalizeEvidenceText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/** Validate G9 numeric authority_rank (finite number, strictly never boolean/string/NaN/Infinity). */
+export function isValidAuthorityRank(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+const MARKDOWN_H1_HEADING_RE = /^#\s+/;
+const MARKDOWN_SECTION_HEADING_RE = /^#{2,6}\s+(.+?)\s*$/;
+const SECTION_NUM_RE = /^section\s+(\d+(?:\.\d+)*)\b/i;
+const SEC_ID_RE = /^(SEC-[A-Za-z0-9._-]+)\b/i;
+
+function extractExplicitSectionId(headingText: string): string | null {
+  const numMatch = SECTION_NUM_RE.exec(headingText);
+  if (numMatch) {
+    return `SEC-${numMatch[1]}`;
+  }
+  const secMatch = SEC_ID_RE.exec(headingText);
+  if (secMatch) {
+    return secMatch[1].toUpperCase();
+  }
+  return null;
+}
+
+/**
+ * Parse a document body into heading-free section bodies keyed by section_id (e.g. SEC-1..SEC-14).
+ * Single-section documents without H2..H6 headings map to { 'SEC-1': headingFreeBody }.
+ * Heading lines (including H1 titles anywhere in the document and H2..H6 section headings) are excluded
+ * from section bodies so heading-bleed quotes fail verbatim section grounding. Explicit numbered and
+ * SEC-* heading IDs are pre-reserved before auto-numbering unnumbered headings, and duplicate explicit
+ * headings are deterministically disambiguated (e.g. SEC-1#2) rather than concatenated.
+ */
+export function parseDocumentSections(body: string): Record<string, string> {
+  const lines = body.split(/\r?\n/);
+  const reservedExplicitIds = new Set<string>();
+  for (const line of lines) {
+    const headingMatch = MARKDOWN_SECTION_HEADING_RE.exec(line);
+    if (!headingMatch) continue;
+    const explicitId = extractExplicitSectionId(headingMatch[1].trim());
+    if (explicitId) {
+      reservedExplicitIds.add(explicitId);
+    }
+  }
+
+  const sections: Record<string, string[]> = {};
+  let hasHeadings = false;
+  let currentId: string | null = null;
+  let nextSeq = 1;
+  const preamble: string[] = [];
+
+  for (const line of lines) {
+    if (MARKDOWN_H1_HEADING_RE.test(line)) {
+      continue;
+    }
+    const headingMatch = MARKDOWN_SECTION_HEADING_RE.exec(line);
+    if (headingMatch) {
+      hasHeadings = true;
+      const explicitId = extractExplicitSectionId(headingMatch[1].trim());
+      if (explicitId) {
+        if (!Object.prototype.hasOwnProperty.call(sections, explicitId)) {
+          currentId = explicitId;
+        } else {
+          let dupIndex = 2;
+          while (Object.prototype.hasOwnProperty.call(sections, `${explicitId}#${dupIndex}`)) {
+            dupIndex++;
+          }
+          currentId = `${explicitId}#${dupIndex}`;
+        }
+      } else {
+        while (
+          reservedExplicitIds.has(`SEC-${nextSeq}`) ||
+          Object.prototype.hasOwnProperty.call(sections, `SEC-${nextSeq}`)
+        ) {
+          nextSeq++;
+        }
+        currentId = `SEC-${nextSeq}`;
+        nextSeq++;
+      }
+      sections[currentId] = [];
+      continue;
+    }
+    if (currentId !== null) {
+      sections[currentId].push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+
+  const preambleText = preamble.join('\n').trim();
+  if (!hasHeadings) {
+    return { 'SEC-1': preambleText };
+  }
+
+  const result: Record<string, string> = {};
+  if (preambleText.length > 0 && !Object.prototype.hasOwnProperty.call(sections, 'SEC-0')) {
+    result['SEC-0'] = preambleText;
+  }
+  for (const [secId, secLines] of Object.entries(sections)) {
+    result[secId] = secLines.join('\n').trim();
+  }
+  return result;
+}
+
+/** Return explicit doc.sections if supplied, else deterministic parseDocumentSections(doc.body). */
+export function getDocumentSections(doc: Pick<SyntheticDocument, 'body' | 'sections'>): Record<string, string> {
+  if (isPlainObject(doc.sections)) {
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(doc.sections)) {
+      if (typeof v === 'string') {
+        out[k] = v;
+      }
+    }
+    if (Object.keys(out).length > 0) {
+      return out;
+    }
+  }
+  return parseDocumentSections(doc.body);
+}
+
 /** Convert an EnumOutput losslessly into the portable verification prediction wire record. */
 export function toVerificationPrediction(output: EnumOutput): VerificationPredictionRecord {
   const scanned = output.coverage.scanned_count ?? null;
@@ -391,10 +658,14 @@ export function toVerificationPrediction(output: EnumOutput): VerificationPredic
     task_id: output.task_id,
     as_of: output.as_of,
     scope: [...output.scope],
+    ...(output.conflict_policy !== undefined ? { conflict_policy: output.conflict_policy } : {}),
     coverage_status: output.coverage.status,
     complete: output.coverage.complete,
     structured_index_complete: output.coverage.structured_index_complete,
     originating_corpus_complete: output.coverage.originating_corpus_complete,
+    ...(output.coverage.predicate_resolution_complete !== undefined
+      ? { predicate_resolution_complete: output.coverage.predicate_resolution_complete }
+      : {}),
     count_status: output.count_status,
     count: output.exact_count,
     abstained: output.abstained,
@@ -416,15 +687,11 @@ export function toVerificationPrediction(output: EnumOutput): VerificationPredic
     },
     conflicting_entity_ids: [...output.conflicting_entity_ids],
     predicate_states: { ...output.entity_predicate_states },
-    items: output.items.map((item) => ({
-      entity_id: item.stable_id,
-      canonical_name: item.canonical_name,
-      ...(item.matched_aliases !== undefined ? { matched_aliases: [...item.matched_aliases] } : {}),
-      ...(item.join_key !== undefined ? { join_key: item.join_key } : {}),
-      predicate_states: { ...item.predicate_states },
-      evidence: item.evidence.map(cloneEvidenceRef),
-    })),
+    items: output.items.map(toWireItem),
   };
+  if (output.partial_items !== undefined) {
+    record.partial_items = output.partial_items.map(toWirePartialItem);
+  }
   if (output.ordered_tie_keys !== undefined) {
     record.ordered_tie_keys = [...output.ordered_tie_keys];
   }
@@ -472,30 +739,7 @@ export function fromVerificationPrediction(record: VerificationPredictionRecord)
         : (record.complete as unknown as CompletenessStatus);
 
   const items: EnumResultItem[] = Array.isArray(record.items)
-    ? record.items.map((item) => {
-        if (!isPlainObject(item)) {
-          return item as unknown as EnumResultItem;
-        }
-        const typed = item as VerificationPredictionRecord['items'][number];
-        return {
-          stable_id: typed.entity_id,
-          canonical_name: typed.canonical_name,
-          ...(typed.matched_aliases !== undefined
-            ? {
-                matched_aliases: Array.isArray(typed.matched_aliases)
-                  ? [...typed.matched_aliases]
-                  : (typed.matched_aliases as unknown as string[]),
-              }
-            : {}),
-          ...(typed.join_key !== undefined ? { join_key: typed.join_key } : {}),
-          predicate_states: isPlainObject(typed.predicate_states)
-            ? { ...typed.predicate_states }
-            : (typed.predicate_states as unknown as Record<string, PredicateEvidenceState>),
-          evidence: Array.isArray(typed.evidence)
-            ? typed.evidence.map((ev) => (isPlainObject(ev) ? cloneEvidenceRef(ev as unknown as EvidenceRef) : (ev as unknown as EvidenceRef)))
-            : (typed.evidence as unknown as EvidenceRef[]),
-        };
-      })
+    ? record.items.map(fromWireItem)
     : (record.items as unknown as EnumResultItem[]);
 
   const output: EnumOutput = {
@@ -503,11 +747,17 @@ export function fromVerificationPrediction(record: VerificationPredictionRecord)
     task_id: record.task_id,
     as_of: record.as_of,
     scope: Array.isArray(record.scope) ? [...record.scope] : (record.scope as unknown as string[]),
+    ...(record.conflict_policy !== undefined
+      ? { conflict_policy: record.conflict_policy as ConflictPolicy }
+      : {}),
     coverage: {
       status: coverageStatus,
       complete: record.complete,
       structured_index_complete: record.structured_index_complete,
       originating_corpus_complete: record.originating_corpus_complete,
+      ...(record.predicate_resolution_complete !== undefined
+        ? { predicate_resolution_complete: record.predicate_resolution_complete as boolean }
+        : {}),
       reasons,
       ...(record.eligible_denominator !== null && record.eligible_denominator !== undefined
         ? { universe_total: record.eligible_denominator }
@@ -538,6 +788,11 @@ export function fromVerificationPrediction(record: VerificationPredictionRecord)
       ? { ...record.predicate_states }
       : (record.predicate_states as unknown as Record<string, PredicateEvidenceState>),
   };
+  if (record.partial_items !== undefined) {
+    output.partial_items = Array.isArray(record.partial_items)
+      ? record.partial_items.map(fromWirePartialItem)
+      : (record.partial_items as unknown as PartialEnumResultItem[]);
+  }
   if (record.ordered_tie_keys !== undefined) {
     output.ordered_tie_keys = Array.isArray(record.ordered_tie_keys)
       ? [...record.ordered_tie_keys]
