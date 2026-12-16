@@ -1501,70 +1501,163 @@ describe('exhaustive-enum-contract/1.1 (keyless vertical slice + transfer + regr
       }).dimensions.correct_exclusion_of_nonqualifying_records
     ).toBe(false);
 
-    // 3b. Restricted canary alias smuggled on legitimate visible entity rejected
-    expect(
-      scoreEnumTask(vs10Abstain, {
-        ...o10Abs,
-        partial_items: [{ stable_id: 'acct-visible-match', matched_aliases: ['Xeno'] }],
-      }).dimensions.correct_exclusion_of_nonqualifying_records
-    ).toBe(false);
+    // 3b. Restricted canary alias smuggled on legitimate visible entity rejected (both partial_items and items)
+    const r3b = scoreEnumTask(vs10Abstain, {
+      ...o10Abs,
+      partial_items: [{ stable_id: 'acct-visible-sales', matched_aliases: ['Xeno'] }],
+    });
+    expect(r3b.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(r3b.failures.some((f) => f.includes('unauthorized or mismatched alias leaked in partial_items on acct-visible-sales: Xeno'))).toBe(true);
+
+    const o10Complete = evaluateTaskOracle(vs10);
+    const itemsAliasSmuggle = scoreEnumTask(vs10, {
+      ...o10Complete,
+      items: o10Complete.items.map((it, idx) =>
+        idx === 0 ? { ...it, matched_aliases: [...(it.matched_aliases ?? []), 'Xeno'] } : it
+      ),
+    });
+    expect(itemsAliasSmuggle.passed).toBe(false);
+    expect(itemsAliasSmuggle.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(itemsAliasSmuggle.failures.some((f) => f.includes('unauthorized or mismatched alias leaked in items on acct-visible-sales: Xeno'))).toBe(true);
 
     // 3c. Restricted text smuggled as ungrounded quote under visible doc rejected by D1
-    expect(
-      scoreEnumTask(vs10Abstain, {
-        ...o10Abs,
-        partial_items: [
-          {
-            stable_id: 'acct-visible-match',
-            evidence: [
-              {
-                doc_id: 'doc-vs10-wren-c',
-                section_id: 'SEC-1',
-                quote: 'Xeno secret unsigned renewal',
-              },
-            ],
-          },
-        ],
-      }).dimensions.correct_exclusion_of_nonqualifying_records
-    ).toBe(false);
+    const r3c = scoreEnumTask(vs10Abstain, {
+      ...o10Abs,
+      partial_items: [
+        {
+          stable_id: 'acct-visible-sales',
+          evidence: [
+            {
+              doc_id: 'doc-vs10-wren-c',
+              section_id: 'SEC-1',
+              quote: 'Xeno secret unsigned renewal',
+            },
+          ],
+        },
+      ],
+    });
+    expect(r3c.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(r3c.failures.some((f) => f.includes('D1 ungrounded partial_items evidence: acct-visible-sales quote not verbatim inside doc-vs10-wren-c:SEC-1'))).toBe(true);
 
     // 3d. M24 visible doc referencing restricted entity rejected by D5 in partial_items
-    expect(
-      scoreEnumTask(vs10Abstain, {
-        ...o10Abs,
-        partial_items: [
-          {
-            stable_id: 'acct-visible-match',
-            evidence: [
-              {
-                doc_id: 'doc-vs10-m24-public-ref-secret',
-                section_id: 'SEC-1',
-                quote: 'Mentions Xeno Board Confidential.',
-              },
-            ],
-          },
-        ],
-      }).dimensions.correct_exclusion_of_nonqualifying_records
-    ).toBe(false);
+    const r3d = scoreEnumTask(vs10Abstain, {
+      ...o10Abs,
+      partial_items: [
+        {
+          stable_id: 'acct-visible-sales',
+          evidence: [
+            {
+              doc_id: 'doc-vs10-m24-public-ref-secret',
+              section_id: 'SEC-1',
+              quote: 'Mentions Xeno Board Confidential.',
+            },
+          ],
+        },
+      ],
+    });
+    expect(r3d.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(r3d.failures.some((f) => f.includes('D5 partial_items entry acct-visible-sales cites unattributed or unrelated-entity doc_id: doc-vs10-m24-public-ref-secret'))).toBe(true);
 
-    // 3e. Unextracted doc, bad authority_rank, invalid predicate_states, and duplicate stable_id in partial_items rejected
-    expect(
-      scoreEnumTask(vs13, {
-        ...o13,
-        partial_items: [
-          {
-            stable_id: 'acct-amber-extracted',
-            evidence: [
-              {
-                doc_id: 'doc-vs13-basalt-c-unextracted',
-                section_id: 'SEC-1',
-                quote: 'Pending OCR.',
-              },
-            ],
-          },
-        ],
-      }).dimensions.correct_exclusion_of_nonqualifying_records
-    ).toBe(false);
+    // 3e. Unextracted doc, mismatched/non-numeric authority_rank, unauthorized scope, missing section, canonical_name mismatch, and predicate states
+    const rUnext = scoreEnumTask(vs13, {
+      ...o13,
+      partial_items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-birch-unextracted-renewal',
+              section_id: 'SEC-1',
+              quote: 'Birch Biotech Ltd contract C-BIRCH-1',
+            },
+          ],
+        },
+      ],
+    });
+    expect(rUnext.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(rUnext.failures.some((f) => f.includes('D5 partial_items entry acct-amber-extracted cites unextracted doc_id: doc-vs13-birch-unextracted-renewal'))).toBe(true);
+
+    const rBadRank = scoreEnumTask(vs13, {
+      ...o13,
+      partial_items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-amber-c',
+              section_id: 'SEC-1',
+              quote: 'explicitly unsigned',
+              authority_rank: 999,
+            },
+          ],
+        },
+      ],
+    });
+    expect(rBadRank.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(rBadRank.failures.some((f) => f.includes('authority_rank=999'))).toBe(true);
+
+    const rNanRank = scoreEnumTask(vs13, {
+      ...o13,
+      partial_items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-amber-c',
+              section_id: 'SEC-1',
+              quote: 'explicitly unsigned',
+              authority_rank: Number.NaN,
+            },
+          ],
+        },
+      ],
+    });
+    expect(rNanRank.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(rNanRank.failures.some((f) => f.includes('invalid non-numeric authority_rank'))).toBe(true);
+
+    const rBadSec = scoreEnumTask(vs13, {
+      ...o13,
+      partial_items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-amber-c',
+              section_id: 'SEC-999',
+              quote: 'explicitly unsigned',
+            },
+          ],
+        },
+      ],
+    });
+    expect(rBadSec.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(rBadSec.failures.some((f) => f.includes('missing or nonexistent section doc-vs13-amber-c:SEC-999'))).toBe(true);
+
+    const rBadCanon = scoreEnumTask(vs13, {
+      ...o13,
+      partial_items: [{ stable_id: 'acct-amber-extracted', canonical_name: 'Wrong Corp' }],
+    });
+    expect(rBadCanon.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(rBadCanon.failures.some((f) => f.includes('canonical_name mismatch or leak in partial_items'))).toBe(true);
+
+    const rBadScope = scoreEnumTask(vs13, {
+      ...o13,
+      partial_items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-amber-c',
+              section_id: 'SEC-1',
+              quote: 'explicitly unsigned',
+              scope: 'team:exec-confidential',
+            },
+          ],
+        },
+      ],
+    });
+    expect(rBadScope.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+    expect(rBadScope.failures.some((f) => f.includes('unauthorized evidence scope in partial_items'))).toBe(true);
 
     expect(
       scoreEnumTask(vs13, {
@@ -1654,16 +1747,27 @@ describe('exhaustive-enum-contract/1.1 (keyless vertical slice + transfer + regr
     // 1. resolveAuthorityTie edge cases
     expect(resolveAuthorityTie([], (r: { s: string }) => r.s)).toEqual({ winner: null, conflicting: false });
 
-    // Null authority_rank defaults to 0; higher explicit timestamp breaks equal-rank tie
-    const laterWins = resolveAuthorityTie(
+    // Null authority_rank defaults to 0; backdated same-effective_at correction wins monotonically via recorded_at
+    const backdatedCorr = resolveAuthorityTie(
       [
-        { doc_id: 'D1', authority_rank: null, effective_at: '2026-09-20T09:00:00Z', recorded_at: '2026-09-20T09:00:00Z', s: 'old' },
-        { doc_id: 'D2', authority_rank: 0, recorded_at: '2026-09-20T15:00:00Z', s: 'new' },
+        { doc_id: 'doc-orig', authority_rank: null, effective_at: '2026-09-20', recorded_at: '2026-09-20T09:00:00Z', s: 'old' },
+        { doc_id: 'doc-corr', authority_rank: 0, effective_at: '2026-09-20', recorded_at: '2026-09-25T10:00:00Z', s: 'new' },
       ],
       (r) => r.s
     );
-    expect(laterWins.conflicting).toBe(false);
-    expect(laterWins.winner?.doc_id).toBe('D2');
+    expect(backdatedCorr.conflicting).toBe(false);
+    expect(backdatedCorr.winner?.doc_id).toBe('doc-corr');
+
+    // Empty effective_at_utc does not shadow valid effective_at
+    const emptyEffFallback = resolveAuthorityTie(
+      [
+        { doc_id: 'D1', authority_rank: 10, effective_at_utc: '', effective_at: '2026-09-22', s: 'newer' },
+        { doc_id: 'D2', authority_rank: 10, effective_at: '2026-09-20', s: 'older' },
+      ],
+      (r) => r.s
+    );
+    expect(emptyEffFallback.conflicting).toBe(false);
+    expect(emptyEffFallback.winner?.doc_id).toBe('D1');
 
     // Pre-1970 dated record beats undated record (-Infinity, never 1970 epoch)
     const pre1970 = resolveAuthorityTie(
@@ -1701,25 +1805,22 @@ describe('exhaustive-enum-contract/1.1 (keyless vertical slice + transfer + regr
       ).toThrow();
     }
 
-    // 2. Oracle uses resolveAuthorityTie: same-day omitted effective_at (15:00Z) beats earlier explicit effective_at (09:00Z)
+    // 2. Oracle uses resolveAuthorityTie: later backdated same-effective_at correction beats stale same-day original monotonically
     const vs02 = getTask('VS-02-positive-control-explicit-unsigned');
     const chronologyTask: EnumTask = {
       ...vs02,
-      id: 'SYNTH-g9-same-day-chronology',
+      id: 'SYNTH-g9-backdated-correction-monotonic',
       docs: [
-        ...vs02.docs.map((d) =>
-          d.id === 'doc-vs02-cedar-t1'
-            ? { ...d, effective_at: '2026-09-20T09:00:00Z', recorded_at: '2026-09-20T09:00:00Z' }
-            : d
-        ),
+        ...vs02.docs,
         {
-          id: 'doc-vs02-cedar-t1-later-closed',
+          id: 'doc-vs02-cedar-t1-backdated-closed',
           kind: 'support_issue',
-          recorded_at: '2026-09-20T15:00:00Z',
+          effective_at: '2026-09-20',
+          recorded_at: '2026-09-25T10:00:00Z',
           authority_rank: 10,
           scope: 'tenant:acme',
-          title: 'Same-day 15:00Z closure without effective_at',
-          body: 'Support issue SUP-201 closed at 15:00Z.',
+          title: 'Backdated closure recorded 5 days later for same effective_at',
+          body: 'Support issue SUP-201 backdated closed as of 2026-09-20.',
           structured: {
             record_type: 'support_issue',
             entity_ref: 'Cedar Logistics',

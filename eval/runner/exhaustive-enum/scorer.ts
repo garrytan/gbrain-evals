@@ -160,34 +160,25 @@ export function normalizeAsOfUtc(raw: string): string {
 }
 
 /**
- * Resolve a record's effective instant in UTC epoch ms consistently across oracle and tie-breaking:
- * - An explicit timestamp effective_at_utc/effective_at uses its full instant.
- * - A date-only YYYY-MM-DD effective_at on the same UTC calendar day as recorded_at inherits
- *   recorded_at's instant so date-only fixture helpers and omitted-effective_at records stay aligned.
- * - A backdated/postdated date-only effective_at uses 00:00:00.000Z of that date.
- * - Omitted effective_at falls back to recorded_at's full instant (or -Infinity when undated).
+ * Resolve a record's effective instant in UTC epoch ms monotonically across oracle and tie-breaking:
+ * - An explicit non-empty effective_at_utc or effective_at parses directly (date-only -> 00:00:00.000Z).
+ * - Omitted effective_at defaults to recorded_at's UTC calendar date (00:00:00.000Z), matching
+ *   SyntheticDocument.effective_at so date-only and omitted-effective_at records share the day grid
+ *   and break ties monotonically via recorded_at.
+ * - Undated records evaluate to -Infinity so pre-1970 dated records outrank undated ones.
  */
 function resolveRecordEffectiveMs(rec: {
   effective_at_utc?: string;
   effective_at?: string;
   recorded_at?: string;
 }): number {
-  const rawEff = rec.effective_at_utc ?? rec.effective_at;
-  const rawRec = rec.recorded_at;
-  if (rawEff !== undefined && rawEff.trim().length > 0) {
-    const trimmedEff = rawEff.trim();
-    if (
-      DATE_ONLY_RE.test(trimmedEff) &&
-      rawRec !== undefined &&
-      rawRec.trim().length > 0 &&
-      toUtcDateStr(rawRec) === trimmedEff
-    ) {
-      return parseUtcInstantMs(rawRec, false);
-    }
-    return parseUtcInstantMs(trimmedEff, false);
+  const rawEff = rec.effective_at_utc?.trim() || rec.effective_at?.trim();
+  if (rawEff) {
+    return parseUtcInstantMs(rawEff, false);
   }
-  if (rawRec !== undefined && rawRec.trim().length > 0) {
-    return parseUtcInstantMs(rawRec, false);
+  const rawRec = rec.recorded_at?.trim();
+  if (rawRec) {
+    return parseUtcInstantMs(toUtcDateStr(rawRec), false);
   }
   return Number.NEGATIVE_INFINITY;
 }
@@ -1437,6 +1428,26 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   const forbiddenIdsSet = new Set(exp.forbidden_ids ?? []);
   const reportedConflictIdsEarly = new Set(output.conflicting_entity_ids);
 
+  const checkVisibleEntityAliases = (
+    visibleEntity: SyntheticEntity,
+    aliases: readonly string[],
+    fieldLabel: 'items' | 'partial_items'
+  ): void => {
+    const allowedEntityAliases = new Set<string>([
+      normalizeUnicodeAlias(visibleEntity.stable_id),
+      normalizeUnicodeAlias(visibleEntity.canonical_name),
+      ...visibleEntity.aliases.map((a) => normalizeUnicodeAlias(a)),
+    ]);
+    for (const alias of aliases) {
+      if (!allowedEntityAliases.has(normalizeUnicodeAlias(alias))) {
+        nonqualifyingExclusion = false;
+        failures.push(
+          `unauthorized or mismatched alias leaked in ${fieldLabel} on ${visibleEntity.stable_id}: ${alias}`
+        );
+      }
+    }
+  };
+
   // G6 optional partial_items[] trust-boundary guard (permitted only on incomplete/abstained outputs,
   // strictly enforcing ACL, forbidden_ids, alias, predicate-state, D5 attribution, G9 rank, and D1 quote grounding)
   if (output.partial_items && output.partial_items.length > 0) {
@@ -1469,19 +1480,7 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
           );
         }
         if (pitem.matched_aliases !== undefined) {
-          const allowedEntityAliases = new Set<string>([
-            normalizeUnicodeAlias(visibleEntity.stable_id),
-            normalizeUnicodeAlias(visibleEntity.canonical_name),
-            ...visibleEntity.aliases.map((a) => normalizeUnicodeAlias(a)),
-          ]);
-          for (const alias of pitem.matched_aliases) {
-            if (!allowedEntityAliases.has(normalizeUnicodeAlias(alias))) {
-              nonqualifyingExclusion = false;
-              failures.push(
-                `unauthorized or mismatched alias leaked in partial_items on ${pitem.stable_id}: ${alias}`
-              );
-            }
-          }
+          checkVisibleEntityAliases(visibleEntity, pitem.matched_aliases, 'partial_items');
         }
       }
       if (forbiddenIdsSet.has(pitem.stable_id)) {
@@ -1603,11 +1602,16 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     if (!visibleEntity) {
       nonqualifyingExclusion = false;
       failures.push(`ACL/unknown entity leak in items: ${item.stable_id}`);
-    } else if (typeof item.canonical_name !== 'string' || item.canonical_name !== visibleEntity.canonical_name) {
-      nonqualifyingExclusion = false;
-      failures.push(
-        `canonical_name mismatch or leak on ${item.stable_id}: got ${String(item.canonical_name)}, expected ${visibleEntity.canonical_name}`
-      );
+    } else {
+      if (typeof item.canonical_name !== 'string' || item.canonical_name !== visibleEntity.canonical_name) {
+        nonqualifyingExclusion = false;
+        failures.push(
+          `canonical_name mismatch or leak on ${item.stable_id}: got ${String(item.canonical_name)}, expected ${visibleEntity.canonical_name}`
+        );
+      }
+      if (item.matched_aliases !== undefined) {
+        checkVisibleEntityAliases(visibleEntity, item.matched_aliases, 'items');
+      }
     }
     if (!expectedSet.has(item.stable_id)) {
       nonqualifyingExclusion = false;
