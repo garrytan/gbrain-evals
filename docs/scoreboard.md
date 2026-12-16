@@ -37,9 +37,8 @@ publication releases aggregates only (preregistration amendment A25): the README
 `SHA256SUMS` file on the results branch, with the full receipt sealed in custody until the current-master rerun (F6).
 Without the receipt, `check --sums <SHA256SUMS>` (or `check --commit <results-branch commit>`) checks the archived
 README headline block ([readme-headline-archive.txt](benchmarks/2026-10-06-scoreboard/readme-headline-archive.txt),
-declared in `publication.json`'s `archived_render_targets`) and `scoreboard.md` against the committed hashes; pass
-`--publication <path>` to verify a non-Q1 publication (such as F6) against its own `publication.json` instead of the
-default Q1 pin. The full recompute from rows is `check --receipt <dir>`.
+declared in `publication.json`'s `archived_render_targets`) and `scoreboard.md` against the committed hashes; the full
+recompute from rows is `check --receipt <dir>`.
 [The report](benchmarks/2026-10-06-scoreboard-report.md#provenance) records the commit and hash.
 
 **`fixture`** runs the protocol's reference fake system end to end with no provider key and no Docker: the Python
@@ -211,11 +210,6 @@ preregistration.
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
-
-### 2026-12-16: Support `--publication` on `check` and `render`
-
-The `check` paragraph now documents `--publication <path>` for verifying non-Q1 publications (such as F6) against
-their own `publication.json` pin instead of the default October Q1 publication.
 
 ### 2026-12-01: Archived October headline block
 
