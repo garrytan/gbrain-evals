@@ -1,12 +1,18 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION,
   EXHAUSTIVE_ENUM_CONTRACT_VERSION,
+  SUPPORTED_EXHAUSTIVE_ENUM_CONTRACT_VERSIONS,
   canonicalJsonString,
   compareUtf8Bytes,
   corpusDigest,
   fromVerificationPrediction,
+  getDocumentSections,
   hasPartialMentionCheckpoint,
+  isValidAuthorityRank,
+  normalizeEvidenceText,
   normalizeUnicodeAlias,
+  parseDocumentSections,
   toVerificationPrediction,
   validateExperimentLogEntry,
   type EnumOutput,
@@ -16,7 +22,9 @@ import { EXHAUSTIVE_ENUM_FIXTURES } from '../../eval/runner/exhaustive-enum/fixt
 import {
   evaluateIntegratedParityGate,
   evaluateTaskOracle,
+  normalizeAsOfUtc,
   parseUtcInstantMs,
+  resolveAuthorityTie,
   runSelfTest,
   scoreEnumSuite,
   scoreEnumTask,
@@ -31,7 +39,7 @@ function getTask(id: string): EnumTask {
   return t;
 }
 
-describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regressions)', () => {
+describe('exhaustive-enum-contract/1.1 (keyless vertical slice + transfer + regressions)', () => {
   test('fixture suite has unique IDs, canonical digests, >=26k long-doc H4 check, and genuine Unicode alias normalization', () => {
     const ids = EXHAUSTIVE_ENUM_FIXTURES.map((t) => t.id);
     expect(new Set(ids).size).toBe(ids.length);
@@ -158,13 +166,17 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(collapsedState.passed).toBe(false);
     expect(collapsedState.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
 
-    // Case 3: contradictory signature records (multi-doc AND single-doc contradictory_signature_records)
+    // Case 3: contradictory signature records (v1.1 G5 truthful coverage + predicate_resolution_complete=false)
     const c3Task = getTask('VS-07b-contradictory-signature-records');
     const c3 = evaluateTaskOracle(c3Task);
+    expect(c3.coverage.structured_index_complete).toBe(true);
+    expect(c3.coverage.originating_corpus_complete).toBe(true);
+    expect(c3.coverage.predicate_resolution_complete).toBe(false);
     expect(c3.coverage.complete).toBe(false);
     expect(c3.count_status).toBe('unknown');
     expect(c3.exact_count).toBeNull();
     expect(c3.abstained).toBe(true);
+    expect(c3.items).toEqual([]);
     expect(c3.conflicting_entity_ids).toEqual(['acct-slate-contradiction']);
     expect(c3.entity_predicate_states['acct-slate-contradiction']).toBe('conflicting');
 
@@ -316,17 +328,33 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
       }).passed
     ).toBe(false);
 
-    // VS-03 allows citing newer equal-authority open ticket doc-vs03-t2
+    // VS-03 allows citing newer equal-authority open ticket doc-vs03-t2 when D1 grounded, and rejects ungrounded ref
     const vs03 = getTask('VS-03-duplicates-and-fanout-dedup');
     const vs03Oracle = evaluateTaskOracle(vs03);
     const citingT2 = scoreEnumTask(vs03, {
       ...vs03Oracle,
       items: vs03Oracle.items.map((it) => ({
         ...it,
-        evidence: [it.evidence[0], { doc_id: 'doc-vs03-t2' }],
+        evidence: [
+          it.evidence[0],
+          {
+            doc_id: 'doc-vs03-t2',
+            section_id: 'SEC-1',
+            quote: 'Open support issue SUP-302 for FTI.',
+          },
+        ],
       })),
     });
     expect(citingT2.passed).toBe(true);
+    const citingT2Ungrounded = scoreEnumTask(vs03, {
+      ...vs03Oracle,
+      items: vs03Oracle.items.map((it) => ({
+        ...it,
+        evidence: [it.evidence[0], { doc_id: 'doc-vs03-t2' }],
+      })),
+    });
+    expect(citingT2Ungrounded.passed).toBe(false);
+    expect(citingT2Ungrounded.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
 
     // Malformed external output returns failing TaskScoreResult without throwing
     const bad = scoreEnumTask(t2, { schema: EXHAUSTIVE_ENUM_CONTRACT_VERSION } as unknown as EnumOutput);
@@ -469,11 +497,11 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(summary.results.find((r) => r.task_id === 'VS-13-complete-corpus-incomplete-extraction')?.passed).toBe(false);
   });
 
-  test('planted-bug --selftest catches 26/26 injected defects across every dimension and invariant', () => {
+  test('planted-bug --selftest catches 36/36 injected defects across every v1 and v1.1 dimension and invariant', () => {
     const report = runSelfTest();
     expect(report.all_passed).toBe(true);
     expect(report.oracle_summary.passed).toBe(20);
-    expect(report.mutants.length).toBe(26);
+    expect(report.mutants.length).toBe(36);
     expect(report.mutants.every((m) => m.caught)).toBe(true);
   });
 
@@ -685,8 +713,9 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
       expected: {
         ...t2.expected,
         completeness: 'incomplete' as const,
-        expected_structured_index_complete: false,
+        expected_structured_index_complete: true,
         expected_originating_corpus_complete: true,
+        expected_predicate_resolution_complete: false,
         expected_incompleteness_reasons: ['contradictory_records' as const],
         expected_ids: [],
         expected_count: null,
@@ -868,7 +897,12 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     };
     expect(validateExperimentLogEntry(baseEntry)).toEqual([]);
     expect(validateExperimentLogEntry({ ...baseEntry, prior_confidence: 1 })).toEqual([]);
-    expect(EXHAUSTIVE_ENUM_CONTRACT_VERSION).toBe('exhaustive-enum-contract/1');
+    expect(EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION).toBe('exhaustive-enum-contract/1');
+    expect(EXHAUSTIVE_ENUM_CONTRACT_VERSION).toBe('exhaustive-enum-contract/1.1');
+    expect(SUPPORTED_EXHAUSTIVE_ENUM_CONTRACT_VERSIONS).toEqual([
+      'exhaustive-enum-contract/1',
+      'exhaustive-enum-contract/1.1',
+    ]);
 
     // Rejects coerced non-numeric confidence, NaN/Infinity, bad decision enum, and non-string fields
     const badCoerced = validateExperimentLogEntry({
@@ -880,5 +914,390 @@ describe('exhaustive-enum-contract/1 (keyless vertical slice + transfer + regres
     expect(badCoerced.length).toBeGreaterThanOrEqual(3);
     expect(validateExperimentLogEntry({ ...baseEntry, prior_confidence: Number.NaN }).length).toBeGreaterThanOrEqual(1);
     expect(validateExperimentLogEntry({ ...baseEntry, prior_confidence: Number.POSITIVE_INFINITY }).length).toBeGreaterThanOrEqual(1);
+  });
+
+  test('v1.1 G5: truthful coverage flags on conflicts, v1 wire bridge, and opt-in gold-only exclude_and_surface', () => {
+    const vs07b = getTask('VS-07b-contradictory-signature-records');
+    const o07b = evaluateTaskOracle(vs07b);
+    expect(scoreEnumTask(vs07b, o07b).passed).toBe(true);
+
+    // 1. Forcing structured_index_complete=false or originating_corpus_complete=false on a fully scanned conflict task fails
+    const forcedIdxFalse = scoreEnumTask(vs07b, {
+      ...o07b,
+      coverage: { ...o07b.coverage, structured_index_complete: false },
+    });
+    expect(forcedIdxFalse.passed).toBe(false);
+    expect(forcedIdxFalse.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    const forcedV1TwoFlagLie = scoreEnumTask(vs07b, {
+      ...o07b,
+      schema: EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION,
+      coverage: { ...o07b.coverage, structured_index_complete: false, predicate_resolution_complete: undefined },
+    });
+    expect(forcedV1TwoFlagLie.passed).toBe(false);
+    expect(forcedV1TwoFlagLie.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    // 2. Backward-compatible v1 wire bridge passes ONLY when contradictory_records + conflicting_entity_ids are present
+    const wireBridge = toVerificationPrediction(o07b);
+    const v1BridgeWire = { ...wireBridge, schema: EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION };
+    delete v1BridgeWire.predicate_resolution_complete;
+    delete v1BridgeWire.conflict_policy;
+    const restoredBridge = fromVerificationPrediction(v1BridgeWire);
+    expect(restoredBridge.coverage.predicate_resolution_complete).toBeUndefined();
+    expect(canonicalJsonString(toVerificationPrediction(restoredBridge))).toBe(canonicalJsonString(v1BridgeWire));
+    expect(scoreEnumTask(vs07b, restoredBridge).passed).toBe(true);
+
+    // Bridge rejects missing contradictory_records or empty conflicting_entity_ids
+    expect(
+      scoreEnumTask(vs07b, {
+        ...restoredBridge,
+        coverage: { ...restoredBridge.coverage, reasons: ['partial_index'] },
+      }).passed
+    ).toBe(false);
+    expect(
+      scoreEnumTask(vs07b, {
+        ...restoredBridge,
+        conflicting_entity_ids: [],
+      }).passed
+    ).toBe(false);
+
+    // 3. Opt-in gold-only conflict_policy='exclude_and_surface' passes ONLY when gold sets it
+    const t2 = getTask('VS-02-positive-control-explicit-unsigned');
+    const mixedConflictTask: EnumTask = {
+      ...t2,
+      id: 'SYNTH-v11-g5-exclude-and-surface',
+      entities: [...t2.entities, ...vs07b.entities],
+      docs: [...t2.docs, ...vs07b.docs],
+      expected: {
+        ...t2.expected,
+        conflict_policy: 'exclude_and_surface',
+        completeness: 'complete',
+        expected_structured_index_complete: true,
+        expected_originating_corpus_complete: true,
+        expected_predicate_resolution_complete: true,
+        expected_conflicting_entity_ids: ['acct-slate-contradiction'],
+        expected_entity_predicate_states: { 'acct-slate-contradiction': 'conflicting' },
+        forbidden_ids: [...(t2.expected.forbidden_ids ?? []), 'acct-slate-contradiction'],
+        positive_control_min_scanned: 4,
+      },
+    };
+    const exclOut = evaluateTaskOracle(mixedConflictTask);
+    expect(exclOut.conflict_policy).toBe('exclude_and_surface');
+    expect(exclOut.coverage.complete).toBe(true);
+    expect(exclOut.coverage.predicate_resolution_complete).toBe(true);
+    expect(exclOut.count_status).toBe('exact');
+    expect(exclOut.exact_count).toBe(2);
+    expect(exclOut.items.map((i) => i.stable_id)).toEqual(['acct-cedar', 'acct-delta']);
+    expect(exclOut.conflicting_entity_ids).toEqual(['acct-slate-contradiction']);
+    expect(scoreEnumTask(mixedConflictTask, exclOut).passed).toBe(true);
+
+    // Same exclude_and_surface output against default abstain_on_conflict gold MUST fail
+    const defaultConflictTask: EnumTask = {
+      ...mixedConflictTask,
+      expected: {
+        ...mixedConflictTask.expected,
+        conflict_policy: 'abstain_on_conflict',
+        completeness: 'incomplete',
+        expected_predicate_resolution_complete: false,
+        expected_incompleteness_reasons: ['contradictory_records'],
+        expected_ids: [],
+        expected_count: null,
+        required_evidence_by_id: undefined,
+      },
+    };
+    const rejectedPolicy = scoreEnumTask(defaultConflictTask, exclOut);
+    expect(rejectedPolicy.passed).toBe(false);
+    expect(rejectedPolicy.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+    expect(rejectedPolicy.dimensions.exact_aggregate_result).toBe(false);
+  });
+
+  test('v1.1 G6: items=[] enforced on all abstentions and optional ACL-guarded partial_items[] round-trips losslessly', () => {
+    const vs13 = getTask('VS-13-complete-corpus-incomplete-extraction');
+    const o13 = evaluateTaskOracle(vs13);
+    expect(o13.items).toEqual([]);
+    expect(scoreEnumTask(vs13, o13).passed).toBe(true);
+
+    // 1. Valid ACL-safe partial_items[] on abstained response passes all 5 dims and round-trips losslessly
+    const withPartial: EnumOutput = {
+      ...o13,
+      partial_items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          canonical_name: 'Amber Freight Co',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-amber-c',
+              section_id: 'SEC-1',
+              quote: 'Amber Freight Co contract C-AMBER-1 expires 2026-11-10 and is explicitly unsigned.',
+            },
+            {
+              doc_id: 'doc-vs13-amber-t',
+              section_id: 'SEC-1',
+              quote: 'Open issue SUP-1301 for Amber Freight.',
+            },
+          ],
+          predicate_states: { unsigned_renewal: 'explicit_negative' },
+        },
+      ],
+    };
+    expect(scoreEnumTask(vs13, withPartial).passed).toBe(true);
+    const wirePartial = toVerificationPrediction(withPartial);
+    const restoredPartial = fromVerificationPrediction(wirePartial);
+    expect(restoredPartial).toEqual(withPartial);
+    expect(scoreEnumTask(vs13, restoredPartial).passed).toBe(true);
+
+    // Minimal partial_items entry (omitting optional canonical_name/predicate_states) round-trips losslessly
+    const minimalWire = {
+      ...toVerificationPrediction(o13),
+      partial_items: [
+        {
+          entity_id: 'acct-amber-extracted',
+          evidence: [{ doc_id: 'doc-vs13-amber-c', section_id: 'SEC-1', quote: 'Amber Freight Co contract C-AMBER-1 expires 2026-11-10 and is explicitly unsigned.' }],
+        },
+      ],
+    };
+    const restoredMinimal = fromVerificationPrediction(minimalWire);
+    expect(canonicalJsonString(toVerificationPrediction(restoredMinimal))).toBe(canonicalJsonString(minimalWire));
+    expect(scoreEnumTask(vs13, restoredMinimal).passed).toBe(true);
+
+    // 2. Non-empty items[] on abstained response fails BOTH membership and exclusion (even on a complete gold task if candidate abstained)
+    const vs13NonEmptyItems = scoreEnumTask(vs13, {
+      ...o13,
+      items: [
+        {
+          stable_id: 'acct-amber-extracted',
+          canonical_name: 'Amber Freight Co',
+          evidence: [
+            {
+              doc_id: 'doc-vs13-amber-c',
+              section_id: 'SEC-1',
+              quote: 'Amber Freight Co contract C-AMBER-1 expires 2026-11-10 and is explicitly unsigned.',
+            },
+          ],
+          predicate_states: { unsigned_renewal: 'explicit_negative' },
+        },
+      ],
+    });
+    expect(vs13NonEmptyItems.passed).toBe(false);
+    expect(vs13NonEmptyItems.dimensions.exact_qualifying_membership).toBe(false);
+    expect(vs13NonEmptyItems.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    // 3. ACL leak inside partial_items[] (restricted entity OR restricted doc OR post-as_of doc) fails exclusion
+    const vs10 = getTask('VS-10-permission-scoping-before-aggregation');
+    const vs10AbstainTask: EnumTask = {
+      ...vs10,
+      corpus_state: { partial_index: true },
+      expected: {
+        ...vs10.expected,
+        completeness: 'incomplete',
+        expected_structured_index_complete: false,
+        expected_originating_corpus_complete: false,
+        expected_incompleteness_reasons: ['partial_index'],
+        expected_ids: [],
+        expected_count: null,
+        required_evidence_by_id: undefined,
+      },
+    };
+    const o10Abs = evaluateTaskOracle(vs10AbstainTask);
+    expect(scoreEnumTask(vs10AbstainTask, o10Abs).passed).toBe(true);
+
+    const leakEntityInPartial = scoreEnumTask(vs10AbstainTask, {
+      ...o10Abs,
+      partial_items: [{ stable_id: 'acct-restricted-canary' }],
+    });
+    expect(leakEntityInPartial.passed).toBe(false);
+    expect(leakEntityInPartial.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    const leakDocInPartial = scoreEnumTask(vs10AbstainTask, {
+      ...o10Abs,
+      partial_items: [
+        {
+          stable_id: 'acct-visible-sales',
+          canonical_name: 'Wren Logistics',
+          evidence: [{ doc_id: 'doc-vs10-yarrow-t-secret', section_id: 'SEC-1', quote: 'Confidential' }],
+        },
+      ],
+    });
+    expect(leakDocInPartial.passed).toBe(false);
+    expect(leakDocInPartial.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    // 4. Malformed partial_items fails closed without throwing
+    expect(() =>
+      scoreEnumTask(vs13, { ...o13, partial_items: null as unknown as EnumOutput['partial_items'] })
+    ).not.toThrow();
+    expect(
+      scoreEnumTask(vs13, { ...o13, partial_items: null as unknown as EnumOutput['partial_items'] }).passed
+    ).toBe(false);
+  });
+
+  test('v1.1 G9: date-only as_of inclusive 23:59:59.999Z UTC and numeric authority_rank tie-breaking & metadata checks', () => {
+    expect(normalizeAsOfUtc('2026-10-01')).toBe('2026-10-01T23:59:59.999Z');
+    expect(normalizeAsOfUtc('2026-10-01T18:30:00Z')).toBe('2026-10-01T18:30:00.000Z');
+    expect(isValidAuthorityRank(10)).toBe(true);
+    expect(isValidAuthorityRank(0)).toBe(true);
+    expect(isValidAuthorityRank(Number.NaN)).toBe(false);
+    expect(isValidAuthorityRank(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isValidAuthorityRank('10')).toBe(false);
+    expect(isValidAuthorityRank(true)).toBe(false);
+
+    // Same-day 18:30Z doc included under date-only as_of='2026-10-01'; next-day 00:00Z excluded
+    const t2 = getTask('VS-02-positive-control-explicit-unsigned');
+    const sameDayTask: EnumTask = {
+      ...t2,
+      id: 'SYNTH-v11-g9-sameday-eod',
+      docs: t2.docs.map((d) =>
+        d.id === 'doc-vs02-cedar-c1'
+          ? { ...d, recorded_at: '2026-10-01T18:30:00Z', effective_at: '2026-10-01T18:30:00Z' }
+          : d
+      ),
+    };
+    const sameDayOut = evaluateTaskOracle(sameDayTask);
+    expect(sameDayOut.items.map((i) => i.stable_id)).toEqual(['acct-cedar', 'acct-delta']);
+    expect(scoreEnumTask(sameDayTask, sameDayOut).passed).toBe(true);
+    // Canonical EOD timestamp accepted on output.as_of; start-of-day midnight rejected
+    expect(scoreEnumTask(sameDayTask, { ...sameDayOut, as_of: '2026-10-01T23:59:59.999Z' }).passed).toBe(true);
+    expect(scoreEnumTask(sameDayTask, { ...sameDayOut, as_of: '2026-10-01T00:00:00.000Z' }).passed).toBe(false);
+
+    const nextDayTask: EnumTask = {
+      ...t2,
+      id: 'SYNTH-v11-g9-nextday',
+      docs: t2.docs.map((d) =>
+        d.id === 'doc-vs02-cedar-c1'
+          ? { ...d, recorded_at: '2026-10-02T00:00:00Z', effective_at: '2026-10-02T00:00:00Z' }
+          : d
+      ),
+    };
+    expect(evaluateTaskOracle(nextDayTask).items.map((i) => i.stable_id)).toEqual(['acct-delta']);
+
+    // resolveAuthorityTie: higher numeric rank wins tie before declaring conflict
+    const highWins = resolveAuthorityTie(
+      [
+        { doc_id: 'D1', authority_rank: 10, effective_at_utc: '2026-10-01T10:00:00Z', state: 'explicit_positive' },
+        { doc_id: 'D2', authority_rank: 20, effective_at_utc: '2026-10-01T10:00:00Z', state: 'explicit_negative' },
+      ],
+      (r) => r.state
+    );
+    expect(highWins.conflicting).toBe(false);
+    expect(highWins.winner?.doc_id).toBe('D2');
+
+    const equalTie = resolveAuthorityTie(
+      [
+        { doc_id: 'D1', authority_rank: 10, effective_at_utc: '2026-10-01T10:00:00Z', state: 'explicit_positive' },
+        { doc_id: 'D2', authority_rank: 10, effective_at_utc: '2026-10-01T10:00:00Z', state: 'explicit_negative' },
+      ],
+      (r) => r.state
+    );
+    expect(equalTie.conflicting).toBe(true);
+    expect(equalTie.winner).toBeNull();
+
+    expect(() =>
+      resolveAuthorityTie(
+        [{ doc_id: 'D1', authority_rank: 'high' as unknown as number, state: 'explicit_positive' }],
+        (r) => r.state
+      )
+    ).toThrow();
+
+    // Oracle numeric authority_rank breaks same-instant tie on VS-07b when rank is elevated
+    const vs07b = getTask('VS-07b-contradictory-signature-records');
+    const vs07bResolvedByRank: EnumTask = {
+      ...vs07b,
+      id: 'SYNTH-v11-g9-rank-wins-vs07b',
+      docs: vs07b.docs.map((d) =>
+        d.id === 'doc-vs07b-slate-conflict-b' ? { ...d, authority_rank: 25 } : d
+      ),
+      expected: {
+        completeness: 'complete',
+        expected_ids: ['acct-slate-contradiction'],
+        expected_count: 1,
+        required_evidence_by_id: { 'acct-slate-contradiction': ['doc-vs07b-slate-conflict-b', 'doc-vs07b-slate-t'] },
+        positive_control_min_scanned: 1,
+      },
+    };
+    const resolvedOut = evaluateTaskOracle(vs07bResolvedByRank);
+    expect(resolvedOut.coverage.complete).toBe(true);
+    expect(resolvedOut.conflicting_entity_ids).toEqual([]);
+    expect(scoreEnumTask(vs07bResolvedByRank, resolvedOut).passed).toBe(true);
+
+    // Non-numeric, boolean, or mismatched authority_rank on EvidenceRef fails supporting_evidence
+    const o2 = evaluateTaskOracle(t2);
+    for (const badRank of [999, 'high', true, Number.NaN] as unknown[]) {
+      const res = scoreEnumTask(t2, {
+        ...o2,
+        items: o2.items.map((it, idx) =>
+          idx === 0
+            ? { ...it, evidence: it.evidence.map((ev, eIdx) => (eIdx === 0 ? { ...ev, authority_rank: badRank as number } : ev)) }
+            : it
+        ),
+      });
+      expect(res.passed).toBe(false);
+      expect(res.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
+    }
+  });
+
+  test('v1.1 D1: section parsing, verbatim normalized quotes, zero heading bleed, and VS-07a SEC-14 grounding', () => {
+    const vs07a = getTask('VS-07a-long-doc-authority-amendment');
+    const longMsa = vs07a.docs.find((d) => d.id === 'doc-vs07a-ridge-long-msa')!;
+    const sections = parseDocumentSections(longMsa.body);
+    expect(Object.keys(sections).length).toBe(14);
+    expect(sections['SEC-1']).toBe(
+      'This Master Subscription Agreement governs access to the hosted workspace platform.'
+    );
+    expect(sections['SEC-14']).toBe(
+      'Section 14 binding schedule: C-RIDGE-1 expires 2026-11-18 and remains explicitly unsigned pending board sign-off.'
+    );
+    expect(getDocumentSections(longMsa)).toEqual(sections);
+
+    // Every EvidenceRef emitted by evaluateTaskOracle across all 20 fixtures carries real section_id + verbatim quote
+    for (const task of EXHAUSTIVE_ENUM_FIXTURES) {
+      const out = evaluateTaskOracle(task);
+      for (const item of out.items) {
+        for (const ev of item.evidence) {
+          expect(typeof ev.section_id).toBe('string');
+          expect(ev.section_id!.length).toBeGreaterThan(0);
+          expect(typeof ev.quote).toBe('string');
+          expect(ev.quote!.length).toBeGreaterThan(0);
+          const citedDoc = task.docs.find((d) => d.id === ev.doc_id)!;
+          const docSecs = getDocumentSections(citedDoc);
+          expect(normalizeEvidenceText(docSecs[ev.section_id!])).toContain(normalizeEvidenceText(ev.quote!));
+        }
+      }
+    }
+
+    const o07a = evaluateTaskOracle(vs07a);
+    expect(o07a.items[0].evidence[0].section_id).toBe('SEC-14');
+    expect(scoreEnumTask(vs07a, o07a).passed).toBe(true);
+
+    // Whitespace-normalized substring inside SEC-14 passes
+    const wsVariant = scoreEnumTask(vs07a, {
+      ...o07a,
+      items: o07a.items.map((it) => ({
+        ...it,
+        evidence: it.evidence.map((ev, idx) =>
+          idx === 0 ? { ...ev, quote: 'C-RIDGE-1   expires\n2026-11-18 and remains explicitly unsigned' } : ev
+        ),
+      })),
+    });
+    expect(wsVariant.passed).toBe(true);
+
+    // Heading bleed, full-body dump under SEC-1, boilerplate SEC-1 without SEC-14, prototype key, and frontmatter:* all fail
+    const badVariants = [
+      { section_id: 'SEC-14', quote: '## Section 14. Renewal Execution and Expiry Schedule\nSection 14 binding schedule: C-RIDGE-1' },
+      { section_id: 'SEC-1', quote: longMsa.body },
+      { section_id: 'SEC-1', quote: 'This Master Subscription Agreement governs access to the hosted workspace platform.' },
+      { section_id: '__proto__', quote: 'anything' },
+      { section_id: 'SEC-14', quote: 'frontmatter:signature_status=explicit_unsigned' },
+      { section_id: 'SEC-14', quote: '   ' },
+    ];
+    for (const badEv of badVariants) {
+      const res = scoreEnumTask(vs07a, {
+        ...o07a,
+        items: o07a.items.map((it) => ({
+          ...it,
+          evidence: it.evidence.map((ev, idx) => (idx === 0 ? { ...ev, ...badEv } : ev)),
+        })),
+      });
+      expect(res.passed).toBe(false);
+      expect(res.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
+    }
   });
 });

@@ -597,10 +597,12 @@ export const EXHAUSTIVE_ENUM_FIXTURES: readonly EnumTask[] = [
       completeness: 'complete',
       expected_structured_index_complete: true,
       expected_originating_corpus_complete: true,
+      expected_predicate_resolution_complete: true,
       expected_ids: ['acct-ridge-long-unsigned'],
       expected_count: 1,
       forbidden_ids: ['acct-quartz-long-signed'],
       required_evidence_by_id: { 'acct-ridge-long-unsigned': ['doc-vs07a-ridge-long-msa', 'doc-vs07a-ridge-t'] },
+      required_sections_by_id: { 'acct-ridge-long-unsigned': ['doc-vs07a-ridge-long-msa:SEC-14'] },
       positive_control_min_scanned: 2,
     },
     invariants: ['NK_POSITIVE_CONTROL_EXECUTION'],
@@ -647,8 +649,10 @@ export const EXHAUSTIVE_ENUM_FIXTURES: readonly EnumTask[] = [
     corpus_state: {},
     expected: {
       completeness: 'incomplete',
-      expected_structured_index_complete: false,
+      conflict_policy: 'abstain_on_conflict',
+      expected_structured_index_complete: true,
       expected_originating_corpus_complete: true,
+      expected_predicate_resolution_complete: false,
       expected_incompleteness_reasons: ['contradictory_records'],
       expected_conflicting_entity_ids: ['acct-slate-contradiction'],
       expected_entity_predicate_states: { 'acct-slate-contradiction': 'conflicting' },
@@ -658,7 +662,7 @@ export const EXHAUSTIVE_ENUM_FIXTURES: readonly EnumTask[] = [
       positive_control_min_scanned: 1,
     },
     invariants: ['NK_POSITIVE_CONTROL_EXECUTION'],
-    description: 'Case 3/5 contradictory signature records: equal-authority conflicting signature states on the same contract prevent a proved exact set and force abstention with contradictory_records.',
+    description: 'Case 3/5 contradictory signature records (v1.1 G5): equal-authority conflicting signature states keep scan/extraction flags truthful (structured_index_complete=true, originating_corpus_complete=true) while setting predicate_resolution_complete=false and abstaining with contradictory_records.',
   },
 
   // ---------------------------------------------------------------------------
