@@ -44,19 +44,30 @@ const VALUE_FLAGS = new Set([
 const BOOL_FLAGS = new Set(['--selftest', '--help', '-h']);
 
 function validateCliArgs(args: readonly string[]): void {
+  const seen = new Set<string>();
   for (let i = 0; i < args.length; i++) {
     const tok = args[i]!;
     if (VALUE_FLAGS.has(tok)) {
+      if (seen.has(tok)) {
+        throw new Error(`Duplicate CLI flag: ${tok}`);
+      }
+      seen.add(tok);
       const next = args[i + 1];
       if (next === undefined || next.trim().length === 0 || next.startsWith('--')) {
         throw new Error(`Flag ${tok} requires a non-empty argument value`);
       }
       i++;
     } else if (BOOL_FLAGS.has(tok)) {
-      continue;
+      if (seen.has(tok)) {
+        throw new Error(`Duplicate CLI flag: ${tok}`);
+      }
+      seen.add(tok);
     } else {
       throw new Error(`Unknown or unexpected CLI argument: ${tok}`);
     }
+  }
+  if (seen.has('--selftest') && seen.has('--mode')) {
+    throw new Error('Flags --selftest and --mode are mutually exclusive');
   }
 }
 
@@ -107,7 +118,7 @@ function main(): void {
       const body = JSON.stringify(res, null, 2) + '\n';
       if (jsonOut) writeOut(jsonOut, body);
       process.stdout.write(body);
-      if (!res.ok) process.exit(1);
+      if (!res.ok) process.exitCode = 1;
       return;
     }
 
@@ -143,7 +154,7 @@ function main(): void {
       if (jsonOut) writeOut(jsonOut, jsonBody);
       if (mdOut) writeOut(mdOut, formatScorecardMarkdown(scorecard));
       process.stdout.write(jsonBody);
-      if (!scorecard.overall_passed) process.exit(1);
+      if (!scorecard.overall_passed) process.exitCode = 1;
       return;
     }
 
@@ -188,7 +199,7 @@ function main(): void {
       const body = JSON.stringify(res, null, 2) + '\n';
       if (jsonOut) writeOut(jsonOut, body);
       process.stdout.write(body);
-      if (!res.ok) process.exit(1);
+      if (!res.ok) process.exitCode = 1;
       return;
     }
 

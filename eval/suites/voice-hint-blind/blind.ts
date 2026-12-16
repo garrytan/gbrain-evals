@@ -220,9 +220,16 @@ export function createBlindComparisonBundle(
   if (typeof seed !== 'string' || seed.trim().length < 4) {
     throw new Error('Blind randomization seed must be at least 4 characters');
   }
-  if (pairs.length === 0) {
+  if (!Array.isArray(pairs) || pairs.length === 0) {
     throw new Error('At least one pair is required to build a blind comparison bundle');
   }
+
+  const requireNonEmptyString = (val: unknown, label: string): string => {
+    if (typeof val !== 'string' || val.trim().length === 0) {
+      throw new Error(`Invalid or missing non-empty string for ${label}`);
+    }
+    return val;
+  };
 
   const seedSha = sha256Hex(seed);
   const seenPairs = new Set<string>();
@@ -230,7 +237,25 @@ export function createBlindComparisonBundle(
   const judgePackets: BlindJudgePacket[] = [];
   const keyEntries: SealedBlindKeyEntry[] = [];
 
-  for (const pair of pairs) {
+  for (let idx = 0; idx < pairs.length; idx++) {
+    const pair = pairs[idx];
+    if (!pair || typeof pair !== 'object') {
+      throw new Error(`Pair at index ${idx} must be an object`);
+    }
+    requireNonEmptyString(pair.pair_id, `pairs[${idx}].pair_id`);
+    requireNonEmptyString(pair.literal_input, `pairs[${idx}].literal_input`);
+    requireNonEmptyString(pair.context_neutral, `pairs[${idx}].context_neutral`);
+    if (!pair.baseline_arm || typeof pair.baseline_arm !== 'object') {
+      throw new Error(`pairs[${idx}].baseline_arm must be an object`);
+    }
+    if (!pair.augmented_arm || typeof pair.augmented_arm !== 'object') {
+      throw new Error(`pairs[${idx}].augmented_arm must be an object`);
+    }
+    requireNonEmptyString(pair.baseline_arm.arm_id, `pairs[${idx}].baseline_arm.arm_id`);
+    requireNonEmptyString(pair.baseline_arm.response_text, `pairs[${idx}].baseline_arm.response_text`);
+    requireNonEmptyString(pair.augmented_arm.arm_id, `pairs[${idx}].augmented_arm.arm_id`);
+    requireNonEmptyString(pair.augmented_arm.response_text, `pairs[${idx}].augmented_arm.response_text`);
+
     if (seenPairs.has(pair.pair_id)) {
       throw new Error(`Duplicate pair_id in blind comparison bundle: ${pair.pair_id}`);
     }
@@ -319,18 +344,38 @@ export function createBlindComparisonBundle(
   };
 }
 
-export function verifySealedBlindMapping(mapping: SealedBlindMapping): boolean {
-  if (mapping.schema !== VOICE_HINT_BLIND_MAPPING_SCHEMA) return false;
-  if (mapping.pairs_count !== mapping.entries.length) return false;
+const VALID_ORDER_PASSES = new Set(['forward', 'swapped']);
+const VALID_JUDGE_WINNERS = new Set(['candidate_1', 'candidate_2', 'tie', 'cant_tell']);
+
+export function verifySealedBlindMapping(mapping: unknown): mapping is SealedBlindMapping {
+  if (!mapping || typeof mapping !== 'object') return false;
+  const m = mapping as Partial<SealedBlindMapping>;
+  if (m.schema !== VOICE_HINT_BLIND_MAPPING_SCHEMA) return false;
+  if (typeof m.seed_sha256 !== 'string' || typeof m.mapping_sha256 !== 'string') return false;
+  if (!Array.isArray(m.entries) || m.pairs_count !== m.entries.length) return false;
+  for (const e of m.entries) {
+    if (
+      !e ||
+      typeof e !== 'object' ||
+      typeof e.blind_id !== 'string' ||
+      typeof e.pair_id !== 'string' ||
+      typeof e.slot_1_arm !== 'string' ||
+      typeof e.slot_2_arm !== 'string' ||
+      typeof e.swapped !== 'boolean' ||
+      typeof e.seed_commitment_sha256 !== 'string'
+    ) {
+      return false;
+    }
+  }
   const expected = sha256Hex(
     canonicalJson({
-      schema: mapping.schema,
-      seed_sha256: mapping.seed_sha256,
-      pairs_count: mapping.pairs_count,
-      entries: mapping.entries,
+      schema: m.schema,
+      seed_sha256: m.seed_sha256,
+      pairs_count: m.pairs_count,
+      entries: m.entries,
     }),
   );
-  return expected === mapping.mapping_sha256;
+  return expected === m.mapping_sha256;
 }
 
 /**
@@ -345,9 +390,25 @@ export function unblindPairwiseDecisions(
   if (!verifySealedBlindMapping(sealedMapping)) {
     throw new Error('Sealed blind mapping failed SHA-256 integrity verification');
   }
+  if (!Array.isArray(decisions)) {
+    throw new Error('Judge decisions must be an array');
+  }
 
+  const validBlindIds = new Set(sealedMapping.entries.map(e => e.blind_id));
   const byKey = new Map<string, BlindJudgeDecision>();
   for (const d of decisions) {
+    if (!d || typeof d !== 'object') {
+      throw new Error('Each judge decision must be an object');
+    }
+    if (typeof d.blind_id !== 'string' || !validBlindIds.has(d.blind_id)) {
+      throw new Error(`Unknown blind_id in judge decision: ${String(d.blind_id)}`);
+    }
+    if (typeof d.order_pass !== 'string' || !VALID_ORDER_PASSES.has(d.order_pass)) {
+      throw new Error(`Invalid order_pass for ${d.blind_id}: ${String(d.order_pass)}`);
+    }
+    if (typeof d.winner !== 'string' || !VALID_JUDGE_WINNERS.has(d.winner)) {
+      throw new Error(`Invalid winner value for ${d.blind_id}(${d.order_pass}): ${String(d.winner)}`);
+    }
     const k = `${d.blind_id}:${d.order_pass}`;
     if (byKey.has(k)) {
       throw new Error(`Duplicate judge decision for ${k}`);
@@ -363,7 +424,8 @@ export function unblindPairwiseDecisions(
     if (w === 'candidate_1') return c1Arm;
     if (w === 'candidate_2') return c2Arm;
     if (w === 'tie') return 'tie';
-    return CANT_TELL;
+    if (w === 'cant_tell') return CANT_TELL;
+    throw new Error(`Unsupported winner value: ${String(w)}`);
   };
 
   return sealedMapping.entries.map(entry => {

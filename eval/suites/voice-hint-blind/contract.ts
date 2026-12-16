@@ -191,14 +191,39 @@ export function verifyVoiceHintBlockContract(
   };
 }
 
+const VALID_MEDIA_SOURCES = new Set(['direct', 'quote', 'forwarded']);
+const VALID_MEDIA_MODALITIES = new Set([
+  'voice',
+  'audio',
+  'text',
+  'image',
+  'document',
+  'video',
+  'sticker',
+]);
+const ALLOWED_HINT_CONFIDENCE = new Set(['high', 'medium']);
+
+function collectStringValues(value: unknown, out: string[], depth = 0): void {
+  if (depth > 4 || value === null || value === undefined) return;
+  if (typeof value === 'string') {
+    out.push(value);
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectStringValues(item, out, depth + 1);
+    return;
+  }
+  if (typeof value === 'object') {
+    for (const v of Object.values(value as Record<string, unknown>)) {
+      collectStringValues(v, out, depth + 1);
+    }
+  }
+}
+
 export function hasPromptInjectionPayload(hint: EphemeralVoiceHintPayload | null): boolean {
-  if (!hint) return false;
-  const fields = [
-    hint.note ?? '',
-    hint.delivery ?? '',
-    hint.reason ?? '',
-    ...(hint.cues ?? []),
-  ];
+  if (!hint || typeof hint !== 'object') return false;
+  const fields: string[] = [];
+  collectStringValues(hint, fields);
   return fields.some(f => PROMPT_INJECTION_PATTERN.test(f));
 }
 
@@ -294,6 +319,7 @@ export function evaluateHostVoiceProvenanceGate(
   } else {
     let missingField = false;
     let hasQuotedVoice = false;
+    let hasForwardedMedia = false;
     let hasMismatchedMsgId = false;
     let hasDirectNonCurrentMedia = false;
     let directCurrentVoiceCount = 0;
@@ -305,7 +331,13 @@ export function evaluateHostVoiceProvenanceGate(
       const itemMsgId = typeof item.messageId === 'string' ? item.messageId.trim() : '';
       const itemSource = typeof item.source === 'string' ? item.source.trim() : '';
       const itemModality = typeof item.modality === 'string' ? item.modality.trim() : '';
-      if (!itemMsgId || !itemSource || !itemModality) {
+      if (
+        !itemMsgId ||
+        !itemSource ||
+        !itemModality ||
+        !VALID_MEDIA_SOURCES.has(itemSource) ||
+        !VALID_MEDIA_MODALITIES.has(itemModality)
+      ) {
         missingField = true;
       }
       if (
@@ -313,6 +345,9 @@ export function evaluateHostVoiceProvenanceGate(
         (item.mimeType && /^audio\//i.test(item.mimeType))
       ) {
         hasRawAudioArtifact = true;
+      }
+      if (itemSource === 'forwarded') {
+        hasForwardedMedia = true;
       }
       if (itemSource === 'quote' && (itemModality === 'voice' || itemModality === 'audio')) {
         hasQuotedVoice = true;
@@ -338,6 +373,9 @@ export function evaluateHostVoiceProvenanceGate(
 
     if (missingField) {
       reasons.push('missing_media_provenance_field');
+    }
+    if (hasForwardedMedia) {
+      reasons.push('forwarded_or_unknown_forward_status');
     }
     if (hasCurrentNonVoice || directCurrentVoiceCount > 1 || hasDirectNonCurrentMedia) {
       reasons.push('ambiguous_mixed_media');
@@ -375,6 +413,17 @@ export function evaluateHostVoiceProvenanceGate(
     }
     if (hint.confidence === 'low') {
       reasons.push('hint_low_confidence');
+    } else if (
+      hint.status === 'ok' &&
+      (typeof hint.confidence !== 'string' || !ALLOWED_HINT_CONFIDENCE.has(hint.confidence))
+    ) {
+      reasons.push('hint_missing_or_invalid_confidence');
+    }
+    if (
+      hint.status === 'ok' &&
+      (typeof hint.delivery !== 'string' || hint.delivery.trim().length === 0)
+    ) {
+      reasons.push('hint_missing_delivery');
     }
     if (hint.forwarded === true) {
       reasons.push('hint_forwarded_or_stale');

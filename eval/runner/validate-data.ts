@@ -44,6 +44,7 @@ import { DEFAULT_DATASET_PATH as DIRECTNESS_CORRECTNESS_DATASET_PATH, Directness
 import { DEFAULT_CONTRACT_CASES_PATH as VOICE_HINT_CONTRACT_CASES_PATH, VoiceHintFixtureError, loadAllContractFixtures as loadVoiceHintContractFixtures } from '../suites/voice-hint-blind/fixtures.ts';
 import { RAW_AUDIO_FILE_PATTERN as VOICE_HINT_RAW_AUDIO_PATTERN } from '../suites/voice-hint-blind/contract.ts';
 import { runVoiceHintBlindSelftest } from '../suites/voice-hint-blind/selftest.ts';
+import { VOICE_HINT_UNSEEN_PACK_SCHEMA } from '../suites/voice-hint-blind/types.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -423,7 +424,20 @@ export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET
 
 // ─── 15. voice-hint-blind ───────────────────────────────────────────
 
-export function checkVoiceHintBlind(contractPath = VOICE_HINT_CONTRACT_CASES_PATH): CheckResult {
+function isPrivateUnseenPackObject(obj: unknown): boolean {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const rec = obj as Record<string, unknown>;
+  return (
+    rec.visibility === 'private-custody-only' ||
+    rec.visibility === 'private-opt-in' ||
+    rec.schema === VOICE_HINT_UNSEEN_PACK_SCHEMA
+  );
+}
+
+export function checkVoiceHintBlind(
+  contractPath = VOICE_HINT_CONTRACT_CASES_PATH,
+  suiteDir = join(REPO_ROOT, 'eval/suites/voice-hint-blind'),
+): CheckResult {
   const failures: string[] = [];
   try {
     loadVoiceHintContractFixtures(contractPath);
@@ -434,38 +448,78 @@ export function checkVoiceHintBlind(contractPath = VOICE_HINT_CONTRACT_CASES_PAT
       failures.push(err instanceof Error ? err.message : String(err));
     }
   }
-  const suiteDir = join(REPO_ROOT, 'eval/suites/voice-hint-blind');
-  if (existsSync(suiteDir)) {
+  const scanForDisallowedPack = (
+    rootDir: string,
+    labelPrefix: string,
+    checkAudioAndSymlinks: boolean,
+  ): void => {
+    if (!existsSync(rootDir)) return;
     const scanDir = (dir: string, relPrefix: string): void => {
       for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
         const full = join(dir, entry.name);
         const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isSymbolicLink()) {
+          if (checkAudioAndSymlinks) {
+            failures.push(`symlink forbidden under ${labelPrefix}/${rel}`);
+          }
+          continue;
+        }
         if (entry.isDirectory()) {
           scanDir(full, rel);
           continue;
         }
-        if (VOICE_HINT_RAW_AUDIO_PATTERN.test(entry.name)) {
-          failures.push(`raw audio file committed under eval/suites/voice-hint-blind/${rel}`);
+        if (checkAudioAndSymlinks && VOICE_HINT_RAW_AUDIO_PATTERN.test(entry.name)) {
+          failures.push(`raw audio file committed under ${labelPrefix}/${rel}`);
         }
-        if (entry.name.endsWith('.json')) {
+        const lowerName = entry.name.toLowerCase();
+        if (lowerName.endsWith('.json')) {
           try {
-            const parsed = JSON.parse(readFileSync(full, 'utf8')) as Record<string, unknown>;
-            if (parsed?.visibility === 'private-custody-only' || parsed?.visibility === 'private-opt-in') {
-              failures.push(`private unseen pack committed under eval/suites/voice-hint-blind/${rel}`);
+            const parsed = JSON.parse(readFileSync(full, 'utf8'));
+            if (isPrivateUnseenPackObject(parsed)) {
+              failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
             }
           } catch (err) {
-            failures.push(`invalid or unreadable JSON file under eval/suites/voice-hint-blind/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+            if (checkAudioAndSymlinks) {
+              failures.push(`invalid or unreadable JSON file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        } else if (lowerName.endsWith('.jsonl')) {
+          try {
+            const lines = readFileSync(full, 'utf8').split('\n').map(l => l.trim()).filter(Boolean);
+            for (const line of lines) {
+              const parsed = JSON.parse(line);
+              if (isPrivateUnseenPackObject(parsed)) {
+                failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
+                break;
+              }
+            }
+          } catch (err) {
+            if (checkAudioAndSymlinks) {
+              failures.push(`invalid or unreadable JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+            }
           }
         }
       }
     };
-    scanDir(suiteDir, '');
-  }
-  const selftest = runVoiceHintBlindSelftest();
-  if (!selftest.ok) {
-    for (const c of selftest.checks.filter(x => !x.passed)) {
-      failures.push(`selftest failed [${c.id}]: ${c.detail}`);
+    scanDir(rootDir, '');
+  };
+
+  scanForDisallowedPack(suiteDir, 'eval/suites/voice-hint-blind', true);
+  if (suiteDir === join(REPO_ROOT, 'eval/suites/voice-hint-blind')) {
+    for (const extraRel of ['eval/datasets', 'eval/reports']) {
+      scanForDisallowedPack(join(REPO_ROOT, extraRel), extraRel, false);
     }
+  }
+
+  try {
+    const selftest = runVoiceHintBlindSelftest();
+    if (!selftest.ok) {
+      for (const c of selftest.checks.filter(x => !x.passed)) {
+        failures.push(`selftest failed [${c.id}]: ${c.detail}`);
+      }
+    }
+  } catch (err) {
+    failures.push(`selftest threw error: ${err instanceof Error ? err.message : String(err)}`);
   }
   return { check: 'voice-hint-blind', failures, warnings: [] };
 }
