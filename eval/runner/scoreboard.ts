@@ -1585,14 +1585,15 @@ function receiptsFrom(argv: string[]): string[] {
 if (import.meta.main) {
   const argv = process.argv.slice(2);
   const json = argv.includes('--json');
-  const [command, ...rest] = argv.filter((a, i) => !a.startsWith('--') && !['--receipt', '--commit', '--sums'].includes(argv[i - 1]));
+  const [command, ...rest] = argv.filter((a, i) => !a.startsWith('--') && !['--receipt', '--commit', '--sums', '--publication'].includes(argv[i - 1]));
   const usage: ScoreboardMessage = { code: 'USAGE', message: `unknown command ${command ?? '(none)'}`, why: 'the generator has three commands: check, render, explain', fix: { next: 'run', argv: ['bun', 'eval/runner/scoreboard.ts', 'check'], verify: ['bun', 'eval/runner/scoreboard.ts', 'check'] } };
   try {
     if (command === 'check') {
       const pinMessages = checkPinTable();
       const sums = argv.flatMap((a, i) => (a === '--sums' && argv[i + 1] ? [resolve(argv[i + 1])] : []));
+      const publication = argv.flatMap((a, i) => (a === '--publication' && argv[i + 1] ? [resolve(argv[i + 1])] : []))[0];
       const receipts = sums.length && !argv.includes('--receipt') && !argv.includes('--commit') ? [] : receiptsFrom(argv);
-      const results = [...receipts.map(r => (existsSync(join(r, 'campaign.json')) ? checkReceipt(r, process.env, { custody: argv.includes('--custody') }) : checkSums(join(r, SUMS_FILE)))), ...sums.map(f => checkSums(f))];
+      const results = [...receipts.map(r => (existsSync(join(r, 'campaign.json')) ? checkReceipt(r, process.env, { custody: argv.includes('--custody') }) : checkSums(join(r, SUMS_FILE), publication))), ...sums.map(f => checkSums(f, publication))];
       const messages = [...pinMessages, ...results.flatMap(r => r.messages)];
       if (json) console.log(JSON.stringify({ ok: !messages.length, pin_table: pinMessages.length ? 'mismatch' : 'ok', receipts: results.map(r => ({ receipt: rel(r.receipt), ok: r.ok, notes: r.notes, messages: r.messages })), ...(pinMessages.length ? { pin_messages: pinMessages } : {}) }, null, 2));
       else {

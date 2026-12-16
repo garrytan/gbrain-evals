@@ -970,6 +970,33 @@ describe('sealed ids never reach a public file; aggregate publication', () => {
     rmSync(dir, { recursive: true });
     rmSync(work, { recursive: true });
   });
+
+  test('check --sums --publication verifies a SHA256SUMS against the named publication.json instead of the Q1 pin', () => {
+    const work = mkdtempSync(join(tmpdir(), 'sums-publication-'));
+    const sha = (x: string | Buffer) => createHash('sha256').update(x).digest('hex');
+    const tables = join(work, 'scoreboard.md');
+    writeFileSync(tables, 'published tables\n');
+    const sums = join(work, SUMS_FILE);
+    writeFileSync(sums, `${sha(readFileSync(tables))}  render/${tables}\n`);
+    const pub = join(work, 'publication.json');
+    writeFileSync(pub, JSON.stringify({ published: { branch: 'b', path: 'p', url: 'u', commit: null, sha256: sha(readFileSync(sums)) } }));
+    const check = (...extra: string[]) => {
+      const run = spawnSync(process.execPath, [join(ROOT, 'eval/runner/scoreboard.ts'), 'check', '--sums', sums, ...extra, '--json'], { cwd: ROOT, encoding: 'utf8' });
+      return { status: run.status, report: JSON.parse(run.stdout) as { ok: boolean; receipts: { messages: { code: string }[] }[] } };
+    };
+    const named = check('--publication', pub);
+    expect(named.report.receipts[0].messages).toEqual([]);
+    expect(named.report.ok).toBe(true);
+    expect(named.status).toBe(0);
+    const pinned = check();
+    expect(pinned.report.receipts[0].messages.map(m => m.code)).toContain('RECEIPT_INVALID');
+    expect(pinned.status).not.toBe(0);
+    writeFileSync(tables, 'hand edit\n');
+    const stale = check('--publication', pub);
+    expect(stale.report.receipts[0].messages.map(m => m.code)).toEqual(['SCOREBOARD_STALE']);
+    expect(stale.status).not.toBe(0);
+    rmSync(work, { recursive: true });
+  });
 });
 
 describe('aggregates-only links', () => {
