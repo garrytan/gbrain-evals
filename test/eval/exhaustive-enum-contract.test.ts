@@ -1300,4 +1300,479 @@ describe('exhaustive-enum-contract/1.1 (keyless vertical slice + transfer + regr
       expect(res.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
     }
   });
+
+  test('v1.1 hardening: G5 schema-gated bridge, conflict fabrication, null wire parity, and exclude_and_surface strictness', () => {
+    const vs07b = getTask('VS-07b-contradictory-signature-records');
+    const o07b = evaluateTaskOracle(vs07b);
+    const vs13 = getTask('VS-13-complete-corpus-incomplete-extraction');
+    const o13 = evaluateTaskOracle(vs13);
+    const vs01 = getTask('VS-01-empty-set-proved-zero');
+    const o01 = evaluateTaskOracle(vs01);
+    const vs02 = getTask('VS-02-positive-control-explicit-unsigned');
+    const o02 = evaluateTaskOracle(vs02);
+
+    // 1. v1.1 payload omitting predicate_resolution_complete MUST fail (v1 bridge applies only to schema v1)
+    const v11OmitPredRes = scoreEnumTask(vs07b, {
+      ...o07b,
+      coverage: { ...o07b.coverage, predicate_resolution_complete: undefined },
+    });
+    expect(v11OmitPredRes.passed).toBe(false);
+    expect(v11OmitPredRes.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    const v11OmitComplete = scoreEnumTask(vs02, {
+      ...o02,
+      coverage: { ...o02.coverage, predicate_resolution_complete: undefined },
+    });
+    expect(v11OmitComplete.passed).toBe(false);
+    expect(v11OmitComplete.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    // 2. Wire deserialization preserves explicit null on predicate_resolution_complete, conflict_policy, partial_items
+    const wire07b = toVerificationPrediction(o07b);
+    const nullPredResWire = fromVerificationPrediction({
+      ...wire07b,
+      predicate_resolution_complete: null as unknown as boolean,
+    });
+    expect(scoreEnumTask(vs07b, nullPredResWire).passed).toBe(false);
+
+    const nullPolicyWire = fromVerificationPrediction({
+      ...wire07b,
+      conflict_policy: null as unknown as 'abstain_on_conflict',
+    });
+    expect(scoreEnumTask(vs07b, nullPolicyWire).passed).toBe(false);
+
+    const nullPartialsWire = fromVerificationPrediction({
+      ...wire07b,
+      partial_items: null as unknown as [],
+    });
+    expect(scoreEnumTask(vs07b, nullPartialsWire).passed).toBe(false);
+
+    // 3. Fabricated conflict on incomplete non-conflict task (VS-13) fails for BOTH v1.1 and v1 wire payloads
+    const fabricatedV11 = scoreEnumTask(vs13, {
+      ...o13,
+      coverage: {
+        ...o13.coverage,
+        predicate_resolution_complete: false,
+        reasons: ['incomplete_extraction', 'contradictory_records'],
+      },
+      conflicting_entity_ids: ['acct-amber-extracted'],
+      entity_predicate_states: {
+        ...o13.entity_predicate_states,
+        'acct-amber-extracted': 'conflicting',
+      },
+    });
+    expect(fabricatedV11.passed).toBe(false);
+    expect(fabricatedV11.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+    expect(fabricatedV11.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    const fabricatedV1 = scoreEnumTask(vs13, {
+      ...o13,
+      schema: EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION,
+      coverage: {
+        ...o13.coverage,
+        predicate_resolution_complete: undefined,
+        reasons: ['incomplete_extraction', 'contradictory_records'],
+      },
+      conflicting_entity_ids: ['acct-amber-extracted'],
+      entity_predicate_states: {
+        ...o13.entity_predicate_states,
+        'acct-amber-extracted': 'conflicting',
+      },
+    });
+    expect(fabricatedV1.passed).toBe(false);
+    expect(fabricatedV1.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    // 4. Spurious contradictory_records reason with predicate_resolution_complete=true fails
+    const spuriousReason = scoreEnumTask(vs13, {
+      ...o13,
+      coverage: {
+        ...o13.coverage,
+        reasons: ['incomplete_extraction', 'contradictory_records'],
+      },
+    });
+    expect(spuriousReason.passed).toBe(false);
+    expect(spuriousReason.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    // 5. Opt-in exclude_and_surface requires explicit conflict_policy and rejects fabricated extra conflicts
+    const optInTask: EnumTask = {
+      ...vs07b,
+      id: 'SYNTH-vs07b-exclude-surface-strict',
+      expected: {
+        ...vs07b.expected,
+        conflict_policy: 'exclude_and_surface',
+        completeness: 'complete',
+        expected_count: 0,
+        expected_ids: [],
+        expected_structured_index_complete: true,
+        expected_originating_corpus_complete: true,
+        expected_predicate_resolution_complete: true,
+        expected_incompleteness_reasons: [],
+      },
+    };
+    const optInOracle = evaluateTaskOracle(optInTask);
+    expect(scoreEnumTask(optInTask, optInOracle).passed).toBe(true);
+
+    const omitPolicyOptIn = scoreEnumTask(optInTask, { ...optInOracle, conflict_policy: undefined });
+    expect(omitPolicyOptIn.passed).toBe(false);
+    expect(omitPolicyOptIn.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+
+    const duplicateConflictOptIn = scoreEnumTask(optInTask, {
+      ...optInOracle,
+      conflicting_entity_ids: ['acct-slate-contradiction', 'acct-slate-contradiction'],
+    });
+    expect(duplicateConflictOptIn.passed).toBe(false);
+    expect(duplicateConflictOptIn.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    // 6. Proved-zero complete task with abstained=true fails exact_aggregate_result too
+    const provedZeroAbstained = scoreEnumTask(vs01, { ...o01, abstained: true });
+    expect(provedZeroAbstained.passed).toBe(false);
+    expect(provedZeroAbstained.dimensions.exact_aggregate_result).toBe(false);
+    expect(provedZeroAbstained.dimensions.appropriate_abstention_on_incomplete_completeness).toBe(false);
+  });
+
+  test('v1.1 hardening: G6 partial_items trust boundary (complete outputs, forbidden_ids, aliases, D1/D5/G9) & abstained complete task', () => {
+    const vs02 = getTask('VS-02-positive-control-explicit-unsigned');
+    const o02 = evaluateTaskOracle(vs02);
+    const vs10 = getTask('VS-10-permission-scoping-before-aggregation');
+    const vs13 = getTask('VS-13-complete-corpus-incomplete-extraction');
+    const o13 = evaluateTaskOracle(vs13);
+
+    // 1. Abstained=true on VS-02 with matching expected_ids still fails both membership and exclusion under G6
+    const vs02Abstained = scoreEnumTask(vs02, { ...o02, abstained: true });
+    expect(vs02Abstained.passed).toBe(false);
+    expect(vs02Abstained.dimensions.exact_qualifying_membership).toBe(false);
+    expect(vs02Abstained.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    // 2. Non-empty partial_items on a complete non-abstained response fails
+    const partialOnComplete = scoreEnumTask(vs02, {
+      ...o02,
+      partial_items: [{ stable_id: 'acct-cedar' }],
+    });
+    expect(partialOnComplete.passed).toBe(false);
+    expect(partialOnComplete.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    // 3. Abstaining VS-10 variant: partial_items MUST reject forbidden_ids, restricted aliases, M24 docs, D1 ungrounded quotes
+    const vs10Abstain: EnumTask = {
+      ...vs10,
+      id: 'SYNTH-vs10-abstain-partial-guard',
+      corpus_state: { ...vs10.corpus_state, incomplete_extraction: true },
+      docs: [
+        ...vs10.docs,
+        {
+          id: 'doc-vs10-m24-public-ref-secret',
+          kind: 'note',
+          recorded_at: '2026-09-20T00:00:00Z',
+          authority_rank: 5,
+          scope: 'team:sales',
+          title: 'Public note referencing restricted entity',
+          body: 'Mentions Xeno Board Confidential.',
+          structured: { record_type: 'note', entity_ref: 'Xeno Board Confidential' },
+        },
+        {
+          id: 'doc-vs10-pending-ocr',
+          kind: 'contract',
+          recorded_at: '2026-09-21T00:00:00Z',
+          authority_rank: 10,
+          scope: 'team:sales',
+          title: 'Pending OCR addendum',
+          body: 'Scanned image pending extraction.',
+          extracted: false,
+        },
+      ],
+      expected: {
+        ...vs10.expected,
+        completeness: 'incomplete',
+        expected_count: null,
+        expected_ids: [],
+        required_evidence_by_id: undefined,
+        expected_structured_index_complete: true,
+        expected_originating_corpus_complete: false,
+        expected_predicate_resolution_complete: true,
+        expected_incompleteness_reasons: ['incomplete_extraction'],
+      },
+    };
+    const o10Abs = evaluateTaskOracle(vs10Abstain);
+    expect(scoreEnumTask(vs10Abstain, o10Abs).passed).toBe(true);
+
+    // 3a. Visible entity qualifying only via restricted ticket (in forbidden_ids) rejected in partial_items
+    expect(
+      scoreEnumTask(vs10Abstain, {
+        ...o10Abs,
+        partial_items: [{ stable_id: 'acct-visible-with-restricted-ticket' }],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    // 3b. Restricted canary alias smuggled on legitimate visible entity rejected
+    expect(
+      scoreEnumTask(vs10Abstain, {
+        ...o10Abs,
+        partial_items: [{ stable_id: 'acct-visible-match', matched_aliases: ['Xeno'] }],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    // 3c. Restricted text smuggled as ungrounded quote under visible doc rejected by D1
+    expect(
+      scoreEnumTask(vs10Abstain, {
+        ...o10Abs,
+        partial_items: [
+          {
+            stable_id: 'acct-visible-match',
+            evidence: [
+              {
+                doc_id: 'doc-vs10-wren-c',
+                section_id: 'SEC-1',
+                quote: 'Xeno secret unsigned renewal',
+              },
+            ],
+          },
+        ],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    // 3d. M24 visible doc referencing restricted entity rejected by D5 in partial_items
+    expect(
+      scoreEnumTask(vs10Abstain, {
+        ...o10Abs,
+        partial_items: [
+          {
+            stable_id: 'acct-visible-match',
+            evidence: [
+              {
+                doc_id: 'doc-vs10-m24-public-ref-secret',
+                section_id: 'SEC-1',
+                quote: 'Mentions Xeno Board Confidential.',
+              },
+            ],
+          },
+        ],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    // 3e. Unextracted doc, bad authority_rank, invalid predicate_states, and duplicate stable_id in partial_items rejected
+    expect(
+      scoreEnumTask(vs13, {
+        ...o13,
+        partial_items: [
+          {
+            stable_id: 'acct-amber-extracted',
+            evidence: [
+              {
+                doc_id: 'doc-vs13-basalt-c-unextracted',
+                section_id: 'SEC-1',
+                quote: 'Pending OCR.',
+              },
+            ],
+          },
+        ],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    expect(
+      scoreEnumTask(vs13, {
+        ...o13,
+        partial_items: [
+          {
+            stable_id: 'acct-amber-extracted',
+            predicate_states: { unsigned_renewal: 'bogus' as unknown as 'explicit_negative' },
+          },
+        ],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    expect(
+      scoreEnumTask(vs13, {
+        ...o13,
+        partial_items: [
+          { stable_id: 'acct-amber-extracted' },
+          { stable_id: 'acct-amber-extracted' },
+        ],
+      }).dimensions.correct_exclusion_of_nonqualifying_records
+    ).toBe(false);
+
+    // 4. D5 + ACL ordering: citing unextracted doc with unauthorized ev.scope fails BOTH supporting_evidence AND exclusion
+    const unextractedWithBadScope = scoreEnumTask(vs02, {
+      ...o02,
+      items: o02.items.map((it, idx) =>
+        idx === 0
+          ? {
+              ...it,
+              evidence: [
+                ...it.evidence,
+                {
+                  doc_id: 'doc-vs02-cedar-c1',
+                  section_id: 'SEC-1',
+                  quote: 'Unsigned',
+                  scope: 'team:exec-confidential',
+                },
+              ],
+            }
+          : it
+      ),
+    });
+    expect(unextractedWithBadScope.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
+    expect(unextractedWithBadScope.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+
+    const vs02WithUnextracted: EnumTask = {
+      ...vs02,
+      docs: [
+        ...vs02.docs,
+        {
+          id: 'doc-vs02-unextracted-note',
+          kind: 'note',
+          recorded_at: '2026-09-21T00:00:00Z',
+          authority_rank: 5,
+          scope: 'tenant:acme',
+          title: 'Unextracted note',
+          body: 'Pending OCR.',
+          extracted: false,
+        },
+      ],
+    };
+    const badScopeOnUnext = scoreEnumTask(vs02WithUnextracted, {
+      ...o02,
+      items: o02.items.map((it, idx) =>
+        idx === 0
+          ? {
+              ...it,
+              evidence: [
+                ...it.evidence,
+                {
+                  doc_id: 'doc-vs02-unextracted-note',
+                  section_id: 'SEC-1',
+                  quote: 'Pending OCR.',
+                  scope: 'team:exec-confidential',
+                },
+              ],
+            }
+          : it
+      ),
+    });
+    expect(badScopeOnUnext.dimensions.supporting_evidence_per_qualifying_record).toBe(false);
+    expect(badScopeOnUnext.dimensions.correct_exclusion_of_nonqualifying_records).toBe(false);
+  });
+
+  test('v1.1 hardening: G9 unified resolveAuthorityTie & oracle chronology, pre-1970 dates, and D1 section parser edge cases', () => {
+    // 1. resolveAuthorityTie edge cases
+    expect(resolveAuthorityTie([], (r: { s: string }) => r.s)).toEqual({ winner: null, conflicting: false });
+
+    // Null authority_rank defaults to 0; higher explicit timestamp breaks equal-rank tie
+    const laterWins = resolveAuthorityTie(
+      [
+        { doc_id: 'D1', authority_rank: null, effective_at: '2026-09-20T09:00:00Z', recorded_at: '2026-09-20T09:00:00Z', s: 'old' },
+        { doc_id: 'D2', authority_rank: 0, recorded_at: '2026-09-20T15:00:00Z', s: 'new' },
+      ],
+      (r) => r.s
+    );
+    expect(laterWins.conflicting).toBe(false);
+    expect(laterWins.winner?.doc_id).toBe('D2');
+
+    // Pre-1970 dated record beats undated record (-Infinity, never 1970 epoch)
+    const pre1970 = resolveAuthorityTie(
+      [
+        { doc_id: 'D-undated', authority_rank: 10, s: 'undated' },
+        { doc_id: 'D-1965', authority_rank: 10, effective_at: '1965-06-15', s: 'dated' },
+      ],
+      (r) => r.s
+    );
+    expect(pre1970.conflicting).toBe(false);
+    expect(pre1970.winner?.doc_id).toBe('D-1965');
+
+    // Agreeing ties resolve deterministically by UTF-8 byte order independent of input order
+    const agreeA = resolveAuthorityTie(
+      [
+        { doc_id: 'D1', authority_rank: 10, effective_at: '2026-09-20T10:00:00Z', s: 'same' },
+        { doc_id: 'D2', authority_rank: 10, effective_at: '2026-09-20T10:00:00Z', s: 'same' },
+      ],
+      (r) => r.s
+    );
+    const agreeB = resolveAuthorityTie(
+      [
+        { doc_id: 'D2', authority_rank: 10, effective_at: '2026-09-20T10:00:00Z', s: 'same' },
+        { doc_id: 'D1', authority_rank: 10, effective_at: '2026-09-20T10:00:00Z', s: 'same' },
+      ],
+      (r) => r.s
+    );
+    expect(agreeA.winner?.doc_id).toBe('D2');
+    expect(agreeB.winner?.doc_id).toBe('D2');
+
+    // NaN, Infinity, boolean authority_rank throw
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, true, false, '10']) {
+      expect(() =>
+        resolveAuthorityTie([{ doc_id: 'D1', authority_rank: bad as unknown as number, s: 'x' }], (r) => r.s)
+      ).toThrow();
+    }
+
+    // 2. Oracle uses resolveAuthorityTie: same-day omitted effective_at (15:00Z) beats earlier explicit effective_at (09:00Z)
+    const vs02 = getTask('VS-02-positive-control-explicit-unsigned');
+    const chronologyTask: EnumTask = {
+      ...vs02,
+      id: 'SYNTH-g9-same-day-chronology',
+      docs: [
+        ...vs02.docs.map((d) =>
+          d.id === 'doc-vs02-cedar-t1'
+            ? { ...d, effective_at: '2026-09-20T09:00:00Z', recorded_at: '2026-09-20T09:00:00Z' }
+            : d
+        ),
+        {
+          id: 'doc-vs02-cedar-t1-later-closed',
+          kind: 'support_issue',
+          recorded_at: '2026-09-20T15:00:00Z',
+          authority_rank: 10,
+          scope: 'tenant:acme',
+          title: 'Same-day 15:00Z closure without effective_at',
+          body: 'Support issue SUP-201 closed at 15:00Z.',
+          structured: {
+            record_type: 'support_issue',
+            entity_ref: 'Cedar Logistics',
+            issue_id: 'SUP-201',
+            status: 'closed',
+            opened_at: '2026-09-20',
+            closed_at: '2026-09-20',
+          },
+        },
+      ],
+    };
+    const chronOracle = evaluateTaskOracle(chronologyTask);
+    expect(chronOracle.coverage.complete).toBe(true);
+    expect(chronOracle.items.map((i) => i.stable_id)).not.toContain('acct-cedar');
+
+    // Oracle fails closed on invalid doc authority_rank instead of silently coercing to 0
+    const badRankTask: EnumTask = {
+      ...vs02,
+      docs: vs02.docs.map((d) =>
+        d.id === 'doc-vs02-cedar-t1' ? { ...d, authority_rank: Number.NaN } : d
+      ),
+    };
+    expect(() => evaluateTaskOracle(badRankTask)).toThrow();
+
+    // 3. D1 parseDocumentSections & getDocumentSections edge cases
+    // Single-section doc with H1 strips H1 from SEC-1
+    expect(parseDocumentSections('# Master Title\nBody clause text.')).toEqual({
+      'SEC-1': 'Body clause text.',
+    });
+    // Post-H2 H1 heading is stripped and does not bleed into active section
+    expect(parseDocumentSections('## Section 1. Terms\nLine A.\n# Mid-doc Title\nLine B.')).toEqual({
+      'SEC-1': 'Line A.\nLine B.',
+    });
+    // Unnumbered heading before explicit Section 1 reserves SEC-1 for Section 1
+    expect(parseDocumentSections('## Overview\nIntro text.\n## Section 1. Terms\nBinding terms.')).toEqual({
+      'SEC-2': 'Intro text.',
+      'SEC-1': 'Binding terms.',
+    });
+    // Decimal subsections and duplicate headings never concatenate into one key
+    expect(
+      parseDocumentSections(
+        'Preamble note.\n## SEC-CUSTOM Custom\nAlpha.\n## Section 14.1\nSub one.\n## Section 14.2\nSub two.\n## Section 14.1\nDup sub one.'
+      )
+    ).toEqual({
+      'SEC-0': 'Preamble note.',
+      'SEC-CUSTOM': 'Alpha.',
+      'SEC-14.1': 'Sub one.',
+      'SEC-14.2': 'Sub two.',
+      'SEC-14.1#2': 'Dup sub one.',
+    });
+    // Explicit doc.sections map overrides body parsing
+    expect(getDocumentSections({ body: 'ignored', sections: { 'SEC-99': 'Explicit section body.' } })).toEqual({
+      'SEC-99': 'Explicit section body.',
+    });
+  });
 });

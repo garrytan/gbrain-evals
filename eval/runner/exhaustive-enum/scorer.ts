@@ -3,7 +3,7 @@
  * integrated parity gate, and 36-mutant planted-bug --selftest CLI for the
  * generic evidence-backed exhaustive enumeration contract (GST-7000 v1.1).
  *
- * Enforces (1-to-1 aligned with HARN-1 v1.1 addendum & verifier):
+ * Enforces the GST-7000 v1.1 reconciliation contract:
  * - Five separate sub-scores with defensive runtime validation (no throw on malformed payloads)
  * - Four-valued predicate semantics (explicit_positive, explicit_negative,
  *   missing_evidence, conflicting) validated on both entity_predicate_states
@@ -27,6 +27,7 @@
  *   bun eval/runner/exhaustive-enum/scorer.ts --selftest
  */
 import {
+  EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION,
   EXHAUSTIVE_ENUM_CONTRACT_VERSION,
   SUPPORTED_EXHAUSTIVE_ENUM_CONTRACT_VERSIONS,
   VALID_CONFLICT_POLICIES,
@@ -159,9 +160,44 @@ export function normalizeAsOfUtc(raw: string): string {
 }
 
 /**
- * G9 numeric authority_rank tie-break helper (1-to-1 with Python resolve_authority_tie).
- * Higher finite numeric authority_rank wins before declaring conflict, then effective timestamp descending.
- * Returns { winner: null, conflicting: true } if top tied records disagree on getState(rec).
+ * Resolve a record's effective instant in UTC epoch ms consistently across oracle and tie-breaking:
+ * - An explicit timestamp effective_at_utc/effective_at uses its full instant.
+ * - A date-only YYYY-MM-DD effective_at on the same UTC calendar day as recorded_at inherits
+ *   recorded_at's instant so date-only fixture helpers and omitted-effective_at records stay aligned.
+ * - A backdated/postdated date-only effective_at uses 00:00:00.000Z of that date.
+ * - Omitted effective_at falls back to recorded_at's full instant (or -Infinity when undated).
+ */
+function resolveRecordEffectiveMs(rec: {
+  effective_at_utc?: string;
+  effective_at?: string;
+  recorded_at?: string;
+}): number {
+  const rawEff = rec.effective_at_utc ?? rec.effective_at;
+  const rawRec = rec.recorded_at;
+  if (rawEff !== undefined && rawEff.trim().length > 0) {
+    const trimmedEff = rawEff.trim();
+    if (
+      DATE_ONLY_RE.test(trimmedEff) &&
+      rawRec !== undefined &&
+      rawRec.trim().length > 0 &&
+      toUtcDateStr(rawRec) === trimmedEff
+    ) {
+      return parseUtcInstantMs(rawRec, false);
+    }
+    return parseUtcInstantMs(trimmedEff, false);
+  }
+  if (rawRec !== undefined && rawRec.trim().length > 0) {
+    return parseUtcInstantMs(rawRec, false);
+  }
+  return Number.NEGATIVE_INFINITY;
+}
+
+/**
+ * G9 numeric authority_rank tie-break helper.
+ * Orders candidate records by finite numeric authority_rank descending, then effective instant
+ * descending, then recorded_at instant descending. Returns { winner: null, conflicting: true } if
+ * top tied records disagree on getState(rec); agreeing top ties resolve deterministically by UTF-8
+ * byte order of doc_id / id.
  */
 export function resolveAuthorityTie<
   T extends {
@@ -169,6 +205,8 @@ export function resolveAuthorityTie<
     effective_at_utc?: string;
     effective_at?: string;
     recorded_at?: string;
+    doc_id?: string;
+    id?: string;
   },
 >(
   records: readonly T[],
@@ -177,7 +215,7 @@ export function resolveAuthorityTie<
   if (records.length === 0) {
     return { winner: null, conflicting: false };
   }
-  const ranked: Array<{ rank: number; effMs: number; rec: T }> = [];
+  const ranked: Array<{ rank: number; effMs: number; recMs: number; tieKey: string; rec: T }> = [];
   for (const rec of records) {
     const rawRank = rec.authority_rank;
     let rank: number;
@@ -189,20 +227,29 @@ export function resolveAuthorityTie<
       }
       rank = rawRank;
     }
-    const rawEff = rec.effective_at_utc ?? rec.effective_at ?? rec.recorded_at;
-    const effMs = rawEff ? parseUtcInstantMs(rawEff, false) : 0;
-    ranked.push({ rank, effMs, rec });
+    const effMs = resolveRecordEffectiveMs(rec);
+    const recMs =
+      rec.recorded_at !== undefined && rec.recorded_at.trim().length > 0
+        ? parseUtcInstantMs(rec.recorded_at, false)
+        : Number.NEGATIVE_INFINITY;
+    const tieKey = rec.doc_id ?? rec.id ?? '';
+    ranked.push({ rank, effMs, recMs, tieKey, rec });
   }
-  let bestRank = ranked[0].rank;
-  let bestEffMs = ranked[0].effMs;
+  let best = ranked[0];
   for (let i = 1; i < ranked.length; i++) {
     const r = ranked[i];
-    if (r.rank > bestRank || (r.rank === bestRank && r.effMs > bestEffMs)) {
-      bestRank = r.rank;
-      bestEffMs = r.effMs;
+    if (
+      r.rank > best.rank ||
+      (r.rank === best.rank &&
+        (r.effMs > best.effMs || (r.effMs === best.effMs && r.recMs > best.recMs)))
+    ) {
+      best = r;
     }
   }
-  const top = ranked.filter((r) => r.rank === bestRank && r.effMs === bestEffMs).map((r) => r.rec);
+  const top = ranked
+    .filter((r) => r.rank === best.rank && r.effMs === best.effMs && r.recMs === best.recMs)
+    .sort((a, b) => compareUtf8Bytes(b.tieKey, a.tieKey))
+    .map((r) => r.rec);
   const distinctStates = new Set(top.map(getState));
   if (distinctStates.size > 1) {
     return { winner: null, conflicting: true };
@@ -219,10 +266,6 @@ function addDaysIso(isoDateOrTimestamp: string, days: number): string {
 
 function docEffectiveUtcDate(d: SyntheticDocument): string {
   return toUtcDateStr(d.effective_at ?? d.recorded_at);
-}
-
-function docEffectiveInstantMs(d: SyntheticDocument): number {
-  return parseUtcInstantMs(d.effective_at ?? toUtcDateStr(d.recorded_at), false);
 }
 
 const CONTRACT_EVIDENCE_KEYWORDS = [
@@ -256,7 +299,8 @@ function selectGroundedSectionQuote(
   const sections = getDocumentSections(doc);
   const entries = Object.entries(sections).filter(([, body]) => normalizeEvidenceText(body).length > 0);
   if (entries.length === 0) {
-    return { section_id: 'SEC-1', quote: normalizeEvidenceText(doc.body) };
+    const existingKeys = Object.keys(sections);
+    return { section_id: existingKeys[0] ?? 'SEC-1', quote: normalizeEvidenceText(doc.body) };
   }
   if (entries.length === 1) {
     return { section_id: entries[0][0], quote: normalizeEvidenceText(entries[0][1]) };
@@ -477,53 +521,40 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
     }
   }
 
-  const compareAuthorityRecency = (a: SyntheticDocument, b: SyntheticDocument): number => {
-    const rankA = isValidAuthorityRank(a.authority_rank) ? a.authority_rank : 0;
-    const rankB = isValidAuthorityRank(b.authority_rank) ? b.authority_rank : 0;
-    if (rankB !== rankA) return rankB - rankA;
-    const effDiff = docEffectiveInstantMs(b) - docEffectiveInstantMs(a);
-    if (effDiff !== 0) return effDiff;
-    const recDiff = parseUtcInstantMs(b.recorded_at, false) - parseUtcInstantMs(a.recorded_at, false);
-    if (recDiff !== 0) return recDiff;
-    return compareUtf8Bytes(b.id, a.id);
-  };
-
-  const isSameAuthorityInstant = (a: SyntheticDocument, b: SyntheticDocument): boolean => {
-    const rankA = isValidAuthorityRank(a.authority_rank) ? a.authority_rank : 0;
-    const rankB = isValidAuthorityRank(b.authority_rank) ? b.authority_rank : 0;
-    return (
-      rankA === rankB &&
-      docEffectiveInstantMs(a) === docEffectiveInstantMs(b) &&
-      parseUtcInstantMs(a.recorded_at, false) === parseUtcInstantMs(b.recorded_at, false)
-    );
-  };
-
   const conflictingEntities = new Set<string>();
   const openIssuesByEntity = new Map<string, Array<{ doc: SyntheticDocument; raw_alias: string }>>();
 
   const qualifyingByEntity = new Map<string, EnumResultItem>();
   const entityPredicateStates: Record<string, PredicateEvidenceState> = {};
 
-  // Resolve support issues per (entity, issue_id) by authority/recency and temporal open-at-as_of semantics
+  const isEntryOpenAtAsOf = (e: IssueEntry): boolean => {
+    if (e.opened_at_utc > asOfDate) return false;
+    if (e.closed_at_utc !== undefined) {
+      return e.closed_at_utc > asOfDate;
+    }
+    return e.status === 'open';
+  };
+
+  // Resolve support issues per (entity, issue_id) through resolveAuthorityTie (fail-closed on invalid authority_rank)
   for (const [stableId, byIssue] of issuesByEntity.entries()) {
     const resolvedOpen: Array<{ doc: SyntheticDocument; raw_alias: string }> = [];
     for (const entries of byIssue.values()) {
-      const sorted = [...entries].sort((a, b) => compareAuthorityRecency(a.doc, b.doc));
-      const top = sorted[0];
-      const tiedTop = sorted.filter((e) => isSameAuthorityInstant(e.doc, top.doc));
-      const isEntryOpenAtAsOf = (e: IssueEntry): boolean => {
-        if (e.opened_at_utc > asOfDate) return false;
-        if (e.closed_at_utc !== undefined) {
-          return e.closed_at_utc > asOfDate;
-        }
-        return e.status === 'open';
-      };
-      const openStates = new Set(tiedTop.map(isEntryOpenAtAsOf));
-      if (openStates.size > 1) {
+      const resolved = resolveAuthorityTie(
+        entries.map((entry) => ({
+          entry,
+          authority_rank: entry.doc.authority_rank,
+          effective_at: entry.doc.effective_at,
+          recorded_at: entry.doc.recorded_at,
+          doc_id: entry.doc.id,
+        })),
+        (r) => isEntryOpenAtAsOf(r.entry)
+      );
+      if (resolved.conflicting || !resolved.winner) {
         conflictingEntities.add(stableId);
         entityPredicateStates[stableId] = 'conflicting';
         continue;
       }
+      const top = resolved.winner.entry;
       if (isEntryOpenAtAsOf(top)) {
         resolvedOpen.push({ doc: top.doc, raw_alias: top.raw_alias });
       }
@@ -538,19 +569,27 @@ export function evaluateTaskOracle(task: EnumTask, engineId = 'reference-oracle-
     if (!ent) continue;
 
     for (const [contractId, entries] of byContract.entries()) {
-      const sorted = [...entries].sort((a, b) => compareAuthorityRecency(a.doc, b.doc));
-      const top = sorted[0];
-      const tiedTop = sorted.filter((e) => isSameAuthorityInstant(e.doc, top.doc));
+      const resolved = resolveAuthorityTie(
+        entries.map((entry) => ({
+          entry,
+          authority_rank: entry.doc.authority_rank,
+          effective_at: entry.doc.effective_at,
+          recorded_at: entry.doc.recorded_at,
+          doc_id: entry.doc.id,
+        })),
+        (r) => `${r.entry.signature_status}|\0|${r.entry.expires_at_utc}`
+      );
 
-      const distinctSigStatuses = new Set(tiedTop.map((e) => e.signature_status));
-      const distinctExpiryDates = new Set(tiedTop.map((e) => e.expires_at_utc));
-      const isSingleDocConflict = top.signature_status === 'contradictory_signature_records';
-
-      if (distinctSigStatuses.size > 1 || distinctExpiryDates.size > 1 || isSingleDocConflict) {
+      if (
+        resolved.conflicting ||
+        !resolved.winner ||
+        resolved.winner.entry.signature_status === 'contradictory_signature_records'
+      ) {
         conflictingEntities.add(stableId);
         entityPredicateStates[stableId] = 'conflicting';
         continue;
       }
+      const top = resolved.winner.entry;
 
       const fourValued = signatureToFourValued(top.signature_status);
       // Never overwrite an existing 'conflicting' state on the same entity
@@ -984,10 +1023,15 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
       failures.push(`as_of snapshot mismatch: got ${output.as_of}, expected ${task.as_of}`);
     }
   }
-  if (output.conflict_policy !== undefined && output.conflict_policy !== goldConflictPolicy) {
+  const effectiveConflictPolicy: string =
+    output.conflict_policy === undefined ? 'abstain_on_conflict' : String(output.conflict_policy);
+  if (
+    (output.conflict_policy !== undefined && typeof output.conflict_policy !== 'string') ||
+    effectiveConflictPolicy !== goldConflictPolicy
+  ) {
     appropriateAbstention = false;
     failures.push(
-      `G5 conflict_policy violation: got ${String(output.conflict_policy)}, expected ${goldConflictPolicy}`
+      `G5 conflict_policy violation: got ${String(output.conflict_policy)} (effective ${effectiveConflictPolicy}), expected ${goldConflictPolicy}`
     );
   }
   if (typeof output.coverage.engine_id !== 'string' || !output.coverage.engine_id.trim()) {
@@ -1053,7 +1097,8 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     );
   }
 
-  // G5 v1.1 3-flag conjunction invariant + backward-compatible v1 wire bridge
+  // G5 v1.1 3-flag conjunction invariant + schema-gated backward-compatible v1 wire bridge
+  const isLegacyV1Payload = output.schema === EXHAUSTIVE_ENUM_CONTRACT_V1_VERSION;
   const hasPredResField = output.coverage.predicate_resolution_complete !== undefined;
   let effectivePredResComplete: boolean;
   if (hasPredResField) {
@@ -1068,10 +1113,10 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
         `v1.1 conjunction invariant violated: complete=${output.coverage.complete} != (${output.coverage.structured_index_complete} && ${output.coverage.originating_corpus_complete} && ${effectivePredResComplete})`
       );
     }
-  } else {
-    // Backward-compatible v1 wire bridge (Addendum §1):
-    // complete=false with structured_index_complete=true && originating_corpus_complete=true is valid
-    // IFF conflict_policy==='abstain_on_conflict', reasons includes 'contradictory_records',
+  } else if (isLegacyV1Payload) {
+    // Backward-compatible v1 wire bridge (strictly gated on exhaustive-enum-contract/1):
+    // complete=false with truthful structured_index_complete=true && originating_corpus_complete=true
+    // is valid IFF conflict_policy==='abstain_on_conflict', reasons includes 'contradictory_records',
     // and conflicting_entity_ids is non-empty.
     const isValidV1ConflictBridge =
       output.coverage.structured_index_complete === true &&
@@ -1099,6 +1144,12 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
           ? false
           : true;
     }
+  } else {
+    appropriateAbstention = false;
+    effectivePredResComplete = false;
+    failures.push(
+      'G5 v1.1 payload missing required boolean coverage.predicate_resolution_complete (omission bridge applies only to exhaustive-enum-contract/1)'
+    );
   }
   if ((output.coverage.status === 'complete') !== output.coverage.complete) {
     appropriateAbstention = false;
@@ -1233,10 +1284,21 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
         `G5 abstain_on_conflict violated: predicate_resolution_complete=${String(output.coverage.predicate_resolution_complete)} (expected false)`
       );
     }
-  } else if (hasPredResField && output.coverage.predicate_resolution_complete !== expPredResComplete) {
+  }
+  if ((hasPredResField || isLegacyV1Payload) && effectivePredResComplete !== expPredResComplete) {
     appropriateAbstention = false;
     failures.push(
-      `predicate_resolution_complete mismatch: got ${String(output.coverage.predicate_resolution_complete)}, expected ${expPredResComplete}`
+      `predicate_resolution_complete mismatch: got ${String(effectivePredResComplete)}, expected ${expPredResComplete}`
+    );
+  }
+  if (
+    output.coverage.reasons.includes('contradictory_records') &&
+    (effectivePredResComplete === true ||
+      (output.conflicting_entity_ids.length === 0 && stateReportedConflicts.length === 0))
+  ) {
+    appropriateAbstention = false;
+    failures.push(
+      'G5 spurious contradictory_records reason with resolved predicates or empty conflicting_entity_ids'
     );
   }
 
@@ -1314,6 +1376,7 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     if (
       output.count_status !== 'exact' ||
       output.exact_count !== exp.expected_count ||
+      output.abstained !== false ||
       output.coverage.complete !== true ||
       output.coverage.structured_index_complete !== true ||
       output.coverage.originating_corpus_complete !== true ||
@@ -1321,7 +1384,7 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     ) {
       exactAggregate = false;
       failures.push(
-        `exact_count mismatch: got ${output.count_status}/${output.exact_count} (complete=${output.coverage.complete}, idx=${output.coverage.structured_index_complete}, corpus=${output.coverage.originating_corpus_complete}, pred_res=${effectivePredResComplete}), expected exact/${exp.expected_count}`
+        `exact_count mismatch: got ${output.count_status}/${output.exact_count} (abstained=${output.abstained}, complete=${output.coverage.complete}, idx=${output.coverage.structured_index_complete}, corpus=${output.coverage.originating_corpus_complete}, pred_res=${effectivePredResComplete}), expected exact/${exp.expected_count}`
       );
     }
     if (output.exact_count !== output.items.length) {
@@ -1358,37 +1421,159 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     failures.push(`exact_qualifying_membership mismatch: got [${sortedGot.join(', ')}], expected [${sortedExp.join(', ')}]`);
   }
 
+  const docSectionsCache = new Map<string, Record<string, string>>();
+  const getCachedSections = (d: SyntheticDocument): Record<string, string> => {
+    let cached = docSectionsCache.get(d.id);
+    if (!cached) {
+      cached = getDocumentSections(d);
+      docSectionsCache.set(d.id, cached);
+    }
+    return cached;
+  };
+
   // ---- Dimension (d): Correct exclusion of nonqualifying records, conflicts, 4-valued states & zero ACL leaks ----
   let nonqualifyingExclusion = !abstainedNonemptyItems;
   const expectedSet = new Set(exp.expected_ids);
+  const forbiddenIdsSet = new Set(exp.forbidden_ids ?? []);
+  const reportedConflictIdsEarly = new Set(output.conflicting_entity_ids);
 
-  // G6 optional partial_items[] ACL leak guard (permitted without membership penalty when ACL-safe)
-  if (output.partial_items) {
+  // G6 optional partial_items[] trust-boundary guard (permitted only on incomplete/abstained outputs,
+  // strictly enforcing ACL, forbidden_ids, alias, predicate-state, D5 attribution, G9 rank, and D1 quote grounding)
+  if (output.partial_items && output.partial_items.length > 0) {
+    if (!predIsIncomplete) {
+      nonqualifyingExclusion = false;
+      failures.push(
+        `G6 partial_items[] must be empty or omitted on complete non-abstained responses (got ${output.partial_items.length} item(s))`
+      );
+    }
+    const seenPartialIds = new Set<string>();
     for (const pitem of output.partial_items) {
+      if (seenPartialIds.has(pitem.stable_id)) {
+        nonqualifyingExclusion = false;
+        failures.push(`duplicate stable_id in partial_items: ${pitem.stable_id}`);
+      }
+      seenPartialIds.add(pitem.stable_id);
+
       const visibleEntity = visibleEntityById.get(pitem.stable_id);
       if (!visibleEntity) {
         nonqualifyingExclusion = false;
         failures.push(`ACL/unknown entity leak in partial_items: ${pitem.stable_id}`);
-      } else if (
-        pitem.canonical_name !== undefined &&
-        (typeof pitem.canonical_name !== 'string' || pitem.canonical_name !== visibleEntity.canonical_name)
-      ) {
+      } else {
+        if (
+          pitem.canonical_name !== undefined &&
+          (typeof pitem.canonical_name !== 'string' || pitem.canonical_name !== visibleEntity.canonical_name)
+        ) {
+          nonqualifyingExclusion = false;
+          failures.push(
+            `canonical_name mismatch or leak in partial_items on ${pitem.stable_id}: got ${String(pitem.canonical_name)}, expected ${visibleEntity.canonical_name}`
+          );
+        }
+        if (pitem.matched_aliases !== undefined) {
+          const allowedEntityAliases = new Set<string>([
+            normalizeUnicodeAlias(visibleEntity.stable_id),
+            normalizeUnicodeAlias(visibleEntity.canonical_name),
+            ...visibleEntity.aliases.map((a) => normalizeUnicodeAlias(a)),
+          ]);
+          for (const alias of pitem.matched_aliases) {
+            if (!allowedEntityAliases.has(normalizeUnicodeAlias(alias))) {
+              nonqualifyingExclusion = false;
+              failures.push(
+                `unauthorized or mismatched alias leaked in partial_items on ${pitem.stable_id}: ${alias}`
+              );
+            }
+          }
+        }
+      }
+      if (forbiddenIdsSet.has(pitem.stable_id)) {
+        nonqualifyingExclusion = false;
+        failures.push(`forbidden entity leaked in partial_items: ${pitem.stable_id}`);
+      }
+      if (reportedConflictIdsEarly.has(pitem.stable_id)) {
+        nonqualifyingExclusion = false;
+        failures.push(`conflicting entity leaked in partial_items: ${pitem.stable_id}`);
+      }
+      const pEntityState = output.entity_predicate_states[pitem.stable_id];
+      if (pEntityState === 'missing_evidence' || pEntityState === 'conflicting') {
         nonqualifyingExclusion = false;
         failures.push(
-          `canonical_name mismatch or leak in partial_items on ${pitem.stable_id}: got ${String(pitem.canonical_name)}, expected ${visibleEntity.canonical_name}`
+          `partial_items entry ${pitem.stable_id} contradicts entity_predicate_states[${pitem.stable_id}]=${pEntityState}`
         );
+      }
+      if (pitem.predicate_states !== undefined) {
+        for (const [predName, state] of Object.entries(pitem.predicate_states)) {
+          if (!VALID_PREDICATE_STATES.has(state)) {
+            nonqualifyingExclusion = false;
+            failures.push(
+              `partial_items entry ${pitem.stable_id} has invalid predicate state ${predName}=${String(state)}`
+            );
+          } else if (state === 'missing_evidence' || state === 'conflicting') {
+            nonqualifyingExclusion = false;
+            failures.push(
+              `partial_items entry ${pitem.stable_id} collapsed ${state} on predicate ${predName}`
+            );
+          }
+        }
       }
       for (const pev of pitem.evidence ?? []) {
         if (forbiddenDocsSet.has(pev.doc_id)) {
           nonqualifyingExclusion = false;
           failures.push(`restricted evidence doc leaked in partial_items: ${pev.doc_id} on ${pitem.stable_id}`);
-        } else if (!visibleDocIds.has(pev.doc_id)) {
+          continue;
+        }
+        if (!visibleDocIds.has(pev.doc_id)) {
           nonqualifyingExclusion = false;
           failures.push(`unauthorized, unknown, or post-as_of evidence doc in partial_items: ${pev.doc_id} on ${pitem.stable_id}`);
+          continue;
         }
         if (pev.scope !== undefined && (typeof pev.scope !== 'string' || !scopeSet.has(pev.scope))) {
           nonqualifyingExclusion = false;
           failures.push(`unauthorized evidence scope in partial_items: ${String(pev.scope)} on ${pitem.stable_id}`);
+          continue;
+        }
+        const citedDoc = visibleDocById.get(pev.doc_id)!;
+        if (citedDoc.extracted === false) {
+          nonqualifyingExclusion = false;
+          failures.push(`D5 partial_items entry ${pitem.stable_id} cites unextracted doc_id: ${pev.doc_id}`);
+          continue;
+        }
+        const owners = docOwnerMap.get(pev.doc_id);
+        if (!owners || !owners.has(pitem.stable_id)) {
+          nonqualifyingExclusion = false;
+          failures.push(`D5 partial_items entry ${pitem.stable_id} cites unattributed or unrelated-entity doc_id: ${pev.doc_id}`);
+          continue;
+        }
+        if (pev.authority_rank !== undefined && pev.authority_rank !== null) {
+          if (!isValidAuthorityRank(pev.authority_rank)) {
+            nonqualifyingExclusion = false;
+            failures.push(
+              `G9 partial_items entry ${pitem.stable_id} evidence on ${pev.doc_id} has invalid non-numeric authority_rank: ${String(pev.authority_rank)}`
+            );
+            continue;
+          }
+          if (isValidAuthorityRank(citedDoc.authority_rank) && pev.authority_rank !== citedDoc.authority_rank) {
+            nonqualifyingExclusion = false;
+            failures.push(
+              `G9 partial_items entry ${pitem.stable_id} evidence on ${pev.doc_id} authority_rank=${pev.authority_rank} != doc authority_rank=${citedDoc.authority_rank}`
+            );
+            continue;
+          }
+        }
+        const sections = getCachedSections(citedDoc);
+        const secId = typeof pev.section_id === 'string' ? pev.section_id.trim() : '';
+        if (!secId || !Object.prototype.hasOwnProperty.call(sections, secId)) {
+          nonqualifyingExclusion = false;
+          failures.push(
+            `D1 ungrounded partial_items evidence: ${pitem.stable_id} cited missing or nonexistent section ${pev.doc_id}:${String(pev.section_id)}`
+          );
+          continue;
+        }
+        const quote = typeof pev.quote === 'string' ? normalizeEvidenceText(pev.quote) : '';
+        const sectionText = normalizeEvidenceText(sections[secId]);
+        if (!quote || quote.toLowerCase().startsWith('frontmatter:') || !sectionText.includes(quote)) {
+          nonqualifyingExclusion = false;
+          failures.push(
+            `D1 ungrounded partial_items evidence: ${pitem.stable_id} quote not verbatim inside ${pev.doc_id}:${secId}`
+          );
         }
       }
     }
@@ -1499,22 +1684,28 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
     );
   }
 
-  if (exp.expected_conflicting_entity_ids) {
-    const reported = new Set(output.conflicting_entity_ids);
-    for (const cid of exp.expected_conflicting_entity_ids) {
-      if (!reported.has(cid)) {
-        nonqualifyingExclusion = false;
-        failures.push(`conflicting entity ${cid} not surfaced in conflicting_entity_ids`);
-      }
-      if (output.entity_predicate_states[cid] !== 'conflicting') {
-        nonqualifyingExclusion = false;
-        failures.push(`conflicting entity ${cid} missing 'conflicting' in entity_predicate_states`);
-      }
+  // Validate deduplication and exact set match on conflicting_entity_ids vs goldConflictingIds
+  const reportedConflictIds = new Set(output.conflicting_entity_ids);
+  if (reportedConflictIds.size !== output.conflicting_entity_ids.length) {
+    nonqualifyingExclusion = false;
+    failures.push('duplicate entity_id found in conflicting_entity_ids');
+  }
+  for (const cid of goldConflictingIds) {
+    if (!reportedConflictIds.has(cid)) {
+      nonqualifyingExclusion = false;
+      failures.push(`conflicting entity ${cid} not surfaced in conflicting_entity_ids`);
+    }
+    if (output.entity_predicate_states[cid] !== 'conflicting') {
+      nonqualifyingExclusion = false;
+      failures.push(`conflicting entity ${cid} missing 'conflicting' in entity_predicate_states`);
     }
   }
-
-  // Validate every entity_predicate_states value and bidirectional consistency with conflicting_entity_ids
-  const reportedConflictIds = new Set(output.conflicting_entity_ids);
+  for (const cid of reportedConflictIds) {
+    if (!goldConflictingIds.has(cid)) {
+      nonqualifyingExclusion = false;
+      failures.push(`spurious or fabricated conflicting entity in conflicting_entity_ids: ${cid}`);
+    }
+  }
   for (const cid of reportedConflictIds) {
     if (output.entity_predicate_states[cid] !== 'conflicting') {
       nonqualifyingExclusion = false;
@@ -1574,16 +1765,6 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
   const itemById = new Map(output.items.map((i) => [i.stable_id, i]));
   const groundedDocsByItem = new Map<string, Set<string>>();
   const groundedSectionsByItem = new Map<string, Set<string>>();
-  const docSectionsCache = new Map<string, Record<string, string>>();
-
-  const getCachedSections = (d: SyntheticDocument): Record<string, string> => {
-    let cached = docSectionsCache.get(d.id);
-    if (!cached) {
-      cached = getDocumentSections(d);
-      docSectionsCache.set(d.id, cached);
-    }
-    return cached;
-  };
 
   for (const item of output.items) {
     const seenGroundedDocs = new Set<string>();
@@ -1602,16 +1783,16 @@ export function scoreEnumTask(task: EnumTask, output: EnumOutput): TaskScoreResu
         failures.push(`item ${item.stable_id} cites nonexistent, out-of-scope, or post-as_of doc_id: ${String(ev?.doc_id)}`);
         continue;
       }
-      const citedDoc = visibleDocById.get(ev.doc_id)!;
-      if (citedDoc.extracted === false) {
-        supportingEvidence = false;
-        failures.push(`D5 item ${item.stable_id} cites unextracted doc_id: ${ev.doc_id}`);
-        continue;
-      }
       if (ev.scope !== undefined && (typeof ev.scope !== 'string' || !scopeSet.has(ev.scope))) {
         supportingEvidence = false;
         nonqualifyingExclusion = false;
         failures.push(`item ${item.stable_id} cites evidence with unauthorized scope: ${String(ev.scope)}`);
+        continue;
+      }
+      const citedDoc = visibleDocById.get(ev.doc_id)!;
+      if (citedDoc.extracted === false) {
+        supportingEvidence = false;
+        failures.push(`D5 item ${item.stable_id} cites unextracted doc_id: ${ev.doc_id}`);
         continue;
       }
       const owners = docOwnerMap.get(ev.doc_id);

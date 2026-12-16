@@ -136,8 +136,10 @@ export interface EvidenceRef {
  *   complete === (structured_index_complete && originating_corpus_complete && predicate_resolution_complete).
  *
  * Backward-compatible v1 wire bridge: when predicate_resolution_complete is omitted on a v1 payload,
- * complete === false with structured_index_complete === true && originating_corpus_complete === true
+ * complete === false with truthful structured_index_complete === true && originating_corpus_complete === true
  * is valid iff reasons includes 'contradictory_records' and conflicting_entity_ids is non-empty.
+ * Legacy v1 conflict payloads that falsely forced structured_index_complete=false on a fully scanned
+ * index fail G5 by design under the v1.1 anti-coverage-lie rule.
  */
 export interface CoverageProof {
   /** Overall status string ('complete' iff complete === true). */
@@ -148,7 +150,7 @@ export interface CoverageProof {
   structured_index_complete: boolean;
   /** True iff 100% of originating corpus documents were completely extracted into structured evidence. */
   originating_corpus_complete: boolean;
-  /** False iff unresolved equal-authority conflicts exist under abstain_on_conflict; optional only on legacy v1 wire payloads. */
+  /** False iff unresolved equal-authority conflicts exist under abstain_on_conflict; required on v1.1 outputs and optional only on legacy v1 wire payloads. */
   predicate_resolution_complete?: boolean;
   /** Non-empty whenever complete === false; empty when complete === true. */
   reasons: IncompletenessReason[];
@@ -523,7 +525,7 @@ function fromWirePartialItem(item: unknown): PartialEnumResultItem {
   };
 }
 
-/** Normalize whitespace in evidence quotes and section bodies (1-to-1 with Python normalize_ws). */
+/** Collapse contiguous whitespace runs to a single space and trim for D1 quote grounding. */
 export function normalizeEvidenceText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
@@ -533,18 +535,43 @@ export function isValidAuthorityRank(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 
+const MARKDOWN_H1_HEADING_RE = /^#\s+/;
 const MARKDOWN_SECTION_HEADING_RE = /^#{2,6}\s+(.+?)\s*$/;
-const SECTION_NUM_RE = /^section\s+(\d+)\b/i;
-const SEC_ID_RE = /^(SEC-[A-Za-z0-9_-]+)\b/i;
+const SECTION_NUM_RE = /^section\s+(\d+(?:\.\d+)*)\b/i;
+const SEC_ID_RE = /^(SEC-[A-Za-z0-9._-]+)\b/i;
+
+function extractExplicitSectionId(headingText: string): string | null {
+  const numMatch = SECTION_NUM_RE.exec(headingText);
+  if (numMatch) {
+    return `SEC-${numMatch[1]}`;
+  }
+  const secMatch = SEC_ID_RE.exec(headingText);
+  if (secMatch) {
+    return secMatch[1].toUpperCase();
+  }
+  return null;
+}
 
 /**
  * Parse a document body into heading-free section bodies keyed by section_id (e.g. SEC-1..SEC-14).
- * Single-section documents without H2..H6 headings map to { 'SEC-1': body.trim() }.
- * Heading lines (including H1 titles and H2..H6 section headings) are excluded from section bodies
- * so heading-bleed quotes fail verbatim section grounding.
+ * Single-section documents without H2..H6 headings map to { 'SEC-1': headingFreeBody }.
+ * Heading lines (including H1 titles anywhere in the document and H2..H6 section headings) are excluded
+ * from section bodies so heading-bleed quotes fail verbatim section grounding. Explicit numbered and
+ * SEC-* heading IDs are pre-reserved before auto-numbering unnumbered headings, and duplicate explicit
+ * headings are deterministically disambiguated (e.g. SEC-1#2) rather than concatenated.
  */
 export function parseDocumentSections(body: string): Record<string, string> {
   const lines = body.split(/\r?\n/);
+  const reservedExplicitIds = new Set<string>();
+  for (const line of lines) {
+    const headingMatch = MARKDOWN_SECTION_HEADING_RE.exec(line);
+    if (!headingMatch) continue;
+    const explicitId = extractExplicitSectionId(headingMatch[1].trim());
+    if (explicitId) {
+      reservedExplicitIds.add(explicitId);
+    }
+  }
+
   const sections: Record<string, string[]> = {};
   let hasHeadings = false;
   let currentId: string | null = null;
@@ -552,41 +579,49 @@ export function parseDocumentSections(body: string): Record<string, string> {
   const preamble: string[] = [];
 
   for (const line of lines) {
+    if (MARKDOWN_H1_HEADING_RE.test(line)) {
+      continue;
+    }
     const headingMatch = MARKDOWN_SECTION_HEADING_RE.exec(line);
     if (headingMatch) {
       hasHeadings = true;
-      const headingText = headingMatch[1].trim();
-      const numMatch = SECTION_NUM_RE.exec(headingText);
-      const secMatch = SEC_ID_RE.exec(headingText);
-      if (numMatch) {
-        currentId = `SEC-${numMatch[1]}`;
-      } else if (secMatch) {
-        currentId = secMatch[1].toUpperCase();
+      const explicitId = extractExplicitSectionId(headingMatch[1].trim());
+      if (explicitId) {
+        if (!Object.prototype.hasOwnProperty.call(sections, explicitId)) {
+          currentId = explicitId;
+        } else {
+          let dupIndex = 2;
+          while (Object.prototype.hasOwnProperty.call(sections, `${explicitId}#${dupIndex}`)) {
+            dupIndex++;
+          }
+          currentId = `${explicitId}#${dupIndex}`;
+        }
       } else {
-        while (Object.prototype.hasOwnProperty.call(sections, `SEC-${nextSeq}`)) {
+        while (
+          reservedExplicitIds.has(`SEC-${nextSeq}`) ||
+          Object.prototype.hasOwnProperty.call(sections, `SEC-${nextSeq}`)
+        ) {
           nextSeq++;
         }
         currentId = `SEC-${nextSeq}`;
         nextSeq++;
       }
-      if (!Object.prototype.hasOwnProperty.call(sections, currentId)) {
-        sections[currentId] = [];
-      }
+      sections[currentId] = [];
       continue;
     }
     if (currentId !== null) {
       sections[currentId].push(line);
-    } else if (!/^#\s+/.test(line)) {
+    } else {
       preamble.push(line);
     }
   }
 
+  const preambleText = preamble.join('\n').trim();
   if (!hasHeadings) {
-    return { 'SEC-1': body.trim() };
+    return { 'SEC-1': preambleText };
   }
 
   const result: Record<string, string> = {};
-  const preambleText = preamble.join('\n').trim();
   if (preambleText.length > 0 && !Object.prototype.hasOwnProperty.call(sections, 'SEC-0')) {
     result['SEC-0'] = preambleText;
   }
@@ -712,16 +747,16 @@ export function fromVerificationPrediction(record: VerificationPredictionRecord)
     task_id: record.task_id,
     as_of: record.as_of,
     scope: Array.isArray(record.scope) ? [...record.scope] : (record.scope as unknown as string[]),
-    ...(record.conflict_policy !== undefined && record.conflict_policy !== null
-      ? { conflict_policy: record.conflict_policy }
+    ...(record.conflict_policy !== undefined
+      ? { conflict_policy: record.conflict_policy as ConflictPolicy }
       : {}),
     coverage: {
       status: coverageStatus,
       complete: record.complete,
       structured_index_complete: record.structured_index_complete,
       originating_corpus_complete: record.originating_corpus_complete,
-      ...(record.predicate_resolution_complete !== undefined && record.predicate_resolution_complete !== null
-        ? { predicate_resolution_complete: record.predicate_resolution_complete }
+      ...(record.predicate_resolution_complete !== undefined
+        ? { predicate_resolution_complete: record.predicate_resolution_complete as boolean }
         : {}),
       reasons,
       ...(record.eligible_denominator !== null && record.eligible_denominator !== undefined
@@ -753,7 +788,7 @@ export function fromVerificationPrediction(record: VerificationPredictionRecord)
       ? { ...record.predicate_states }
       : (record.predicate_states as unknown as Record<string, PredicateEvidenceState>),
   };
-  if (record.partial_items !== undefined && record.partial_items !== null) {
+  if (record.partial_items !== undefined) {
     output.partial_items = Array.isArray(record.partial_items)
       ? record.partial_items.map(fromWirePartialItem)
       : (record.partial_items as unknown as PartialEnumResultItem[]);
