@@ -12,7 +12,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, wri
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { checkPinTable, checkReceipt, checkSize, checkSums, derive, deriveAll, explain, FRONTIER_REDO_FILE, README_BEGIN, README_END, receiptAtCommit, renderAll, renderHeadline, loadCampaign, SUMS_FILE, type CampaignManifest, type Scoreboard } from '../../eval/runner/scoreboard.ts';
+import { checkPinTable, checkReceipt, checkSize, checkSums, DEFAULT_PUBLICATION_PATH, derive, deriveAll, explain, FRONTIER_REDO_FILE, parseCliArgs, README_BEGIN, README_END, receiptAtCommit, renderAll, renderHeadline, renderReport, loadCampaign, SUMS_FILE, type CampaignManifest, type Scoreboard } from '../../eval/runner/scoreboard.ts';
 import { classify, classifyV3, CLASSIFIER_VERSION, CLASSIFIER_VERSION_V3, RULES_SHA256, RULES_SHA256_V3 } from '../../eval/runner/q1/hedge.ts';
 import { defaultCells, fieldCells, READERS, writeSyntheticReceipt, type SyntheticOptions } from './fixtures/scoreboard/synthetic.ts';
 
@@ -1102,5 +1102,169 @@ describe('archived_render_targets', () => {
     expect(b).toBeGreaterThan(a);
     const block = text.slice(a + README_BEGIN.length + 1, b);
     expect(createHash('sha256').update(block).digest('hex')).toBe('46437a17c9d02e43acd759352e224b23e495bd90ec1884d3d833cf1674051657');
+  });
+});
+
+describe('CLI --publication flag and render verification command (#350)', () => {
+  const runCli = (args: string[]) => {
+    const r = Bun.spawnSync(['bun', 'eval/runner/scoreboard.ts', ...args], { cwd: ROOT, stdout: 'pipe', stderr: 'pipe' });
+    return { code: r.exitCode, out: r.stdout.toString(), err: r.stderr.toString() };
+  };
+
+  test('check --sums and sums-only --receipt pass with --publication <path> / --publication=<path>, fail against default Q1 pin when omitted, and catch stale tables', () => {
+    const work = mkdtempSync(join(tmpdir(), 'cli-pub-'));
+    try {
+      const tables = join(work, 'bench', 'scoreboard.md');
+      const sumsDir = join(work, 'sums-only');
+      mkdirSync(dirname(tables), { recursive: true });
+      mkdirSync(sumsDir, { recursive: true });
+      const dir = mkdtempSync(join(tmpdir(), 'scoreboard-cli-pub-'));
+      try {
+        writeSyntheticReceipt(dir, { renderTargets: [tables] });
+        editJson(join(dir, 'campaign.json'), c => {
+          c.campaign_id = 'q1-scoreboard-f6-test';
+          c.tables = tables;
+        });
+        const pub = join(work, 'bench', 'publication.json');
+        writeFileSync(pub, JSON.stringify({ published: { branch: 'b', path: 'p', url: 'u', commit: null, sha256: null } }));
+        const rendered = renderAll(dir, deriveAll(dir), loadCampaign(dir).campaign, pub);
+        for (const f of rendered.files) { mkdirSync(dirname(f.path), { recursive: true }); writeFileSync(f.path, f.text); }
+
+        const sums = readFileSync(join(dir, SUMS_FILE), 'utf8');
+        const sumsCopy = join(sumsDir, SUMS_FILE);
+        writeFileSync(sumsCopy, sums);
+        const sumsSha = createHash('sha256').update(sums).digest('hex');
+        writeFileSync(pub, JSON.stringify({ published: { branch: 'b', path: 'p', url: 'u', commit: null, sha256: sumsSha } }));
+
+        const passSpace = runCli(['check', '--sums', sumsCopy, '--publication', pub, '--json']);
+        expect(passSpace.code).toBe(0);
+        expect(JSON.parse(passSpace.out)).toMatchObject({ ok: true, pin_table: 'ok', receipts: [{ ok: true, messages: [] }] });
+
+        const passEquals = runCli(['check', '--sums', sumsCopy, `--publication=${pub}`, '--json']);
+        expect(passEquals.code).toBe(0);
+        expect(JSON.parse(passEquals.out).ok).toBe(true);
+
+        // --publication before the subcommand must not pollute positional command parsing.
+        const passBeforeCmd = runCli(['--publication', pub, 'check', '--sums', sumsCopy, '--json']);
+        expect(passBeforeCmd.code).toBe(0);
+        expect(JSON.parse(passBeforeCmd.out).ok).toBe(true);
+
+        // Repeated identical --publication is accepted idempotently.
+        const passRepeatSame = runCli(['check', '--sums', sumsCopy, '--publication', pub, `--publication=${pub}`, '--json']);
+        expect(passRepeatSame.code).toBe(0);
+        expect(JSON.parse(passRepeatSame.out).ok).toBe(true);
+
+        // Receipt directory containing only SHA256SUMS (no campaign.json) also honors --publication.
+        const passSumsDir = runCli(['check', '--receipt', sumsDir, '--publication', pub, '--json']);
+        expect(passSumsDir.code).toBe(0);
+        expect(JSON.parse(passSumsDir.out)).toMatchObject({ ok: true, receipts: [{ ok: true, messages: [] }] });
+
+        // Omitting --publication checks against Q1's default publication.json and fails closed with RECEIPT_INVALID.
+        const omittedSums = runCli(['check', '--sums', sumsCopy, '--json']);
+        expect(omittedSums.code).toBe(2);
+        const omittedParsed = JSON.parse(omittedSums.out) as { ok: boolean; receipts: Array<{ messages: Array<{ code: string; message: string }> }> };
+        expect(omittedParsed.ok).toBe(false);
+        expect(omittedParsed.receipts[0].messages.map(m => m.code)).toEqual(['RECEIPT_INVALID']);
+        expect(omittedParsed.receipts[0].messages[0].message).toContain('docs/benchmarks/2026-10-06-scoreboard/publication.json');
+
+        const omittedDir = runCli(['check', '--receipt', sumsDir, '--json']);
+        expect(omittedDir.code).toBe(2);
+        expect(JSON.parse(omittedDir.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_INVALID']);
+
+        // Stale rendered table fails closed with SCOREBOARD_STALE and preserves --publication in fix.verify.
+        writeFileSync(tables, readFileSync(tables, 'utf8') + 'hand edit\n');
+        const stale = runCli(['check', '--sums', sumsCopy, '--publication', pub, '--json']);
+        expect(stale.code).toBe(2);
+        const staleParsed = JSON.parse(stale.out) as { ok: boolean; receipts: Array<{ messages: Array<{ code: string; fix: { verify?: string[] } }> }> };
+        expect(staleParsed.ok).toBe(false);
+        expect(staleParsed.receipts[0].messages.map(m => m.code)).toEqual(['SCOREBOARD_STALE']);
+        expect(staleParsed.receipts[0].messages[0].fix.verify).toEqual(['bun', 'eval/runner/scoreboard.ts', 'check', '--sums', expect.any(String), '--publication', pub]);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test('missing, empty, conflicting, missing-file, or invalid-JSON --publication arguments fail closed', () => {
+    const work = mkdtempSync(join(tmpdir(), 'cli-pub-err-'));
+    try {
+      const sums = join(work, SUMS_FILE);
+      writeFileSync(sums, '');
+      const pubA = join(work, 'a-publication.json');
+      const pubB = join(work, 'b-publication.json');
+      const badJson = join(work, 'bad-publication.json');
+      writeFileSync(pubA, JSON.stringify({ published: { sha256: null } }));
+      writeFileSync(pubB, JSON.stringify({ published: { sha256: null } }));
+      writeFileSync(badJson, '{not-json');
+
+      for (const badArgs of [
+        ['check', '--sums', sums, '--publication', '--json'],
+        ['check', '--publication', '--sums', sums, '--json'],
+        ['check', '--sums', sums, '--publication=', '--json'],
+        ['check', '--sums', sums, '--publication', pubA, '--publication', pubB, '--json'],
+        ['check', '--sums', sums, '--publication', pubA, `--publication=${pubB}`, '--json'],
+      ]) {
+        const res = runCli(badArgs);
+        expect(res.code).toBe(2);
+        expect(JSON.parse(res.out).code).toBe('USAGE');
+      }
+
+      // Direct unit check on parseCliArgs when --publication is the trailing argument.
+      expect(() => parseCliArgs(['check', '--sums', sums, '--publication'])).toThrow(/USAGE: --publication requires a path/);
+
+      const missingPub = runCli(['check', '--sums', sums, '--publication', join(work, 'missing.json'), '--json']);
+      expect(missingPub.code).toBe(2);
+      expect(JSON.parse(missingPub.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_MISSING']);
+
+      const invalidJsonPub = runCli(['check', '--sums', sums, '--publication', badJson, '--json']);
+      expect(invalidJsonPub.code).toBe(2);
+      expect(JSON.parse(invalidJsonPub.out).receipts[0].messages.map((m: { code: string }) => m.code)).toEqual(['RECEIPT_INVALID']);
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
+  });
+
+  test('render prints --publication <path> for non-Q1 custody publications and omits it for the default Q1 publication', () => {
+    const work = mkdtempSync(join(tmpdir(), 'render-pub-'));
+    try {
+      const tables = join(work, 'bench', 'scoreboard.md');
+      const siblingPub = join(work, 'bench', 'publication.json');
+      mkdirSync(dirname(tables), { recursive: true });
+      writeFileSync(siblingPub, JSON.stringify({ published: { sha256: null } }));
+
+      const dir = mkdtempSync(join(tmpdir(), 'scoreboard-render-pub-'));
+      try {
+        writeSyntheticReceipt(dir, { renderTargets: [tables] });
+        editJson(join(dir, 'campaign.json'), c => {
+          c.campaign_id = 'q1-scoreboard-f6-test';
+          c.tables = tables;
+        });
+
+        // Explicit non-default publication via CLI render includes --publication <path> and matches checkReceipt.
+        const renderRes = runCli(['render', '--receipt', dir, '--publication', siblingPub]);
+        expect(renderRes.code).toBe(0);
+        const md = readFileSync(tables, 'utf8');
+        expect(md).toContain(`\`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS> --publication ${siblingPub}\``);
+        expect(checkReceipt(dir, {}, { publicationPath: siblingPub }).messages).toEqual([]);
+        // Sibling publication.json auto-discovery matches byte-for-byte without needing --publication on checkReceipt.
+        expect(checkReceipt(dir, {}).messages).toEqual([]);
+
+        // Default Q1 publication omits --publication so frozen Q1 scoreboard.md stays byte-for-byte identical.
+        const sb = derive(dir);
+        const q1Md = renderReport(sb, '.', 'scoreboard.md', DEFAULT_PUBLICATION_PATH);
+        expect(q1Md).toContain('`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS>` verifies these tables against it.');
+        expect(q1Md).not.toContain('--publication');
+
+        // Repo-relative non-Q1 publication path prints repo-relative path cleanly.
+        const f6Md = renderReport(sb, '.', 'scoreboard.md', 'docs/benchmarks/2026-10-29-f6-current-master/publication.json');
+        expect(f6Md).toContain('`bun eval/runner/scoreboard.ts check --sums <SHA256SUMS> --publication docs/benchmarks/2026-10-29-f6-current-master/publication.json`');
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(work, { recursive: true, force: true });
+    }
   });
 });
