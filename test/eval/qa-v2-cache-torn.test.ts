@@ -1,9 +1,11 @@
 /**
  * Crash-safe atomic response cache in eval/runner/memory-qa/qa-v2.ts (issue #268):
- * readCachedReply treats missing, empty, truncated, or malformed cache entries as a
- * cache miss instead of throwing SyntaxError or replaying an invalid entry, while
- * writeCachedReply writes via a unique sibling temp file + renameSync and cleans up
- * on failure. Keyless: uses a local loopback HTTP stub on 127.0.0.1 only.
+ * readCachedReply treats missing (ENOENT/ENOTDIR), empty, truncated, or malformed cache
+ * entries as a cache miss while propagating unexpected filesystem errors before calling a
+ * provider; writeCachedReply writes via a unique sibling temp file + renameSync and cleans
+ * up on failure; ChatClient.chat() treats cache write failures as best-effort so completed
+ * provider replies and UsageReceipts are never lost or re-billed. Keyless: uses a local
+ * loopback HTTP stub on 127.0.0.1 only.
  */
 import { afterEach, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,20 +14,28 @@ import { join } from 'node:path';
 import {
   ChatClient,
   chatCacheKey,
+  chatWithReceipts,
   readCachedReply,
   writeCachedReply,
   type ProviderReply,
 } from '../../eval/runner/memory-qa/qa-v2.ts';
+import { sumUsage, type UsageReceipt } from '../../eval/runner/usage-receipt.ts';
 
 const dirs: string[] = [];
 const servers: Array<ReturnType<typeof Bun.serve>> = [];
 
-const KEY_ENV_NAME = ['OPENAI', 'API', 'KEY'].join('_');
-const BASE_ENV_NAME = ['OPENAI', 'BASE', 'URL'].join('_');
+const OPENAI_KEY_ENV = ['OPENAI', 'API', 'KEY'].join('_');
+const OPENAI_BASE_ENV = ['OPENAI', 'BASE', 'URL'].join('_');
+const PARTICLE_KEY_ENV = ['PARTICLE', 'API', 'KEY'].join('_');
+const PARTICLE_BASE_ENV = ['PARTICLE', 'BASE', 'URL'].join('_');
 const DUMMY_KEY = ['keyless', 'test'].join('-');
 
-const savedKey = process.env[KEY_ENV_NAME];
-const savedBase = process.env[BASE_ENV_NAME];
+const savedEnv = {
+  openaiKey: process.env[OPENAI_KEY_ENV],
+  openaiBase: process.env[OPENAI_BASE_ENV],
+  particleKey: process.env[PARTICLE_KEY_ENV],
+  particleBase: process.env[PARTICLE_BASE_ENV],
+};
 
 function tmpDir(): string {
   const d = mkdtempSync(join(tmpdir(), 'qa-v2-cache-torn-'));
@@ -48,18 +58,24 @@ function startStub(replyText = 'fresh answer', finishReason = 'stop') {
     },
   });
   servers.push(server);
-  process.env[KEY_ENV_NAME] = DUMMY_KEY;
-  process.env[BASE_ENV_NAME] = `http://127.0.0.1:${server.port}/v1`;
+  process.env[OPENAI_KEY_ENV] = DUMMY_KEY;
+  process.env[OPENAI_BASE_ENV] = `http://127.0.0.1:${server.port}/v1`;
   return { getCalls: () => calls, port: server.port };
 }
 
 afterEach(() => {
   for (const s of servers.splice(0)) s.stop(true);
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
-  if (savedKey === undefined) delete process.env[KEY_ENV_NAME];
-  else process.env[KEY_ENV_NAME] = savedKey;
-  if (savedBase === undefined) delete process.env[BASE_ENV_NAME];
-  else process.env[BASE_ENV_NAME] = savedBase;
+  const pairs: Array<[string, string | undefined]> = [
+    [OPENAI_KEY_ENV, savedEnv.openaiKey],
+    [OPENAI_BASE_ENV, savedEnv.openaiBase],
+    [PARTICLE_KEY_ENV, savedEnv.particleKey],
+    [PARTICLE_BASE_ENV, savedEnv.particleBase],
+  ];
+  for (const [k, v] of pairs) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
 });
 
 describe('qa-v2 crash-safe atomic response cache (#268)', () => {
@@ -217,8 +233,23 @@ describe('qa-v2 crash-safe atomic response cache (#268)', () => {
     expect(readCachedReply(join(dir, 'does-not-exist.json'))).toBeNull();
   });
 
-  // Value: protects=atomic writes leave zero .tmp files on success or failure and failed cache writes do not re-bill the provider; fails_when=writeCachedReply leaks temp files on rename failure or ChatClient retries provider calls after a local cache write error; why_new=atomic temp+rename cleanup verification for #268; seam=existing-directory target path and loopback 127.0.0.1 HTTP stub; no_claim=filesystem crash durability beyond POSIX rename
-  test('writeCachedReply leaves zero .tmp files on success, concurrent writes, and failure cleanup', async () => {
+  // Value: protects=unexpected filesystem read errors (such as EISDIR) fail before calling a paid provider instead of silently turning into cache misses; fails_when=readCachedReply swallows non-ENOENT readFileSync errors; why_new=review finding on qa-v2.ts:274; seam=existing-directory cache target + loopback 127.0.0.1 HTTP stub; no_claim=live provider behavior
+  test('readCachedReply propagates unexpected filesystem errors before calling a provider', async () => {
+    const stub = startStub('must-not-bill');
+    const dir = tmpDir();
+    const model = 'openai:gpt-6.2-sol';
+    const opts = { maxTokens: 64, replicate: 0 };
+    const dirCollision = join(dir, `${chatCacheKey(model, 'eisdir-q', opts)}.json`);
+    mkdirSync(dirCollision);
+
+    expect(() => readCachedReply(dirCollision)).toThrow();
+    const client = new ChatClient(dir, () => 0);
+    await expect(client.chat(model, 'eisdir-q', opts)).rejects.toThrow();
+    expect(stub.getCalls()).toBe(0);
+  });
+
+  // Value: protects=atomic writes leave zero .tmp files on success or failure, and cache write failures inside ChatClient.chat() preserve completed replies and UsageReceipts without re-billing; fails_when=writeCachedReply leaks temp files on rename failure or ChatClient discards completed replies/receipts on cache write failure; why_new=atomic temp+rename cleanup and receipt preservation for #268; seam=loopback 127.0.0.1 HTTP stubs colliding on target cache path after read miss; no_claim=filesystem crash durability beyond POSIX rename
+  test('writeCachedReply cleans up .tmp files on failure, and ChatClient preserves replies and UsageReceipts when cache write fails', async () => {
     const dir = tmpDir();
     const target = join(dir, 'entry.json');
     const reply: ProviderReply = {
@@ -235,34 +266,140 @@ describe('qa-v2 crash-safe atomic response cache (#268)', () => {
     expect(JSON.parse(readFileSync(target, 'utf8'))).toEqual(reply);
     expect(readdirSync(dir).filter(f => f.endsWith('.tmp'))).toEqual([]);
 
-    // Repeated/overlapping writes leave valid JSON and zero .tmp files
+    // Repeated writes leave valid JSON and zero .tmp files
     for (let i = 0; i < 10; i++) {
       writeCachedReply(target, { ...reply, text: `v${i}`, output_tokens: i });
     }
     expect(readCachedReply(target)).toMatchObject({ text: 'v9', output_tokens: 9 });
     expect(readdirSync(dir).filter(f => f.endsWith('.tmp'))).toEqual([]);
 
-    // Target is an existing directory -> writeFileSync creates sibling .tmp, renameSync fails, catch cleans up .tmp and rethrows
+    // Direct writeCachedReply throws and cleans up sibling .tmp when target is an existing directory
     const dirTarget = join(dir, 'occupied-dir.json');
     mkdirSync(dirTarget);
     expect(() => writeCachedReply(dirTarget, reply)).toThrow();
     expect(readdirSync(dir).filter(f => f.endsWith('.tmp'))).toEqual([]);
 
-    // Non-existent parent directory -> writeFileSync fails cleanly and rethrows
+    // Direct writeCachedReply throws cleanly when parent directory is missing
     expect(() => writeCachedReply(join(dir, 'missing-parent', 'entry.json'), reply)).toThrow();
     expect(readdirSync(dir).filter(f => f.endsWith('.tmp'))).toEqual([]);
 
-    // Through ChatClient.chat(), a local cache write failure rejects after 1 provider call (never retries 5x) and leaves zero .tmp files
-    const stub = startStub('paid once');
+    // Through chatWithReceipts (OpenAI with 1 preceding 500 retry): cache write collision after provider
+    // responds preserves completed reply, prior retry receipt, and ok usage receipt without retrying again.
     const chatDir = tmpDir();
     const model = 'openai:gpt-6.2-sol';
     const opts = { maxTokens: 64, replicate: 0 };
-    const blockedCachePath = join(chatDir, `${chatCacheKey(model, 'blocked', opts)}.json`);
-    mkdirSync(blockedCachePath);
-    const client = new ChatClient(chatDir, () => 0);
-    await expect(client.chat(model, 'blocked', opts)).rejects.toThrow();
-    expect(stub.getCalls()).toBe(1);
-    expect(readdirSync(chatDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+    const blockedPath = join(chatDir, `${chatCacheKey(model, 'retry-then-write-fail', opts)}.json`);
+    let openaiCalls = 0;
+    const openaiSrv = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch: () => {
+        openaiCalls++;
+        if (openaiCalls === 1) {
+          return Response.json({ error: 'temporary 500' }, { status: 500 });
+        }
+        // Simulate filesystem collision appearing after readCachedReply missed
+        mkdirSync(blockedPath, { recursive: true });
+        return Response.json({
+          model: 'gpt-6.2-sol',
+          choices: [{ message: { content: 'paid once after retry' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 25, completion_tokens: 9 },
+        });
+      },
+    });
+    servers.push(openaiSrv);
+    process.env[OPENAI_KEY_ENV] = DUMMY_KEY;
+    process.env[OPENAI_BASE_ENV] = `http://127.0.0.1:${openaiSrv.port}/v1`;
+
+    const origErr = console.error;
+    const warnings: string[] = [];
+    console.error = (...args: unknown[]) => { warnings.push(args.map(String).join(' ')); };
+    try {
+      const receipts: UsageReceipt[] = [];
+      const out = await chatWithReceipts(
+        new ChatClient(chatDir, () => 0),
+        { role: 'reader', question_id: 'q1', replicate: 0, model, delivered: null },
+        'retry-then-write-fail',
+        opts,
+        receipts,
+      );
+      expect(out).toMatchObject({
+        text: 'paid once after retry',
+        input_tokens: 25,
+        output_tokens: 9,
+        cached: false,
+      });
+      expect(out.attempt_errors).toHaveLength(1);
+      expect(openaiCalls).toBe(2);
+      expect(receipts.map(r => [r.attempt, r.status, r.from_cache])).toEqual([
+        [0, 'error', false],
+        [1, 'ok', false],
+      ]);
+      expect(sumUsage(receipts)).toMatchObject({
+        records: 2,
+        provider_calls: 2,
+        errors: 1,
+        retries: 1,
+        input_total: 25,
+        output_total: 9,
+      });
+      expect(readdirSync(chatDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+      expect(warnings.some(w => w.includes('cache write failed'))).toBe(true);
+
+      // Through chatWithReceipts (particle:particle-1 compat provider): preserves completed reply,
+      // request metadata, response_meta, and ok receipt without triggering outer re-billing retries.
+      const particleDir = tmpDir();
+      const particleModel = 'particle:particle-1';
+      const particlePath = join(particleDir, `${chatCacheKey(particleModel, 'compat-write-fail', opts)}.json`);
+      let particleCalls = 0;
+      const particleSrv = Bun.serve({
+        port: 0,
+        hostname: '127.0.0.1',
+        fetch: () => {
+          particleCalls++;
+          mkdirSync(particlePath, { recursive: true });
+          return Response.json({
+            id: 'chatcmpl-1',
+            model: 'particle-ai/particle-1',
+            service_tier: 'default',
+            system_fingerprint: 'fp_test',
+            metadata: { weight_version: 'default' },
+            choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'compat paid once' } }],
+            usage: { prompt_tokens: 40, completion_tokens: 15, total_tokens: 55 },
+          });
+        },
+      });
+      servers.push(particleSrv);
+      process.env[PARTICLE_KEY_ENV] = DUMMY_KEY;
+      process.env[PARTICLE_BASE_ENV] = `http://127.0.0.1:${particleSrv.port}/v1`;
+
+      const compatReceipts: UsageReceipt[] = [];
+      const compatOut = await chatWithReceipts(
+        new ChatClient(particleDir, () => 0),
+        { role: 'reader', question_id: 'q2', replicate: 0, model: particleModel, delivered: null },
+        'compat-write-fail',
+        opts,
+        compatReceipts,
+      );
+      expect(compatOut).toMatchObject({
+        text: 'compat paid once',
+        input_tokens: 40,
+        output_tokens: 15,
+        cached: false,
+      });
+      expect(particleCalls).toBe(1);
+      expect(compatReceipts).toHaveLength(1);
+      expect(compatReceipts[0]).toMatchObject({
+        status: 'ok',
+        from_cache: false,
+        answer: 'compat paid once',
+        request: { effort_sent: 'high', output_limit: 16_000 },
+        response_meta: { weight_version: 'default', service_tier: 'default', system_fingerprint: 'fp_test' },
+      });
+      expect(readdirSync(particleDir).filter(f => f.endsWith('.tmp'))).toEqual([]);
+    } finally {
+      console.error = origErr;
+    }
   });
 
   // Value: protects=noCache, uncachedFinishes, and cacheIf keep exact behavior after wiring crash-safe helpers; fails_when=noCache reads/writes cache or uncachedFinishes/cacheIf writes cache files; why_new=regression guard on ChatClient cache controls; seam=loopback 127.0.0.1 HTTP stub; no_claim=live provider behavior

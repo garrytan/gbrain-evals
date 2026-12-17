@@ -262,15 +262,24 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> =>
 
 /**
  * Read and validate one cached provider reply without an `existsSync` pre-check.
- * Missing, empty, truncated, or malformed entries return null so the caller treats them
- * as a cache miss instead of throwing SyntaxError or replaying a corrupt entry.
- * Legacy entries written before `finish`, `usage`, and `response_model` existed load with
- * null defaults for those fields.
+ * Missing (`ENOENT`/`ENOTDIR`), empty, truncated, or malformed entries return null so the
+ * caller treats them as a cache miss instead of throwing SyntaxError or replaying a corrupt
+ * entry; unexpected filesystem errors (`EISDIR`, `EMFILE`, `EIO`, `EACCES`) propagate before
+ * calling a provider. Legacy entries written before `finish`, `usage`, and `response_model`
+ * existed load with null defaults for those fields.
  */
 export function readCachedReply(path: string): ProviderReply | null {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw e;
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(readFileSync(path, 'utf8'));
+    parsed = JSON.parse(raw);
   } catch {
     return null;
   }
@@ -361,7 +370,13 @@ export class ChatClient extends BaseChatClient implements ChatLike {
         await new Promise(res => setTimeout(res, retryAfterMs ?? this.retryDelayMs(attempt)));
         continue;
       }
-      if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) writeCachedReply(path, r);
+      if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) {
+        try {
+          writeCachedReply(path, r);
+        } catch (e) {
+          console.error(`[qa-v2] cache write failed for ${path}: ${(e as Error)?.message ?? e}`);
+        }
+      }
       return { ...r, cached: false, attempt_errors: attemptErrors, ...(compat ? { compat_attempts: compatAttempts } : {}) };
     }
     throw Object.assign(lastError as object, { attempt_errors: attemptErrors, ...(compat ? { sent: compat.sent, compat_attempts: compatAttempts } : {}) });
