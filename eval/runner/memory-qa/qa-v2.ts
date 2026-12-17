@@ -61,8 +61,8 @@
  * is qa.ts's, re-exported unchanged: qa.ts keeps the bytes the budgeted
  * delivery H1 decision recorded.
  */
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MemoryQuestion } from './corpus.ts';
 import {
@@ -257,6 +257,34 @@ export function chatCacheKey(model: string, prompt: string, opts: ChatOptions): 
     ...(opts.effort !== undefined ? { effort: opts.effort } : {}), ...(opts.system !== undefined ? { system: opts.system } : {}), ...(opts.attempt ? { attempt: opts.attempt } : {}) })).digest('hex');
 }
 
+/** A stored reply. Entries written before finish, usage and response_model existed lack them, so chat() fills them in. */
+type CachedReply = Partial<ProviderReply> & Pick<ProviderReply, 'text' | 'input_tokens' | 'output_tokens'>;
+
+/**
+ * A cached reply, or null when there is none or the file does not hold one: a write cut short (a killed run, a full
+ * disk) or anything else that is not a JSON object with a string `text`. Null sends the call again and rewrites the
+ * file, so a torn file costs one repeat call instead of failing every later run that reads it, and never replays as
+ * an empty answer.
+ */
+export function readCachedReply(path: string): CachedReply | null {
+  if (!existsSync(path)) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+  return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && typeof (parsed as { text?: unknown }).text === 'string' ? parsed as CachedReply : null;
+}
+
+/** Writes a reply through a temporary file named for this process and a rename, so a reader never sees a partial file under the key. */
+export function writeCachedReply(path: string, reply: unknown): void {
+  const tmp = `${path}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(reply));
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
 export class ChatClient extends BaseChatClient implements ChatLike {
   /**
    * `compatTimeoutMs`: each attempt's deadline for an OpenAI-compatible provider (`compatDeadlineMs` of its URL when unset).
@@ -276,7 +304,8 @@ export class ChatClient extends BaseChatClient implements ChatLike {
   async chat(model: string, prompt: string, opts: ChatOptions): Promise<ChatResultV2> {
     const [provider, name] = model.includes(':') ? [model.slice(0, model.indexOf(':')), model.slice(model.indexOf(':') + 1)] : ['openai', model];
     const path = join(this.cacheRoot, `${chatCacheKey(model, prompt, opts)}.json`);
-    if (!this.options.noCache && existsSync(path)) return { finish: null, usage: null, response_model: null, ...JSON.parse(readFileSync(path, 'utf8')), cached: true, attempt_errors: [] };
+    const hit = this.options.noCache ? null : readCachedReply(path);
+    if (hit) return { finish: null, usage: null, response_model: null, ...hit, cached: true, attempt_errors: [] };
     const compat = sentCompat(model) ? compatCall(model, prompt, opts) : null;
     const url = compat?.url ?? (provider === 'anthropic' ? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com' : process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1');
     const suspended = paidProvider(new URL(url).hostname) ? suspendedCallProblem(model) : null;
@@ -287,7 +316,7 @@ export class ChatClient extends BaseChatClient implements ChatLike {
     for (let attempt = 0; attempt < 5; attempt++) {
       try {
         const r = compat ? await compatChat(compat, this.compatTimeoutMs) : provider === 'anthropic' ? await anthropicChat(name, prompt, opts) : await openaiChat(name, prompt, opts);
-        if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) writeFileSync(path, JSON.stringify(r));
+        if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) writeCachedReply(path, r);
         return { ...r, cached: false, attempt_errors: attemptErrors, ...(compat ? { compat_attempts: compatAttempts } : {}) };
       } catch (e) {
         lastError = e;
