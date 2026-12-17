@@ -52,11 +52,15 @@ in the checkout with a stub and says so in the output. CI runs it on every pull 
 **`doctor`** is the preflight that runs before any lease is reserved. It checks the Bun version against `engines.bun` in
 `package.json` (1.4.4 or later, and it offers to install that version), Python,
 Docker, the CPU architecture, free disk, the default proxy and shim ports, which provider keys are present (never their
-values), the ledger, the pinned dataset hashes for public sets, that every model a campaign resolves is priced, and,
+values, including `PARTICLE_API_KEY`), the selected cells' proxy provider keys (from `cell.providers`, supporting
+`gemini` and `gemini_key_env` and refusing unrecognized entries with `CAMPAIGN_INVALID`, or falling back to campaign
+models), the ledger, the pinned dataset hashes for public sets, that every model a campaign resolves is priced against
+its registered provider host in `PAID_HOSTS` (failing closed on unregistered provider prefixes), and,
 for Ubicloud runs, that the VM executor is the repository's `scripts/ubicloud/ubi-runner.sh` (or a runner `UBI_RUNNER`
 names explicitly), that `UBI_OWNER` tags the VMs, and that a Ubicloud token is present. An unpriced model refuses the run
 before any spend and tells the agent to look up the provider's current list price and register it in
-`CHAT_PRICE_OVERRIDES` in `eval/runner/budget-ledger.ts`.
+`CHAT_PRICE_OVERRIDES` (or the rerank or embedding table) in `eval/runner/budget-ledger.ts`; OpenRouter chat models fail
+closed in static probes with a `provider.max_price` hint instead, while OpenRouter embeddings price statically.
 
 **`plan`** prints the authoritative cell manifest: each cell's system, set, configuration, block, lease and VM size; the
 waves that keep concurrent vCPUs under the daytime cap (128 by default); each block's estimate, hard cap and leases; and
@@ -210,6 +214,14 @@ preregistration.
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
+
+### 2026-12-17: doctor provider-host price probes and cell.providers key checks
+
+The `doctor` paragraph now reflects that `priceProbe` routes each model to its provider's canonical host from `PAID_HOSTS`
+(failing closed on unregistered provider prefixes), that OpenRouter chat models fail closed in static probes with a
+`provider.max_price` hint instead of pointing to `CHAT_PRICE_OVERRIDES` (while OpenRouter embeddings price statically),
+and that `doctor` reports `PARTICLE_API_KEY`, checks selected cells' declared `cell.providers` (including `gemini` and
+`gemini_key_env`), and refuses unrecognized `cell.providers` entries with `CAMPAIGN_INVALID`.
 
 ### 2026-12-01: Archived October headline block
 
