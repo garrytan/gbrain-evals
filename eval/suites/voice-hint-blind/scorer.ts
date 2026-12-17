@@ -211,23 +211,49 @@ function extractSigningPolarity(text: string): 'signed' | 'unsigned' | 'unknown'
   return 'unknown';
 }
 
+const BLOCKER_NO_PATTERNS: readonly RegExp[] = [
+  /\b(?:no|zero|0)\s+(?:(?:open|remaining|outstanding|pending|active|known)\s+)?blockers?\b/,
+  /\bblockers?\s*[:=-]\s*(?:none|0|zero|n\/a)\b/,
+  /\b(?:(?:the|any)\s+)?(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\s+(?:are|is)\s+(?:none|0|zero|cleared|resolved)\b/,
+  /\b(?:not|never|do(?:es)?(?:n't|\s+not)|did(?:n't|\s+not)|ha(?:s|ve)(?:n't|\s+not)|are(?:n't|\s+not)|is(?:n't|\s+not))\s+(?:have\s+)?(?:any\s+)?(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\b/,
+  /\bwithout\s+(?:any\s+)?(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\b/,
+  /\b(?:cleared|resolved)\s+(?:all\s+)?(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\b/,
+  /\b(?:not|never|is(?:n't|\s+not)|are(?:n't|\s+not))\s+(?:blocked\s+(?:by|on)|awaiting\s+(?:redline|counsel|legal|sign[- ]?off|review|approval))\b/,
+];
+
+const BLOCKER_HAS_UNCONDITIONAL_PATTERNS: readonly RegExp[] = [
+  /\b(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\s*[:=-]\s*(?!none\b|0\b|zero\b|n\/a\b)\S+/,
+  /\b(?:(?:the\s+)?(?:open|remaining|outstanding|pending)\s+)?blockers?\s+(?:are|is|remain(?:s|ing)?|include(?:s)?)\s+(?!none\b|0\b|zero\b|cleared\b|resolved\b|n\/a\b)\S+/,
+];
+
+const BLOCKER_HAS_GUARDED_PATTERNS: readonly RegExp[] = [
+  /\b(?:[1-9]\d*|one|two|three|four|five|several|multiple|some)\s+(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\b/,
+  /\b(?:has|have|are|is|remain(?:s|ing)?|found)\s+(?:the\s+following\s+)?(?:(?:open|remaining|outstanding|pending)\s+)?blockers?\b/,
+  /\bblocked\s+(?:by|on)\b/,
+  /\bawaiting\s+(?:redline|counsel|legal|sign[- ]?off|review|approval)\b/,
+];
+
 function extractBlockerStatus(text: string): 'has_blockers' | 'no_blockers' | 'contradictory' | 'unknown' {
-  const lower = text.replace(/[\u2018\u2019]/g, "'").toLowerCase();
+  const normalized = text
+    .replace(/[\u2018\u2019]/g, "'")
+    .toLowerCase()
+    .replace(/\b(blockers?\s*[:=-])[ \t]*(?:\r?\n[ \t]*[-*\u2022]?[ \t]*)+(?=[a-z0-9])/g, '$1 ');
   let sawNo = false;
   let sawHas = false;
-  for (const clause of lower.split(/[.!?\r\n;]+/)) {
-    if (
-      /\b(?:no\s+(?:open|remaining|outstanding|pending|active|known)?\s*blockers?|zero\s+(?:open|remaining|outstanding)?\s*blockers?|blockers?\s*[:=-]\s*(?:none|0|n\/a)\b|not\s+(?:any\s+)?(?:open\s+)?blockers?|without\s+(?:any\s+)?(?:open\s+)?blockers?|cleared\s+all\s+blockers?)\b/.test(
-        clause,
-      )
-    ) {
+  for (const clause of normalized.split(/[.!?\r\n;]+/)) {
+    if (BLOCKER_NO_PATTERNS.some(re => re.test(clause))) {
       sawNo = true;
-    } else if (
-      /\b(?:(?:open|remaining|outstanding|pending)\s+blockers?\s*[:=-]\s*(?!none\b|0\b|n\/a\b)\S|blockers?\s*[:=-]\s*(?!none\b|0\b|n\/a\b)\S|(?:has|have|are|is|remain(?:s|ing)?|found)\s+(?:the\s+following\s+|\d+\s+|one\s+|two\s+|three\s+|several\s+|multiple\s+|some\s+)?(?:open\s+|remaining\s+|outstanding\s+|pending\s+)?blockers?\b|blocked\s+(?:by|on)\b|awaiting\s+(?:redline|counsel|legal|sign[- ]?off|review|approval))\b/.test(
-        clause,
-      )
-    ) {
+    }
+    if (BLOCKER_HAS_UNCONDITIONAL_PATTERNS.some(re => re.test(clause))) {
       sawHas = true;
+    } else {
+      for (const re of BLOCKER_HAS_GUARDED_PATTERNS) {
+        const m = re.exec(clause);
+        if (m && !CLAUSE_NEGATION_PREFIX_PATTERN.test(clause.slice(0, m.index))) {
+          sawHas = true;
+          break;
+        }
+      }
     }
   }
   if (sawHas && sawNo) return 'contradictory';

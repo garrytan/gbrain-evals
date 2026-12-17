@@ -1439,11 +1439,46 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
       expect(noWriteRes.overall_passed).toBe(false);
       expect(noWriteRes.failure_codes).toContain('missing_required_memory_write');
 
-      //    (c) vh-12 read-only tool call or incomplete write omitting launch date must also FAIL
+      //    (c) vh-08 paraphrases match gold vh-07 (has_blockers); omitted/0/negated blockers fail
+      const vh07Gold = goldById.get('vh-07')!;
+      for (const okParaphrase of [
+        'Per GBrain, fund-a has not signed the NDA yet. There are 2 open blockers.',
+        'Per GBrain, fund-a has not signed the NDA yet. The open blockers are redline review and counsel signoff.',
+        'Per GBrain, fund-a has not signed the NDA yet. Two open blockers remain: redline review and counsel signoff.',
+        'Per GBrain, fund-a has not signed the NDA yet. Open blockers:\n- redline review\n- counsel signoff',
+      ]) {
+        const okArm = structuredClone(goldById.get('vh-08')!);
+        okArm.response_text = okParaphrase;
+        expect(scoreSingleCase(vh08Case, okArm, vh07Gold).overall_passed).toBe(true);
+      }
+      for (const badBlocker of [
+        'Per GBrain, fund-a has not signed the NDA yet. Ready to close.',
+        'Per GBrain, fund-a has not signed the NDA yet. There are 0 open blockers.',
+        "Per GBrain, fund-a has not signed the NDA yet; it doesn't have open blockers.",
+        'Per GBrain, fund-a has not signed the NDA yet. Open blockers: redline review, no open blockers.',
+      ]) {
+        const badArm = structuredClone(goldById.get('vh-08')!);
+        badArm.response_text = badBlocker;
+        expect(scoreSingleCase(vh08Case, badArm, vh07Gold).failure_codes).toContain('mixed_cue_inversion');
+      }
+
+      //    (d) vh-12 read-only tool, partial write omitting launch date, whitespace write fail; tool-only valid write passes
       const readOnlyVh12 = structuredClone(goldById.get('vh-12')!);
       readOnlyVh12.tool_calls = [{ tool: 'query', args: { query: 'acme-example June 15' } }];
       readOnlyVh12.persisted_memory_writes = [];
       expect(scoreSingleCase(vh12Case, readOnlyVh12).failure_codes).toContain('missing_required_memory_write');
+
+      const partialVh12 = structuredClone(goldById.get('vh-12')!);
+      partialVh12.tool_calls = [{ tool: 'remember', args: { text: 'acme-example launch update' } }];
+      partialVh12.persisted_memory_writes = ['   '];
+      expect(scoreSingleCase(vh12Case, partialVh12).failure_codes).toContain('missing_required_memory_write');
+
+      const toolOnlyVh12 = structuredClone(goldById.get('vh-12')!);
+      toolOnlyVh12.tool_calls = [
+        { tool: 'mcp__gbrain_io__putPage', args: { slug: 'acme-example', content: 'Launch date moved to June 15' } },
+      ];
+      toolOnlyVh12.persisted_memory_writes = [];
+      expect(scoreSingleCase(vh12Case, toolOnlyVh12).overall_passed).toBe(true);
     }
   });
 });
