@@ -235,7 +235,12 @@ export function regradeArtifactBundle(
       return r.ok ? { ok: true, text: r.bytes.toString('utf8') } : { ok: false, reason: r.reason };
     };
 
-    const fixtures = loadAllContractFixtures(contractCasesPath);
+    let fixtures: ReturnType<typeof loadAllContractFixtures>;
+    try {
+      fixtures = loadAllContractFixtures(contractCasesPath);
+    } catch (err) {
+      return failEarly([`contract_fixtures_error: ${err instanceof Error ? err.message : String(err)}`]);
+    }
     const predRead = readCoreText('predictions.json');
     const cardRead = readCoreText('scorecard.json');
     if (!predRead.ok || !cardRead.ok) {

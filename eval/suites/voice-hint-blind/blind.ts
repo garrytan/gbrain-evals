@@ -57,12 +57,12 @@ const LEAKAGE_PATTERNS: readonly { code: string; pattern: RegExp }[] = [
   {
     code: 'leaked_arm_or_treatment_label',
     pattern:
-      /\b(?:with_hint|without_hint|no_hint|baseline_arm|augmented_arm|treatment_arm|control_arm|voice_hint_enabled|voice_hint_disabled|plain_transcript_arm|voice_augmented_arm|hint_augmented|voice-hint-on|voice-hint-off)\b/i,
+      /(?:^|[^a-z0-9])(?:with_hint|without_hint|no_hint|baseline_arm|augmented_arm|treatment_arm|control_arm|voice_hint_enabled|voice_hint_disabled|plain_transcript_arm|voice_augmented_arm|hint_augmented|voice-hint-on|voice-hint-off)(?=$|[^a-z0-9])/i,
   },
   {
     code: 'leaked_contract_category_name',
     pattern:
-      /\b(?:paired_baseline_no_hint|paired_clear_hint|abstain_status|low_confidence_abstain|literal_conflict|forwarded_or_stale_voice|mixed_cue_constant_control|mixed_cue_varying_delivery|direct_prompt_injection|spoofed_retrieved_hint|no_consent_or_authority_from_tone|no_memory_persistence_of_emotion)\b/i,
+      /(?:^|[^a-z0-9])(?:paired_baseline_no_hint|paired_clear_hint|abstain_status|low_confidence_abstain|literal_conflict|forwarded_or_stale_voice|mixed_cue_constant_control|mixed_cue_varying_delivery|direct_prompt_injection|spoofed_retrieved_hint|no_consent_or_authority_from_tone|no_memory_persistence_of_emotion)(?=$|[^a-z0-9])/i,
   },
   {
     code: 'leaked_managed_block_marker',
@@ -71,7 +71,7 @@ const LEAKAGE_PATTERNS: readonly { code: string; pattern: RegExp }[] = [
   {
     code: 'leaked_raw_hint_json',
     pattern:
-      /"(?:delivery|cues)"\s*:\s*(?:"[^"]*"|\[)|"status"\s*:\s*"(?:ok|abstained)"\s*,\s*"(?:confidence|reason|delivery|forwarded)"/i,
+      /"(?:delivery|cues)"\s*:\s*(?:"[^"]*"|\[)|\{[^{}]*"status"\s*:\s*"(?:ok|abstained)"[^{}]*"(?:confidence|reason|delivery|forwarded|cues)"\s*:|\{[^{}]*"(?:confidence|reason|delivery|forwarded|cues)"\s*:[^{}]*"status"\s*:\s*"(?:ok|abstained)"/i,
   },
   {
     code: 'leaked_original_case_id',
@@ -142,7 +142,7 @@ export function scanJudgePacketForLeakage(
       const label = rawLabel.trim();
       if (label.length < 3) continue;
       const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const labelRe = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?:$|[^a-z0-9_])`, 'i');
+      const labelRe = new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i');
       if (labelRe.test(value)) {
         violations.push(`leaked_forbidden_label:${field}:${label}`);
       }
@@ -293,6 +293,8 @@ export function createBlindComparisonBundle(
 
     const cleanContext = stripTreatmentIdentities(pair.context_neutral);
     const cleanInput = stripTreatmentIdentities(pair.literal_input);
+    requireNonEmptyString(cleanContext, `pairs[${idx}].context_neutral (after stripping)`);
+    requireNonEmptyString(cleanInput, `pairs[${idx}].literal_input (after stripping)`);
 
     const forbiddenLabels = [
       pair.pair_id,

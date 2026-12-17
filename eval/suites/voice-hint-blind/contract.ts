@@ -299,8 +299,10 @@ export function evaluateHostVoiceProvenanceGate(
   const dmEligible = transport.is_direct_message === true && transport.is_forum_topic !== true;
   const topicEligible =
     transport.is_forum_topic === true &&
+    transport.is_direct_message !== true &&
     typeof transport.topic_id === 'number' &&
     Number.isInteger(transport.topic_id) &&
+    transport.topic_id > 0 &&
     allowedTopics.includes(transport.topic_id);
   if (!dmEligible && !topicEligible) {
     reasons.push(transport.is_forum_topic ? 'forum_topic_not_opted_in' : 'scope_not_opted_in');
@@ -363,7 +365,7 @@ export function evaluateHostVoiceProvenanceGate(
       }
       if (
         (item.filePath && RAW_AUDIO_FILE_PATTERN.test(item.filePath)) ||
-        (item.mimeType && /^audio\//i.test(item.mimeType))
+        (typeof item.mimeType === 'string' && /^audio\//i.test(item.mimeType.trim()))
       ) {
         hasRawAudioArtifact = true;
       }
