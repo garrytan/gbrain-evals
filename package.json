@@ -62,7 +62,8 @@
     "eval:beliefs:smoke": "bun eval/workload-suites/cli.ts beliefs --smoke",
     "eval:beliefs:dry": "bun eval/workload-suites/cli.ts beliefs --dry-run",
     "eval:workload-suites": "bun eval/workload-suites/cli.ts all",
-    "eval:directness-correctness": "bun eval/suites/directness-correctness/cli.ts"
+    "eval:directness-correctness": "bun eval/suites/directness-correctness/cli.ts",
+    "eval:voice-hint-blind": "bun eval/suites/voice-hint-blind/cli.ts"
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.122.0",

@@ -41,6 +41,10 @@ import { DEFAULT_DATASET_PATH as FIXED_CARD_DATASET_PATH, FixedCardDatasetValida
 import { DEFAULT_FIXTURE_DIR as HARNESS_LOADING_FIXTURE_DIR, FixtureValidationError as HarnessLoadingFixtureValidationError, loadFixture as loadHarnessLoadingFixture } from './harness-loading-registry.ts';
 import { STAGE0B_FIXTURE_DIR as HARNESS_LOADING_V2_FIXTURE_DIR } from './harness-loading-v2.ts';
 import { DEFAULT_DATASET_PATH as DIRECTNESS_CORRECTNESS_DATASET_PATH, DirectnessPackValidationError, loadDirectnessCorrectnessPack } from '../suites/directness-correctness/loader.ts';
+import { DEFAULT_CONTRACT_CASES_PATH as VOICE_HINT_CONTRACT_CASES_PATH, VoiceHintFixtureError, loadAllContractFixtures as loadVoiceHintContractFixtures } from '../suites/voice-hint-blind/fixtures.ts';
+import { RAW_AUDIO_FILE_PATTERN as VOICE_HINT_RAW_AUDIO_PATTERN } from '../suites/voice-hint-blind/contract.ts';
+import { runVoiceHintBlindSelftest } from '../suites/voice-hint-blind/selftest.ts';
+import { VOICE_HINT_UNSEEN_PACK_SCHEMA, VOICE_HINT_UNSEEN_SEAL_SCHEMA } from '../suites/voice-hint-blind/types.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -418,8 +422,153 @@ export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET
   return { check: 'directness-correctness', failures, warnings: [] };
 }
 
+// ─── 15. voice-hint-blind ───────────────────────────────────────────
+
+function containsPrivateUnseenPack(root: unknown): boolean {
+  const stack: unknown[] = [root];
+  const seen = new Set<unknown>();
+  while (stack.length > 0) {
+    const curr = stack.pop();
+    if (!curr || typeof curr !== 'object' || seen.has(curr)) continue;
+    seen.add(curr);
+    if (Array.isArray(curr)) {
+      for (const item of curr) stack.push(item);
+      continue;
+    }
+    const rec = curr as Record<string, unknown>;
+    if (rec.schema === VOICE_HINT_UNSEEN_PACK_SCHEMA) return true;
+    const isExemptSeal =
+      rec.schema === VOICE_HINT_UNSEEN_SEAL_SCHEMA &&
+      rec.visibility === 'private-custody-only' &&
+      !('cases' in rec);
+    const isExemptDirectnessScorecard =
+      rec.schema === 'gbrain-evals/directness-correctness-scorecard/v1' &&
+      rec.visibility === 'private-opt-in' &&
+      rec.redacted === true &&
+      !('corpus' in rec) &&
+      !('questions' in rec);
+    if (
+      !isExemptSeal &&
+      !isExemptDirectnessScorecard &&
+      (rec.visibility === 'private-custody-only' || rec.visibility === 'private-opt-in')
+    ) {
+      return true;
+    }
+    for (const v of Object.values(rec)) stack.push(v);
+  }
+  return false;
+}
+
+export function checkVoiceHintBlind(
+  contractPath = VOICE_HINT_CONTRACT_CASES_PATH,
+  suiteDir = join(REPO_ROOT, 'eval/suites/voice-hint-blind'),
+  extraDirs?: readonly string[],
+): CheckResult {
+  const failures: string[] = [];
+  try {
+    loadVoiceHintContractFixtures(contractPath);
+  } catch (err) {
+    if (err instanceof VoiceHintFixtureError) {
+      failures.push(...err.problems);
+    } else {
+      failures.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+  const hasPackMarker = (raw: string) =>
+    raw.includes('private-custody-only') ||
+    raw.includes('private-opt-in') ||
+    raw.includes(VOICE_HINT_UNSEEN_PACK_SCHEMA);
+
+  const scanForDisallowedPack = (
+    rootDir: string,
+    labelPrefix: string,
+    strictSuite: boolean,
+  ): void => {
+    if (!existsSync(rootDir)) return;
+    const scanDir = (dir: string, relPrefix: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const full = join(dir, entry.name);
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (entry.isSymbolicLink()) {
+          if (strictSuite) failures.push(`symlink forbidden under ${labelPrefix}/${rel}`);
+          continue;
+        }
+        if (entry.isDirectory()) {
+          scanDir(full, rel);
+          continue;
+        }
+        if (strictSuite && VOICE_HINT_RAW_AUDIO_PATTERN.test(entry.name)) {
+          failures.push(`raw audio file committed under ${labelPrefix}/${rel}`);
+        }
+        const lowerName = entry.name.toLowerCase();
+        if (!lowerName.endsWith('.json') && !lowerName.endsWith('.jsonl') && !lowerName.endsWith('.ndjson')) continue;
+        let raw: string;
+        try {
+          raw = readFileSync(full, 'utf8');
+        } catch (err) {
+          if (strictSuite) {
+            failures.push(`invalid or unreadable JSON/JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          continue;
+        }
+        const markerHit = hasPackMarker(raw);
+        if (!strictSuite && !markerHit) continue;
+        if (lowerName.endsWith('.json')) {
+          try {
+            if (containsPrivateUnseenPack(JSON.parse(raw))) {
+              failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
+            }
+          } catch (err) {
+            if (strictSuite || markerHit) {
+              failures.push(`invalid or unreadable JSON file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }
+        } else {
+          for (const line of raw.split('\n').map(l => l.trim()).filter(Boolean)) {
+            try {
+              if (containsPrivateUnseenPack(JSON.parse(line))) {
+                failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
+                break;
+              }
+            } catch (err) {
+              if (strictSuite || hasPackMarker(line)) {
+                failures.push(`invalid or unreadable JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+                break;
+              }
+            }
+          }
+        }
+      }
+    };
+    scanDir(rootDir, '');
+  };
+
+  scanForDisallowedPack(suiteDir, 'eval/suites/voice-hint-blind', true);
+  const dirsToScan =
+    extraDirs ??
+    (suiteDir === join(REPO_ROOT, 'eval/suites/voice-hint-blind')
+      ? [join(REPO_ROOT, 'eval/data'), join(REPO_ROOT, 'eval/results'), join(REPO_ROOT, 'docs/benchmarks')]
+      : []);
+  for (const extraDir of dirsToScan) {
+    const label = relative(REPO_ROOT, extraDir) || extraDir;
+    scanForDisallowedPack(extraDir, label, false);
+  }
+
+  try {
+    const selftest = runVoiceHintBlindSelftest();
+    if (!selftest.ok) {
+      for (const c of selftest.checks.filter(x => !x.passed)) {
+        failures.push(`selftest failed [${c.id}]: ${c.detail}`);
+      }
+    }
+  } catch (err) {
+    failures.push(`selftest threw error: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  return { check: 'voice-hint-blind', failures, warnings: [] };
+}
+
 export function runAllChecks(): CheckResult[] {
-  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry(), checkHarnessLoadingRegistryV2(), checkDirectnessCorrectness()];
+  return [checkSyntheticV1(), checkAmaraLife(), checkQrels(), checkBaseline(), checkMultimodalFixtures(), checkGold(), checkMessyCompany(), checkSkilloptMethod('v1'), checkSkilloptMethod('v2'), checkSkilloptMethod('v3'), checkNegationPairs(), checkIdfVetoDedup(), checkSessionStartMemory(), checkFixedCardSynthesize(), checkHarnessLoadingRegistry(), checkHarnessLoadingRegistryV2(), checkDirectnessCorrectness(), checkVoiceHintBlind()];
 }
 
 if (import.meta.main) {

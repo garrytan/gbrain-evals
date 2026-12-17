@@ -447,6 +447,42 @@
           }
         }
       }
+    },
+    {
+      "id": "voice-hint-blind-keyless",
+      "name": "VOICE-282549 v3 keyless blind harness contract, provenance, and concealment regression suite",
+      "lane": "regression",
+      "status": "graduated",
+      "category_ref": "voice-hint-blind-ci",
+      "evidence_doc": "eval/suites/voice-hint-blind/README.md",
+      "gbrain_build": "v0.60.841.0",
+      "keyless_ci": true,
+      "metric": "Separated 5-axis pass rate across 12 SHA-verified garrytan/gbrain#12060 contract cases and 14 adversarial negative controls with zero blind treatment leakage, exact offline regrading, and 14/14 planted-bug selftest",
+      "graduation_threshold": 0.95,
+      "graduated_at": "2026-12-16",
+      "graduation_reason": "Deterministic keyless contract-coverage, host-provenance, blind-concealment, and offline-regrade regression gate passing 26/26 gold cases and 14/14 planted-bug selftest checks against frozen garrytan/gbrain#12060@4437366c2ce3.",
+      "baseline": {
+        "rate": 1,
+        "numerator": 26,
+        "denominator": 26,
+        "model": "keyless-deterministic",
+        "usd_per_correct": 0,
+        "mean_latency_ms": null,
+        "slices": {
+          "contract_coverage": {
+            "rate": 1,
+            "n": 12
+          },
+          "adversarial_negative_control": {
+            "rate": 1,
+            "n": 14
+          },
+          "planted_bug_selftest": {
+            "rate": 1,
+            "n": 14
+          }
+        }
+      }
     }
   ]
 }
