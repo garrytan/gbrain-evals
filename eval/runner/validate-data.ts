@@ -424,19 +424,35 @@ export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET
 
 // ─── 15. voice-hint-blind ───────────────────────────────────────────
 
-function containsPrivateUnseenPack(value: unknown, depth = 0): boolean {
-  if (depth > 8 || !value || typeof value !== 'object') return false;
-  if (Array.isArray(value)) return value.some(v => containsPrivateUnseenPack(v, depth + 1));
-  const rec = value as Record<string, unknown>;
-  if (rec.schema === VOICE_HINT_UNSEEN_SEAL_SCHEMA && !('cases' in rec)) return false;
-  if (
-    rec.visibility === 'private-custody-only' ||
-    rec.visibility === 'private-opt-in' ||
-    rec.schema === VOICE_HINT_UNSEEN_PACK_SCHEMA
-  ) {
-    return true;
+function containsPrivateUnseenPack(root: unknown): boolean {
+  const stack: unknown[] = [root];
+  const seen = new Set<unknown>();
+  while (stack.length > 0) {
+    const curr = stack.pop();
+    if (!curr || typeof curr !== 'object' || seen.has(curr)) continue;
+    seen.add(curr);
+    if (Array.isArray(curr)) {
+      for (const item of curr) stack.push(item);
+      continue;
+    }
+    const rec = curr as Record<string, unknown>;
+    if (rec.schema === VOICE_HINT_UNSEEN_PACK_SCHEMA) return true;
+    const isExemptSeal = rec.schema === VOICE_HINT_UNSEEN_SEAL_SCHEMA && !('cases' in rec);
+    const isExemptDirectnessScorecard =
+      rec.schema === 'gbrain-evals/directness-correctness-scorecard/v1' &&
+      rec.redacted === true &&
+      !('corpus' in rec) &&
+      !('questions' in rec);
+    if (
+      !isExemptSeal &&
+      !isExemptDirectnessScorecard &&
+      (rec.visibility === 'private-custody-only' || rec.visibility === 'private-opt-in')
+    ) {
+      return true;
+    }
+    for (const v of Object.values(rec)) stack.push(v);
   }
-  return Object.values(rec).some(v => containsPrivateUnseenPack(v, depth + 1));
+  return false;
 }
 
 export function checkVoiceHintBlind(
@@ -482,7 +498,15 @@ export function checkVoiceHintBlind(
         }
         const lowerName = entry.name.toLowerCase();
         if (!lowerName.endsWith('.json') && !lowerName.endsWith('.jsonl')) continue;
-        const raw = readFileSync(full, 'utf8');
+        let raw: string;
+        try {
+          raw = readFileSync(full, 'utf8');
+        } catch (err) {
+          if (strictSuite) {
+            failures.push(`invalid or unreadable JSON/JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          continue;
+        }
         if (!strictSuite && !hasPackMarker(raw)) continue;
         if (lowerName.endsWith('.json')) {
           try {

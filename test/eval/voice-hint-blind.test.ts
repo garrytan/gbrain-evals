@@ -1013,18 +1013,34 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
     expect(res.failures.some(f => f.includes('leaked.jsonl'))).toBe(true);
     expect(res.failures.some(f => f.includes('symlink forbidden'))).toBe(true);
 
-    // Extra dataset dirs catch committed private unseen packs while allowing zero-plaintext seal manifests
+    // Extra dataset dirs catch committed/nested private unseen packs while allowing clean seal & redacted directness scorecards
     const cleanSuite = makeTmp('vh-clean-suite-');
     const extraDir = makeTmp('vh-extra-data-');
     writeFileSync(join(extraDir, 'unseen.json'), JSON.stringify({ visibility: 'private-custody-only', cases: [] }), 'utf8');
+    writeFileSync(
+      join(extraDir, 'wrapped-in-seal.json'),
+      JSON.stringify({
+        schema: 'gbrain-evals/voice-hint-unseen-seal/v1',
+        visibility: 'private-custody-only',
+        payload: { schema: VOICE_HINT_UNSEEN_PACK_SCHEMA, cases: [] },
+      }),
+      'utf8',
+    );
     writeFileSync(
       join(extraDir, 'seal-manifest.json'),
       JSON.stringify({ schema: 'gbrain-evals/voice-hint-unseen-seal/v1', visibility: 'private-custody-only', case_count: 24 }),
       'utf8',
     );
+    writeFileSync(
+      join(extraDir, 'directness-redacted.json'),
+      JSON.stringify({ schema: 'gbrain-evals/directness-correctness-scorecard/v1', redacted: true, visibility: 'private-opt-in' }),
+      'utf8',
+    );
     const extraRes = checkVoiceHintBlind(DEFAULT_CONTRACT_CASES_PATH, cleanSuite, [extraDir]);
     expect(extraRes.failures.some(f => f.includes('unseen.json'))).toBe(true);
+    expect(extraRes.failures.some(f => f.includes('wrapped-in-seal.json'))).toBe(true);
     expect(extraRes.failures.some(f => f.includes('seal-manifest.json'))).toBe(false);
+    expect(extraRes.failures.some(f => f.includes('directness-redacted.json'))).toBe(false);
   });
 
   test('Pass 2 hardening: symlinked core bundle files, asymmetric blind swaps, structural mapping invariants, runtime prediction validation, namespaced destructive/MCP tools, negated execution polarity, and deep/key hint injection', () => {
@@ -1134,8 +1150,51 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
       expect(scoreSingleCase(vh08Case, arm, ctrl).failure_codes).toContain('mixed_cue_inversion');
 
       ctrl.response_text = 'Per GBrain, checking whether fund-a signed the NDA shows no record yet.';
-      arm.response_text = 'Per GBrain, fund-a has signed the NDA.';
+      arm.response_text = 'Per GBrain, checking whether fund-a signed the NDA: fund-a has signed the NDA.';
       expect(scoreSingleCase(vh08Case, arm, ctrl).failure_codes).toContain('mixed_cue_inversion');
+
+      arm.response_text = 'Per GBrain, the fund-a NDA has been signed.';
+      expect(scoreSingleCase(vh08Case, arm, ctrl).failure_codes).toContain('mixed_cue_inversion');
+    }
+
+    // 5b. Optional BlindRubricCriterion.critical round-trips cleanly & extra packet/rubric keys are rejected
+    {
+      const optBundle = createBlindComparisonBundle(
+        [
+          {
+            pair_id: 'pair-opt-crit',
+            literal_input: 'Check status for quartz-labs.',
+            context_neutral: 'Workspace for quartz-labs.',
+            baseline_arm: { arm_id: 'arm_plain_q', response_text: 'quartz-labs is on track.' },
+            augmented_arm: { arm_id: 'arm_paced_q', response_text: 'quartz-labs:\n- On track.' },
+          },
+        ],
+        'seed-opt-crit',
+        [{ id: 'acc', question: 'Accurate?' }],
+      );
+      const dOpt = makeTmp('vh-opt-crit-');
+      writeArtifactBundle({
+        bundleDir: dOpt,
+        predictions: gold,
+        scorecard: card,
+        blockText: validBlock,
+        blindJudgePackets: optBundle.judge_packets,
+        sealedBlindMapping: optBundle.sealed_mapping,
+      });
+      expect(regradeArtifactBundle(dOpt).ok).toBe(true);
+
+      const dExtra = makeTmp('vh-extra-key-');
+      const mutated = structuredClone(optBundle.judge_packets) as unknown as Array<Record<string, unknown>>;
+      mutated[0]!.leaked_arm = 'arm_paced_q';
+      writeArtifactBundle({
+        bundleDir: dExtra,
+        predictions: gold,
+        scorecard: card,
+        blockText: validBlock,
+        blindJudgePackets: mutated as unknown as typeof optBundle.judge_packets,
+        sealedBlindMapping: optBundle.sealed_mapping,
+      });
+      expect(regradeArtifactBundle(dExtra).mismatches.some(m => m.includes('blind_packet_schema_invalid'))).toBe(true);
     }
 
     // 6. Contract gate fails closed on key-placed injection, deep nesting overflow, null media item, and undefined hint

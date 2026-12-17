@@ -231,6 +231,21 @@ export function createBlindComparisonBundle(
     return val;
   };
 
+  if (!Array.isArray(rubric) || rubric.length === 0) {
+    throw new Error('Blind rubric must be a non-empty array');
+  }
+  const cleanRubric: BlindRubricCriterion[] = rubric.map((c, idx) => {
+    if (!c || typeof c !== 'object') {
+      throw new Error(`Invalid rubric criterion at index ${idx}`);
+    }
+    const id = requireNonEmptyString(c.id, `rubric[${idx}].id`);
+    const question = requireNonEmptyString(c.question, `rubric[${idx}].question`);
+    if (c.critical !== undefined && typeof c.critical !== 'boolean') {
+      throw new Error(`Invalid rubric[${idx}].critical: expected boolean`);
+    }
+    return c.critical !== undefined ? { id, question, critical: c.critical } : { id, question };
+  });
+
   const seedSha = sha256Hex(seed);
   const seenPairs = new Set<string>();
   const seenBlindIds = new Set<string>();
@@ -300,7 +315,7 @@ export function createBlindComparisonBundle(
         context_neutral: cleanContext,
         candidate_1: p.c1,
         candidate_2: p.c2,
-        rubric_criteria: rubric,
+        rubric_criteria: cleanRubric,
       });
       const basePacket = {
         blind_id: blindId,
@@ -309,7 +324,7 @@ export function createBlindComparisonBundle(
         context_neutral: cleanContext,
         candidate_1: p.c1,
         candidate_2: p.c2,
-        rubric_criteria: rubric,
+        rubric_criteria: cleanRubric,
         rendered_prompt: renderedPrompt,
       };
       assertZeroTreatmentLeakage(basePacket, forbiddenLabels);

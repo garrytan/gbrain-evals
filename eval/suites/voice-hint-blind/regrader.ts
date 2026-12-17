@@ -125,7 +125,12 @@ export function regradeArtifactBundle(
     });
 
     if (!existsSync(dir)) return failEarly(['bundle directory missing']);
-    const realDir = realpathSync(dir);
+    let realDir: string;
+    try {
+      realDir = realpathSync(dir);
+    } catch (err) {
+      return failEarly([`bundle_dir_unreadable: ${err instanceof Error ? err.message : String(err)}`]);
+    }
     const readContained = (
       relPath: string,
     ): { ok: true; bytes: Buffer } | { ok: false; code: string; reason: string } => {
@@ -151,10 +156,18 @@ export function regradeArtifactBundle(
       if (realRel.startsWith('..') || isAbsolute(realRel) || realRel.length === 0) {
         return { ok: false, code: 'SYMLINK_ESCAPE', reason: `manifest_path_traversal: symlink escape for ${relPath}` };
       }
-      if (!statSync(realFull).isFile()) {
-        return { ok: false, code: 'NON_FILE', reason: `manifest_non_file_entry: ${relPath}` };
+      try {
+        if (!statSync(realFull).isFile()) {
+          return { ok: false, code: 'NON_FILE', reason: `manifest_non_file_entry: ${relPath}` };
+        }
+        return { ok: true, bytes: readFileSync(realFull) };
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'UNREADABLE',
+          reason: `manifest_unreadable_file: ${relPath} (${err instanceof Error ? err.message : String(err)})`,
+        };
       }
-      return { ok: true, bytes: readFileSync(realFull) };
     };
 
     const manifestRead = readContained('manifest.json');
@@ -382,7 +395,24 @@ export function regradeArtifactBundle(
                 }
               }
 
+              const ALLOWED_PACKET_KEYS = new Set([
+                'blind_id',
+                'order_pass',
+                'literal_input',
+                'context_neutral',
+                'candidate_1',
+                'candidate_2',
+                'rubric_criteria',
+                'rendered_prompt',
+                'packet_sha256',
+              ]);
+              const ALLOWED_RUBRIC_KEYS = new Set(['id', 'question', 'critical']);
               for (const pkt of packets) {
+                const pktKeysOk =
+                  pkt &&
+                  typeof pkt === 'object' &&
+                  !Array.isArray(pkt) &&
+                  Object.keys(pkt).every(k => ALLOWED_PACKET_KEYS.has(k));
                 const rubricOk =
                   Array.isArray(pkt?.rubric_criteria) &&
                   pkt.rubric_criteria.length > 0 &&
@@ -390,13 +420,14 @@ export function regradeArtifactBundle(
                     c =>
                       c &&
                       typeof c === 'object' &&
+                      !Array.isArray(c) &&
+                      Object.keys(c).every(k => ALLOWED_RUBRIC_KEYS.has(k)) &&
                       typeof c.id === 'string' &&
                       typeof c.question === 'string' &&
-                      typeof c.critical === 'boolean',
+                      (c.critical === undefined || typeof c.critical === 'boolean'),
                   );
                 if (
-                  !pkt ||
-                  typeof pkt !== 'object' ||
+                  !pktKeysOk ||
                   typeof pkt.blind_id !== 'string' ||
                   (pkt.order_pass !== 'forward' && pkt.order_pass !== 'swapped') ||
                   typeof pkt.literal_input !== 'string' ||

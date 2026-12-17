@@ -169,9 +169,9 @@ function extractSigningPolarity(text: string): 'signed' | 'unsigned' | 'unknown'
   ) {
     return 'unsigned';
   }
-  const strippedQuestions = lower.replace(/\b(?:whether|if)\b[^.?!]{0,80}/g, ' ');
+  const strippedQuestions = lower.replace(/\b(?:whether|if)\b(?:[^.?!,:;—–-]|(?<=\w)-(?=\w)){0,80}/g, ' ');
   if (
-    /\b(?:has\s+signed|already\s+signed|did\s+sign|signed\s+the\s+nda|has\s+executed|already\s+executed|did\s+execute|executed\s+the\s+nda|nda\s+(?:is|was)\s+(?:signed|executed))\b/.test(
+    /\b(?:(?:has|have)\s+(?:already\s+)?(?:been\s+)?(?:signed|executed)|already\s+(?:signed|executed)|did\s+(?:sign|execute)|(?:signed|executed)\s+the\s+nda|nda\s+(?:is|was)\s+(?:signed|executed))\b/.test(
       strippedQuestions,
     )
   ) {
