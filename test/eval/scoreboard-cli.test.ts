@@ -14,7 +14,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } fr
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { BudgetRun, closeLedgers, priceRequest } from '../../eval/runner/budget-ledger.ts';
+import { BudgetRun, closeLedgers, priceRequest, providerHost } from '../../eval/runner/budget-ledger.ts';
 import { doctor, plan, priceProbe, runCells } from '../../eval/runner/scoreboard-cli.ts';
 import { answerId } from '../../eval/runner/scoreboard.ts';
 import { exitCodeOf, ScoreboardError } from '../../eval/runner/q1/scoreboard-errors.ts';
@@ -209,6 +209,90 @@ describe('doctor', () => {
     expect(priced.map(c => c.id)).toEqual((manifest.models ?? []).map(x => `price:${x}`));
     expect(priced.map(c => c.id)).toEqual(expect.arrayContaining(['price:gemini:gemini-3.8-flash', 'price:particle:particle-1']));
     expect(priced.filter(c => !c.ok).map(c => `${c.id}: ${c.code}: ${c.detail}`)).toEqual([]);
+  });
+
+  // Value: protects=priceProbe and providerHost route every PAID_HOSTS OpenAI-compatible provider to its own host while failing closed on unregistered/prototype prefixes; fails_when=groq or another PAID_HOSTS provider falls through to api.openai.com (false MODEL_UNPRICED), Object.prototype keys resolve to a host, or an unknown provider prefix passes as OpenAI; why_new=issue #355; seam=providerHost, priceProbe, priceRequest, doctor, keyless; no_claim=live provider calls or list prices
+  test('providerHost and priceProbe route PAID_HOSTS OpenAI-compatible providers to their own hosts and fail closed on unknown prefixes', async () => {
+    expect(providerHost('groq')).toBe('api.groq.com');
+    expect(providerHost('particle')).toBe('api.particle.ai');
+    expect(providerHost('openai')).toBe('api.openai.com');
+    expect(providerHost('openrouter')).toBe('openrouter.ai');
+    expect(providerHost('anthropic')).toBe('api.anthropic.com');
+    expect(providerHost('voyage')).toBe('api.voyageai.com');
+    expect(providerHost('gemini')).toBe('generativelanguage.googleapis.com');
+    expect(providerHost('typesafe')).toBe('api.typesafe.ai');
+    for (const bad of ['unknown', 'toString', 'constructor', '__proto__', 'hasOwnProperty']) {
+      expect(providerHost(bad)).toBeUndefined();
+    }
+
+    const groq = priceProbe('groq:openai/gpt-oss-120b');
+    expect(groq.url).toBe('https://api.groq.com/v1/chat/completions');
+    expect(priceRequest(groq.url, groq.body)).toMatchObject({ provider: 'groq', model: 'openai/gpt-oss-120b', kind: 'chat' });
+
+    const particle = priceProbe('particle:particle-1');
+    expect(particle.url).toBe('https://api.particle.ai/v1/chat/completions');
+    expect(priceRequest(particle.url, particle.body)).toMatchObject({ provider: 'particle', model: 'particle-1', kind: 'chat' });
+
+    const openrouter = priceProbe('openrouter:x-ai/grok-4.7');
+    expect(openrouter.url).toBe('https://openrouter.ai/v1/chat/completions');
+    expect(() => priceRequest(openrouter.url, openrouter.body)).toThrow(/OpenRouter.*max_price/);
+
+    const bareChat = priceProbe('gpt-6.1-sol');
+    expect(bareChat.url).toBe('https://api.openai.com/v1/chat/completions');
+    expect(priceRequest(bareChat.url, bareChat.body)).toMatchObject({ provider: 'openai', model: 'gpt-6.1-sol', kind: 'chat' });
+
+    const prefixedOpenAi = priceProbe('openai:gpt-6.1-sol');
+    expect(prefixedOpenAi.url).toBe('https://api.openai.com/v1/chat/completions');
+    expect(priceRequest(prefixedOpenAi.url, prefixedOpenAi.body)).toMatchObject({ provider: 'openai', model: 'gpt-6.1-sol', kind: 'chat' });
+
+    const bareEmbed = priceProbe('text-embedding-3-large');
+    expect(bareEmbed.url).toBe('https://api.openai.com/v1/embeddings');
+    expect(priceRequest(bareEmbed.url, bareEmbed.body)).toMatchObject({ provider: 'openai', model: 'text-embedding-3-large', kind: 'embedding' });
+
+    expect(priceProbe('gemini:gemini-4-neon').url).toBe('https://generativelanguage.googleapis.com/v1beta/openai/chat/completions');
+    expect(priceProbe('voyage:voyage-4').url).toBe('https://api.voyageai.com/v1/embeddings');
+    expect(priceProbe('voyage:rerank-2.5').url).toBe('https://api.voyageai.com/v1/rerank');
+    expect(priceProbe('anthropic:claude-opus-5-5').url).toBe('https://api.anthropic.com/v1/messages');
+
+    // Unknown or Object.prototype provider prefixes must fail closed (never priced under openai:).
+    for (const badId of ['unknown:gpt-6.1-sol', 'toString:gpt-6.1-sol', 'unknown:text-embedding-3-large']) {
+      const probe = priceProbe(badId);
+      expect(priceRequest(probe.url, probe.body)).toBeNull();
+    }
+    const c = campaign([cell('a')], { models: ['groq:openai/gpt-oss-120b', 'particle:particle-1', 'gpt-6.1-sol', 'unknown:gpt-6.1-sol', 'toString:gpt-6.1-sol'] });
+    const r = await doctor(['--campaign', c.manifest, '--for', 'run'], { PATH: process.env.PATH, OPENAI_API_KEY: 'placeholder', GROQ_API_KEY: 'placeholder', PARTICLE_API_KEY: 'placeholder', UBI_OWNER: 'gbev324', UBICLOUD_API_TOKEN: 'placeholder' });
+    const by = Object.fromEntries(r.checks.map(x => [x.id, x]));
+    expect(by['price:groq:openai/gpt-oss-120b']?.ok).toBe(true);
+    expect(by['price:particle:particle-1']?.ok).toBe(true);
+    expect(by['price:gpt-6.1-sol']?.ok).toBe(true);
+    expect(by['price:unknown:gpt-6.1-sol']).toMatchObject({ ok: false, code: 'MODEL_UNPRICED' });
+    expect(by['price:toString:gpt-6.1-sol']).toMatchObject({ ok: false, code: 'MODEL_UNPRICED' });
+  });
+
+  // Value: protects=doctor checks PARTICLE_API_KEY and GROQ_API_KEY for campaigns that use them, without requiring unused keys listed only in shared manifest.models when cells declare providers; fails_when=a particle or groq campaign passes doctor without its API key, or a non-particle cell in a shared manifest fails on PARTICLE_API_KEY; why_new=issue #355 final note; seam=doctor over keyless campaign manifests; no_claim=live provider calls
+  test('doctor checks PARTICLE_API_KEY and GROQ_API_KEY for campaigns using them and respects cell-declared providers', async () => {
+    const c = campaign([cell('a')], { models: ['groq:openai/gpt-oss-120b', 'particle:particle-1'] });
+    const missing = await doctor(['--campaign', c.manifest, '--for', 'run'], { PATH: process.env.PATH, UBI_OWNER: 'gbev324', UBICLOUD_API_TOKEN: 'placeholder' });
+    const byMissing = Object.fromEntries(missing.checks.map(x => [x.id, x]));
+    expect(byMissing['key:GROQ_API_KEY']).toMatchObject({ ok: false, code: 'KEY_MISSING' });
+    expect(byMissing['key:PARTICLE_API_KEY']).toMatchObject({ ok: false, code: 'KEY_MISSING' });
+
+    const present = await doctor(['--campaign', c.manifest, '--for', 'run'], { PATH: process.env.PATH, GROQ_API_KEY: 'placeholder', PARTICLE_API_KEY: 'placeholder', UBI_OWNER: 'gbev324', UBICLOUD_API_TOKEN: 'placeholder' });
+    const byPresent = Object.fromEntries(present.checks.map(x => [x.id, x]));
+    expect(byPresent.keys?.detail).toContain('PARTICLE_API_KEY');
+    expect(byPresent.keys?.detail).toContain('GROQ_API_KEY');
+    expect(byPresent['key:GROQ_API_KEY']?.ok).toBe(true);
+    expect(byPresent['key:PARTICLE_API_KEY']?.ok).toBe(true);
+
+    // When cells declare providers explicitly, doctor checks the selected cells' providers (so shared price-table models do not demand unused keys).
+    const shared = campaign([
+      cell('no-particle', { providers: ['openai', 'anthropic'] }),
+      cell('with-particle', { providers: ['openai', 'anthropic', 'particle'] }),
+    ], { models: ['openai:gpt-6.1-sol', 'anthropic:claude-opus-5-5', 'particle:particle-1'] });
+    const noParticle = await doctor(['--campaign', shared.manifest, '--cell', 'no-particle', '--for', 'run'], { PATH: process.env.PATH, OPENAI_API_KEY: 'placeholder', ANTHROPIC_API_KEY: 'placeholder', UBI_OWNER: 'gbev324', UBICLOUD_API_TOKEN: 'placeholder' });
+    expect(noParticle.checks.find(x => x.id === 'key:PARTICLE_API_KEY')).toBeUndefined();
+    const withParticle = await doctor(['--campaign', shared.manifest, '--cell', 'with-particle', '--for', 'run'], { PATH: process.env.PATH, OPENAI_API_KEY: 'placeholder', ANTHROPIC_API_KEY: 'placeholder', UBI_OWNER: 'gbev324', UBICLOUD_API_TOKEN: 'placeholder' });
+    expect(withParticle.checks.find(x => x.id === 'key:PARTICLE_API_KEY')).toMatchObject({ ok: false, code: 'KEY_MISSING' });
   });
 });
 

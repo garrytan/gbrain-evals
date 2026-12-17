@@ -44,7 +44,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSyn
 import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
-import { BudgetRun, closeLedgers, ledgerPaths, priceRequest } from './budget-ledger.ts';
+import { BudgetRun, closeLedgers, ledgerPaths, priceRequest, providerHost } from './budget-ledger.ts';
 import { AdmissionController, DEFAULT_ROUTE_CAPS, MeteringProxy, usageSplit } from './metering-proxy.ts';
 import { Campaign, DEFAULT_ROUTE_CLASSES, isQ1, loadCampaign, mintLeaseId, planWaves, resolveRunner, ownerTag, ubiRunner, vcpuOf, type LeaseState, type Runner } from './shootout-cell.ts';
 import { costSpeed, loadCell, renderCostSpeed, renderProgress } from './cost-speed.ts';
@@ -61,8 +61,15 @@ export const SUBCOMMANDS = ['check', 'fixture', 'explain', 'doctor', 'plan', 'sm
 export type Subcommand = typeof SUBCOMMANDS[number];
 const FRONT = ['bun', 'run', 'eval:scoreboard'];
 /** Provider keys whose presence (never value) doctor reports. */
-export const KEY_NAMES = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'GEMINI_API_KEY', 'UBICLOUD_API_TOKEN', 'UBICLOUD_API_KEY'] as const;
-const PROVIDER_KEY: Record<string, string> = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY', voyage: 'VOYAGE_API_KEY' };
+export const KEY_NAMES = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'GEMINI_API_KEY', 'PARTICLE_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'UBICLOUD_API_TOKEN', 'UBICLOUD_API_KEY'] as const;
+const PROVIDER_KEY: Record<string, string> = {
+  openai: 'OPENAI_API_KEY',
+  anthropic: 'ANTHROPIC_API_KEY',
+  voyage: 'VOYAGE_API_KEY',
+  particle: 'PARTICLE_API_KEY',
+  groq: 'GROQ_API_KEY',
+  openrouter: 'OPENROUTER_API_KEY',
+};
 export const PUBLIC_BENCHMARKS = new Set(['locomo', 'lme-s', 'lme-m', 'beam-100k', 'beam-500k', 'beam-1m', 'fixture']);
 
 interface Result { data: unknown; text: string; exit?: number }
@@ -103,15 +110,15 @@ export function priceProbe(id: string): { url: string; body: Record<string, unkn
   if (prov === 'gemini') return { url: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', body: { model, max_completion_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
   if (prov === 'voyage' && /^rerank/.test(model)) return { url: 'https://api.voyageai.com/v1/rerank', body: { model, query: 'q', documents: ['d'] } };
   if (prov === 'voyage') return { url: 'https://api.voyageai.com/v1/embeddings', body: { model, input: ['x'] } };
-  if (/embedding/.test(model)) return { url: 'https://api.openai.com/v1/embeddings', body: { model, input: ['x'] } };
+  const host = providerHost(prov) ?? 'unregistered-provider.invalid';
+  if (/embedding/.test(model)) return { url: `https://${host}/v1/embeddings`, body: { model, input: ['x'] } };
   if (prov === 'anthropic') return { url: 'https://api.anthropic.com/v1/messages', body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
-  if (prov === 'particle') return { url: 'https://api.particle.ai/v1/chat/completions', body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
-  return { url: 'https://api.openai.com/v1/chat/completions', body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
+  return { url: `https://${host}/v1/chat/completions`, body: { model, max_tokens: 1, messages: [{ role: 'user', content: 'x' }] } };
 }
 
 /** Models a campaign resolves: its `models` list (readers, judges, extraction, gbrain internals). */
 const campaignModels = (m: { models?: string[] } | null) => [...new Set(m?.models ?? [])].sort();
-const providersOf = (models: string[]) => [...new Set(models.map(m => m.includes(':') ? m.slice(0, m.indexOf(':')) : 'openai'))].filter(p => p in PROVIDER_KEY);
+const providersOf = (models: string[]) => [...new Set(models.map(m => m.includes(':') ? m.slice(0, m.indexOf(':')) : 'openai'))].filter(p => Object.hasOwn(PROVIDER_KEY, p));
 
 async function portFree(port: number): Promise<boolean> {
   try { const s = Bun.serve({ port, hostname: '127.0.0.1', fetch: () => new Response('') }); s.stop(true); return true; } catch { return false; }
@@ -181,7 +188,13 @@ export async function doctor(a: Args, env: Record<string, string | undefined> = 
       fix: { next: 'run', argv: ['$EDITOR', 'eval/runner/budget-ledger.ts'], user_message: `look up the provider's current list price for ${m} and register it in CHAT_PRICE_OVERRIDES (or the rerank or embedding table) with the date checked; never guess a rate`,
         verify: [...FRONT, 'doctor', '--campaign', manifestPath ?? '<manifest>'] } });
   }
-  if (paid) for (const prov of providersOf(models.length ? models : ['openai:x'])) {
+  const named = many(a, '--cell');
+  const selectedCells = (loaded?.manifest.cells ?? []).filter(x => !named.length || named.includes(x.id));
+  const declaredCellProviders = selectedCells.flatMap(c => c.providers ?? []).filter(p => Object.hasOwn(PROVIDER_KEY, p));
+  const keyProviders = selectedCells.length > 0 && selectedCells.every(c => (c.providers?.length ?? 0) > 0)
+    ? [...new Set(declaredCellProviders)].sort()
+    : [...new Set([...providersOf(models.length ? models : ['openai:x']), ...declaredCellProviders])].sort();
+  if (paid) for (const prov of keyProviders) {
     const k = PROVIDER_KEY[prov];
     add({ id: `key:${k}`, ok: !!env[k], severity: 'error', detail: env[k] ? `${k} present` : `${k} missing (the cell's proxy injects it)`, code: 'KEY_MISSING',
       fix: { next: 'ask_user', user_message: `set ${k} in this host's environment (the metering proxy is the only process that reads it)`, verify: [...FRONT, 'doctor', '--for', forWhat] } });
@@ -203,13 +216,12 @@ export async function doctor(a: Args, env: Record<string, string | undefined> = 
     const custodian = !!log && existsSync(log) && !onCapyMachine(env);
     add({ id: 'custody', ok: custodian, severity: 'error', detail: custodian ? `custody log ${log}` : 'this is not the custodian host (no GBRAIN_EVALS_CUSTODY_LOG, or a Capy machine)', code: 'CUSTODY_REQUIRED',
       fix: { next: 'tell_user_to_run', argv: [...FRONT, 'doctor', '--for', 'sealed'], user_message: 'sealed cells launch only from the custodian host, where the sealed data, rows and snapshots stay' } });
-    if (loaded && manifestPath && isQ1(loaded.manifest)) for (const c of sealedLaunchChecks(manifestPath, stateDir, many(a, '--cell'), env)) add(c);
+    if (loaded && manifestPath && isQ1(loaded.manifest)) for (const c of sealedLaunchChecks(manifestPath, stateDir, named, env)) add(c);
   }
   // Datasets: the named cells' (every cell's without --cell), and a dev smoke's own conversations only, so preflight never
   // asks this host to download a sealed conversation it will not read.
-  const named = many(a, '--cell');
   const datasets = new Map<string, Set<string> | null>(many(a, '--benchmark').map(b => [b, null]));
-  for (const c of (loaded?.manifest.cells ?? []).filter(x => !named.length || named.includes(x.id))) {
+  for (const c of selectedCells) {
     const prior = datasets.has(c.benchmark) ? datasets.get(c.benchmark)! : new Set<string>();
     datasets.set(c.benchmark, prior && c.conversations ? new Set([...prior, ...c.conversations]) : null);
   }

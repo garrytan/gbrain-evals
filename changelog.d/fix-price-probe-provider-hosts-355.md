@@ -1,0 +1,3 @@
+### Fixed
+
+- Exported `providerHost(provider)` from [eval/runner/budget-ledger.ts](eval/runner/budget-ledger.ts) (backed by `PAID_HOSTS` and safe against `Object.prototype` keys) and updated `priceProbe` in [eval/runner/scoreboard-cli.ts](eval/runner/scoreboard-cli.ts) so any OpenAI-compatible provider registered in `PAID_HOSTS` (such as `groq`, `particle`, and `openrouter`) probes its own host while bare model IDs and `openai:` keep probing `api.openai.com`, and unregistered provider prefixes fail closed instead of falling through to OpenAI. Also extended doctor key checks and `KEY_NAMES` / `PROVIDER_KEY` to cover `PARTICLE_API_KEY`, `GROQ_API_KEY`, and `OPENROUTER_API_KEY` while respecting cell-declared `providers` (Fixes #355; inspired by #842 from @kvnloo).
