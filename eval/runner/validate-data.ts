@@ -44,7 +44,7 @@ import { DEFAULT_DATASET_PATH as DIRECTNESS_CORRECTNESS_DATASET_PATH, Directness
 import { DEFAULT_CONTRACT_CASES_PATH as VOICE_HINT_CONTRACT_CASES_PATH, VoiceHintFixtureError, loadAllContractFixtures as loadVoiceHintContractFixtures } from '../suites/voice-hint-blind/fixtures.ts';
 import { RAW_AUDIO_FILE_PATTERN as VOICE_HINT_RAW_AUDIO_PATTERN } from '../suites/voice-hint-blind/contract.ts';
 import { runVoiceHintBlindSelftest } from '../suites/voice-hint-blind/selftest.ts';
-import { VOICE_HINT_UNSEEN_PACK_SCHEMA } from '../suites/voice-hint-blind/types.ts';
+import { VOICE_HINT_UNSEEN_PACK_SCHEMA, VOICE_HINT_UNSEEN_SEAL_SCHEMA } from '../suites/voice-hint-blind/types.ts';
 
 const sha256Hex = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex');
 
@@ -424,19 +424,25 @@ export function checkDirectnessCorrectness(path = DIRECTNESS_CORRECTNESS_DATASET
 
 // ─── 15. voice-hint-blind ───────────────────────────────────────────
 
-function isPrivateUnseenPackObject(obj: unknown): boolean {
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
-  const rec = obj as Record<string, unknown>;
-  return (
+function containsPrivateUnseenPack(value: unknown, depth = 0): boolean {
+  if (depth > 8 || !value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(v => containsPrivateUnseenPack(v, depth + 1));
+  const rec = value as Record<string, unknown>;
+  if (rec.schema === VOICE_HINT_UNSEEN_SEAL_SCHEMA && !('cases' in rec)) return false;
+  if (
     rec.visibility === 'private-custody-only' ||
     rec.visibility === 'private-opt-in' ||
     rec.schema === VOICE_HINT_UNSEEN_PACK_SCHEMA
-  );
+  ) {
+    return true;
+  }
+  return Object.values(rec).some(v => containsPrivateUnseenPack(v, depth + 1));
 }
 
 export function checkVoiceHintBlind(
   contractPath = VOICE_HINT_CONTRACT_CASES_PATH,
   suiteDir = join(REPO_ROOT, 'eval/suites/voice-hint-blind'),
+  extraDirs?: readonly string[],
 ): CheckResult {
   const failures: string[] = [];
   try {
@@ -448,10 +454,15 @@ export function checkVoiceHintBlind(
       failures.push(err instanceof Error ? err.message : String(err));
     }
   }
+  const hasPackMarker = (raw: string) =>
+    raw.includes('private-custody-only') ||
+    raw.includes('private-opt-in') ||
+    raw.includes(VOICE_HINT_UNSEEN_PACK_SCHEMA);
+
   const scanForDisallowedPack = (
     rootDir: string,
     labelPrefix: string,
-    checkAudioAndSymlinks: boolean,
+    strictSuite: boolean,
   ): void => {
     if (!existsSync(rootDir)) return;
     const scanDir = (dir: string, relPrefix: string): void => {
@@ -459,43 +470,42 @@ export function checkVoiceHintBlind(
         const full = join(dir, entry.name);
         const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
         if (entry.isSymbolicLink()) {
-          if (checkAudioAndSymlinks) {
-            failures.push(`symlink forbidden under ${labelPrefix}/${rel}`);
-          }
+          if (strictSuite) failures.push(`symlink forbidden under ${labelPrefix}/${rel}`);
           continue;
         }
         if (entry.isDirectory()) {
           scanDir(full, rel);
           continue;
         }
-        if (checkAudioAndSymlinks && VOICE_HINT_RAW_AUDIO_PATTERN.test(entry.name)) {
+        if (strictSuite && VOICE_HINT_RAW_AUDIO_PATTERN.test(entry.name)) {
           failures.push(`raw audio file committed under ${labelPrefix}/${rel}`);
         }
         const lowerName = entry.name.toLowerCase();
+        if (!lowerName.endsWith('.json') && !lowerName.endsWith('.jsonl')) continue;
+        const raw = readFileSync(full, 'utf8');
+        if (!strictSuite && !hasPackMarker(raw)) continue;
         if (lowerName.endsWith('.json')) {
           try {
-            const parsed = JSON.parse(readFileSync(full, 'utf8'));
-            if (isPrivateUnseenPackObject(parsed)) {
+            if (containsPrivateUnseenPack(JSON.parse(raw))) {
               failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
             }
           } catch (err) {
-            if (checkAudioAndSymlinks) {
+            if (strictSuite) {
               failures.push(`invalid or unreadable JSON file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
             }
           }
-        } else if (lowerName.endsWith('.jsonl')) {
-          try {
-            const lines = readFileSync(full, 'utf8').split('\n').map(l => l.trim()).filter(Boolean);
-            for (const line of lines) {
-              const parsed = JSON.parse(line);
-              if (isPrivateUnseenPackObject(parsed)) {
+        } else {
+          for (const line of raw.split('\n').map(l => l.trim()).filter(Boolean)) {
+            try {
+              if (containsPrivateUnseenPack(JSON.parse(line))) {
                 failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
                 break;
               }
-            }
-          } catch (err) {
-            if (checkAudioAndSymlinks) {
-              failures.push(`invalid or unreadable JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+            } catch (err) {
+              if (strictSuite) {
+                failures.push(`invalid or unreadable JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
+                break;
+              }
             }
           }
         }
@@ -505,10 +515,14 @@ export function checkVoiceHintBlind(
   };
 
   scanForDisallowedPack(suiteDir, 'eval/suites/voice-hint-blind', true);
-  if (suiteDir === join(REPO_ROOT, 'eval/suites/voice-hint-blind')) {
-    for (const extraRel of ['eval/datasets', 'eval/reports']) {
-      scanForDisallowedPack(join(REPO_ROOT, extraRel), extraRel, false);
-    }
+  const dirsToScan =
+    extraDirs ??
+    (suiteDir === join(REPO_ROOT, 'eval/suites/voice-hint-blind')
+      ? [join(REPO_ROOT, 'eval/data'), join(REPO_ROOT, 'eval/results'), join(REPO_ROOT, 'docs/benchmarks')]
+      : []);
+  for (const extraDir of dirsToScan) {
+    const label = relative(REPO_ROOT, extraDir) || extraDir;
+    scanForDisallowedPack(extraDir, label, false);
   }
 
   try {

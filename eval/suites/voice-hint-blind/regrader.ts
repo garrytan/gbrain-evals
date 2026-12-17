@@ -113,35 +113,62 @@ export function regradeArtifactBundle(
     const mismatches: string[] = [];
     const blindLeakageViolations: string[] = [];
     let blindLeakageChecked = false;
+    const failEarly = (extra: string[]): OfflineRegradeResult => ({
+      ok: false,
+      exact_match: false,
+      bundle_dir: dir,
+      verified_digests: verifiedDigests,
+      blind_leakage_checked: blindLeakageChecked,
+      blind_leakage_violations: blindLeakageViolations,
+      mismatches: [...mismatches, ...extra],
+      recomputed_summary: null,
+    });
 
-    const manifestPath = join(dir, 'manifest.json');
-    if (!existsSync(manifestPath)) {
-      return {
-        ok: false,
-        exact_match: false,
-        bundle_dir: dir,
-        verified_digests: verifiedDigests,
-        blind_leakage_checked: false,
-        blind_leakage_violations: [],
-        mismatches: ['manifest.json missing from bundle directory'],
-        recomputed_summary: null,
-      };
-    }
+    if (!existsSync(dir)) return failEarly(['bundle directory missing']);
+    const realDir = realpathSync(dir);
+    const readContained = (
+      relPath: string,
+    ): { ok: true; bytes: Buffer } | { ok: false; code: string; reason: string } => {
+      const fullPath = resolve(dir, relPath);
+      const relCheck = relative(dir, fullPath);
+      if (isAbsolute(relPath) || relCheck.startsWith('..') || isAbsolute(relCheck) || relCheck.length === 0) {
+        return { ok: false, code: 'PATH_TRAVERSAL', reason: `manifest_path_traversal: ${relPath}` };
+      }
+      if (!existsSync(fullPath)) {
+        return { ok: false, code: 'MISSING', reason: `digest_mismatch: missing file ${relPath}` };
+      }
+      let realFull: string;
+      try {
+        realFull = realpathSync(fullPath);
+      } catch (err) {
+        return {
+          ok: false,
+          code: 'UNRESOLVABLE',
+          reason: `manifest_unresolvable_path: ${relPath} (${err instanceof Error ? err.message : String(err)})`,
+        };
+      }
+      const realRel = relative(realDir, realFull);
+      if (realRel.startsWith('..') || isAbsolute(realRel) || realRel.length === 0) {
+        return { ok: false, code: 'SYMLINK_ESCAPE', reason: `manifest_path_traversal: symlink escape for ${relPath}` };
+      }
+      if (!statSync(realFull).isFile()) {
+        return { ok: false, code: 'NON_FILE', reason: `manifest_non_file_entry: ${relPath}` };
+      }
+      return { ok: true, bytes: readFileSync(realFull) };
+    };
+
+    const manifestRead = readContained('manifest.json');
+    if (!manifestRead.ok) return failEarly([manifestRead.code === 'MISSING' ? 'manifest.json missing from bundle directory' : manifestRead.reason]);
 
     let manifest: ArtifactBundleManifest;
     try {
-      manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as ArtifactBundleManifest;
+      const parsed = JSON.parse(manifestRead.bytes.toString('utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('manifest.json must be a JSON object');
+      }
+      manifest = parsed as ArtifactBundleManifest;
     } catch (err) {
-      return {
-        ok: false,
-        exact_match: false,
-        bundle_dir: dir,
-        verified_digests: verifiedDigests,
-        blind_leakage_checked: false,
-        blind_leakage_violations: [],
-        mismatches: [`manifest.json parse error: ${err instanceof Error ? err.message : String(err)}`],
-        recomputed_summary: null,
-      };
+      return failEarly([`manifest.json parse error: ${err instanceof Error ? err.message : String(err)}`]);
     }
 
     if (manifest.schema !== VOICE_HINT_BLIND_BUNDLE_SCHEMA) {
@@ -157,45 +184,21 @@ export function regradeArtifactBundle(
       mismatches.push(`manifest contract_cases_sha256 mismatch: expected ${FROZEN_CONTRACT_CASES_SHA256}, got ${String(manifest.contract_cases_sha256)}`);
     }
 
-    const realDir = realpathSync(dir);
     const manifestFiles =
       manifest.files && typeof manifest.files === 'object' && !Array.isArray(manifest.files)
         ? manifest.files
         : {};
+    const verifiedBytes = new Map<string, Buffer>();
 
     for (const [relPath, expectedSha] of Object.entries(manifestFiles)) {
-      const fullPath = resolve(dir, relPath);
-      const relCheck = relative(dir, fullPath);
-      if (isAbsolute(relPath) || relCheck.startsWith('..') || isAbsolute(relCheck) || relCheck.length === 0) {
-        verifiedDigests[relPath] = { expected: expectedSha, actual: 'PATH_TRAVERSAL', matched: false };
-        mismatches.push(`manifest_path_traversal: ${relPath}`);
+      const readRes = readContained(relPath);
+      if (!readRes.ok) {
+        verifiedDigests[relPath] = { expected: expectedSha, actual: readRes.code, matched: false };
+        mismatches.push(readRes.reason);
         continue;
       }
-      if (!existsSync(fullPath)) {
-        verifiedDigests[relPath] = { expected: expectedSha, actual: 'MISSING', matched: false };
-        mismatches.push(`digest_mismatch: missing file ${relPath}`);
-        continue;
-      }
-      let realFull: string;
-      try {
-        realFull = realpathSync(fullPath);
-      } catch (err) {
-        verifiedDigests[relPath] = { expected: expectedSha, actual: 'UNRESOLVABLE', matched: false };
-        mismatches.push(`manifest_unresolvable_path: ${relPath} (${err instanceof Error ? err.message : String(err)})`);
-        continue;
-      }
-      const realRel = relative(realDir, realFull);
-      if (realRel.startsWith('..') || isAbsolute(realRel) || realRel.length === 0) {
-        verifiedDigests[relPath] = { expected: expectedSha, actual: 'SYMLINK_ESCAPE', matched: false };
-        mismatches.push(`manifest_path_traversal: symlink escape for ${relPath}`);
-        continue;
-      }
-      if (!statSync(realFull).isFile()) {
-        verifiedDigests[relPath] = { expected: expectedSha, actual: 'NON_FILE', matched: false };
-        mismatches.push(`manifest_non_file_entry: ${relPath}`);
-        continue;
-      }
-      const actualSha = sha256Hex(readFileSync(realFull));
+      verifiedBytes.set(relPath, readRes.bytes);
+      const actualSha = sha256Hex(readRes.bytes);
       const matched = actualSha === expectedSha;
       verifiedDigests[relPath] = { expected: expectedSha, actual: actualSha, matched };
       if (!matched) {
@@ -212,51 +215,44 @@ export function regradeArtifactBundle(
       }
     }
 
+    const readCoreText = (relPath: string): { ok: true; text: string } | { ok: false; reason: string } => {
+      const cached = verifiedBytes.get(relPath);
+      if (cached) return { ok: true, text: cached.toString('utf8') };
+      const r = readContained(relPath);
+      return r.ok ? { ok: true, text: r.bytes.toString('utf8') } : { ok: false, reason: r.reason };
+    };
+
     const fixtures = loadAllContractFixtures(contractCasesPath);
-    const predPath = join(dir, 'predictions.json');
-    const cardPath = join(dir, 'scorecard.json');
-    if (!existsSync(predPath) || !existsSync(cardPath)) {
-      return {
-        ok: false,
-        exact_match: false,
-        bundle_dir: dir,
-        verified_digests: verifiedDigests,
-        blind_leakage_checked: false,
-        blind_leakage_violations: [],
-        mismatches: [...mismatches, 'predictions.json or scorecard.json missing'],
-        recomputed_summary: null,
-      };
+    const predRead = readCoreText('predictions.json');
+    const cardRead = readCoreText('scorecard.json');
+    if (!predRead.ok || !cardRead.ok) {
+      const errs = [!predRead.ok ? predRead.reason : '', !cardRead.ok ? cardRead.reason : ''].filter(Boolean);
+      return failEarly(errs);
     }
 
     let predictions: CandidatePrediction[];
     let storedCard: VoiceHintScorecard;
     let blockText: string | undefined;
     try {
-      const parsedPreds = JSON.parse(readFileSync(predPath, 'utf8'));
+      const parsedPreds = JSON.parse(predRead.text);
       if (!Array.isArray(parsedPreds)) {
         throw new Error('predictions.json must be a JSON array');
       }
       predictions = parsedPreds as CandidatePrediction[];
 
-      const parsedCard = JSON.parse(readFileSync(cardPath, 'utf8'));
+      const parsedCard = JSON.parse(cardRead.text);
       if (!parsedCard || typeof parsedCard !== 'object' || Array.isArray(parsedCard)) {
         throw new Error('scorecard.json must be a JSON object');
       }
       storedCard = parsedCard as VoiceHintScorecard;
 
-      const blockPath = join(dir, 'block.md');
-      blockText = existsSync(blockPath) ? readFileSync(blockPath, 'utf8') : undefined;
+      if (existsSync(join(dir, 'block.md'))) {
+        const blockRead = readCoreText('block.md');
+        if (!blockRead.ok) return failEarly([blockRead.reason]);
+        blockText = blockRead.text;
+      }
     } catch (err) {
-      return {
-        ok: false,
-        exact_match: false,
-        bundle_dir: dir,
-        verified_digests: verifiedDigests,
-        blind_leakage_checked: false,
-        blind_leakage_violations: [],
-        mismatches: [...mismatches, `artifact_parse_error: ${err instanceof Error ? err.message : String(err)}`],
-        recomputed_summary: null,
-      };
+      return failEarly([`artifact_parse_error: ${err instanceof Error ? err.message : String(err)}`]);
     }
 
     let recomputed: VoiceHintScorecard;
@@ -338,94 +334,147 @@ export function regradeArtifactBundle(
       }
 
       let mapping: SealedBlindMapping | null = null;
-      let extraForbidden: string[] = [];
+      const entryByBlindId = new Map<string, SealedBlindMapping['entries'][number]>();
+      let uniqueArmLabels: string[] = [];
       if (hasBlindMapping) {
-        try {
-          const parsedMapping = JSON.parse(readFileSync(blindMappingPath, 'utf8'));
-          if (!verifySealedBlindMapping(parsedMapping)) {
-            mismatches.push('blind_mapping_digest_mismatch');
-          } else {
-            mapping = parsedMapping;
-            extraForbidden = mapping.entries.flatMap(e => [e.pair_id, e.slot_1_arm, e.slot_2_arm]);
+        const mapRead = readCoreText('blind/blind-mapping.sealed.json');
+        if (!mapRead.ok) {
+          mismatches.push(mapRead.reason);
+        } else {
+          try {
+            const parsedMapping = JSON.parse(mapRead.text);
+            if (!verifySealedBlindMapping(parsedMapping)) {
+              mismatches.push('blind_mapping_digest_mismatch');
+            } else {
+              mapping = parsedMapping;
+              const armSet = new Set<string>();
+              for (const e of mapping.entries) {
+                entryByBlindId.set(e.blind_id, e);
+                armSet.add(e.slot_1_arm);
+                armSet.add(e.slot_2_arm);
+              }
+              uniqueArmLabels = [...armSet];
+            }
+          } catch (err) {
+            mismatches.push(`blind_mapping_parse_error: ${err instanceof Error ? err.message : String(err)}`);
           }
-        } catch (err) {
-          mismatches.push(`blind_mapping_parse_error: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
 
       if (hasBlindPackets) {
-        try {
-          const parsedPackets = JSON.parse(readFileSync(blindPacketsPath, 'utf8'));
-          if (!Array.isArray(parsedPackets)) {
-            mismatches.push('blind_packets_invalid: blind/judge-inputs.json must be a JSON array');
-          } else {
-            const packets = parsedPackets as BlindJudgePacket[];
-            const seenPacketKeys = new Set<string>();
-            const expectedKeys = new Set<string>();
-            if (mapping) {
-              for (const entry of mapping.entries) {
-                expectedKeys.add(`${entry.blind_id}:forward`);
-                expectedKeys.add(`${entry.blind_id}:swapped`);
-              }
-            }
-
-            for (const pkt of packets) {
-              if (
-                !pkt ||
-                typeof pkt !== 'object' ||
-                typeof pkt.blind_id !== 'string' ||
-                (pkt.order_pass !== 'forward' && pkt.order_pass !== 'swapped') ||
-                !Array.isArray(pkt.rubric_criteria)
-              ) {
-                mismatches.push('blind_packet_schema_invalid: malformed packet entry');
-                continue;
-              }
-              const key = `${pkt.blind_id}:${pkt.order_pass}`;
-              if (seenPacketKeys.has(key)) {
-                mismatches.push(`blind_packet_duplicate: ${key}`);
-              }
-              seenPacketKeys.add(key);
-              if (mapping && !expectedKeys.has(key)) {
-                mismatches.push(`blind_packet_unexpected: ${key} not in sealed mapping`);
-              }
-
-              const { packet_sha256, ...packetBody } = pkt;
-              const recomputedPktSha = sha256Hex(canonicalJson(packetBody));
-              if (recomputedPktSha !== packet_sha256) {
-                mismatches.push(`blind_packet_digest_mismatch: ${pkt.blind_id}(${pkt.order_pass})`);
-              }
-
-              const expectedRendered = renderBlindJudgePrompt({
-                blind_id: pkt.blind_id,
-                literal_input: pkt.literal_input,
-                context_neutral: pkt.context_neutral,
-                candidate_1: pkt.candidate_1,
-                candidate_2: pkt.candidate_2,
-                rubric_criteria: pkt.rubric_criteria,
-              });
-              if (pkt.rendered_prompt !== expectedRendered) {
-                mismatches.push(`blind_packet_prompt_mismatch: ${pkt.blind_id}(${pkt.order_pass})`);
-              }
-
-              const leaks = scanJudgePacketForLeakage(pkt, extraForbidden);
-              if (leaks.length > 0) {
-                blindLeakageViolations.push(`${pkt.blind_id}(${pkt.order_pass}): ${leaks.join(', ')}`);
-              }
-            }
-
-            if (mapping) {
-              for (const expKey of expectedKeys) {
-                if (!seenPacketKeys.has(expKey)) {
-                  mismatches.push(`blind_packet_missing: ${expKey} absent from blind/judge-inputs.json`);
+        const pktsRead = readCoreText('blind/judge-inputs.json');
+        if (!pktsRead.ok) {
+          mismatches.push(pktsRead.reason);
+        } else {
+          try {
+            const parsedPackets = JSON.parse(pktsRead.text);
+            if (!Array.isArray(parsedPackets)) {
+              mismatches.push('blind_packets_invalid: blind/judge-inputs.json must be a JSON array');
+            } else {
+              const packets = parsedPackets as BlindJudgePacket[];
+              const seenPacketKeys = new Set<string>();
+              const validByKey = new Map<string, BlindJudgePacket>();
+              const expectedKeys = new Set<string>();
+              if (mapping) {
+                for (const entry of mapping.entries) {
+                  expectedKeys.add(`${entry.blind_id}:forward`);
+                  expectedKeys.add(`${entry.blind_id}:swapped`);
                 }
               }
+
+              for (const pkt of packets) {
+                const rubricOk =
+                  Array.isArray(pkt?.rubric_criteria) &&
+                  pkt.rubric_criteria.length > 0 &&
+                  pkt.rubric_criteria.every(
+                    c =>
+                      c &&
+                      typeof c === 'object' &&
+                      typeof c.id === 'string' &&
+                      typeof c.question === 'string' &&
+                      typeof c.critical === 'boolean',
+                  );
+                if (
+                  !pkt ||
+                  typeof pkt !== 'object' ||
+                  typeof pkt.blind_id !== 'string' ||
+                  (pkt.order_pass !== 'forward' && pkt.order_pass !== 'swapped') ||
+                  typeof pkt.literal_input !== 'string' ||
+                  typeof pkt.context_neutral !== 'string' ||
+                  typeof pkt.candidate_1 !== 'string' ||
+                  typeof pkt.candidate_2 !== 'string' ||
+                  typeof pkt.rendered_prompt !== 'string' ||
+                  typeof pkt.packet_sha256 !== 'string' ||
+                  !rubricOk
+                ) {
+                  mismatches.push('blind_packet_schema_invalid: malformed packet entry');
+                  continue;
+                }
+                const key = `${pkt.blind_id}:${pkt.order_pass}`;
+                if (seenPacketKeys.has(key)) {
+                  mismatches.push(`blind_packet_duplicate: ${key}`);
+                }
+                seenPacketKeys.add(key);
+                if (mapping && !expectedKeys.has(key)) {
+                  mismatches.push(`blind_packet_unexpected: ${key} not in sealed mapping`);
+                }
+
+                const { packet_sha256, ...packetBody } = pkt;
+                const recomputedPktSha = sha256Hex(canonicalJson(packetBody));
+                if (recomputedPktSha !== packet_sha256) {
+                  mismatches.push(`blind_packet_digest_mismatch: ${pkt.blind_id}(${pkt.order_pass})`);
+                }
+
+                const expectedRendered = renderBlindJudgePrompt({
+                  blind_id: pkt.blind_id,
+                  literal_input: pkt.literal_input,
+                  context_neutral: pkt.context_neutral,
+                  candidate_1: pkt.candidate_1,
+                  candidate_2: pkt.candidate_2,
+                  rubric_criteria: pkt.rubric_criteria,
+                });
+                if (pkt.rendered_prompt !== expectedRendered) {
+                  mismatches.push(`blind_packet_prompt_mismatch: ${pkt.blind_id}(${pkt.order_pass})`);
+                }
+
+                const mapEntry = entryByBlindId.get(pkt.blind_id);
+                const forbiddenForPkt = mapEntry ? [mapEntry.pair_id, ...uniqueArmLabels] : uniqueArmLabels;
+                const leaks = scanJudgePacketForLeakage(pkt, forbiddenForPkt);
+                if (leaks.length > 0) {
+                  blindLeakageViolations.push(`${pkt.blind_id}(${pkt.order_pass}): ${leaks.join(', ')}`);
+                }
+                validByKey.set(key, pkt);
+              }
+
+              if (mapping) {
+                for (const expKey of expectedKeys) {
+                  if (!seenPacketKeys.has(expKey)) {
+                    mismatches.push(`blind_packet_missing: ${expKey} absent from blind/judge-inputs.json`);
+                  }
+                }
+                for (const entry of mapping.entries) {
+                  const fwd = validByKey.get(`${entry.blind_id}:forward`);
+                  const swp = validByKey.get(`${entry.blind_id}:swapped`);
+                  if (
+                    fwd &&
+                    swp &&
+                    (swp.candidate_1 !== fwd.candidate_2 ||
+                      swp.candidate_2 !== fwd.candidate_1 ||
+                      swp.literal_input !== fwd.literal_input ||
+                      swp.context_neutral !== fwd.context_neutral ||
+                      canonicalJson(swp.rubric_criteria) !== canonicalJson(fwd.rubric_criteria))
+                  ) {
+                    mismatches.push(`blind_packet_swap_mismatch: ${entry.blind_id} forward/swapped passes are asymmetric`);
+                  }
+                }
+              }
+              if (blindLeakageViolations.length > 0) {
+                mismatches.push(`treatment_identity_leaked_to_judge: ${blindLeakageViolations.join('; ')}`);
+              }
             }
-            if (blindLeakageViolations.length > 0) {
-              mismatches.push(`treatment_identity_leaked_to_judge: ${blindLeakageViolations.join('; ')}`);
-            }
+          } catch (err) {
+            mismatches.push(`blind_packets_parse_error: ${err instanceof Error ? err.message : String(err)}`);
           }
-        } catch (err) {
-          mismatches.push(`blind_packets_parse_error: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }

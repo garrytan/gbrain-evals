@@ -348,24 +348,46 @@ const VALID_ORDER_PASSES = new Set(['forward', 'swapped']);
 const VALID_JUDGE_WINNERS = new Set(['candidate_1', 'candidate_2', 'tie', 'cant_tell']);
 
 export function verifySealedBlindMapping(mapping: unknown): mapping is SealedBlindMapping {
-  if (!mapping || typeof mapping !== 'object') return false;
+  if (!mapping || typeof mapping !== 'object' || Array.isArray(mapping)) return false;
   const m = mapping as Partial<SealedBlindMapping>;
   if (m.schema !== VOICE_HINT_BLIND_MAPPING_SCHEMA) return false;
-  if (typeof m.seed_sha256 !== 'string' || typeof m.mapping_sha256 !== 'string') return false;
-  if (!Array.isArray(m.entries) || m.pairs_count !== m.entries.length) return false;
+  if (
+    typeof m.seed_sha256 !== 'string' ||
+    m.seed_sha256.trim().length === 0 ||
+    typeof m.mapping_sha256 !== 'string' ||
+    m.mapping_sha256.trim().length === 0
+  ) {
+    return false;
+  }
+  if (!Array.isArray(m.entries) || m.entries.length === 0 || m.pairs_count !== m.entries.length) {
+    return false;
+  }
+  const seenBlindIds = new Set<string>();
+  const seenPairIds = new Set<string>();
   for (const e of m.entries) {
     if (
       !e ||
       typeof e !== 'object' ||
       typeof e.blind_id !== 'string' ||
+      e.blind_id.trim().length === 0 ||
       typeof e.pair_id !== 'string' ||
+      e.pair_id.trim().length === 0 ||
       typeof e.slot_1_arm !== 'string' ||
+      e.slot_1_arm.trim().length === 0 ||
       typeof e.slot_2_arm !== 'string' ||
+      e.slot_2_arm.trim().length === 0 ||
+      e.slot_1_arm === e.slot_2_arm ||
       typeof e.swapped !== 'boolean' ||
-      typeof e.seed_commitment_sha256 !== 'string'
+      typeof e.seed_commitment_sha256 !== 'string' ||
+      seenBlindIds.has(e.blind_id) ||
+      seenPairIds.has(e.pair_id)
     ) {
       return false;
     }
+    const expectedCommit = sha256Hex(`${m.seed_sha256}:${e.pair_id}:${e.blind_id}:${e.swapped}`);
+    if (e.seed_commitment_sha256 !== expectedCommit) return false;
+    seenBlindIds.add(e.blind_id);
+    seenPairIds.add(e.pair_id);
   }
   const expected = sha256Hex(
     canonicalJson({

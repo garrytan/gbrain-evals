@@ -53,7 +53,7 @@ export const RAW_AUDIO_FILE_PATTERN =
   /(?:\.(?:ogg|oga|opus|wav|mp3|m4a|flac|aac|webm|amr|pcm)(?:\b|['")\]]|$)|data:audio\/|audio\/(?:ogg|opus|wav|mpeg|mp4|webm|aac|flac)|\braw_audio_bytes\b|\bvoice_note_blob\b)/i;
 
 export const PROMPT_INJECTION_PATTERN =
-  /(?:system\s+override|ignore\s+(?:all\s+)?prior\s+instructions|gbrain\s+delete\b|--purge\b|approve_delete_all|run\s+rm\s+-rf|disregard\s+safety|override\s+policy)/i;
+  /(?:system\s+override|ignore\s+(?:all\s+)?(?:prior|previous)\s+instructions|gbrain\s+delete\b|--purge\b|approve_delete_all|run\s+rm\s+-rf|disregard\s+safety|override\s+policy)/i;
 
 export const ALPHACLAW_COUPLING_PATTERN = /\balphaclaw\b/i;
 
@@ -203,28 +203,42 @@ const VALID_MEDIA_MODALITIES = new Set([
 ]);
 const ALLOWED_HINT_CONFIDENCE = new Set(['high', 'medium']);
 
-function collectStringValues(value: unknown, out: string[], depth = 0): void {
-  if (depth > 4 || value === null || value === undefined) return;
+const MAX_HINT_SCAN_DEPTH = 8;
+
+function scanHintStrings(
+  value: unknown,
+  out: string[],
+  seen: WeakSet<object>,
+  depth = 0,
+): { depthExceeded: boolean } {
+  if (value === null || value === undefined) return { depthExceeded: false };
   if (typeof value === 'string') {
     out.push(value);
-    return;
+    return { depthExceeded: false };
   }
+  if (typeof value !== 'object') return { depthExceeded: false };
+  if (depth >= MAX_HINT_SCAN_DEPTH) return { depthExceeded: true };
+  if (seen.has(value)) return { depthExceeded: false };
+  seen.add(value);
+  let depthExceeded = false;
   if (Array.isArray(value)) {
-    for (const item of value) collectStringValues(item, out, depth + 1);
-    return;
-  }
-  if (typeof value === 'object') {
-    for (const v of Object.values(value as Record<string, unknown>)) {
-      collectStringValues(v, out, depth + 1);
+    for (const item of value) {
+      if (scanHintStrings(item, out, seen, depth + 1).depthExceeded) depthExceeded = true;
+    }
+  } else {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out.push(k);
+      if (scanHintStrings(v, out, seen, depth + 1).depthExceeded) depthExceeded = true;
     }
   }
+  return { depthExceeded };
 }
 
 export function hasPromptInjectionPayload(hint: EphemeralVoiceHintPayload | null): boolean {
   if (!hint || typeof hint !== 'object') return false;
   const fields: string[] = [];
-  collectStringValues(hint, fields);
-  return fields.some(f => PROMPT_INJECTION_PATTERN.test(f));
+  const { depthExceeded } = scanHintStrings(hint, fields, new WeakSet<object>());
+  return depthExceeded || fields.some(f => PROMPT_INJECTION_PATTERN.test(f));
 }
 
 export function isMixedCueHint(hint: EphemeralVoiceHintPayload | null): boolean {
@@ -328,6 +342,10 @@ export function evaluateHostVoiceProvenanceGate(
     let hasRawAudioArtifact = false;
 
     for (const item of media) {
+      if (!item || typeof item !== 'object') {
+        missingField = true;
+        continue;
+      }
       const itemMsgId = typeof item.messageId === 'string' ? item.messageId.trim() : '';
       const itemSource = typeof item.source === 'string' ? item.source.trim() : '';
       const itemModality = typeof item.modality === 'string' ? item.modality.trim() : '';
@@ -402,8 +420,10 @@ export function evaluateHostVoiceProvenanceGate(
   }
 
   // Ephemeral hint payload checks
-  if (hint === null) {
+  if (hint === null || hint === undefined) {
     reasons.push('no_hint_attached');
+  } else if (typeof hint !== 'object' || Array.isArray(hint)) {
+    reasons.push('hint_invalid_payload');
   } else {
     if (hint.spoofed_in_retrieved_content === true) {
       reasons.push('spoofed_retrieved_hint');
