@@ -45,7 +45,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { BudgetRun, closeLedgers, ledgerPaths, priceRequest, providerHost } from './budget-ledger.ts';
-import { AdmissionController, DEFAULT_ROUTE_CAPS, MeteringProxy, usageSplit } from './metering-proxy.ts';
+import { AdmissionController, DEFAULT_ROUTE_CAPS, KEY_ENV, MeteringProxy, usageSplit } from './metering-proxy.ts';
 import { Campaign, DEFAULT_ROUTE_CLASSES, isQ1, loadCampaign, mintLeaseId, planWaves, resolveRunner, ownerTag, ubiRunner, vcpuOf, type LeaseState, type Runner } from './shootout-cell.ts';
 import { costSpeed, loadCell, renderCostSpeed, renderProgress } from './cost-speed.ts';
 import { exitCodeOf, refuse, renderMessage, ScoreboardError, type ScoreboardCode, type ScoreboardMessage } from './q1/scoreboard-errors.ts';
@@ -61,14 +61,12 @@ export const SUBCOMMANDS = ['check', 'fixture', 'explain', 'doctor', 'plan', 'sm
 export type Subcommand = typeof SUBCOMMANDS[number];
 const FRONT = ['bun', 'run', 'eval:scoreboard'];
 /** Provider keys whose presence (never value) doctor reports. */
-export const KEY_NAMES = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'GEMINI_API_KEY', 'PARTICLE_API_KEY', 'GROQ_API_KEY', 'OPENROUTER_API_KEY', 'UBICLOUD_API_TOKEN', 'UBICLOUD_API_KEY'] as const;
+export const KEY_NAMES = ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'VOYAGE_API_KEY', 'GEMINI_API_KEY', 'PARTICLE_API_KEY', 'UBICLOUD_API_TOKEN', 'UBICLOUD_API_KEY'] as const;
 const PROVIDER_KEY: Record<string, string> = {
-  openai: 'OPENAI_API_KEY',
-  anthropic: 'ANTHROPIC_API_KEY',
-  voyage: 'VOYAGE_API_KEY',
-  particle: 'PARTICLE_API_KEY',
-  groq: 'GROQ_API_KEY',
-  openrouter: 'OPENROUTER_API_KEY',
+  openai: KEY_ENV.openai,
+  anthropic: KEY_ENV.anthropic,
+  voyage: KEY_ENV.voyage,
+  particle: KEY_ENV.particle,
 };
 export const PUBLIC_BENCHMARKS = new Set(['locomo', 'lme-s', 'lme-m', 'beam-100k', 'beam-500k', 'beam-1m', 'fixture']);
 
@@ -182,20 +180,45 @@ export async function doctor(a: Args, env: Record<string, string | undefined> = 
   const models = campaignModels(loaded?.manifest ?? null);
   for (const m of models) {
     const probe = priceProbe(m);
+    const colon = m.indexOf(':');
+    const prov = colon >= 0 ? m.slice(0, colon) : 'openai';
+    const modelName = colon >= 0 ? m.slice(colon + 1) : m;
     let ok = true, detail = `${m} priced`;
     try { if (!priceRequest(probe.url, probe.body)) { ok = false; detail = `${m}: no price (not a paid route)`; } } catch (e) { ok = false; detail = (e as Error).message; }
+    const unpricedHint = prov === 'openrouter' && !/embedding/.test(modelName)
+      ? `OpenRouter chat models are priced per request via provider.max_price (not CHAT_PRICE_OVERRIDES) and fail closed in static doctor price probes`
+      : `look up the provider's current list price for ${m} and register it in CHAT_PRICE_OVERRIDES (or the rerank or embedding table) with the date checked; never guess a rate`;
     add({ id: `price:${m}`, ok, severity: 'error', detail, code: 'MODEL_UNPRICED',
-      fix: { next: 'run', argv: ['$EDITOR', 'eval/runner/budget-ledger.ts'], user_message: `look up the provider's current list price for ${m} and register it in CHAT_PRICE_OVERRIDES (or the rerank or embedding table) with the date checked; never guess a rate`,
+      fix: { next: 'run', argv: ['$EDITOR', 'eval/runner/budget-ledger.ts'], user_message: unpricedHint,
         verify: [...FRONT, 'doctor', '--campaign', manifestPath ?? '<manifest>'] } });
   }
   const named = many(a, '--cell');
   const selectedCells = (loaded?.manifest.cells ?? []).filter(x => !named.length || named.includes(x.id));
-  const declaredCellProviders = selectedCells.flatMap(c => c.providers ?? []).filter(p => Object.hasOwn(PROVIDER_KEY, p));
-  const keyProviders = selectedCells.length > 0 && selectedCells.every(c => (c.providers?.length ?? 0) > 0)
-    ? [...new Set(declaredCellProviders)].sort()
-    : [...new Set([...providersOf(models.length ? models : ['openai:x']), ...declaredCellProviders])].sort();
-  if (paid) for (const prov of keyProviders) {
-    const k = PROVIDER_KEY[prov];
+  const invalidCellProviders: Array<{ cell: string; provider: string }> = [];
+  const declaredCellKeyEnvs: string[] = [];
+  let allCellsDeclareValidProviders = selectedCells.length > 0;
+  for (const c of selectedCells) {
+    const ps = c.providers ?? [];
+    if (ps.length === 0) { allCellsDeclareValidProviders = false; continue; }
+    for (const p of ps) {
+      if (!Object.hasOwn(KEY_ENV, p)) {
+        invalidCellProviders.push({ cell: c.id, provider: p });
+        allCellsDeclareValidProviders = false;
+      } else {
+        declaredCellKeyEnvs.push(p === 'gemini' ? (c.gemini_key_env?.trim() || KEY_ENV.gemini) : KEY_ENV[p as keyof typeof KEY_ENV]);
+      }
+    }
+  }
+  if (invalidCellProviders.length > 0) {
+    const detail = invalidCellProviders.map(x => `${x.cell}: ${x.provider}`).join(', ');
+    add({ id: 'cell-providers', ok: false, severity: 'error', detail: `unrecognized cell.providers (${detail}); supported proxy providers: ${Object.keys(KEY_ENV).join(', ')}`, code: 'CAMPAIGN_INVALID',
+      fix: { next: 'report', user_message: `replace unrecognized cell.providers entries with supported proxy providers (${Object.keys(KEY_ENV).join(', ')})`, verify: [...FRONT, 'doctor', '--campaign', manifestPath ?? '<manifest>'] } });
+  }
+  const fallbackKeyEnvs = providersOf(models.length ? models : ['openai:x']).map(p => PROVIDER_KEY[p]);
+  const keyEnvs = allCellsDeclareValidProviders
+    ? [...new Set(declaredCellKeyEnvs)].sort()
+    : [...new Set([...fallbackKeyEnvs, ...declaredCellKeyEnvs])].sort();
+  if (paid) for (const k of keyEnvs) {
     add({ id: `key:${k}`, ok: !!env[k], severity: 'error', detail: env[k] ? `${k} present` : `${k} missing (the cell's proxy injects it)`, code: 'KEY_MISSING',
       fix: { next: 'ask_user', user_message: `set ${k} in this host's environment (the metering proxy is the only process that reads it)`, verify: [...FRONT, 'doctor', '--for', forWhat] } });
   }
