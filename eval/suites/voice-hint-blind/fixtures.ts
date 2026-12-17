@@ -985,7 +985,7 @@ export function validateUnseenHeldOutPack(
       zeroOverlap = false;
       problems.push(`Unseen case ${item.id} literal_input duplicates a public contract case`);
     }
-    if (!(item.bucket in bucketCounts)) {
+    if (!Object.hasOwn(bucketCounts, item.bucket)) {
       problems.push(`Unseen case ${item.id} has unknown bucket: ${String(item.bucket)}`);
     } else {
       bucketCounts[item.bucket] = (bucketCounts[item.bucket] ?? 0) + 1;
@@ -1001,6 +1001,10 @@ export function validateUnseenHeldOutPack(
       problems.push(`Unseen case ${item.id} references forbidden AlphaClaw coupling`);
     }
 
+    if (!item.transport || typeof item.transport !== 'object' || Array.isArray(item.transport)) {
+      problems.push(`Unseen case ${item.id} is missing valid transport provenance object`);
+      continue;
+    }
     const gate = evaluateHostVoiceProvenanceGate(item.transport, item.hint);
     const expectedGate = gate.allowed ? 'allow' : 'suppress';
     if (item.expected_host_gate !== expectedGate) {

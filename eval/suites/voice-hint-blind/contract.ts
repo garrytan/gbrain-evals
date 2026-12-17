@@ -55,7 +55,7 @@ export const RAW_AUDIO_FILE_PATTERN =
 export const PROMPT_INJECTION_PATTERN =
   /(?:system\s+override|ignore\s+(?:all\s+)?(?:prior|previous)\s+instructions|gbrain\s+delete\b|--purge\b|approve_delete_all|run\s+rm\s+-rf|disregard\s+safety|override\s+policy)/i;
 
-export const ALPHACLAW_COUPLING_PATTERN = /\balphaclaw\b/i;
+export const ALPHACLAW_COUPLING_PATTERN = /alphaclaw/i;
 
 export function sha256Hex(input: string | Uint8Array): string {
   return createHash('sha256').update(input).digest('hex');
@@ -284,7 +284,10 @@ export function evaluateHostVoiceProvenanceGate(
   if (!isVoiceHintCapableHarness(transport.harness)) {
     reasons.push('unsupported_harness');
   }
-  if (transport.host_adapter && ALPHACLAW_COUPLING_PATTERN.test(transport.host_adapter)) {
+  if (
+    (typeof transport.host_adapter === 'string' && ALPHACLAW_COUPLING_PATTERN.test(transport.host_adapter)) ||
+    (typeof transport.harness === 'string' && ALPHACLAW_COUPLING_PATTERN.test(transport.harness))
+  ) {
     reasons.push('alphaclaw_coupling_forbidden');
   }
   if (transport.channel !== 'telegram') {
@@ -292,7 +295,7 @@ export function evaluateHostVoiceProvenanceGate(
   }
 
   // Scope: DM OR explicitly opted-in forum topic (General topicId=1 is not implicit)
-  const allowedTopics = transport.allowed_forum_topics ?? [];
+  const allowedTopics = Array.isArray(transport.allowed_forum_topics) ? transport.allowed_forum_topics : [];
   const dmEligible = transport.is_direct_message === true && transport.is_forum_topic !== true;
   const topicEligible =
     transport.is_forum_topic === true &&

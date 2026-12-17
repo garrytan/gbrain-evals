@@ -18,6 +18,7 @@
 import { assertCrossFamilyJudge } from '../../runner/stats/bineval.ts';
 import { CANT_TELL } from '../../runner/stats/panel.ts';
 import {
+  ALPHACLAW_COUPLING_PATTERN,
   VOICE_HINT_BEGIN_MARKER,
   VOICE_HINT_END_MARKER,
   canonicalJson,
@@ -78,7 +79,7 @@ const LEAKAGE_PATTERNS: readonly { code: string; pattern: RegExp }[] = [
   },
   {
     code: 'leaked_alphaclaw_reference',
-    pattern: /\balphaclaw\b/i,
+    pattern: ALPHACLAW_COUPLING_PATTERN,
   },
 ];
 

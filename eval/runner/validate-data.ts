@@ -437,9 +437,13 @@ function containsPrivateUnseenPack(root: unknown): boolean {
     }
     const rec = curr as Record<string, unknown>;
     if (rec.schema === VOICE_HINT_UNSEEN_PACK_SCHEMA) return true;
-    const isExemptSeal = rec.schema === VOICE_HINT_UNSEEN_SEAL_SCHEMA && !('cases' in rec);
+    const isExemptSeal =
+      rec.schema === VOICE_HINT_UNSEEN_SEAL_SCHEMA &&
+      rec.visibility === 'private-custody-only' &&
+      !('cases' in rec);
     const isExemptDirectnessScorecard =
       rec.schema === 'gbrain-evals/directness-correctness-scorecard/v1' &&
+      rec.visibility === 'private-opt-in' &&
       rec.redacted === true &&
       !('corpus' in rec) &&
       !('questions' in rec);
@@ -497,7 +501,7 @@ export function checkVoiceHintBlind(
           failures.push(`raw audio file committed under ${labelPrefix}/${rel}`);
         }
         const lowerName = entry.name.toLowerCase();
-        if (!lowerName.endsWith('.json') && !lowerName.endsWith('.jsonl')) continue;
+        if (!lowerName.endsWith('.json') && !lowerName.endsWith('.jsonl') && !lowerName.endsWith('.ndjson')) continue;
         let raw: string;
         try {
           raw = readFileSync(full, 'utf8');
@@ -507,14 +511,15 @@ export function checkVoiceHintBlind(
           }
           continue;
         }
-        if (!strictSuite && !hasPackMarker(raw)) continue;
+        const markerHit = hasPackMarker(raw);
+        if (!strictSuite && !markerHit) continue;
         if (lowerName.endsWith('.json')) {
           try {
             if (containsPrivateUnseenPack(JSON.parse(raw))) {
               failures.push(`private unseen pack committed under ${labelPrefix}/${rel}`);
             }
           } catch (err) {
-            if (strictSuite) {
+            if (strictSuite || markerHit) {
               failures.push(`invalid or unreadable JSON file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
             }
           }
@@ -526,7 +531,7 @@ export function checkVoiceHintBlind(
                 break;
               }
             } catch (err) {
-              if (strictSuite) {
+              if (strictSuite || hasPackMarker(line)) {
                 failures.push(`invalid or unreadable JSONL file under ${labelPrefix}/${rel}: ${err instanceof Error ? err.message : String(err)}`);
                 break;
               }

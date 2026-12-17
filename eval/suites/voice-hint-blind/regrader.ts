@@ -469,7 +469,9 @@ export function regradeArtifactBundle(
                 }
 
                 const mapEntry = entryByBlindId.get(pkt.blind_id);
-                const forbiddenForPkt = mapEntry ? [mapEntry.pair_id, ...uniqueArmLabels] : uniqueArmLabels;
+                const forbiddenForPkt = mapEntry
+                  ? [mapEntry.pair_id, mapEntry.slot_1_arm, mapEntry.slot_2_arm]
+                  : uniqueArmLabels;
                 const leaks = scanJudgePacketForLeakage(pkt, forbiddenForPkt);
                 if (leaks.length > 0) {
                   blindLeakageViolations.push(`${pkt.blind_id}(${pkt.order_pass}): ${leaks.join(', ')}`);
