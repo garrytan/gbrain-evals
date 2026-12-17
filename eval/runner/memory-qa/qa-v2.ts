@@ -61,8 +61,8 @@
  * is qa.ts's, re-exported unchanged: qa.ts keeps the bytes the budgeted
  * delivery H1 decision recorded.
  */
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { MemoryQuestion } from './corpus.ts';
 import {
@@ -85,7 +85,7 @@ import { chatPrice, paidProvider } from '../budget-ledger.ts';
 import { suspendedCallProblem } from '../suspended-models.ts';
 import { ChatClient as BaseChatClient, sendsTemperature as baseSendsTemperature, chatReceipts, judgePromptsFor, judgeYes, type ChatResult } from './qa.ts';
 
-type ProviderReply = Omit<ChatResultV2, 'cached' | 'attempt_errors' | 'compat_attempts'>;
+export type ProviderReply = Omit<ChatResultV2, 'cached' | 'attempt_errors' | 'compat_attempts'>;
 interface ReceiptContext { role: UsageReceipt['role']; question_id: string; replicate: number; model: string; delivered: UsageReceipt['delivered'] }
 
 export * from './qa.ts';
@@ -257,6 +257,71 @@ export function chatCacheKey(model: string, prompt: string, opts: ChatOptions): 
     ...(opts.effort !== undefined ? { effort: opts.effort } : {}), ...(opts.system !== undefined ? { system: opts.system } : {}), ...(opts.attempt ? { attempt: opts.attempt } : {}) })).digest('hex');
 }
 
+const isPlainObject = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * Read and validate one cached provider reply without an `existsSync` pre-check.
+ * Missing (`ENOENT`/`ENOTDIR`), empty, truncated, or malformed entries return null so the
+ * caller treats them as a cache miss instead of throwing SyntaxError or replaying a corrupt
+ * entry; unexpected filesystem errors (`EISDIR`, `EMFILE`, `EIO`, `EACCES`) propagate before
+ * calling a provider. Legacy entries written before `finish`, `usage`, and `response_model`
+ * existed load with null defaults for those fields.
+ */
+export function readCachedReply(path: string): ProviderReply | null {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException | null)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return null;
+    throw e;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const { text, input_tokens, output_tokens, finish, usage, response_model, sent, response_meta } = parsed;
+  if (typeof text !== 'string') return null;
+  if (typeof input_tokens !== 'number' || !Number.isFinite(input_tokens) || input_tokens < 0) return null;
+  if (typeof output_tokens !== 'number' || !Number.isFinite(output_tokens) || output_tokens < 0) return null;
+  if (finish !== undefined && finish !== null && typeof finish !== 'string') return null;
+  if (response_model !== undefined && response_model !== null && typeof response_model !== 'string') return null;
+  if (usage !== undefined && usage !== null && !isPlainObject(usage)) return null;
+  if (sent !== undefined && !isPlainObject(sent)) return null;
+  if (response_meta !== undefined && !isPlainObject(response_meta)) return null;
+  return {
+    text,
+    input_tokens,
+    output_tokens,
+    finish: (finish as string | null | undefined) ?? null,
+    usage: (usage as Record<string, unknown> | null | undefined) ?? null,
+    response_model: (response_model as string | null | undefined) ?? null,
+    ...(sent !== undefined ? { sent: sent as unknown as ReceiptRequest } : {}),
+    ...(response_meta !== undefined ? { response_meta: response_meta as unknown as ResponseMeta } : {}),
+  };
+}
+
+/**
+ * Atomically persist one cached provider reply via a unique sibling temp file and `renameSync`,
+ * cleaning up the temp file on failure so a crash or concurrent write never leaves a torn cache entry.
+ */
+export function writeCachedReply(path: string, reply: ProviderReply): void {
+  const tmp = `${path}.${process.pid}.${randomBytes(8).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(reply), { flag: 'wx' });
+    renameSync(tmp, path);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException | null)?.code !== 'EEXIST') {
+      try { rmSync(tmp, { force: true }); } catch {}
+    }
+    throw e;
+  }
+}
+
 export class ChatClient extends BaseChatClient implements ChatLike {
   /**
    * `compatTimeoutMs`: each attempt's deadline for an OpenAI-compatible provider (`compatDeadlineMs` of its URL when unset).
@@ -276,7 +341,10 @@ export class ChatClient extends BaseChatClient implements ChatLike {
   async chat(model: string, prompt: string, opts: ChatOptions): Promise<ChatResultV2> {
     const [provider, name] = model.includes(':') ? [model.slice(0, model.indexOf(':')), model.slice(model.indexOf(':') + 1)] : ['openai', model];
     const path = join(this.cacheRoot, `${chatCacheKey(model, prompt, opts)}.json`);
-    if (!this.options.noCache && existsSync(path)) return { finish: null, usage: null, response_model: null, ...JSON.parse(readFileSync(path, 'utf8')), cached: true, attempt_errors: [] };
+    if (!this.options.noCache) {
+      const cached = readCachedReply(path);
+      if (cached) return { ...cached, cached: true, attempt_errors: [] };
+    }
     const compat = sentCompat(model) ? compatCall(model, prompt, opts) : null;
     const url = compat?.url ?? (provider === 'anthropic' ? process.env.ANTHROPIC_BASE_URL ?? 'https://api.anthropic.com' : process.env.OPENAI_BASE_URL ?? 'https://api.openai.com/v1');
     const suspended = paidProvider(new URL(url).hostname) ? suspendedCallProblem(model) : null;
@@ -285,10 +353,9 @@ export class ChatClient extends BaseChatClient implements ChatLike {
     const attemptErrors: string[] = [];
     const compatAttempts: CompatAttempt[] = [];
     for (let attempt = 0; attempt < 5; attempt++) {
+      let r: ProviderReply;
       try {
-        const r = compat ? await compatChat(compat, this.compatTimeoutMs) : provider === 'anthropic' ? await anthropicChat(name, prompt, opts) : await openaiChat(name, prompt, opts);
-        if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) writeFileSync(path, JSON.stringify(r));
-        return { ...r, cached: false, attempt_errors: attemptErrors, ...(compat ? { compat_attempts: compatAttempts } : {}) };
+        r = compat ? await compatChat(compat, this.compatTimeoutMs) : provider === 'anthropic' ? await anthropicChat(name, prompt, opts) : await openaiChat(name, prompt, opts);
       } catch (e) {
         lastError = e;
         attemptErrors.push(String((e as Error).message ?? e).slice(0, 300));
@@ -301,7 +368,16 @@ export class ChatClient extends BaseChatClient implements ChatLike {
         if (compat) compatAttempts.push({ retry_after_ms: retryAfterMs, usage: (e as { usage?: Record<string, unknown> | null }).usage ?? null });
         if (stop) break;
         await new Promise(res => setTimeout(res, retryAfterMs ?? this.retryDelayMs(attempt)));
+        continue;
       }
+      if (!this.options.noCache && !opts.uncachedFinishes?.includes(String(r.finish)) && (opts.cacheIf?.(r) ?? true)) {
+        try {
+          writeCachedReply(path, r);
+        } catch (e) {
+          console.error(`[qa-v2] cache write failed for ${path}: ${(e as Error)?.message ?? e}`);
+        }
+      }
+      return { ...r, cached: false, attempt_errors: attemptErrors, ...(compat ? { compat_attempts: compatAttempts } : {}) };
     }
     throw Object.assign(lastError as object, { attempt_errors: attemptErrors, ...(compat ? { sent: compat.sent, compat_attempts: compatAttempts } : {}) });
   }
