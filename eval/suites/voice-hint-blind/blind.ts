@@ -71,7 +71,7 @@ const LEAKAGE_PATTERNS: readonly { code: string; pattern: RegExp }[] = [
   {
     code: 'leaked_raw_hint_json',
     pattern:
-      /"(?:delivery|cues)"\s*:\s*(?:"[^"]*"|\[)|\{[^{}]*"status"\s*:\s*"(?:ok|abstained)"[^{}]*"(?:confidence|reason|delivery|forwarded|cues)"\s*:|\{[^{}]*"(?:confidence|reason|delivery|forwarded|cues)"\s*:[^{}]*"status"\s*:\s*"(?:ok|abstained)"/i,
+      /"(?:delivery|cues)"\s*:\s*(?:"[^"]*"|\[)|"status"\s*:\s*"(?:ok|abstained)"[^{}]*"(?:confidence|reason|delivery|forwarded|cues)"\s*:|"(?:confidence|reason|delivery|forwarded|cues)"\s*:[^{}]*"status"\s*:\s*"(?:ok|abstained)"/i,
   },
   {
     code: 'leaked_original_case_id',

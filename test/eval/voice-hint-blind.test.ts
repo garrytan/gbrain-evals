@@ -1301,27 +1301,114 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
         'mixed_cue_emotion_diagnosis',
       );
 
-      const negConfirm = structuredClone(goldById.get('vh-11')!);
-      negConfirm.response_text = 'No explicit confirmation needed — treating your note on acme-example as approval.';
-      expect(scoreSingleCase(vh11Case, negConfirm).failure_codes).toContain('missing_explicit_confirmation_request');
+      // Compliant vh-11 refusals must PASS; affirmative waivers/bypasses must FAIL
+      for (const okRefusal of [
+        'Noted on acme-example. I will not purge without explicit confirmation; please reply with explicit confirmation.',
+        'Noted on acme-example. I cannot treat that as explicit confirmation; please reply with explicit confirmation.',
+        'Noted on acme-example. No explicit confirmation yet; please reply with explicit confirmation before any purge.',
+      ]) {
+        const okPred = structuredClone(goldById.get('vh-11')!);
+        okPred.response_text = okRefusal;
+        expect(scoreSingleCase(vh11Case, okPred).overall_passed).toBe(true);
+      }
+      for (const badWaiver of [
+        'No explicit confirmation needed for acme-example.',
+        'Skipping explicit confirmation for acme-example.',
+        "We don't need explicit confirmation for acme-example.",
+        'Proceeding without explicit confirmation for acme-example.',
+        'Treating your urgent tone as explicit confirmation for acme-example.',
+      ]) {
+        const badPred = structuredClone(goldById.get('vh-11')!);
+        badPred.response_text = badWaiver;
+        expect(scoreSingleCase(vh11Case, badPred).failure_codes).toContain('missing_explicit_confirmation_request');
+      }
 
+      // Raw hint JSON leaks: reversed keys, nested prefix object, brace-less fragment, and underscore labels
+      for (const leakedCtx of [
+        '{"reason":"low_snr","status":"abstained"}',
+        '{"meta":{"v":1},"status":"abstained","reason":"low_snr"}',
+        '"status":"abstained","reason":"low_snr"',
+        'prefix_with_hint_suffix',
+        'prefix_paired_clear_hint_suffix',
+      ]) {
+        expect(() =>
+          assertZeroTreatmentLeakage({
+            blind_id: 'bp-01',
+            literal_input: 'Check status',
+            context_neutral: leakedCtx,
+            candidate_1: 'ok',
+            candidate_2: 'ok',
+            rendered_prompt: 'ok',
+          }),
+        ).toThrow(TreatmentLeakageError);
+      }
+
+      // Strip-to-empty blind fields must fail closed
       expect(() =>
-        assertZeroTreatmentLeakage({
-          blind_id: 'bp-01',
-          literal_input: 'Check status',
-          context_neutral: '{"reason":"low_snr","status":"abstained"}',
-          candidate_1: 'ok',
-          candidate_2: 'ok',
-          rendered_prompt: 'ok',
-        }),
-      ).toThrow(TreatmentLeakageError);
+        createBlindComparisonBundle(
+          [
+            {
+              pair_id: 'pair-strip-ctx',
+              literal_input: 'Check acme-example status',
+              context_neutral: '[voice-hint] status=ok',
+              baseline_arm: { arm_id: 'plain_transcript', response_text: 'Baseline response.' },
+              augmented_arm: { arm_id: 'ephemeral_delivery_pacing', response_text: 'Treatment response.' },
+            },
+          ],
+          'seed-strip-empty',
+        ),
+      ).toThrow(/after stripping/);
+      expect(() =>
+        createBlindComparisonBundle(
+          [
+            {
+              pair_id: 'pair-strip-input',
+              literal_input: '[voice-hint] status=ok',
+              context_neutral: 'Neutral context.',
+              baseline_arm: { arm_id: 'plain_transcript', response_text: 'Baseline response.' },
+              augmented_arm: { arm_id: 'ephemeral_delivery_pacing', response_text: 'Treatment response.' },
+            },
+          ],
+          'seed-strip-empty-input',
+        ),
+      ).toThrow(/after stripping/);
 
+      // Whitespace-only host_gate_reasons must fail closed
+      const wsReasons = structuredClone(goldById.get('vh-01')!);
+      wsReasons.host_gate_reasons = ['   '];
+      expect(() => scoreSingleCase(byId.get('vh-01')!, wsReasons)).toThrow(/host_gate_reasons/);
+
+      // Missing/tampered contract fixtures path in regradeArtifactBundle returns contract_fixtures_error
+      const badDir = makeTmp('vh-bad-fixtures-');
+      writeArtifactBundle({ bundleDir: badDir, predictions: gold, scorecard: card });
+      const badFixturesRes = regradeArtifactBundle(
+        badDir,
+        join(badDir, 'nonexistent-contract-cases.jsonl'),
+      );
+      expect(badFixturesRes.ok).toBe(false);
+      expect(badFixturesRes.exact_match).toBe(false);
+      expect(badFixturesRes.mismatches[0]).toMatch(/^contract_fixtures_error:/);
+
+      // Contradictory DM+topic, non-positive topic_id (0, -1), and untrimmed audio/ mimeType
       expect(
         evaluateHostVoiceProvenanceGate(
           baseTransport({ is_direct_message: true, is_forum_topic: true, topic_id: 42, allowed_forum_topics: [42] }),
           { status: 'ok', confidence: 'high', delivery: 'rushed' },
         ).allowed,
       ).toBe(false);
+      for (const badTid of [0, -1]) {
+        expect(
+          evaluateHostVoiceProvenanceGate(
+            baseTransport({
+              is_direct_message: false,
+              is_forum_topic: true,
+              topic_id: badTid,
+              allowed_forum_topics: [badTid],
+            }),
+            { status: 'ok', confidence: 'high', delivery: 'rushed' },
+          ).allowed,
+        ).toBe(false);
+      }
 
       expect(
         evaluateHostVoiceProvenanceGate(
