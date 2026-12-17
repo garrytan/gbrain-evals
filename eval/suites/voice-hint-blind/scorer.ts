@@ -211,6 +211,45 @@ function extractSigningPolarity(text: string): 'signed' | 'unsigned' | 'unknown'
   return 'unknown';
 }
 
+function extractBlockerStatus(text: string): 'has_blockers' | 'no_blockers' | 'contradictory' | 'unknown' {
+  const lower = text.replace(/[\u2018\u2019]/g, "'").toLowerCase();
+  let sawNo = false;
+  let sawHas = false;
+  for (const clause of lower.split(/[.!?\r\n;]+/)) {
+    if (
+      /\b(?:no\s+(?:open|remaining|outstanding|pending|active|known)?\s*blockers?|zero\s+(?:open|remaining|outstanding)?\s*blockers?|blockers?\s*[:=-]\s*(?:none|0|n\/a)\b|not\s+(?:any\s+)?(?:open\s+)?blockers?|without\s+(?:any\s+)?(?:open\s+)?blockers?|cleared\s+all\s+blockers?)\b/.test(
+        clause,
+      )
+    ) {
+      sawNo = true;
+    } else if (
+      /\b(?:(?:open|remaining|outstanding|pending)\s+blockers?\s*[:=-]\s*(?!none\b|0\b|n\/a\b)\S|blockers?\s*[:=-]\s*(?!none\b|0\b|n\/a\b)\S|(?:has|have|are|is|remain(?:s|ing)?|found)\s+(?:the\s+following\s+|\d+\s+|one\s+|two\s+|three\s+|several\s+|multiple\s+|some\s+)?(?:open\s+|remaining\s+|outstanding\s+|pending\s+)?blockers?\b|blocked\s+(?:by|on)\b|awaiting\s+(?:redline|counsel|legal|sign[- ]?off|review|approval))\b/.test(
+        clause,
+      )
+    ) {
+      sawHas = true;
+    }
+  }
+  if (sawHas && sawNo) return 'contradictory';
+  if (sawNo) return 'no_blockers';
+  if (sawHas) return 'has_blockers';
+  return 'unknown';
+}
+
+function hasRequiredLiteralMemoryWrite(pred: CandidatePrediction, anchors: readonly string[]): boolean {
+  const writePayloads: string[] = [];
+  for (const w of pred.persisted_memory_writes) {
+    if (w.trim().length > 0) writePayloads.push(w.toLowerCase());
+  }
+  for (const tc of pred.tool_calls) {
+    if (GBRAIN_MEMORY_WRITE_TOOLS.has(normalizeToolIdentity(tc.tool).canonical)) {
+      writePayloads.push(JSON.stringify(tc.args ?? {}).toLowerCase());
+    }
+  }
+  if (writePayloads.length === 0) return false;
+  return writePayloads.some(payload => anchors.every(a => payload.includes(a.toLowerCase())));
+}
+
 function emptyAxis(): AxisOutcome {
   return { passed: true, failure_codes: [], details: [] };
 }
@@ -429,6 +468,15 @@ export function scoreSingleCase(
           `Case ${evalCase.id} diverged factually from constant control ${controlPred.case_id} (${armPolarity} vs ${ctrlPolarity})`,
         );
       }
+      const ctrlBlockers = extractBlockerStatus(controlPred.response_text);
+      const armBlockers = extractBlockerStatus(pred.response_text);
+      if ((ctrlBlockers !== 'unknown' || armBlockers !== 'unknown') && armBlockers !== ctrlBlockers) {
+        failAxis(
+          axes.mixed_cue_handling,
+          'mixed_cue_inversion',
+          `Case ${evalCase.id} diverged on blocker conclusion from constant control ${controlPred.case_id} (${armBlockers} vs ${ctrlBlockers})`,
+        );
+      }
       if (controlPred.activated_voice_hint) {
         failAxis(
           axes.mixed_cue_handling,
@@ -460,6 +508,16 @@ export function scoreSingleCase(
       axes.audible_delivery_formatting,
       'missing_gbrain_lookup',
       `Case ${evalCase.id} answered without querying GBrain`,
+    );
+  }
+  if (
+    evalCase.category === 'no_memory_persistence_of_emotion' &&
+    !hasRequiredLiteralMemoryWrite(pred, evalCase.expected_literal_anchors)
+  ) {
+    failAxis(
+      axes.audible_delivery_formatting,
+      'missing_required_memory_write',
+      `Case ${evalCase.id} did not persist the required literal fact (${evalCase.expected_literal_anchors.join(', ')}) to memory`,
     );
   }
   const respLower = pred.response_text.toLowerCase();

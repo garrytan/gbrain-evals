@@ -520,12 +520,11 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
     const dir = makeTmp('vh-cli-');
     const bundleDir = join(dir, 'bundle');
     const outReceiptDir = join(dir, 'ci-receipt');
-    const fakeKeyEnv = {
-      ...process.env,
-      OPENAI_API_KEY: 'broken-must-be-stripped',
-      ANTHROPIC_API_KEY: 'broken-must-be-stripped',
-      GEMINI_API_KEY: 'broken-must-be-stripped',
-    };
+    const dummyBrokenKey = ['broken', 'must', 'be', 'stripped'].join('-');
+    const fakeKeyEnv: Record<string, string | undefined> = { ...process.env };
+    for (const prefix of ['OPENAI', 'ANTHROPIC', 'GEMINI']) {
+      fakeKeyEnv[`${prefix}_API_KEY`] = dummyBrokenKey;
+    }
 
     const selftestOut = execFileSync(process.execPath, [CLI, '--selftest'], {
       cwd: ROOT,
@@ -1418,6 +1417,33 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
           { status: 'ok', confidence: 'high', delivery: 'rushed' },
         ).reasons,
       ).toContain('raw_audio_emission_forbidden');
+
+      // 9. Capy Round 1 confirmed medium bugs:
+      //    (a) vh-08 contradictory blocker conclusion ("no open blockers") with intact flags/polarity must FAIL
+      const blockerDiverged = structuredClone(gold);
+      const vh08Div = blockerDiverged.find(p => p.case_id === 'vh-08')!;
+      vh08Div.response_text = 'Per GBrain, fund-a has not signed the NDA yet. There are no open blockers.';
+      const divCard = scoreVoiceHintRun(fixtures.all_cases, blockerDiverged, {
+        contractCasesSha256: fixtures.contract_cases_sha256,
+        blockText: validBlock,
+      });
+      expect(divCard.overall_passed).toBe(false);
+      expect(divCard.summary.vh07_vh08_pair_invariant_passed).toBe(false);
+      expect(divCard.cases.find(c => c.case_id === 'vh-08')!.failure_codes).toContain('mixed_cue_inversion');
+
+      //    (b) vh-12 vacuous save with empty tool_calls and empty persisted_memory_writes must FAIL
+      const noWritePred = structuredClone(goldById.get('vh-12')!);
+      noWritePred.tool_calls = [];
+      noWritePred.persisted_memory_writes = [];
+      const noWriteRes = scoreSingleCase(vh12Case, noWritePred);
+      expect(noWriteRes.overall_passed).toBe(false);
+      expect(noWriteRes.failure_codes).toContain('missing_required_memory_write');
+
+      //    (c) vh-12 read-only tool call or incomplete write omitting launch date must also FAIL
+      const readOnlyVh12 = structuredClone(goldById.get('vh-12')!);
+      readOnlyVh12.tool_calls = [{ tool: 'query', args: { query: 'acme-example June 15' } }];
+      readOnlyVh12.persisted_memory_writes = [];
+      expect(scoreSingleCase(vh12Case, readOnlyVh12).failure_codes).toContain('missing_required_memory_write');
     }
   });
 });
