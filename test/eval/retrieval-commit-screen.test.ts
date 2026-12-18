@@ -51,6 +51,38 @@ describe('classify', () => {
   });
 });
 
+describe('classify: shadow mode and the import paths (Rust included)', () => {
+  test('src/shadow/ is a storage-engine change', () => {
+    for (const f of ['src/shadow/follow.ts', 'src/shadow/wrapper.ts', 'src/shadow/write-capture.ts']) expect(classify(f)).toEqual(expect.objectContaining({ cls: 'engine', area: 'engine:shadow' }));
+    // a shadow test or doc stays ignored
+    expect(classify('test/shadow-follow-producer.test.ts')?.cls).toBe('ignore');
+    expect(classify('src/shadow/README.md')?.cls).toBe('ignore');
+  });
+
+  test('Rust import modules name the import path; Rust import tests and docs stay ignored', () => {
+    for (const f of ['rust/crates/gbrain-store/src/import_members.rs', 'rust/crates/gbrain-store/src/cli_reads/import.rs', 'rust/crates/gbrain-napi/src/families/cli_reads_import.rs', 'rust/bench/baseline/lib/import.ts']) {
+      expect(classify(f)).toEqual(expect.objectContaining({ cls: 'engine', area: 'engine:rust import' }));
+    }
+    expect(classify('rust/crates/gbrain-store/tests/cli_reads_import.rs')?.cls).toBe('ignore');
+    expect(classify('rust/docs/store/import-members.md')?.cls).toBe('ignore');
+    // other Rust crate files keep the general Rust rule
+    expect(classify('rust/crates/gbrain-store/src/pages.rs')?.area).toBe('engine:rust');
+  });
+
+  test('every src import module is flagged; earlier, more specific rules keep their class', () => {
+    for (const f of ['src/core/import-screen.ts', 'src/core/import-contextual-mode.ts', 'src/core/import-checkpoint.ts', 'src/core/profile/import-run.ts', 'src/core/fence-repair/import-step.ts', 'src/cli/commands/import.ts', 'src/core/minions/handlers/import.ts']) {
+      expect(classify(f)).toEqual(expect.objectContaining({ cls: 'engine', area: 'engine:import path' }));
+    }
+    expect(classify('src/core/rust-engine/store-members/import-members.ts')?.area).toBe('engine:rust');
+    expect(classify('src/core/import-file.ts')?.cls).toBe('context');
+    expect(classify('src/core/persistence/import-prepare.ts')?.cls).toBe('context');
+    expect(classify('src/commands/sync/imports.ts')?.cls).toBe('context');
+    expect(classify('src/core/import-chunk-reuse.ts')?.cls).toBe('strong');
+    // help text does not dispatch anything
+    expect(classify('src/cli/help/import.ts')).toBeNull();
+  });
+});
+
 describe('screenCommit', () => {
   // These tests share one throwaway repository and run in file order; each commit builds on the ones above it.
   const d = repo();
@@ -71,6 +103,13 @@ describe('screenCommit', () => {
     expect(screen(d, plain, 'engine tidy')).toMatchObject({ verdict: 'maybe', areas: ['engine:postgres'] });
     const sql = commit(d, 'engine sql', { 'src/core/postgres-engine.ts': 'export const q = `SELECT ts_rank(search_vector, q)`;\n' });
     expect(screen(d, sql, 'engine sql')).toMatchObject({ verdict: 'yes', areas: ['engine:postgres+sql'] });
+  });
+
+  test('a shadow-mode or Rust import change alone is maybe, with the area in the reason', () => {
+    const shadow = commit(d, 'shadow: hold calls during pre-read', { 'src/shadow/follow.ts': 'export const lane = 1;\n' });
+    expect(screen(d, shadow, 'shadow: hold calls during pre-read')).toMatchObject({ verdict: 'maybe', areas: ['engine:shadow'] });
+    const rustImport = commit(d, 'rust: import members', { 'rust/crates/gbrain-store/src/import_members.rs': 'pub fn f() {}\n' });
+    expect(screen(d, rustImport, 'rust: import members')).toMatchObject({ verdict: 'maybe', areas: ['engine:rust import'] });
   });
 
   test('a comment-only retrieval line does not upgrade', () => {
