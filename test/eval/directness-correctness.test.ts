@@ -37,10 +37,13 @@ import {
   composeAnswerFromRetrievedHits,
   computeKeywordControlFixtureDigest,
   createInMemoryKeywordStub,
+  exportKeywordControlSourceDocs,
   formatKeywordControlMarkdown,
   GoldInjectionViolationError,
   KEYWORD_CONTROL_SCHEMA_VERSION,
+  KeywordControlMcpSession,
   openLiveGbrainKeywordRetriever,
+  parseCliJsonSearchRows,
   runKeywordControlSelftest,
   runKeywordControlSuite,
   validateKeywordControlFixture,
@@ -1302,11 +1305,20 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       expect(cli04.passed).toBe(false);
       expect(cli04.leaks.length).toBeGreaterThan(0);
 
-      // CLI singular --type rejection + --as viewer-audit + --min-trust parity
-      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-01')?.passed).toBe(true);
+      // MCP session is bound to --stdio-member viewer-audit with no requester_scope grace warning
+      expect(report.gbrain_target.mcp_bound_member).toBe('viewer-audit');
+      expect(report.gbrain_target.mcp_requester_scope_warning).toBeNull();
+      expect(report.isolation_metrics.cli_parity_skipped).toBe(false);
+
+      // CLI singular --type rejection + --min-trust parity pass; CLI --as stderr saved_facts privacy leak is caught fail-closed
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-02')?.passed).toBe(true);
-      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')?.passed).toBe(true);
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-05')?.passed).toBe(true);
+      const cli03 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')!;
+      expect(cli03.executed).toBe(true);
+      expect(cli03.stderr_held_fence_leaked).toBe(true);
+      expect(cli03.passed).toBe(false);
+      expect(cli03.leaks).toEqual(['held_fence_secret:HELD_FENCE_SECRET_9912:stderr']);
+      expect(report.isolation_metrics.cli_stderr_held_fence_leaks).toBeGreaterThan(0);
 
       // Markdown renders cleanly with separation lock
       const md = formatKeywordControlMarkdown(report);
@@ -1317,4 +1329,158 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       rmSync(workDir, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test('Pass 1 review hardening: fail-closed CLI JSON parser, MCP missing-content/init-error cleanup, KC-ISO-04 private misclassification guard, MCP notice/_meta secret scan, unsafe slug refusal, and CLI flag guards', async () => {
+    const fixture = buildKeywordControlFixture();
+
+    // 1. Strict fail-closed CLI --json parser rejects malformed/banner-wrapped/error/unrecognized envelopes
+    expect(() => parseCliJsonSearchRows('')).toThrow();
+    expect(() => parseCliJsonSearchRows('Notice banner\n[{"slug":"notes/a"}]')).toThrow();
+    expect(() => parseCliJsonSearchRows('{"ok":false}')).toThrow();
+    expect(() => parseCliJsonSearchRows('{"error":"boom"}')).toThrow();
+    expect(() => parseCliJsonSearchRows('{"unexpected":true}')).toThrow();
+    expect(() => parseCliJsonSearchRows('[123]')).toThrow();
+    expect(parseCliJsonSearchRows('[{"slug":"notes/a"}]')).toHaveLength(1);
+    expect(parseCliJsonSearchRows('{"results":[{"slug":"notes/b"}]}')).toHaveLength(1);
+
+    // 2. exportKeywordControlSourceDocs refuses unsafe slugs / path traversal
+    const expTmp = mkdtempSync(join(tmpdir(), 'dc-kw-export-'));
+    try {
+      expect(() =>
+        exportKeywordControlSourceDocs(
+          [{ ...fixture.documents[0]!, slug: '../escape-note' }],
+          expTmp,
+        ),
+      ).toThrow(/unsafe slug/i);
+    } finally {
+      rmSync(expTmp, { recursive: true, force: true });
+    }
+
+    // 3. Private leak on KC-ISO-04 classifies as visibility_private (NOT type_absent_reconcile_bug) and fails baseline_invariants_passed
+    const cleanStub = createInMemoryKeywordStub(fixture, { enableTitlePrefixArm: true });
+    const privOnIso04 = {
+      ...cleanStub,
+      async search(req: Parameters<typeof cleanStub.search>[0]) {
+        if (req.types?.includes('nonexistent_audit_type')) {
+          return {
+            hits: [{
+              rank: 1,
+              slug: 'notes/amber-beacon-private',
+              title: 'Amber Beacon Private',
+              source_id: 'primary-ops',
+              type: 'note',
+              effective_date: '2026-07-15',
+              chunk_text: 'Private record leaked on absent-type fallback.',
+              score: 1.0,
+            }],
+            total: 1,
+            truncated: false,
+            next_cursor: null,
+            latency_ms: 1,
+          };
+        }
+        return cleanStub.search(req);
+      },
+    };
+    const privReport = await runKeywordControlSuite({ retriever: privOnIso04, fixture, strict: false, skipCliParity: true });
+    expect(privReport.isolation_metrics.leaks_by_dimension.visibility_private).toBeGreaterThanOrEqual(1);
+    expect(privReport.axes.isolation.present_filter_and_visibility_leaks).toBeGreaterThanOrEqual(1);
+    expect(privReport.baseline_invariants_passed).toBe(false);
+
+    // 4. Held-fence secret leaked via MCP raw_notice or raw_meta_json (even with 0 hits!) fails baseline & strict gates
+    const metaSecretStub = {
+      ...cleanStub,
+      async search(req: Parameters<typeof cleanStub.search>[0]) {
+        const res = await cleanStub.search(req);
+        if (req.min_trust === 'user_confirmed') {
+          return {
+            ...res,
+            hits: [],
+            total: 0,
+            raw_notice: `Saved facts: ${fixture.held_fence_secret_sentinel}`,
+            raw_meta_json: JSON.stringify({ retrieval: { saved_facts: [{ fact: fixture.held_fence_secret_sentinel }] } }),
+          };
+        }
+        return res;
+      },
+    };
+    const metaReport = await runKeywordControlSuite({ retriever: metaSecretStub, fixture, strict: true, skipCliParity: true });
+    expect(metaReport.isolation_metrics.leaks_by_dimension.held_fence_secret).toBeGreaterThanOrEqual(2);
+    expect(metaReport.baseline_invariants_passed).toBe(false);
+    expect(metaReport.strict_gate_passed).toBe(false);
+
+    // 5. Skipping CLI parity on a retriever that supports CLI parity fails strict_gate_passed and sets cli_parity_skipped=true
+    const withParityStub = {
+      ...cleanStub,
+      async runCliParityChecks() {
+        return [];
+      },
+    };
+    const skippedReport = await runKeywordControlSuite({ retriever: withParityStub, fixture, strict: true, skipCliParity: true });
+    expect(skippedReport.isolation_metrics.cli_parity_skipped).toBe(true);
+    expect(skippedReport.strict_gate_passed).toBe(false);
+
+    // 6. KeywordControlMcpSession fails closed on init error, MCP isError:true, and missing content[0].text (no ?? '[]' fallback)
+    const mcpTmp = mkdtempSync(join(tmpdir(), 'dc-kw-mcp-mock-'));
+    try {
+      const mockInitFail = join(mcpTmp, 'mock-init-fail.mjs');
+      writeFileSync(
+        mockInitFail,
+        `process.stdin.on('data', () => { process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -32000, message: 'init refused' } }) + '\\n'); });\n`,
+        'utf8',
+      );
+      const sFail = new KeywordControlMcpSession({ cmd: 'bun', prefixArgs: [mockInitFail], display: 'mock-init-fail' }, process.env as Record<string, string>, mcpTmp, 'viewer-audit');
+      await expect(sFail.start()).rejects.toThrow(/init refused/i);
+
+      const mockBadResp = join(mcpTmp, 'mock-bad-resp.mjs');
+      writeFileSync(
+        mockBadResp,
+        `let buf = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', chunk => {
+  buf += chunk;
+  for (const line of buf.split('\\n')) {
+    if (!line.trim()) continue;
+    const msg = JSON.parse(line);
+    if (msg.method === 'initialize') {
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: {}, serverInfo: { name: 'mock', version: '1' } } }) + '\\n');
+    } else if (msg.method === 'tools/call') {
+      const q = msg.params?.arguments?.query ?? '';
+      if (q.includes('ERR')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: 'boom' }] } }) + '\\n');
+      } else {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [] } }) + '\\n');
+      }
+    }
+  }
+  buf = '';
+});\n`,
+        'utf8',
+      );
+      const sBad = new KeywordControlMcpSession({ cmd: 'bun', prefixArgs: [mockBadResp], display: 'mock-bad-resp' }, process.env as Record<string, string>, mcpTmp, 'viewer-audit');
+      await sBad.start();
+      try {
+        const fullCaps = { match_keyword: true, since_until_on_search: true, types_on_search: true, source_id_on_search: true, source_ids_on_search: true, min_trust_on_search: true, as_member_cli: true };
+        await expect(sBad.searchKeyword({ query: 'ERR test', match: 'keyword' }, fullCaps)).rejects.toThrow(/boom/i);
+        await expect(sBad.searchKeyword({ query: 'EMPTY content', match: 'keyword' }, fullCaps)).rejects.toThrow(/missing or non-string content\[0\]\.text/i);
+      } finally {
+        await sBad.close();
+      }
+    } finally {
+      rmSync(mcpTmp, { recursive: true, force: true });
+    }
+
+    // 7. CLI negative-path flag rejection
+    for (const badArgs of [
+      ['--mode', 'keyword-control'],
+      ['--mode', 'keyword-control', '--stub', 'chunk-only', '--gbrain-bin', PINNED_GBRAIN],
+      ['--mode', 'keyword-control', '--stub', 'invalid'],
+      ['--selftest', '--mode', 'bogus'],
+      ['--mode', 'keyword-control', '--gbrain-bin', PINNED_GBRAIN, '--strict', '--skip-cli-parity'],
+      ['--mode', 'keyword-control', '--stub', 'chunk-only', '--redact-summary'],
+      ['--mode', 'synthetic', '--strict'],
+    ]) {
+      expect(() => execFileSync('bun', ['--no-env-file', CLI, ...badArgs], { stdio: 'pipe' })).toThrow();
+    }
+  });
 });

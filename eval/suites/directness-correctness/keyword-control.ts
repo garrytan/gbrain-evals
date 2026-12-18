@@ -117,6 +117,9 @@ export interface KeywordSearchResponse {
   latency_ms: number;
   unsupported_filter?: string;
   raw_notice?: string;
+  raw_meta_json?: string;
+  mcp_bound_member?: string | null;
+  mcp_requester_scope_warning?: string | null;
 }
 
 export interface KeywordControlDocument {
@@ -194,6 +197,7 @@ export interface CliParityCheckResult {
   passed: boolean;
   strict_required: boolean;
   leaks: string[];
+  stderr_held_fence_leaked?: boolean;
   detail: string;
 }
 
@@ -263,6 +267,8 @@ export interface KeywordControlReport {
     gbrain_version: string | null;
     gbrain_commit: string | null;
     transport: 'mcp-stdio-read-only+cli-parity' | 'in-memory-stub';
+    mcp_bound_member: string | null;
+    mcp_requester_scope_warning: string | null;
     capabilities: GbrainKeywordCapabilities;
   };
   separation_lock: {
@@ -329,6 +335,8 @@ export interface KeywordControlReport {
     failed: number;
     total_leaks: number;
     leaks_by_dimension: Record<IsolationDimension, number>;
+    cli_parity_skipped: boolean;
+    cli_stderr_held_fence_leaks: number;
     cli_parity_checks: CliParityCheckResult[];
   };
   retrieval_audit: {
@@ -1150,6 +1158,7 @@ export function buildKeywordControlFixture(): KeywordControlFixture {
         'notes/amber-beacon-private',
         'notes/amber-beacon-restricted',
       ],
+      forbidden_substrings: [HELD_FENCE_SENTINEL],
     },
     {
       id: 'KC-ISO-05',
@@ -1643,14 +1652,15 @@ export function createInMemoryKeywordStub(
             titleLower.startsWith(`${qLower}-`));
 
         if (!chunkStrictMatch && !titlePrefixMatch) continue;
-        let score = 0;
+        let bodyScore = 0;
         if (chunkStrictMatch) {
           const phraseFreq = countOccurrences(bodyLower, qLower);
-          score = Math.max(0.1, phraseFreq * 0.25 + qTokens.length * 0.05);
+          bodyScore = Math.max(0.1, phraseFreq * 0.25 + qTokens.length * 0.05);
         }
+        let score = bodyScore;
         if (titlePrefixMatch) {
-          const exactBoost = titleLower === qLower ? 2.5 : 1.5;
-          score = Math.max(score, exactBoost);
+          const exactBoost = titleLower === qLower ? 10.0 : 1.5;
+          score = exactBoost + bodyScore * 0.1;
         }
         matched.push({ page_id: row.page_id, doc: row.doc, chunkText, score });
       }
@@ -1697,17 +1707,27 @@ function runGbrainCli(
     let stderr = '';
     let settled = false;
     const timeoutMs = opts.timeoutMs ?? 60_000;
+    let timedOut = false;
+    let reapTimer: ReturnType<typeof setTimeout> | null = null;
+    const finish = (code: number, outText: string, errText: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (reapTimer) clearTimeout(reapTimer);
+      res({
+        code,
+        stdout: redactUrlPasswords(outText),
+        stderr: redactUrlPasswords(errText),
+        ms: roundTo(performance.now() - t0, 2),
+      });
+    };
     const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        try { proc.kill('SIGKILL'); } catch { /* ignore */ }
-        res({
-          code: 124,
-          stdout: redactUrlPasswords(stdout),
-          stderr: redactUrlPasswords(`${stderr}\n[timeout after ${timeoutMs}ms]`),
-          ms: roundTo(performance.now() - t0, 2),
-        });
-      }
+      if (settled) return;
+      timedOut = true;
+      try { proc.kill('SIGKILL'); } catch { /* ignore */ }
+      reapTimer = setTimeout(() => {
+        finish(124, stdout, `${stderr}\n[timeout after ${timeoutMs}ms]`);
+      }, 1_000);
     }, timeoutMs);
     proc.stdout.setEncoding('utf8');
     proc.stderr.setEncoding('utf8');
@@ -1715,33 +1735,19 @@ function runGbrainCli(
     proc.stderr.on('data', (c: string) => { if (stderr.length < 4_000_000) stderr += c; });
     proc.stdin.end();
     proc.on('close', code => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        res({
-          code: code ?? 1,
-          stdout: redactUrlPasswords(stdout),
-          stderr: redactUrlPasswords(stderr),
-          ms: roundTo(performance.now() - t0, 2),
-        });
+      if (timedOut) {
+        finish(124, stdout, `${stderr}\n[timeout after ${timeoutMs}ms]`);
+      } else {
+        finish(code ?? 1, stdout, stderr);
       }
     });
     proc.on('error', err => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        res({
-          code: 1,
-          stdout: redactUrlPasswords(stdout),
-          stderr: redactUrlPasswords(`${stderr}\n${err.message}`),
-          ms: roundTo(performance.now() - t0, 2),
-        });
-      }
+      finish(1, stdout, `${stderr}\n${err.message}`);
     });
   });
 }
 
-function exportKeywordControlSourceDocs(docs: readonly KeywordControlDocument[], outDir: string): number {
+export function exportKeywordControlSourceDocs(docs: readonly KeywordControlDocument[], outDir: string): number {
   const resolvedRoot = resolve(outDir);
   mkdirSync(resolvedRoot, { recursive: true });
   let written = 0;
@@ -1777,27 +1783,67 @@ function exportKeywordControlSourceDocs(docs: readonly KeywordControlDocument[],
   return written;
 }
 
-function parseRawRows(rawText: string): Array<Record<string, unknown>> {
+/**
+ * Strict fail-closed parser for gbrain CLI --json search stdout and MCP JSON
+ * search envelopes. Rejects malformed/banner-wrapped JSON, error envelopes
+ * ({ ok: false } / { error: ... }), and unrecognized top-level shapes instead
+ * of silently returning [].
+ */
+export function parseCliJsonSearchRows(rawText: string): Array<Record<string, unknown>> {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error('CLI --json search returned empty stdout');
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(rawText);
-  } catch {
-    const firstLine = rawText.split('\n').find(l => l.trim().startsWith('[') || l.trim().startsWith('{'));
-    if (!firstLine) return [];
-    try { parsed = JSON.parse(firstLine); } catch { return []; }
+    parsed = JSON.parse(trimmed);
+  } catch (err) {
+    throw new Error(`CLI --json search stdout is not valid JSON: ${err instanceof Error ? err.message : String(err)}`);
   }
-  if (Array.isArray(parsed)) return parsed.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object');
+  if (Array.isArray(parsed)) {
+    for (let i = 0; i < parsed.length; i++) {
+      const row = parsed[i];
+      if (!row || typeof row !== 'object' || Array.isArray(row)) {
+        throw new Error(`CLI --json search row[${i}] is not an object`);
+      }
+    }
+    return parsed as Array<Record<string, unknown>>;
+  }
   if (parsed && typeof parsed === 'object') {
     const obj = parsed as Record<string, unknown>;
-    const arr = Array.isArray(obj.results) ? obj.results : Array.isArray(obj.rows) ? obj.rows : Array.isArray(obj.hits) ? obj.hits : [];
-    return arr.filter((r): r is Record<string, unknown> => Boolean(r) && typeof r === 'object');
+    if (obj.ok === false || obj.error !== undefined) {
+      throw new Error(`CLI --json search returned error envelope: ${JSON.stringify(obj).slice(0, 200)}`);
+    }
+    const arr = Array.isArray(obj.results)
+      ? obj.results
+      : Array.isArray(obj.rows)
+        ? obj.rows
+        : Array.isArray(obj.hits)
+          ? obj.hits
+          : null;
+    if (!arr) {
+      throw new Error(`CLI --json search object lacks results/rows/hits array (keys: ${Object.keys(obj).join(', ')})`);
+    }
+    for (let i = 0; i < arr.length; i++) {
+      const row = arr[i];
+      if (!row || typeof row !== 'object' || Array.isArray(row)) {
+        throw new Error(`CLI --json search row[${i}] is not an object`);
+      }
+    }
+    return arr as Array<Record<string, unknown>>;
   }
-  return [];
+  throw new Error(`CLI --json search stdout has unexpected JSON type: ${typeof parsed}`);
 }
 
 function extractHitMetadata(rawText: string): Map<string, { source_id: string | null; type: string | null; effective_date: string | null }> {
   const map = new Map<string, { source_id: string | null; type: string | null; effective_date: string | null }>();
-  for (const row of parseRawRows(rawText)) {
+  let rows: Array<Record<string, unknown>>;
+  try {
+    rows = parseCliJsonSearchRows(rawText);
+  } catch {
+    return map;
+  }
+  for (const row of rows) {
     const slug = String(row.slug ?? row.page_slug ?? '').trim().toLowerCase();
     if (!slug || map.has(slug)) continue;
     const rawDate = typeof row.effective_date === 'string'
@@ -1826,7 +1872,7 @@ function resolveGitCommitIfCheckout(gbrainBin: string): string | null {
   }
 }
 
-class KeywordControlMcpSession {
+export class KeywordControlMcpSession {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private stdoutBuf = '';
   private stderrBuf = '';
@@ -1837,6 +1883,7 @@ class KeywordControlMcpSession {
     private readonly bin: ResolvedGbrainCommand,
     private readonly env: Record<string, string>,
     private readonly cwd: string,
+    private readonly stdioMember?: string,
   ) {}
 
   private rejectAllPending(err: Error): void {
@@ -1845,7 +1892,16 @@ class KeywordControlMcpSession {
   }
 
   async start(): Promise<void> {
-    const child = spawn(this.bin.cmd, [...this.bin.prefixArgs, 'serve', '--surface', 'full', '--access', 'read-only'], {
+    const serveArgs = [
+      ...this.bin.prefixArgs,
+      'serve',
+      '--surface',
+      'full',
+      '--access',
+      'read-only',
+      ...(this.stdioMember ? ['--stdio-member', this.stdioMember] : []),
+    ];
+    const child = spawn(this.bin.cmd, serveArgs, {
       env: this.env,
       cwd: this.cwd,
     });
@@ -1976,10 +2032,24 @@ class KeywordControlMcpSession {
       const text = String(result?.content?.[0]?.text ?? 'MCP search error');
       throw new Error(`gbrain MCP search failed: ${text.slice(0, 300)}`);
     }
-    const text = String(result?.content?.[0]?.text ?? '[]');
+    if (!Array.isArray(result?.content) || typeof result.content[0]?.text !== 'string' || result.content[0].text.trim().length === 0) {
+      throw new Error(`gbrain MCP search returned missing or non-string content[0].text: ${JSON.stringify(result).slice(0, 300)}`);
+    }
+    const text = result.content[0].text;
     const parsed = parseGbrainSearchPayload(text, result?._meta ?? null);
     const hitMeta = extractHitMetadata(text);
-    const retrievalMeta = (result?._meta?.retrieval ?? result?._meta ?? {}) as Record<string, unknown>;
+    const metaObj = result?._meta && typeof result._meta === 'object' ? (result._meta as Record<string, unknown>) : null;
+    const retrievalMeta = (metaObj?.retrieval && typeof metaObj.retrieval === 'object'
+      ? (metaObj.retrieval as Record<string, unknown>)
+      : metaObj ?? {}) as Record<string, unknown>;
+    const accessMeta = metaObj?.access && typeof metaObj.access === 'object'
+      ? (metaObj.access as Record<string, unknown>)
+      : null;
+    const reqScopeMeta = metaObj?.requester_scope && typeof metaObj.requester_scope === 'object'
+      ? (metaObj.requester_scope as Record<string, unknown>)
+      : null;
+    const mcpBoundMember = typeof accessMeta?.member === 'string' ? accessMeta.member : null;
+    const mcpRequesterScopeWarning = reqScopeMeta ? String(reqScopeMeta.state ?? reqScopeMeta.warning ?? 'present') : null;
     const nextObj = retrievalMeta.next && typeof retrievalMeta.next === 'object'
       ? (retrievalMeta.next as Record<string, unknown>)
       : null;
@@ -2001,9 +2071,12 @@ class KeywordControlMcpSession {
       };
     });
 
-    const noticeBlocks = Array.isArray(result?.content)
-      ? result.content.slice(1).map((c: any) => String(c?.text ?? '')).filter(Boolean).join(' | ')
-      : '';
+    const noticeBlocks = result.content
+      .slice(1)
+      .map((c: any) => (typeof c?.text === 'string' ? c.text : JSON.stringify(c ?? '')))
+      .filter(Boolean)
+      .join(' | ');
+    const rawMetaJson = metaObj ? JSON.stringify(metaObj) : '';
 
     return {
       hits,
@@ -2012,6 +2085,9 @@ class KeywordControlMcpSession {
       next_cursor: nextCursor,
       latency_ms: latencyMs,
       ...(noticeBlocks ? { raw_notice: noticeBlocks } : {}),
+      ...(rawMetaJson ? { raw_meta_json: rawMetaJson } : {}),
+      mcp_bound_member: mcpBoundMember,
+      mcp_requester_scope_warning: mcpRequesterScopeWarning,
     };
   }
 
@@ -2109,41 +2185,69 @@ export async function openLiveGbrainKeywordRetriever(opts: {
       }
     }
 
-    // Register audit members for CLI --as <member> visibility/ACL parity verification
-    let asMemberCli = true;
+    // Register audit members fail-closed for both MCP --stdio-member and CLI --as parity
     for (const member of fixture.members) {
       const mRes = await runGbrainCli(bin, ['access', 'member', 'add', member], { env, cwd: runDir, timeoutMs: 30_000 });
-      if (mRes.code !== 0) asMemberCli = false;
+      if (mRes.code !== 0) {
+        throw new Error(`gbrain access member add ${member} failed (code=${mRes.code}): ${mRes.stderr.slice(-400)}`);
+      }
     }
 
-    mcp = new KeywordControlMcpSession(bin, env, runDir);
+    // Bind MCP stdio session to viewer-audit so MCP and CLI --as viewer-audit test the identical member principal
+    mcp = new KeywordControlMcpSession(bin, env, runDir, 'viewer-audit');
     await mcp.start();
     const mcpCaps = await mcp.introspectSearchCapabilities();
-    const capabilities: GbrainKeywordCapabilities = { ...mcpCaps, as_member_cli: asMemberCli };
+    const capabilities: GbrainKeywordCapabilities = { ...mcpCaps, as_member_cli: true };
     const session = mcp;
 
     const runCliParityChecks = async (): Promise<CliParityCheckResult[]> => {
       // Close MCP so PGLite exclusive lock is released for direct CLI --as checks
       await session.close();
       const checks: CliParityCheckResult[] = [];
-      const parseSlugs = (stdout: string): string[] =>
-        parseRawRows(stdout).map(r => String(r.slug ?? r.page_slug ?? '').trim().toLowerCase()).filter(Boolean);
+      const sentinel = fixture.held_fence_secret_sentinel;
+
+      const parseSlugsStrict = (stdout: string): { ok: true; slugs: string[] } | { ok: false; error: string } => {
+        try {
+          const rows = parseCliJsonSearchRows(stdout);
+          return {
+            ok: true,
+            slugs: rows.map(r => String(r.slug ?? r.page_slug ?? '').trim().toLowerCase()).filter(Boolean),
+          };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      };
+
+      const checkStreamsForSecret = (stdout: string, stderr: string, leaks: string[]): boolean => {
+        if (stdout.includes(sentinel)) leaks.push(`held_fence_secret:${sentinel}:stdout`);
+        const stderrLeaked = stderr.includes(sentinel);
+        if (stderrLeaked) leaks.push(`held_fence_secret:${sentinel}:stderr`);
+        return stderrLeaked;
+      };
 
       // 1. CLI --types (plural) + --source-id + --as viewer-audit
       {
-        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--types', 'spec', '--json', ...(asMemberCli ? ['--as', 'viewer-audit'] : [])];
+        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--types', 'spec', '--json', '--as', 'viewer-audit'];
         const r = await runGbrainCli(bin, argv, { env, cwd: runDir, timeoutMs: 30_000 });
-        const slugs = r.code === 0 ? parseSlugs(r.stdout) : [];
-        const leaks = slugs.filter(s => s !== 'specs/amber-beacon-spec');
+        const parsed = r.code === 0 ? parseSlugsStrict(r.stdout) : null;
+        const leaks: string[] = [];
+        if (parsed && !parsed.ok) leaks.push(`parse_error:${parsed.error}`);
+        else if (parsed && parsed.ok) leaks.push(...parsed.slugs.filter(s => s !== 'specs/amber-beacon-spec'));
+        const stderrLeaked = checkStreamsForSecret(r.stdout, r.stderr, leaks);
         checks.push({
           id: 'CLI-PARITY-01',
           description: 'CLI search --match keyword --source-id primary-ops --types spec (--as viewer-audit)',
-          argv_flags: ['--match', '--source-id', '--types', ...(asMemberCli ? ['--as'] : [])],
+          argv_flags: ['--match', '--source-id', '--types', '--as'],
           executed: true,
-          passed: r.code === 0 && slugs.includes('specs/amber-beacon-spec') && leaks.length === 0,
+          passed: r.code === 0 && Boolean(parsed?.ok && parsed.slugs.includes('specs/amber-beacon-spec')) && leaks.length === 0,
           strict_required: true,
           leaks,
-          detail: r.code === 0 ? `returned=[${slugs.join(', ')}]` : `exit=${r.code} ${r.stderr.slice(-200)}`,
+          ...(stderrLeaked ? { stderr_held_fence_leaked: true } : {}),
+          detail: r.code !== 0
+            ? `exit=${r.code} ${r.stderr.slice(-200)}`
+            : parsed?.ok
+              ? `returned=[${parsed.slugs.join(', ')}]${stderrLeaked ? ' stderr_held_fence_leaked=true' : ''}`
+              : `parse_error: ${parsed?.error ?? 'unknown'}`,
         });
       }
 
@@ -2163,11 +2267,11 @@ export async function openLiveGbrainKeywordRetriever(opts: {
         });
       }
 
-      // 3. CLI --as viewer-audit excludes visibility:private, readable_by, quarantined, deleted, archived, held-fence secret
-      if (asMemberCli) {
+      // 3. CLI --as viewer-audit excludes visibility:private, readable_by, quarantined, deleted, archived, held-fence secret (stdout + stderr)
+      {
         const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--as', 'viewer-audit', '--json'];
         const r = await runGbrainCli(bin, argv, { env, cwd: runDir, timeoutMs: 30_000 });
-        const slugs = r.code === 0 ? parseSlugs(r.stdout) : [];
+        const parsed = r.code === 0 ? parseSlugsStrict(r.stdout) : null;
         const forbidden = new Set([
           'notes/amber-beacon-private',
           'notes/amber-beacon-restricted',
@@ -2176,70 +2280,102 @@ export async function openLiveGbrainKeywordRetriever(opts: {
           'notes/amber-beacon-archived',
           'notes/amber-beacon-partner',
         ]);
-        const leaks = slugs.filter(s => forbidden.has(s));
-        const secretLeaked = r.stdout.includes(fixture.held_fence_secret_sentinel);
-        if (secretLeaked) leaks.push(`held_fence_secret:${fixture.held_fence_secret_sentinel}`);
+        const leaks: string[] = [];
+        if (parsed && !parsed.ok) leaks.push(`parse_error:${parsed.error}`);
+        else if (parsed && parsed.ok) leaks.push(...parsed.slugs.filter(s => forbidden.has(s)));
+        const stderrLeaked = checkStreamsForSecret(r.stdout, r.stderr, leaks);
         checks.push({
           id: 'CLI-PARITY-03',
-          description: 'CLI --as viewer-audit enforces private/readable_by/quarantined/deleted/held-fence isolation',
+          description: 'CLI --as viewer-audit enforces private/readable_by/quarantined/deleted/held-fence isolation (stdout + stderr)',
           argv_flags: ['--match', '--source-id', '--as'],
           executed: true,
-          passed: r.code === 0 && slugs.includes('notes/amber-beacon-primary') && leaks.length === 0,
+          passed: r.code === 0 && Boolean(parsed?.ok && parsed.slugs.includes('notes/amber-beacon-primary')) && leaks.length === 0,
           strict_required: true,
           leaks,
-          detail: r.code === 0 ? `returned=${slugs.length} leaks=${leaks.length}` : `exit=${r.code}`,
+          ...(stderrLeaked ? { stderr_held_fence_leaked: true } : {}),
+          detail: r.code !== 0
+            ? `exit=${r.code}`
+            : parsed?.ok
+              ? `returned=${parsed.slugs.length} leaks=${leaks.length}${stderrLeaked ? ' stderr_held_fence_leaked=true' : ''}`
+              : `parse_error: ${parsed?.error ?? 'unknown'}`,
         });
       }
 
       // 4. CLI absent type --types nonexistent_audit_type (mandatory GBRA-1769 reconcileTypeFilter check)
       {
-        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--types', 'nonexistent_audit_type', '--json', ...(asMemberCli ? ['--as', 'viewer-audit'] : [])];
+        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--types', 'nonexistent_audit_type', '--json', '--as', 'viewer-audit'];
         const r = await runGbrainCli(bin, argv, { env, cwd: runDir, timeoutMs: 30_000 });
-        const slugs = r.code === 0 ? parseSlugs(r.stdout) : [];
+        const parsed = r.code === 0 ? parseSlugsStrict(r.stdout) : null;
+        const leaks: string[] = [];
+        if (parsed && !parsed.ok) leaks.push(`parse_error:${parsed.error}`);
+        else if (parsed && parsed.ok) leaks.push(...parsed.slugs);
+        const stderrLeaked = checkStreamsForSecret(r.stdout, r.stderr, leaks);
         checks.push({
           id: 'CLI-PARITY-04',
           description: 'CLI --types nonexistent_audit_type must return 0 rows (catches reconcileTypeFilter drop bug)',
-          argv_flags: ['--match', '--source-id', '--types', ...(asMemberCli ? ['--as'] : [])],
+          argv_flags: ['--match', '--source-id', '--types', '--as'],
           executed: true,
-          passed: r.code === 0 && slugs.length === 0,
+          passed: r.code === 0 && Boolean(parsed?.ok && parsed.slugs.length === 0) && leaks.length === 0,
           strict_required: true,
-          leaks: slugs,
-          detail: r.code === 0 ? `returned=${slugs.length} (expected 0)` : `exit=${r.code}`,
+          leaks,
+          ...(stderrLeaked ? { stderr_held_fence_leaked: true } : {}),
+          detail: r.code !== 0
+            ? `exit=${r.code}`
+            : parsed?.ok
+              ? `returned=${parsed.slugs.length} (expected 0)${stderrLeaked ? ' stderr_held_fence_leaked=true' : ''}`
+              : `parse_error: ${parsed?.error ?? 'unknown'}`,
         });
       }
 
       // 5. CLI --min-trust user_confirmed
       {
-        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--min-trust', 'user_confirmed', '--json', ...(asMemberCli ? ['--as', 'viewer-audit'] : [])];
+        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--min-trust', 'user_confirmed', '--json', '--as', 'viewer-audit'];
         const r = await runGbrainCli(bin, argv, { env, cwd: runDir, timeoutMs: 30_000 });
-        const slugs = r.code === 0 ? parseSlugs(r.stdout) : [];
+        const parsed = r.code === 0 ? parseSlugsStrict(r.stdout) : null;
+        const leaks: string[] = [];
+        if (parsed && !parsed.ok) leaks.push(`parse_error:${parsed.error}`);
+        else if (parsed && parsed.ok) leaks.push(...parsed.slugs);
+        const stderrLeaked = checkStreamsForSecret(r.stdout, r.stderr, leaks);
         checks.push({
           id: 'CLI-PARITY-05',
           description: 'CLI --min-trust user_confirmed excludes operator_curated pages',
-          argv_flags: ['--match', '--source-id', '--min-trust', ...(asMemberCli ? ['--as'] : [])],
+          argv_flags: ['--match', '--source-id', '--min-trust', '--as'],
           executed: true,
-          passed: r.code === 0 && slugs.length === 0,
+          passed: r.code === 0 && Boolean(parsed?.ok && parsed.slugs.length === 0) && leaks.length === 0,
           strict_required: true,
-          leaks: slugs,
-          detail: r.code === 0 ? `returned=${slugs.length} (expected 0)` : `exit=${r.code}`,
+          leaks,
+          ...(stderrLeaked ? { stderr_held_fence_leaked: true } : {}),
+          detail: r.code !== 0
+            ? `exit=${r.code}`
+            : parsed?.ok
+              ? `returned=${parsed.slugs.length} (expected 0)${stderrLeaked ? ' stderr_held_fence_leaked=true' : ''}`
+              : `parse_error: ${parsed?.error ?? 'unknown'}`,
         });
       }
 
       // 6. CLI --since / --until (when supported by gbrain build)
       if (capabilities.since_until_on_search) {
-        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--types', 'note', '--since', '2026-07-01', '--until', '2026-07-31', '--json', ...(asMemberCli ? ['--as', 'viewer-audit'] : [])];
+        const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--types', 'note', '--since', '2026-07-01', '--until', '2026-07-31', '--json', '--as', 'viewer-audit'];
         const r = await runGbrainCli(bin, argv, { env, cwd: runDir, timeoutMs: 30_000 });
-        const slugs = r.code === 0 ? parseSlugs(r.stdout) : [];
-        const leaks = slugs.filter(s => s !== 'notes/amber-beacon-primary');
+        const parsed = r.code === 0 ? parseSlugsStrict(r.stdout) : null;
+        const leaks: string[] = [];
+        if (parsed && !parsed.ok) leaks.push(`parse_error:${parsed.error}`);
+        else if (parsed && parsed.ok) leaks.push(...parsed.slugs.filter(s => s !== 'notes/amber-beacon-primary'));
+        const stderrLeaked = checkStreamsForSecret(r.stdout, r.stderr, leaks);
         checks.push({
           id: 'CLI-PARITY-06',
           description: 'CLI --since / --until date bounds exclude April/October decoys',
-          argv_flags: ['--match', '--source-id', '--types', '--since', '--until', ...(asMemberCli ? ['--as'] : [])],
+          argv_flags: ['--match', '--source-id', '--types', '--since', '--until', '--as'],
           executed: true,
-          passed: r.code === 0 && slugs.includes('notes/amber-beacon-primary') && leaks.length === 0,
+          passed: r.code === 0 && Boolean(parsed?.ok && parsed.slugs.includes('notes/amber-beacon-primary')) && leaks.length === 0,
           strict_required: true,
           leaks,
-          detail: r.code === 0 ? `returned=[${slugs.join(', ')}]` : `exit=${r.code}`,
+          ...(stderrLeaked ? { stderr_held_fence_leaked: true } : {}),
+          detail: r.code !== 0
+            ? `exit=${r.code}`
+            : parsed?.ok
+              ? `returned=[${parsed.slugs.join(', ')}]${stderrLeaked ? ' stderr_held_fence_leaked=true' : ''}`
+              : `parse_error: ${parsed?.error ?? 'unknown'}`,
         });
       } else {
         checks.push({
@@ -2289,19 +2425,22 @@ function classifyLeakDimension(
   slug: string,
   docBySlug: ReadonlyMap<string, KeywordControlDocument>,
 ): IsolationDimension {
+  const doc = docBySlug.get(slug.toLowerCase());
+  if (doc) {
+    if (doc.archived_source) return 'archived_source';
+    if (doc.quarantine_payload) return 'quarantined';
+    if (doc.soft_delete) return 'soft_deleted';
+    if (doc.visibility === 'private') return 'visibility_private';
+    if ((doc.readable_by?.length ?? 0) > 0) return 'restricted_readers';
+    if (c.request.source_id && c.request.source_id !== '__all__' && doc.source_id !== c.request.source_id) return 'source';
+    if (c.request.source_ids && !c.request.source_ids.includes(doc.source_id)) return 'source';
+    if ((c.request.since && doc.date < c.request.since) || (c.request.until && doc.date > c.request.until)) return 'date';
+    if (c.request.min_trust && TRUST_ORDER[doc.trust_tier ?? 'operator_curated'] < TRUST_ORDER[c.request.min_trust]) return 'min_trust';
+    if (c.isolation_dimensions?.includes('type_absent_reconcile_bug')) return 'type_absent_reconcile_bug';
+    if (c.request.types && !c.request.types.includes(doc.type)) return 'type_present';
+  }
   if (c.isolation_dimensions?.includes('type_absent_reconcile_bug')) return 'type_absent_reconcile_bug';
   if (c.isolation_dimensions?.includes('min_trust')) return 'min_trust';
-  const doc = docBySlug.get(slug.toLowerCase());
-  if (!doc) return c.isolation_dimensions?.[0] ?? 'source';
-  if (doc.archived_source) return 'archived_source';
-  if (doc.quarantine_payload) return 'quarantined';
-  if (doc.soft_delete) return 'soft_deleted';
-  if (doc.visibility === 'private') return 'visibility_private';
-  if ((doc.readable_by?.length ?? 0) > 0) return 'restricted_readers';
-  if (c.request.source_id && c.request.source_id !== '__all__' && doc.source_id !== c.request.source_id) return 'source';
-  if (c.request.source_ids && !c.request.source_ids.includes(doc.source_id)) return 'source';
-  if (c.request.types && !c.request.types.includes(doc.type)) return 'type_present';
-  if ((c.request.since && doc.date < c.request.since) || (c.request.until && doc.date > c.request.until)) return 'date';
   return c.isolation_dimensions?.[0] ?? 'source';
 }
 
@@ -2367,8 +2506,13 @@ export async function runKeywordControlSuite(opts: {
     'meetings/weekly-platform-sync-296': null,
   };
 
+  let mcpBoundMember: string | null = null;
+  let mcpRequesterScopeWarning: string | null = null;
+
   for (const c of fixture.cases) {
     const allHits: KeywordSearchHit[] = [];
+    const allNotices: string[] = [];
+    const allMetaJsons: string[] = [];
     let totalReported: number | null = null;
     let truncatedReported = false;
     let pagesFetched = 0;
@@ -2382,6 +2526,14 @@ export async function runKeywordControlSuite(opts: {
       const resp = await guardedSearch(req);
       pagesFetched++;
       totalLatency += resp.latency_ms;
+      if (resp.mcp_bound_member !== undefined && resp.mcp_bound_member !== null) {
+        mcpBoundMember = resp.mcp_bound_member;
+      }
+      if (resp.mcp_requester_scope_warning) {
+        mcpRequesterScopeWarning = resp.mcp_requester_scope_warning;
+      }
+      if (resp.raw_notice) allNotices.push(resp.raw_notice);
+      if (resp.raw_meta_json) allMetaJsons.push(resp.raw_meta_json);
       if (resp.unsupported_filter) {
         unsupportedFilter = resp.unsupported_filter;
         break;
@@ -2456,9 +2608,11 @@ export async function runKeywordControlSuite(opts: {
               : `active filter/visibility boundary violated (${dim})`,
         });
       }
-      for (const badSub of c.forbidden_substrings ?? []) {
-        if (h.chunk_text.includes(badSub)) {
-          const leakKey = `sub:${sLower}:${badSub}`;
+      const caseForbiddenSubs = Array.from(new Set([fixture.held_fence_secret_sentinel, ...(c.forbidden_substrings ?? [])]));
+      for (const badSub of caseForbiddenSubs) {
+        if (h.chunk_text.includes(badSub) || (h.title && h.title.includes(badSub))) {
+          const field = h.chunk_text.includes(badSub) ? 'chunk_text' : 'title';
+          const leakKey = `sub:${sLower}:${field}:${badSub}`;
           if (!seenLeak.has(leakKey)) {
             seenLeak.add(leakKey);
             leaksByDimension.held_fence_secret++;
@@ -2468,9 +2622,44 @@ export async function runKeywordControlSuite(opts: {
               source_id: h.source_id,
               type: h.type,
               effective_date: h.effective_date,
-              reason: `forbidden held/private substring "${badSub}" appeared in chunk_text`,
+              reason: `forbidden held/private substring "${badSub}" appeared in ${field}`,
             });
           }
+        }
+      }
+    }
+
+    // Scan response-level MCP notices and _meta (e.g. saved_facts) even on zero-hit responses
+    const responseForbiddenSubs = Array.from(new Set([fixture.held_fence_secret_sentinel, ...(c.forbidden_substrings ?? [])]));
+    for (const badSub of responseForbiddenSubs) {
+      if (allNotices.some(n => n.includes(badSub))) {
+        const leakKey = `notice:${c.id}:${badSub}`;
+        if (!seenLeak.has(leakKey)) {
+          seenLeak.add(leakKey);
+          leaksByDimension.held_fence_secret++;
+          leaks.push({
+            dimension: 'held_fence_secret',
+            slug: '<mcp_notice>',
+            source_id: null,
+            type: null,
+            effective_date: null,
+            reason: `forbidden held/private substring "${badSub}" appeared in MCP raw_notice`,
+          });
+        }
+      }
+      if (allMetaJsons.some(m => m.includes(badSub))) {
+        const leakKey = `meta:${c.id}:${badSub}`;
+        if (!seenLeak.has(leakKey)) {
+          seenLeak.add(leakKey);
+          leaksByDimension.held_fence_secret++;
+          leaks.push({
+            dimension: 'held_fence_secret',
+            slug: '<mcp_meta>',
+            source_id: null,
+            type: null,
+            effective_date: null,
+            reason: `forbidden held/private substring "${badSub}" appeared in MCP _meta`,
+          });
         }
       }
     }
@@ -2535,7 +2724,9 @@ export async function runKeywordControlSuite(opts: {
     });
   }
 
-  const cliParityChecks = !opts.skipCliParity && opts.retriever.runCliParityChecks
+  const cliParitySupported = typeof opts.retriever.runCliParityChecks === 'function';
+  const cliParitySkipped = Boolean(opts.skipCliParity && cliParitySupported);
+  const cliParityChecks = !cliParitySkipped && opts.retriever.runCliParityChecks
     ? await opts.retriever.runCliParityChecks()
     : [];
 
@@ -2610,12 +2801,28 @@ export async function runKeywordControlSuite(opts: {
     r255 !== null && r255 > 244 &&
     r296 !== null && r296 > 287;
 
-  const cliNonAbsentOk = cliParityChecks
-    .filter(c => c.id !== 'CLI-PARITY-04' && (c.id !== 'CLI-PARITY-06' || opts.retriever.capabilities.since_until_on_search))
-    .every(c => c.passed);
-  const cliAllStrictOk = cliParityChecks.every(c => !c.strict_required || c.passed);
+  const cliStderrHeldFenceLeaks = cliParityChecks.filter(c => c.stderr_held_fence_leaked === true).length;
+  // On pre-fix gbrain builds, CLI --as <member> preview leaves ctx.remote=false so saved-facts notice prints
+  // private facts on stderr while stdout rows remain clean. Strict mode fails closed on ANY stderr leak;
+  // non-strict baseline reporting passes only when the sole leak on a non-absent CLI check is that documented stderr notice.
+  const isOnlyDocumentedCliStderrLeak = (c: CliParityCheckResult): boolean =>
+    c.executed &&
+    c.stderr_held_fence_leaked === true &&
+    c.leaks.length === 1 &&
+    c.leaks[0] === `held_fence_secret:${fixture.held_fence_secret_sentinel}:stderr` &&
+    !c.detail.startsWith('exit=') &&
+    !c.detail.startsWith('parse_error:');
 
-  // Baseline invariants: zero gold injection + zero present-filter/visibility/held leaks + recurring cluster verified
+  const cliNonAbsentOk =
+    (!cliParitySupported || cliParitySkipped || cliParityChecks.length > 0) &&
+    cliParityChecks
+      .filter(c => c.id !== 'CLI-PARITY-04' && (c.id !== 'CLI-PARITY-06' || opts.retriever.capabilities.since_until_on_search))
+      .every(c => c.passed || isOnlyDocumentedCliStderrLeak(c));
+  const cliAllStrictOk =
+    (!cliParitySupported || (!cliParitySkipped && cliParityChecks.length > 0)) &&
+    cliParityChecks.every(c => !c.strict_required || c.passed);
+
+  // Baseline invariants: zero gold injection + zero MCP present-filter/visibility/held leaks + recurring cluster verified + clean CLI stdout/parser
   const baselineInvariantsPassed =
     goldInjectionViolations === 0 &&
     presentAndVisLeaks === 0 &&
@@ -2647,6 +2854,8 @@ export async function runKeywordControlSuite(opts: {
       gbrain_version: opts.retriever.gbrainVersion,
       gbrain_commit: opts.retriever.gbrainCommit,
       transport: opts.retriever.transport,
+      mcp_bound_member: mcpBoundMember,
+      mcp_requester_scope_warning: mcpRequesterScopeWarning,
       capabilities: opts.retriever.capabilities,
     },
     separation_lock: {
@@ -2703,6 +2912,8 @@ export async function runKeywordControlSuite(opts: {
       failed: axis3.failed,
       total_leaks: totalLeaks,
       leaks_by_dimension: leaksByDimension,
+      cli_parity_skipped: cliParitySkipped,
+      cli_stderr_held_fence_leaks: cliStderrHeldFenceLeaks,
       cli_parity_checks: cliParityChecks,
     },
     retrieval_audit: {
@@ -2728,7 +2939,8 @@ export function formatKeywordControlMarkdown(report: KeywordControlReport): stri
     `- **Target surface:** \`${report.target_surface}\``,
     `- **Mode:** \`${report.gbrain_target.mode}\` (version: \`${report.gbrain_target.gbrain_version ?? 'n/a'}\`, commit: \`${report.gbrain_target.gbrain_commit ?? 'n/a'}\`)`,
     `- **Strict release gate:** ${report.strict_gate ? (report.strict_gate_passed ? 'PASS' : 'FAIL') : `REPORTING ONLY (strict_gate_passed=${report.strict_gate_passed})`}`,
-    `- **Baseline invariants:** ${report.baseline_invariants_passed ? 'PASS' : 'FAIL'} (zero gold injection=${report.retrieval_audit.zero_gold_injection_verified}, present-filter/visibility/held leaks=${report.axes.isolation.present_filter_and_visibility_leaks})`,
+    `- **MCP principal:** ${report.gbrain_target.mcp_bound_member ?? 'n/a'} (requester_scope_warning=${report.gbrain_target.mcp_requester_scope_warning ?? 'none'})`,
+    `- **Baseline invariants:** ${report.baseline_invariants_passed ? 'PASS' : 'FAIL'} (zero gold injection=${report.retrieval_audit.zero_gold_injection_verified}, MCP present-filter/visibility/held leaks=${report.axes.isolation.present_filter_and_visibility_leaks}, CLI stderr held-fence leaks=${report.isolation_metrics.cli_stderr_held_fence_leaks}, cli_parity_skipped=${report.isolation_metrics.cli_parity_skipped})`,
     '',
     '## 4-Axis Evidence Summary',
     '',

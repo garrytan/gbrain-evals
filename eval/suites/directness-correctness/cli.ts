@@ -158,6 +158,9 @@ async function main(): Promise<void> {
   const jsonOut = flagVal(args, '--json-out');
   const mdOut = flagVal(args, '--md-out');
   const requestedMode = flagVal(args, '--mode');
+  if (requestedMode !== undefined && requestedMode !== 'synthetic' && requestedMode !== 'release-check' && requestedMode !== 'keyword-control') {
+    throw new Error(`Unknown --mode value: ${requestedMode} (expected synthetic, release-check, or keyword-control)`);
+  }
 
   if (args.includes('--selftest')) {
     if (requestedMode === 'keyword-control') {
@@ -194,6 +197,12 @@ async function main(): Promise<void> {
   }
 
   if (requestedMode === 'keyword-control') {
+    const incompatibleKwFlags = ['--pack', '--redact-summary', '--baseline', '--answers', '--install-path', '--from-gbrain-bin', '--existing-brain-home', '--validate-pack'];
+    for (const bad of incompatibleKwFlags) {
+      if (args.includes(bad)) {
+        throw new Error(`Flag ${bad} is not supported with --mode keyword-control`);
+      }
+    }
     const gbrainBin = flagVal(args, '--gbrain-bin');
     const stubKind = flagVal(args, '--stub');
     const strict = args.includes('--strict');
@@ -201,6 +210,9 @@ async function main(): Promise<void> {
     const workDir = flagVal(args, '--work-dir');
     if (Boolean(gbrainBin) === Boolean(stubKind)) {
       throw new Error('--mode keyword-control requires exactly one of --gbrain-bin <path> or --stub chunk-only|title-prefix');
+    }
+    if (strict && skipCliParity && gbrainBin) {
+      throw new Error('--strict cannot be combined with --skip-cli-parity on a live --gbrain-bin run');
     }
     const fixture = buildKeywordControlFixture();
     let retriever;
@@ -261,6 +273,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  for (const kwOnly of ['--strict', '--stub', '--skip-cli-parity']) {
+    if (args.includes(kwOnly)) {
+      throw new Error(`Flag ${kwOnly} is only supported with --mode keyword-control`);
+    }
+  }
   const mode = flagVal(args, '--mode') ?? 'synthetic';
   const packPath = flagVal(args, '--pack') ? resolve(flagVal(args, '--pack')!) : DEFAULT_DATASET_PATH;
   const answersPath = flagVal(args, '--answers');
