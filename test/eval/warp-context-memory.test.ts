@@ -33,6 +33,7 @@ import {
   isRevertPr,
   loadPrJsonFiles,
   mineCandidatesFromPrs,
+  renderCandidatesMarkdown,
   writeCandidatePool,
 } from '../../eval/suites/warp-context-memory/mine-candidates.ts';
 import { runWarpContextMemorySelftest } from '../../eval/suites/warp-context-memory/selftest.ts';
@@ -747,8 +748,19 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
       'Fallback treatment is both idempotent and keyless.',
       'The match arm is both exhaustive and allocation-free.',
       'Identifier conditionboth stays untouched.',
+      'Declined rewrite because polling introduces a race condition: both processes can acquire the lock.',
+      'Checked boundary condition: both start and end timestamps are UTC.',
+      'Error condition: both fields were null.',
     ]) {
       expect(scanWarpBlindPacket(benign)).toEqual([]);
+    }
+    for (const explicitLeak of [
+      'arm(both)',
+      'condition: both.',
+      'condition: "both" active',
+      'condition=both',
+    ]) {
+      expect(scanWarpBlindPacket(explicitLeak).length).toBeGreaterThan(0);
     }
 
     // 2. Custom arm label leaks fail closed inside runSingleTrialOnPglite
@@ -979,6 +991,121 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
       expect(() => loadPrJsonFiles([badEntryFile])).toThrow(CandidateInputError);
     } finally {
       rmSync(tmpBad, { recursive: true, force: true });
+    }
+
+    // Malformed createdAt, non-positive number, MERGED without mergedAt, and numeric/empty mergedAt fail safely through renderCandidatesMarkdown
+    const tsEdgePool = mineCandidatesFromPrs(
+      [
+        {
+          number: 994,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/994',
+          title: 'Invalid createdAt should be excluded',
+          state: 'MERGED',
+          author: { login: 'garrytan' },
+          createdAt: 'not-a-date',
+          mergedAt: '2026-12-11T00:00:00Z',
+          closedAt: '2026-12-11T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefName: 'bad-created',
+          additions: 10,
+          deletions: 5,
+          changedFiles: 1,
+          files: [{ path: 'eval/runner/x.ts' }],
+        } as never,
+        {
+          number: 0,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/0',
+          title: 'Zero PR number should be excluded',
+          state: 'MERGED',
+          author: { login: 'garrytan' },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: '2026-12-11T00:00:00Z',
+          closedAt: '2026-12-11T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefName: 'zero-num',
+          additions: 10,
+          deletions: 5,
+          changedFiles: 1,
+          files: [{ path: 'eval/runner/x.ts' }],
+        } as never,
+        {
+          number: 995,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/995',
+          title: 'MERGED without mergedAt should be excluded',
+          state: 'MERGED',
+          author: { login: 'garrytan' },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: null,
+          closedAt: null,
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefName: 'no-merged-at',
+          additions: 10,
+          deletions: 5,
+          changedFiles: 1,
+          files: [{ path: 'eval/runner/x.ts' }],
+        } as never,
+        {
+          number: 996,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/996',
+          title: 'Closed unmerged with empty mergedAt string stays valid',
+          state: 'CLOSED',
+          author: { login: 'garrytan' },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: '',
+          closedAt: '2026-12-12T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefName: 'empty-merged',
+          additions: 10,
+          deletions: 5,
+          changedFiles: 1,
+          files: [{ path: 'eval/runner/x.ts' }],
+        } as never,
+      ],
+      { sourceRepos: ['garrytan/gbrain-evals'], windowDays: 180, nowIso: '2026-12-18T17:00:00Z' },
+    );
+    expect(tsEdgePool.excluded.filter(e => e.reason === 'malformed-pr-record')).toHaveLength(3);
+    expect(tsEdgePool.candidates.some(c => c.number === 996 && c.merged_at === null)).toBe(true);
+    expect(() => renderCandidatesMarkdown(tsEdgePool)).not.toThrow();
+
+    // Mixed-case slugs in PGLite retrieval and W1 DB future-leakage audit + tight tokenBudget truncation honored in synthesis
+    const mixedCaseTask = structuredClone(defectTask);
+    mixedCaseTask.repo_snapshot_docs[0]!.slug = 'Repo/WARP-01-Snapshot';
+    mixedCaseTask.w1_future_artifact.slug = 'PostTask/WARP-01-Leak';
+    const sessionMixed = new WarpPgliteSession();
+    await sessionMixed.open();
+    try {
+      const mixedGuarded = await runSingleTrialOnPglite(
+        sessionMixed,
+        mixedCaseTask,
+        'repo_only',
+        selectArmDocuments(mixedCaseTask, 'repo_only'),
+      );
+      expect(mixedGuarded.retrieved_slugs).toContain('Repo/WARP-01-Snapshot');
+      expect(mixedGuarded.retrieval_precision).toBeGreaterThan(0);
+      expect(mixedGuarded.future_leakage_count).toBe(0);
+
+      const mixedLeaked = await runSingleTrialOnPglite(
+        sessionMixed,
+        mixedCaseTask,
+        'repo_only',
+        selectArmDocuments(mixedCaseTask, 'repo_only'),
+        { bypassCutoffForSelftest: true },
+      );
+      expect(mixedLeaked.future_leakage_count).toBeGreaterThan(0);
+      expect(mixedLeaked.w1_future_leakage_caught).toBe(false);
+
+      // Tight tokenBudget=20 truncates chunk_text before late bracket signals so synthesis honors truncation
+      const tightBudget = await runSingleTrialOnPglite(
+        sessionMixed,
+        defectTask,
+        'both',
+        selectArmDocuments(defectTask, 'both'),
+        { tokenBudget: 20 },
+      );
+      expect(tightBudget.context_payload_bytes).toBeLessThanOrEqual(80);
+      expect(tightBudget.score).toBeLessThan(1);
+    } finally {
+      await sessionMixed.close();
     }
 
     // 5. getWarpTasks returns isolated clones

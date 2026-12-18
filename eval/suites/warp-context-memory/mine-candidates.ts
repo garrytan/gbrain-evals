@@ -234,11 +234,15 @@ export function extractAskAndSteers(pr: RawGitHubPr): {
     : `Investigate and resolve the task described by PR #${pr.number}: ${pr.title}`;
 
   const timed_steers: TimedSteer[] = [];
+  const steerAt =
+    (typeof pr.closedAt === 'string' && pr.closedAt.trim() ? pr.closedAt.trim() : null) ??
+    (typeof pr.mergedAt === 'string' && pr.mergedAt.trim() ? pr.mergedAt.trim() : null) ??
+    pr.createdAt;
   for (const rawLine of body.split('\n')) {
     const line = rawLine.trim();
     if (/^(?:follow[- ]?up|amendment|update|steer|review fix|round \d+)/i.test(line)) {
       timed_steers.push({
-        at: pr.closedAt ?? pr.mergedAt ?? pr.createdAt,
+        at: steerAt,
         source: 'pr_body_marker',
         steer: line.slice(0, 180),
       });
@@ -323,7 +327,17 @@ export function mineCandidatesFromPrs(
   const uniquePrs = [...byUrl.values()];
 
   for (const pr of uniquePrs) {
-    if (typeof pr.title !== 'string' || typeof pr.state !== 'string' || typeof pr.createdAt !== 'string') {
+    const mergedAt = typeof pr.mergedAt === 'string' && pr.mergedAt.trim() ? pr.mergedAt.trim() : null;
+    const closedAt = typeof pr.closedAt === 'string' && pr.closedAt.trim() ? pr.closedAt.trim() : null;
+    const createdMsCheck = typeof pr.createdAt === 'string' ? Date.parse(pr.createdAt) : Number.NaN;
+    if (
+      typeof pr.title !== 'string' ||
+      typeof pr.state !== 'string' ||
+      !Number.isFinite(createdMsCheck) ||
+      !Number.isInteger(pr.number) ||
+      pr.number <= 0 ||
+      (pr.state.toUpperCase() === 'MERGED' && !mergedAt)
+    ) {
       excluded.push({ pr: pr.url, title: String(pr.title ?? ''), reason: 'malformed-pr-record' });
       continue;
     }
@@ -340,13 +354,13 @@ export function mineCandidatesFromPrs(
     const totalLines = additions + deletions;
     const netLoc = additions - deletions;
 
-    const prState: PrOutcomeState = pr.mergedAt
+    const prState: PrOutcomeState = mergedAt
       ? 'merged'
       : pr.state.toUpperCase() === 'CLOSED'
         ? 'closed_unmerged'
         : 'open';
 
-    const activityTs = pr.mergedAt ?? pr.closedAt ?? pr.createdAt;
+    const activityTs = mergedAt ?? closedAt ?? pr.createdAt;
     const activityMs = Date.parse(activityTs);
     if (!Number.isFinite(activityMs) || activityMs < windowStartMs || activityMs > nowMs) {
       excluded.push({ pr: pr.url, title: pr.title, reason: 'outside-window' });
@@ -486,8 +500,8 @@ export function mineCandidatesFromPrs(
       title: pr.title,
       pr_state: prState,
       created_at: pr.createdAt,
-      merged_at: pr.mergedAt,
-      closed_at: pr.closedAt,
+      merged_at: mergedAt,
+      closed_at: closedAt,
       author: typeof pr.author?.login === 'string' && pr.author.login ? pr.author.login : 'unknown',
       pre_task_rev: typeof pr.baseRefOid === 'string' ? pr.baseRefOid : '',
       pre_task_ts: preTaskTs,

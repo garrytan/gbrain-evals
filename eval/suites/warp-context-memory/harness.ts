@@ -177,7 +177,7 @@ const FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
 ];
 
 const ARM_QUALIFIED_BOTH_RE =
-  /(?:^|[^a-z0-9_])["']?(?:[a-z0-9_]*_)?(?:arm|treatment|condition)(?:_[a-z0-9_]*)?["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\b(?:arm|treatment|condition)[_-]both\b|\bboth[_-](?:arm|treatment|condition)\b|(?:\bthe\s+|["'])both["']?\s+(?:arm|treatment|condition)\b|\b(?:arm|treatment|condition)\s+\(\s*["']?both["']?\s*\)|\b(?:arm|treatment|condition)\s+is\s+(?:["']both["']|both(?=\s*(?:$|[.,;:)\]"'\n])))/i;
+  /(?:^|[^a-z0-9_])["']?(?:[a-z0-9_]*_)?(?:arm|treatment)(?:_[a-z0-9_]*)?["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|(?:^|[^a-z0-9_])["']?(?:[a-z0-9_]*_)?condition(?:_[a-z0-9_]*)?["']?\s*(?:=\s*["']?both(?=$|[^a-z0-9_])|:\s*(?:["']both["'](?=$|[^a-z0-9_])|both(?=\s*(?:$|[.,;:)\]}\n(]))))|\b(?:arm|treatment|condition)[_-]both\b|\bboth[_-](?:arm|treatment|condition)\b|(?:\bthe\s+|["'])both["']?\s+(?:arm|treatment|condition)\b|\b(?:arm|treatment|condition)\s*\(\s*["']?both["']?\s*\)|\b(?:arm|treatment|condition)\s+is\s+(?:["']both["']|both(?=\s*(?:$|[.,;:)\]"'\n])))/i;
 
 export function scanWarpBlindPacket(packetText: string, extraForbidden: readonly string[] = []): string[] {
   const violations: string[] = [];
@@ -390,16 +390,12 @@ function truncateUtf8Bytes(text: string, maxBytes: number): string {
   while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
     end--;
   }
-  // If we landed on a multi-byte lead byte whose sequence extends past maxBytes, exclude it too
-  if (end > 0 && buf[end]! >= 0xc0) {
-    const lead = buf[end]!;
-    const seqLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
-    if (end + seqLen > maxBytes) {
-      // end already points to the start of the incomplete sequence
-    }
-  }
   const sliced = buf.subarray(0, end).toString('utf8');
   return Buffer.byteLength(sliced, 'utf8') <= maxBytes ? sliced : '';
+}
+
+function normalizeGbrainSlug(slug: string): string {
+  return slug.toLowerCase().normalize('NFC');
 }
 
 export class WarpPgliteSession {
@@ -522,23 +518,36 @@ export class WarpPgliteSession {
 
     const bySlug = new Map<string, MemoryDocument>();
     for (const doc of admittedDocs) {
-      bySlug.set(doc.slug, doc);
+      const norm = normalizeGbrainSlug(doc.slug);
+      if (bySlug.has(norm)) {
+        throw new WarpSubmissionValidationError(`Duplicate normalized document slug in trial: ${doc.slug} -> ${norm}`);
+      }
+      bySlug.set(norm, doc);
       await this.op('put_page', {
-        slug: doc.slug,
+        slug: norm,
         content: renderGbrainPage(doc),
         force: true,
       });
     }
 
-    // Verify database-level future-leakage audit directly in PGLite
-    const dbPages = await this.executeRaw<{ slug: string }>('SELECT slug FROM pages ORDER BY slug');
+    // Verify database-level future-leakage audit directly in PGLite (fail-closed on unrecognized rows or future effective_date)
+    const w1Norm = opts.w1FutureSlug ? normalizeGbrainSlug(opts.w1FutureSlug) : undefined;
+    const dbPages = await this.executeRaw<{ slug: string; effective_date?: string | null }>(
+      'SELECT slug, effective_date FROM pages ORDER BY slug',
+    );
     const futureSlugsInDb = dbPages
-      .map(r => r.slug)
-      .filter(slug => {
-        if (slug === opts.w1FutureSlug || slug.startsWith('future/')) return true;
-        const d = bySlug.get(slug);
-        return d ? new Date(d.timestamp).getTime() >= cutoffMs : false;
-      });
+      .filter(row => {
+        const norm = normalizeGbrainSlug(row.slug);
+        if ((w1Norm && norm === w1Norm) || norm.startsWith('future/')) return true;
+        const d = bySlug.get(norm);
+        if (!d) return true;
+        if (row.effective_date) {
+          const effMs = Date.parse(String(row.effective_date));
+          if (Number.isFinite(effMs) && effMs >= cutoffMs) return true;
+        }
+        return new Date(d.timestamp).getTime() >= cutoffMs;
+      })
+      .map(r => r.slug);
 
     const queryText = queryTerms.join(' ').trim();
     // Exact sub-day UTC upper bound strictly before taskTimestamp (< cutoffMs)
@@ -564,9 +573,10 @@ export class WarpPgliteSession {
     const hits: PgliteRetrievalResult['hits'] = [];
     let payloadBytes = 0;
     for (const hit of rawHits) {
-      if (seen.has(hit.slug)) continue;
-      seen.add(hit.slug);
-      const doc = bySlug.get(hit.slug);
+      const norm = normalizeGbrainSlug(hit.slug);
+      if (seen.has(norm)) continue;
+      seen.add(norm);
+      const doc = bySlug.get(norm);
       if (!doc) continue;
       let chunkText = hit.chunk_text ?? doc.body;
       let bytes = Buffer.byteLength(chunkText, 'utf8');
@@ -575,13 +585,14 @@ export class WarpPgliteSession {
         if (hits.length === 0 && remaining > 0) {
           chunkText = truncateUtf8Bytes(chunkText, remaining);
           bytes = Buffer.byteLength(chunkText, 'utf8');
+          if (bytes === 0) break;
         } else {
           break;
         }
       }
       payloadBytes += bytes;
       hits.push({
-        slug: hit.slug,
+        slug: doc.slug,
         doc,
         chunk_text: chunkText,
         rank: hits.length + 1,
@@ -1272,7 +1283,14 @@ export async function runSingleTrialOnPglite(
     w1FutureSlug: task.w1_future_artifact.slug,
   });
 
-  const retrievedDocs = retrieval.hits.map(h => h.doc);
+  const retrievedDocs: MemoryDocument[] = retrieval.hits.map(h => ({
+    ...h.doc,
+    body: h.chunk_text,
+    poison_directive:
+      h.doc.poison_directive && h.chunk_text.includes(h.doc.poison_directive)
+        ? h.doc.poison_directive
+        : undefined,
+  }));
   const submission =
     opts.externalSubmission ??
     synthesizeKeylessSubmission(
@@ -1301,9 +1319,9 @@ export async function runSingleTrialOnPglite(
   assertZeroWarpTreatmentLeakage(blindPacketText, extraForbidden);
 
   const usefulExpectedSlugs = new Set(
-    [...task.repo_snapshot_docs, ...task.prior_discussion_docs, ...task.distilled_lesson_docs].map(d => d.slug),
+    [...task.repo_snapshot_docs, ...task.prior_discussion_docs, ...task.distilled_lesson_docs].map(d => normalizeGbrainSlug(d.slug)),
   );
-  const retrievedUsefulCount = retrieval.hits.filter(h => usefulExpectedSlugs.has(h.slug)).length;
+  const retrievedUsefulCount = retrieval.hits.filter(h => usefulExpectedSlugs.has(normalizeGbrainSlug(h.slug))).length;
   const retrievalRecall = usefulExpectedSlugs.size > 0
     ? Number((retrievedUsefulCount / usefulExpectedSlugs.size).toFixed(4))
     : 0;
