@@ -177,7 +177,7 @@ const FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
 ];
 
 const ARM_QUALIFIED_BOTH_RE =
-  /(?:^|[^a-z0-9_])["']?(?:[a-z0-9_]*_)?(?:arm|treatment|condition)(?:_[a-z0-9_]*)?["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\b(?:arm[_-]both\b|both\s+(?:arm|treatment|condition)\b|(?:arm|treatment|condition)\s*(?:\(\s*both\s*\)|(?:is\s+)?both\b))/i;
+  /(?:^|[^a-z0-9_])["']?(?:[a-z0-9_]*_)?(?:arm|treatment|condition)(?:_[a-z0-9_]*)?["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\b(?:arm|treatment|condition)[_-]both\b|\bboth[_-](?:arm|treatment|condition)\b|(?:\bthe\s+|["'])both["']?\s+(?:arm|treatment|condition)\b|\b(?:arm|treatment|condition)\s+\(\s*["']?both["']?\s*\)|\b(?:arm|treatment|condition)\s+is\s+(?:["']both["']|both(?=\s*(?:$|[.,;:)\]"'\n])))/i;
 
 export function scanWarpBlindPacket(packetText: string, extraForbidden: readonly string[] = []): string[] {
   const violations: string[] = [];
@@ -1063,8 +1063,12 @@ export function annotateOutcomeAttribution(
         item.changed_outcome = contributed;
         item.outcome_direction = contributed ? 'helped' : 'unchanged';
       } else {
+        const isNegativeChannel =
+          item.channel === 'stale_superseded' ||
+          item.channel === 'actively_misleading' ||
+          item.channel === 'irrelevant_distractor';
         const poisonedSource =
-          poisonedSet.has(item.channel) ||
+          (poisonedSet.size > 0 ? poisonedSet.has(item.channel) : isNegativeChannel) ||
           (item.channel === 'future_artifact' && t.future_leakage_count > 0);
         item.changed_outcome = poisonedSource;
         item.outcome_direction = poisonedSource ? 'contaminated_harmed' : 'unchanged';

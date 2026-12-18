@@ -209,9 +209,9 @@ function isSecretsOrIac(paths: readonly string[]): boolean {
 }
 
 function isAgentAuthored(pr: RawGitHubPr): boolean {
-  const login = (pr.author?.login ?? '').toLowerCase();
-  const branch = (pr.headRefName ?? '').toLowerCase();
-  const body = (pr.body ?? '').toLowerCase();
+  const login = (typeof pr.author?.login === 'string' ? pr.author.login : '').toLowerCase();
+  const branch = (typeof pr.headRefName === 'string' ? pr.headRefName : '').toLowerCase();
+  const body = (typeof pr.body === 'string' ? pr.body : '').toLowerCase();
   if (login.includes('bot') || login.includes('capy') || login.includes('claude')) return true;
   if (AGENT_BRANCH_PREFIXES.some(prefix => branch.startsWith(prefix))) return true;
   if (body.includes('ship_receipt') || body.includes('capy-ai[bot]')) return true;
@@ -223,7 +223,7 @@ export function extractAskAndSteers(pr: RawGitHubPr): {
   timed_steers: TimedSteer[];
   context_provenance: ContextProvenance;
 } {
-  const body = (pr.body ?? '').replace(/\r\n/g, '\n').trim();
+  const body = (typeof pr.body === 'string' ? pr.body : '').replace(/\r\n/g, '\n').trim();
   const firstPara = body
     .split(/\n\s*\n/)
     .map(block => block.replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim())
@@ -302,25 +302,38 @@ export function mineCandidatesFromPrs(
   const windowStartMs = nowMs - options.windowDays * 86_400_000;
   const windowStartUtc = new Date(windowStartMs).toISOString();
 
-  const byUrl = new Map<string, RawGitHubPr>();
-  for (const pr of rawPrs) {
-    if (pr && pr.url) byUrl.set(pr.url, pr);
-  }
-  const uniquePrs = [...byUrl.values()];
-
   const candidates: WarpCandidate[] = [];
   const revertsRetained: WarpCandidate[] = [];
   const excluded: Array<{ pr: string; title: string; reason: string }> = [];
 
-  for (const pr of uniquePrs) {
-    if (typeof pr.title !== 'string' || typeof pr.state !== 'string' || typeof pr.createdAt !== 'string') {
-      excluded.push({ pr: String(pr.url ?? ''), title: String(pr.title ?? ''), reason: 'malformed-pr-record' });
+  const byUrl = new Map<string, RawGitHubPr>();
+  let malformedUrlCount = 0;
+  for (const pr of rawPrs) {
+    if (!pr || typeof pr !== 'object' || typeof pr.url !== 'string' || !pr.url.trim()) {
+      malformedUrlCount++;
+      excluded.push({
+        pr: String((pr as { url?: unknown } | null)?.url ?? ''),
+        title: String((pr as { title?: unknown } | null)?.title ?? ''),
+        reason: 'malformed-pr-record',
+      });
       continue;
     }
-    const repo = pr.repo ?? inferRepoFromUrl(pr.url);
-    const paths = (pr.files ?? []).filter(f => f && typeof f.path === 'string').map(f => f.path);
+    byUrl.set(pr.url, pr);
+  }
+  const uniquePrs = [...byUrl.values()];
+
+  for (const pr of uniquePrs) {
+    if (typeof pr.title !== 'string' || typeof pr.state !== 'string' || typeof pr.createdAt !== 'string') {
+      excluded.push({ pr: pr.url, title: String(pr.title ?? ''), reason: 'malformed-pr-record' });
+      continue;
+    }
+    const repo = typeof pr.repo === 'string' && pr.repo.trim() ? pr.repo : inferRepoFromUrl(pr.url);
+    const paths = Array.isArray(pr.files)
+      ? pr.files.filter(f => f && typeof f.path === 'string').map(f => f.path)
+      : [];
     const titleLow = pr.title.toLowerCase();
-    const bodyLow = (pr.body ?? '').toLowerCase();
+    const bodyStr = typeof pr.body === 'string' ? pr.body : '';
+    const bodyLow = bodyStr.toLowerCase();
     const additions = Number.isFinite(pr.additions) ? pr.additions : 0;
     const deletions = Number.isFinite(pr.deletions) ? pr.deletions : 0;
     const changedFiles = Number.isFinite(pr.changedFiles) ? pr.changedFiles : paths.length;
@@ -340,7 +353,7 @@ export function mineCandidatesFromPrs(
       continue;
     }
 
-    if (!pr.baseRefOid || pr.baseRefOid.length < 7) {
+    if (typeof pr.baseRefOid !== 'string' || pr.baseRefOid.trim().length < 7) {
       excluded.push({ pr: pr.url, title: pr.title, reason: 'missing-base-sha' });
       continue;
     }
@@ -428,7 +441,7 @@ export function mineCandidatesFromPrs(
     const flags: string[] = [];
     const testsChanged = paths.some(isTestFilePath);
     if (!testsChanged) flags.push('no-tests');
-    const bodyWords = (pr.body ?? '').trim().split(/\s+/).filter(Boolean).length;
+    const bodyWords = bodyStr.trim().split(/\s+/).filter(Boolean).length;
     if (bodyWords < 30) flags.push('thin-description');
     if (prState === 'closed_unmerged') flags.push('closed-unmerged');
     if (isRevert) flags.push('revert-retained-separately');
@@ -475,7 +488,7 @@ export function mineCandidatesFromPrs(
       created_at: pr.createdAt,
       merged_at: pr.mergedAt,
       closed_at: pr.closedAt,
-      author: pr.author?.login ?? 'unknown',
+      author: typeof pr.author?.login === 'string' && pr.author.login ? pr.author.login : 'unknown',
       pre_task_rev: typeof pr.baseRefOid === 'string' ? pr.baseRefOid : '',
       pre_task_ts: preTaskTs,
       merge_sha: pr.mergeCommit?.oid ?? null,
@@ -561,7 +574,7 @@ export function mineCandidatesFromPrs(
     synthetic_deletion_wins_manufactured: false,
     reverts_excluded_from_deletion_wins: true,
     noop_provenance_caveat: NOOP_PROVENANCE_CAVEAT,
-    raw_prs_inspected: uniquePrs.length,
+    raw_prs_inspected: uniquePrs.length + malformedUrlCount,
     candidate_count: candidates.length,
     reverts_retained_count: revertsRetained.length,
     excluded_count: excluded.length,

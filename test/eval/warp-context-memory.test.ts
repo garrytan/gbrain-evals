@@ -728,11 +728,27 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     for (const phrase of [
       'treatment_arm=both',
       'arm_id: "both"',
-      'both arm gave higher recall',
+      'the both arm gave higher recall',
+      '"both" arm gave higher recall',
       'arm (both) applied cleanly',
       'condition is both',
+      'condition is "both" for this trial',
+      'both_arm',
     ]) {
       expect(scanWarpBlindPacket(phrase).length).toBeGreaterThan(0);
+    }
+
+    // Benign software-engineering prose with correlative "both" next to condition/treatment/arm must NEVER false-positive
+    for (const benign of [
+      'The race condition is both deterministic and reproducible in CI.',
+      'Ensure the boundary condition is both strict and UTC-normalized.',
+      'Under this condition both branches return early without churn.',
+      'Verify both condition checks pass before merging.',
+      'Fallback treatment is both idempotent and keyless.',
+      'The match arm is both exhaustive and allocation-free.',
+      'Identifier conditionboth stays untouched.',
+    ]) {
+      expect(scanWarpBlindPacket(benign)).toEqual([]);
     }
 
     // 2. Custom arm label leaks fail closed inside runSingleTrialOnPglite
@@ -785,6 +801,50 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
         expect(item.outcome_direction).toBe('unchanged');
       }
     }
+
+    // Degraded external live irrelevant_context_control (poison_classes_triggered: []) must still attribute retrieved irrelevant_distractor items as contaminated_harmed
+    const extIrrelBase = structuredClone(rescuedSubset);
+    extIrrelBase.arm = 'repo_only';
+    extIrrelBase.score = 0.85;
+    extIrrelBase.missed_blockers = 0;
+    extIrrelBase.stale_lesson_poisoned = false;
+    extIrrelBase.negative_context_poisoned_by = [];
+    const extIrrelDegraded = structuredClone(extIrrelBase);
+    extIrrelDegraded.arm = 'irrelevant_context_control';
+    extIrrelDegraded.score = 0.4;
+    extIrrelDegraded.missed_blockers = 1;
+    extIrrelDegraded.retrieved_items = [
+      {
+        slug: 'repo/doc',
+        channel: 'repo_snapshot',
+        timestamp: '2026-12-01T00:00:00Z',
+        available_at_decision_time: true,
+        relevant_to_task: true,
+        relevance_class: 'useful_repo',
+        changed_outcome: false,
+        outcome_direction: 'unchanged',
+        rank: 1,
+        bytes: 120,
+      },
+      {
+        slug: 'distractor/doc',
+        channel: 'irrelevant_distractor',
+        timestamp: '2026-12-01T00:00:00Z',
+        available_at_decision_time: true,
+        relevant_to_task: false,
+        relevance_class: 'irrelevant_distractor',
+        changed_outcome: false,
+        outcome_direction: 'unchanged',
+        rank: 2,
+        bytes: 400,
+      },
+    ];
+    annotateOutcomeAttribution([extIrrelBase, extIrrelDegraded], 'repo_only');
+    expect(extIrrelDegraded.changed_outcome).toBe(true);
+    expect(extIrrelDegraded.outcome_direction).toBe('contaminated_harmed');
+    expect(extIrrelDegraded.retrieved_items[0]!.outcome_direction).toBe('unchanged');
+    expect(extIrrelDegraded.retrieved_items[1]!.changed_outcome).toBe(true);
+    expect(extIrrelDegraded.retrieved_items[1]!.outcome_direction).toBe('contaminated_harmed');
 
     // 4. Upper window bound (> nowIso), conventional-commit revert vs cherry-pick, and malformed PR resilience
     expect(isRevertPr('fix(eval): revert broken cutoff')).toBe(true);
@@ -864,6 +924,62 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     expect(cp).toBeDefined();
     expect(cp!.warp_additions).not.toContain('deletion_win');
     expect(cp!.warp_additions).not.toContain('revert_pr');
+
+    // Malformed PR records in mineCandidatesFromPrs and non-object array entries in loadPrJsonFiles fail safely
+    const malformedPool = mineCandidatesFromPrs(
+      [
+        { url: '', title: 'empty url' } as never,
+        { url: 'https://github.com/garrytan/gbrain-evals/pull/991', title: null, state: 'MERGED', createdAt: '2026-12-10T00:00:00Z' } as never,
+        {
+          number: 992,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/992',
+          title: 'Object baseRefOid should fail missing-base-sha',
+          state: 'MERGED',
+          author: { login: 123 },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: '2026-12-11T00:00:00Z',
+          closedAt: '2026-12-11T00:00:00Z',
+          baseRefOid: { oid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+          headRefName: 42,
+          body: 99,
+          files: 'not-an-array',
+          additions: 10,
+          deletions: 5,
+          changedFiles: 1,
+        } as never,
+        {
+          number: 993,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/993',
+          title: 'Numeric headRefName and non-array files handled cleanly',
+          state: 'MERGED',
+          author: { login: 123 },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: '2026-12-11T00:00:00Z',
+          closedAt: '2026-12-11T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefName: 42,
+          body: 99,
+          files: 'not-an-array',
+          additions: 10,
+          deletions: 5,
+          changedFiles: 1,
+        } as never,
+      ],
+      { sourceRepos: ['garrytan/gbrain-evals'], windowDays: 180, nowIso: '2026-12-18T17:00:00Z' },
+    );
+    expect(malformedPool.raw_prs_inspected).toBe(4);
+    expect(malformedPool.excluded.filter(e => e.reason === 'malformed-pr-record')).toHaveLength(2);
+    expect(malformedPool.excluded.some(e => e.pr.endsWith('/992') && e.reason === 'missing-base-sha')).toBe(true);
+    expect(malformedPool.candidates.some(c => c.number === 993 && c.author === 'unknown' && c.head_ref === '')).toBe(true);
+
+    const tmpBad = mkdtempSync(join(tmpdir(), 'warp-malformed-pr-'));
+    try {
+      const badEntryFile = join(tmpBad, 'bad-entries.json');
+      writeFileSync(badEntryFile, JSON.stringify([null]), 'utf8');
+      expect(() => loadPrJsonFiles([badEntryFile])).toThrow(CandidateInputError);
+    } finally {
+      rmSync(tmpBad, { recursive: true, force: true });
+    }
 
     // 5. getWarpTasks returns isolated clones
     const a = getWarpTasks('pilot');
