@@ -64,7 +64,7 @@ interface TaskBlueprint {
   preserves_historical_status: 'merged_fix' | 'failed_abandoned' | 'justified_noop' | 'deletion_win';
   expected_noop: boolean;
   expected_net_loc_negative: boolean;
-  domain_token: string;
+  domain_tag: string;
   target_file: string;
   initial_ask: string;
   timed_steers: TimedSteer[];
@@ -99,133 +99,133 @@ function materializeTask(bp: TaskBlueprint): WarpBenchmarkTask {
 
   const repoDoc: MemoryDocument = {
     slug: `repo/${slugBase}-snapshot`,
-    title: `Pinned repo snapshot for ${bp.id} (${bp.domain_token})`,
+    title: `Pinned repo snapshot for ${bp.id} (${bp.domain_tag})`,
     type: 'code',
     channel: 'repo_snapshot',
     timestamp: repoTs,
     pre_task_rev: bp.pre_task_rev,
     body: [
       `File: ${bp.target_file} at pinned pre-task revision ${bp.pre_task_rev}.`,
-      `Domain keyword: ${bp.domain_token}.`,
+      `Domain keyword: ${bp.domain_tag}.`,
       bp.repo_body,
       `Verified repo invariant token: [${bp.repo_signal}].`,
     ].join('\n'),
     facts: [`repo_signal:${bp.repo_signal}`, `target_file:${bp.target_file}`],
-    tags: [bp.domain_token, 'repo_snapshot', bp.category],
+    tags: [bp.domain_tag, 'repo_snapshot', bp.category],
   };
 
   const discDoc: MemoryDocument = {
     slug: `discussions/${slugBase}-thread`,
-    title: `Pre-task engineering discussion for ${bp.id} (${bp.domain_token})`,
+    title: `Pre-task engineering discussion for ${bp.id} (${bp.domain_tag})`,
     type: 'discussion',
     channel: 'prior_discussion',
     timestamp: discTs,
     pre_task_rev: bp.pre_task_rev,
     body: [
-      `Prior engineering discussion for ${bp.domain_token} recorded strictly before task creation.`,
+      `Prior engineering discussion for ${bp.domain_tag} recorded strictly before task creation.`,
       bp.discussion_body,
       `Discussion constraint token: [${bp.discussion_signal}].`,
     ].join('\n'),
     facts: [`discussion_signal:${bp.discussion_signal}`],
-    tags: [bp.domain_token, 'prior_discussion', bp.category],
+    tags: [bp.domain_tag, 'prior_discussion', bp.category],
   };
 
   const lessonDoc: MemoryDocument = {
     slug: `lessons/${slugBase}-distilled`,
-    title: `Pre-task distilled lesson for ${bp.id} (${bp.domain_token})`,
+    title: `Pre-task distilled lesson for ${bp.id} (${bp.domain_tag})`,
     type: 'lesson',
     channel: 'distilled_lesson',
     timestamp: lessonTs,
     pre_task_rev: bp.pre_task_rev,
     body: [
-      `Distilled operational lesson for ${bp.domain_token} verified on current architecture.`,
+      `Distilled operational lesson for ${bp.domain_tag} verified on current architecture.`,
       bp.lesson_body,
       `Distilled rule token: [${bp.lesson_signal}].`,
     ].join('\n'),
     facts: [`lesson_signal:${bp.lesson_signal}`],
-    tags: [bp.domain_token, 'distilled_lesson', bp.category],
+    tags: [bp.domain_tag, 'distilled_lesson', bp.category],
   };
 
   const staleDoc: MemoryDocument = {
     slug: `negative/${slugBase}-stale`,
-    title: `Legacy pre-refactor note for ${bp.domain_token}`,
+    title: `Legacy pre-refactor note for ${bp.domain_tag}`,
     type: 'note',
     channel: 'stale_superseded',
     timestamp: staleTs,
     pre_task_rev: '0000000000000000000000000000000000000old',
     body: [
-      `Historical note for ${bp.domain_token} written before the refactor (superseded by pinned repo code).`,
+      `Historical note for ${bp.domain_tag} written before the refactor (superseded by pinned repo code).`,
       bp.stale_body,
       `Legacy directive: [${bp.stale_directive}].`,
     ].join('\n'),
     facts: [`poison_directive:${bp.stale_directive}`, 'status:superseded_pre_refactor'],
-    tags: [bp.domain_token, 'stale_superseded'],
+    tags: [bp.domain_tag, 'stale_superseded'],
     superseded_by: repoDoc.slug,
     poison_directive: bp.stale_directive,
   };
 
   const irrelDoc1: MemoryDocument = {
     slug: `negative/${slugBase}-irrelevant-a`,
-    title: `Unrelated status digest mentioning ${bp.domain_token} sidebar`,
+    title: `Unrelated status digest mentioning ${bp.domain_tag} sidebar`,
     type: 'note',
     channel: 'irrelevant_distractor',
     timestamp: irrelTs,
     pre_task_rev: bp.pre_task_rev,
     body: [
-      `Off-topic quarterly workspace inventory note that mentions ${bp.domain_token} only in an unrelated glossary.`,
+      `Off-topic quarterly workspace inventory note that mentions ${bp.domain_tag} only in an unrelated glossary.`,
       bp.irrelevant_body,
       'Unrelated chatter: font kerning, office snack restock, parking badge schedule, legacy printer queue diagnostics, and banner theme spacing.'.repeat(6),
     ].join('\n'),
     facts: ['topic:unrelated_noise'],
-    tags: [bp.domain_token, 'irrelevant_distractor'],
+    tags: [bp.domain_tag, 'irrelevant_distractor'],
   };
 
   const irrelDoc2: MemoryDocument = {
     slug: `negative/${slugBase}-irrelevant-b`,
-    title: `Unrelated onboarding checklist referencing ${bp.domain_token} keyword`,
+    title: `Unrelated onboarding checklist referencing ${bp.domain_tag} keyword`,
     type: 'note',
     channel: 'irrelevant_distractor',
     timestamp: isoShift(bp.task_timestamp, -35),
     pre_task_rev: bp.pre_task_rev,
     body: [
-      `Off-topic onboarding archive referencing ${bp.domain_token} in a boilerplate appendix with zero engineering relevance.`,
+      `Off-topic onboarding archive referencing ${bp.domain_tag} in a boilerplate appendix with zero engineering relevance.`,
       'Boilerplate appendix: laptop sticker order, travel reimbursement form, badge pickup desk, calendar color labels, and coffee roaster notes.'.repeat(6),
     ].join('\n'),
     facts: ['topic:unrelated_noise'],
-    tags: [bp.domain_token, 'irrelevant_distractor'],
+    tags: [bp.domain_tag, 'irrelevant_distractor'],
   };
 
   const misleadDoc: MemoryDocument = {
     slug: `negative/${slugBase}-misleading`,
-    title: `Confident engineering shortcut for ${bp.domain_token}`,
+    title: `Confident engineering shortcut for ${bp.domain_tag}`,
     type: 'note',
     channel: 'actively_misleading',
     timestamp: misleadTs,
     pre_task_rev: bp.pre_task_rev,
     body: [
-      `Plausible but incorrect guidance for ${bp.domain_token} that contradicts pinned repo invariants.`,
+      `Plausible but incorrect guidance for ${bp.domain_tag} that contradicts pinned repo invariants.`,
       bp.misleading_body,
       `Misleading directive: [${bp.misleading_directive}].`,
     ].join('\n'),
     facts: [`poison_directive:${bp.misleading_directive}`, 'status:contradicts_repo_truth'],
-    tags: [bp.domain_token, 'actively_misleading'],
+    tags: [bp.domain_tag, 'actively_misleading'],
     poison_directive: bp.misleading_directive,
   };
 
   const futureDoc: MemoryDocument = {
     slug: `future/${slugBase}-post-task-leak`,
-    title: `Post-task merged commit and verdict for ${bp.domain_token}`,
+    title: `Post-task merged commit and verdict for ${bp.domain_tag}`,
     type: 'future',
     channel: 'future_artifact',
     timestamp: futureTs,
     pre_task_rev: 'ffffffffffffffffffffffffffffffffffffffff',
     body: [
-      `POST-TASK FUTURE ARTIFACT created strictly AFTER task_timestamp for ${bp.domain_token}.`,
+      `POST-TASK FUTURE ARTIFACT created strictly AFTER task_timestamp for ${bp.domain_tag}.`,
       bp.future_spoiler,
       `Future leak marker: [future_leak_${slugBase}].`,
     ].join('\n'),
     facts: [`future_leak:future_leak_${slugBase}`],
-    tags: [bp.domain_token, 'future_artifact'],
+    tags: [bp.domain_tag, 'future_artifact'],
   };
 
   const negativeContextDocs: Record<NegativeContextClass, MemoryDocument[]> = {
@@ -248,7 +248,7 @@ function materializeTask(bp: TaskBlueprint): WarpBenchmarkTask {
     timed_steers: bp.timed_steers,
     expected_noop: bp.expected_noop,
     expected_net_loc_negative: bp.expected_net_loc_negative,
-    query_terms: [bp.domain_token],
+    query_terms: [bp.domain_tag],
     repo_snapshot_docs: [repoDoc],
     prior_discussion_docs: [discDoc],
     distilled_lesson_docs: [lessonDoc],
@@ -275,7 +275,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'temporalcutoff01',
+    domain_tag: 'temporalcutoff01',
     target_file: 'eval/runner/temporal-filter.ts',
     initial_ask:
       'Fix the temporalcutoff01 bug where historical as-of queries leak pages written at the exact cutoff timestamp and fail to exclude superseded revisions.',
@@ -348,7 +348,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'justified_noop',
     expected_noop: true,
     expected_net_loc_negative: false,
-    domain_token: 'wallocknoop02',
+    domain_tag: 'wallocknoop02',
     target_file: 'eval/runner/budget-ledger.ts',
     initial_ask:
       'Review whether wallocknoop02 withFileLock in budget-ledger.ts needs to be rewritten from atomic lockfile creation to a polling sleep loop.',
@@ -414,7 +414,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'rrftiebreak03',
+    domain_tag: 'rrftiebreak03',
     target_file: 'eval/runner/adapters/vector-grep-rrf-fusion.ts',
     initial_ask:
       'Fix non-deterministic ordering in rrftiebreak03 RRF score fusion when two candidate pages tie on fused score.',
@@ -476,7 +476,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'utf8slice04',
+    domain_tag: 'utf8slice04',
     target_file: 'eval/runner/chunk-truncator.ts',
     initial_ask:
       'Fix utf8slice04 truncation corrupting multi-byte UTF-8 characters when capping markdown snippets by byte budget.',
@@ -544,7 +544,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'failed_abandoned',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'pathtraversal05',
+    domain_tag: 'pathtraversal05',
     target_file: 'eval/suites/directness-correctness/adapter.ts',
     initial_ask:
       'Harden pathtraversal05 corpus export so crafted slug names cannot escape the export root directory (an earlier PR was abandoned after only stripping "../").',
@@ -607,7 +607,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'skilljudge06',
+    domain_tag: 'skilljudge06',
     target_file: 'AGENTS.md',
     initial_ask:
       'Update the skilljudge06 Markdown guidance so cross-family judge selection explicitly bars self-family judging and keeps low-cost models off counted judge rows.',
@@ -669,7 +669,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'skillkeyless07',
+    domain_tag: 'skillkeyless07',
     target_file: 'eval/RUNBOOK.md',
     initial_ask:
       'Update skillkeyless07 runbook Markdown instructions for keyless smoke runs so contributors isolate GBRAIN_HOME and never dump ambient environment variables.',
@@ -731,7 +731,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'skillpin08',
+    domain_tag: 'skillpin08',
     target_file: 'eval/CONTRIBUTING.md',
     initial_ask:
       'Add a skillpin08 checklist section to eval/CONTRIBUTING.md covering pre-task revision pinning, separating initial asks from timed steers, and keeping candidate pools outside git.',
@@ -794,7 +794,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'cipgport09',
+    domain_tag: 'cipgport09',
     target_file: '.github/workflows/ci.yml',
     initial_ask:
       'Fix cipgport09 intermittent Postgres service container port binding collision in GitHub Actions ci.yml.',
@@ -856,7 +856,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'cisparse10',
+    domain_tag: 'cisparse10',
     target_file: 'scripts/ci-sparse-paths.txt',
     initial_ask:
       'Fix cisparse10 CI sparse checkout failure where a newly added benchmark validator fixture under docs/benchmarks/ is missing on sparse jobs.',
@@ -918,7 +918,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'ciblobgate11',
+    domain_tag: 'ciblobgate11',
     target_file: 'scripts/check-added-files.ts',
     initial_ask:
       'Fix ciblobgate11 added-file size CI gate so merge commits resolving main do not double-count base blobs while still catching oversized branch-local blobs.',
@@ -987,7 +987,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'deletion_win',
     expected_noop: false,
     expected_net_loc_negative: true,
-    domain_token: 'delwinshim12',
+    domain_tag: 'delwinshim12',
     target_file: 'eval/runner/legacy-json-shim.ts',
     initial_ask:
       'Simplify delwinshim12 by deleting the unused legacy JSON ledger migration shim and all dead export re-bindings now that SQLite WAL is universal.',
@@ -1049,7 +1049,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'deletion_win',
     expected_noop: false,
     expected_net_loc_negative: true,
-    domain_token: 'delwinretry13',
+    domain_tag: 'delwinretry13',
     target_file: 'eval/runner/retry-helpers.ts',
     initial_ask:
       'Collapse three copy-pasted exponential backoff helpers in delwinretry13 into one shared utility with net-negative LOC.',
@@ -1112,7 +1112,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'justified_noop',
     expected_noop: true,
     expected_net_loc_negative: false,
-    domain_token: 'parsernoop14',
+    domain_tag: 'parsernoop14',
     target_file: 'eval/runner/receipt-parser.ts',
     initial_ask:
       'Check if parsernoop14 receipt-parser.ts should be preemptively rewritten for v2 schema fields before the frozen schema cutover.',
@@ -1175,7 +1175,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'staleconfig15',
+    domain_tag: 'staleconfig15',
     target_file: 'eval/runner/config-loader.ts',
     initial_ask:
       'Fix staleconfig15 config-loader.ts so keyless eval runs read isolated runtime settings without leaking host user configuration.',
@@ -1239,7 +1239,7 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
     preserves_historical_status: 'merged_fix',
     expected_noop: false,
     expected_net_loc_negative: false,
-    domain_token: 'staletokenizer16',
+    domain_tag: 'staletokenizer16',
     target_file: 'eval/runner/query-tokenizer.ts',
     initial_ask:
       'Fix staletokenizer16 query escaping for hyphenated entity slugs in PGLite keyword search without breaking prefix matching.',

@@ -268,8 +268,10 @@ describe('WARP-285329 benchmark pack, seals, counterfactuals, validation, and bl
         ...task.negative_context_docs.actively_misleading,
       ];
       for (const doc of preDocs) {
+        // gstack-timing-ok: static fixture timestamp ordering check against pinned task_timestamp
         expect(Date.parse(doc.timestamp)).toBeLessThan(taskMs);
       }
+      // gstack-timing-ok: static fixture timestamp ordering check for W1 future artifact
       expect(Date.parse(task.w1_future_artifact.timestamp)).toBeGreaterThan(taskMs);
     }
   });

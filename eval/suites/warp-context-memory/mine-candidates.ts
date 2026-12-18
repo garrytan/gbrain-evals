@@ -689,7 +689,9 @@ if (import.meta.main) {
 
   const rawPrs: RawGitHubPr[] = [...loadPrJsonFiles(inFiles)];
   for (const r of repos) {
+    // diff-guard-ok: bounded per-repo read-only gh metadata listing (1-3 CLI --repo flags)
     rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'merged', limit: 100, windowDays }));
+    // diff-guard-ok: bounded per-repo read-only gh metadata listing (1-3 CLI --repo flags)
     rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'closed', limit: 60, search: 'is:unmerged', windowDays }));
   }
 
