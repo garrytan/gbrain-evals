@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { configureGateway, isAvailable, resetGateway } from 'gbrain/ai/gateway';
@@ -30,6 +30,7 @@ import {
   CandidateOutputBoundaryError,
   loadPrJsonFiles,
   mineCandidatesFromPrs,
+  writeCandidatePool,
 } from '../../eval/suites/warp-context-memory/mine-candidates.ts';
 import { runWarpContextMemorySelftest } from '../../eval/suites/warp-context-memory/selftest.ts';
 import {
@@ -223,6 +224,34 @@ describe('WARP-285329 adapted candidate miner', () => {
       expect(() => assertOutDirOutsideRepo(danglingLink, repoRoot)).toThrow(
         CandidateOutputBoundaryError,
       );
+
+      // Relative dangling symlink reached via symlinked parent + symlink/.. traversal + file-level output symlink
+      const fakeRepo = join(tmpDir, 'repo');
+      const sub = join(fakeRepo, 'a', 'b');
+      mkdirSync(sub, { recursive: true });
+      symlinkSync('../nonexistent-pool', join(sub, 'rel-dangling'));
+      const outerLink = join(tmpDir, 'link-to-sub');
+      symlinkSync(sub, outerLink);
+      expect(() => assertOutDirOutsideRepo(join(outerLink, 'rel-dangling'), fakeRepo)).toThrow(
+        CandidateOutputBoundaryError,
+      );
+      const existingAlias = join(tmpDir, 'alias-existing');
+      symlinkSync('link-to-sub/..', existingAlias);
+      const danglingAlias = join(tmpDir, 'alias-dangling');
+      symlinkSync('link-to-sub/../pool', danglingAlias);
+      expect(() => assertOutDirOutsideRepo(existingAlias, fakeRepo)).toThrow(CandidateOutputBoundaryError);
+      expect(() => assertOutDirOutsideRepo(danglingAlias, fakeRepo)).toThrow(CandidateOutputBoundaryError);
+      expect(() => assertOutDirOutsideRepo(`${outerLink}/..`, fakeRepo)).toThrow(CandidateOutputBoundaryError);
+      expect(() => assertOutDirOutsideRepo(`${outerLink}/../pool`, fakeRepo)).toThrow(CandidateOutputBoundaryError);
+
+      // File-level symlink inside an outside-repo directory pointing into repo must fail closed in writeCandidatePool
+      const safeOut = join(tmpDir, 'safe-out');
+      mkdirSync(safeOut, { recursive: true });
+      const leaked = join(fakeRepo, 'leaked.json');
+      symlinkSync(leaked, join(safeOut, 'candidates.json'));
+      const emptyPool = mineCandidatesFromPrs([], { sourceRepos: [], windowDays: 30, nowIso: '2026-12-18T00:00:00Z' });
+      expect(() => writeCandidatePool(emptyPool, safeOut, fakeRepo)).toThrow(CandidateOutputBoundaryError);
+      expect(existsSync(leaked)).toBe(false);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

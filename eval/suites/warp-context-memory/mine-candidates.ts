@@ -21,7 +21,7 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   NOOP_PROVENANCE_CAVEAT,
   WARP_CANDIDATES_SCHEMA,
@@ -52,40 +52,50 @@ export class CandidateInputError extends Error {
 }
 
 /**
- * Canonicalize a path by resolving the deepest existing ancestor via realpathSync
- * and re-attaching any non-existent trailing segments, preventing symlink bypasses.
+ * POSIX left-to-right path canonicalizer that expands every symlink component
+ * (existing or dangling) BEFORE processing any subsequent `..` segment.
+ * Prevents lexical `..` collapse past symlinked directories and catches
+ * symlink loops fail-closed (> 40 hops).
  */
-function canonicalizePathWithAncestors(targetPath: string, depth = 0): string {
-  if (depth > 40) {
-    throw new CandidateOutputBoundaryError(`Symlink resolution exceeded maximum depth while validating path: ${targetPath}`);
-  }
-  const abs = resolve(targetPath);
-  const missingSegments: string[] = [];
-  let cursor = abs;
-  while (true) {
+function canonicalizePathWithAncestors(targetPath: string): string {
+  const splitSegs = (p: string): string[] => p.split(/[/\\]+/).filter(Boolean);
+  const resolved: string[] = isAbsolute(targetPath)
+    ? []
+    : splitSegs(realpathSync.native(process.cwd()));
+  const queue: string[] = splitSegs(targetPath);
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift()!;
+    if (seg === '.') continue;
+    if (seg === '..') {
+      if (resolved.length > 0) resolved.pop();
+      continue;
+    }
+    const candidate = sep + [...resolved, seg].join(sep);
     let st: ReturnType<typeof lstatSync> | null = null;
     try {
-      st = lstatSync(cursor);
+      st = lstatSync(candidate);
     } catch {
       st = null;
     }
-    if (st) {
-      if (st.isSymbolicLink()) {
-        // Resolve even dangling symlinks so their target inside a repo is caught fail-closed
-        const linkTarget = readlinkSync(cursor);
-        const resolvedTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cursor), linkTarget);
-        const rejoined = missingSegments.length > 0 ? join(resolvedTarget, ...missingSegments) : resolvedTarget;
-        return canonicalizePathWithAncestors(rejoined, depth + 1);
+    if (st?.isSymbolicLink()) {
+      hops++;
+      if (hops > 40) {
+        throw new CandidateOutputBoundaryError(
+          `Symlink resolution exceeded maximum depth while validating path: ${targetPath}`,
+        );
       }
-      const realBase = realpathSync(cursor);
-      return missingSegments.length > 0 ? join(realBase, ...missingSegments) : realBase;
+      const linkTarget = readlinkSync(candidate);
+      if (isAbsolute(linkTarget)) {
+        resolved.length = 0;
+      }
+      queue.unshift(...splitSegs(linkTarget));
+      continue;
     }
-    const parent = dirname(cursor);
-    if (parent === cursor) break;
-    missingSegments.unshift(cursor.slice(parent.length).replace(/^[/\\]+/, ''));
-    cursor = parent;
+    resolved.push(seg);
   }
-  return missingSegments.length > 0 ? join(cursor, ...missingSegments) : cursor;
+  return sep + resolved.join(sep);
 }
 
 /**
@@ -594,6 +604,21 @@ export function renderCandidatesMarkdown(pool: WarpCandidatePool): string {
   return lines.join('\n');
 }
 
+function assertOutputFileSafe(filePath: string, repoRoot: string): void {
+  let st: ReturnType<typeof lstatSync> | null = null;
+  try {
+    st = lstatSync(filePath);
+  } catch {
+    st = null;
+  }
+  if (st?.isSymbolicLink()) {
+    throw new CandidateOutputBoundaryError(
+      `Refusing to write candidate pool through symlinked output file: ${filePath}`,
+    );
+  }
+  assertOutDirOutsideRepo(filePath, repoRoot);
+}
+
 export function writeCandidatePool(
   pool: WarpCandidatePool,
   outDir: string,
@@ -603,6 +628,8 @@ export function writeCandidatePool(
   mkdirSync(safeOut, { recursive: true });
   const jsonPath = join(safeOut, 'candidates.json');
   const mdPath = join(safeOut, 'candidates.md');
+  assertOutputFileSafe(jsonPath, repoRoot);
+  assertOutputFileSafe(mdPath, repoRoot);
   const jsonText = JSON.stringify(pool, null, 2) + '\n';
   const mdText = renderCandidatesMarkdown(pool);
   writeFileSync(jsonPath, jsonText, 'utf8');
