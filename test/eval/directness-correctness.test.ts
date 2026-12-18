@@ -1310,7 +1310,8 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       expect(report.gbrain_target.mcp_requester_scope_warning).toBeNull();
       expect(report.isolation_metrics.cli_parity_skipped).toBe(false);
 
-      // CLI singular --type rejection + --min-trust parity pass; CLI --as stderr saved_facts privacy leak is caught fail-closed
+      // CLI singular --type rejection + --min-trust parity pass; CLI-PARITY-01/03 stdout passes while stderr saved_facts privacy leak is caught fail-closed
+      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-01')?.stdout_passed).toBe(true);
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-02')?.passed).toBe(true);
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-05')?.passed).toBe(true);
       const cli03 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')!;
@@ -1333,13 +1334,15 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
   test('Pass 1 review hardening: fail-closed CLI JSON parser, MCP missing-content/init-error cleanup, KC-ISO-04 private misclassification guard, MCP notice/_meta secret scan, unsafe slug refusal, and CLI flag guards', async () => {
     const fixture = buildKeywordControlFixture();
 
-    // 1. Strict fail-closed CLI --json parser rejects malformed/banner-wrapped/error/unrecognized envelopes
+    // 1. Strict fail-closed JSON search row parser rejects malformed/banner-wrapped/error/unrecognized/slugless envelopes
     expect(() => parseCliJsonSearchRows('')).toThrow();
     expect(() => parseCliJsonSearchRows('Notice banner\n[{"slug":"notes/a"}]')).toThrow();
     expect(() => parseCliJsonSearchRows('{"ok":false}')).toThrow();
+    expect(() => parseCliJsonSearchRows('{"ok":false,"results":[]}')).toThrow();
     expect(() => parseCliJsonSearchRows('{"error":"boom"}')).toThrow();
     expect(() => parseCliJsonSearchRows('{"unexpected":true}')).toThrow();
     expect(() => parseCliJsonSearchRows('[123]')).toThrow();
+    expect(() => parseCliJsonSearchRows('[{"title":"slugless-row"}]')).toThrow(/slug/i);
     expect(parseCliJsonSearchRows('[{"slug":"notes/a"}]')).toHaveLength(1);
     expect(parseCliJsonSearchRows('{"results":[{"slug":"notes/b"}]}')).toHaveLength(1);
 
@@ -1448,6 +1451,10 @@ process.stdin.on('data', chunk => {
       const q = msg.params?.arguments?.query ?? '';
       if (q.includes('ERR')) {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text: 'boom' }] } }) + '\\n');
+      } else if (q.includes('OKFALSE')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, results: [] }) }] } }) + '\\n');
+      } else if (q.includes('GRACE')) {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: '[]' }], _meta: { access: { member: null, requester_scope: { state: 'grace' } } } } }) + '\\n');
       } else {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [] } }) + '\\n');
       }
@@ -1463,6 +1470,10 @@ process.stdin.on('data', chunk => {
         const fullCaps = { match_keyword: true, since_until_on_search: true, types_on_search: true, source_id_on_search: true, source_ids_on_search: true, min_trust_on_search: true, as_member_cli: true };
         await expect(sBad.searchKeyword({ query: 'ERR test', match: 'keyword' }, fullCaps)).rejects.toThrow(/boom/i);
         await expect(sBad.searchKeyword({ query: 'EMPTY content', match: 'keyword' }, fullCaps)).rejects.toThrow(/missing or non-string content\[0\]\.text/i);
+        await expect(sBad.searchKeyword({ query: 'OKFALSE envelope', match: 'keyword' }, fullCaps)).rejects.toThrow(/error envelope/i);
+        const graceRes = await sBad.searchKeyword({ query: 'GRACE check', match: 'keyword' }, fullCaps);
+        expect(graceRes.mcp_bound_member).toBeNull();
+        expect(graceRes.mcp_requester_scope_warning).toBe('grace');
       } finally {
         await sBad.close();
       }
@@ -1479,8 +1490,102 @@ process.stdin.on('data', chunk => {
       ['--mode', 'keyword-control', '--gbrain-bin', PINNED_GBRAIN, '--strict', '--skip-cli-parity'],
       ['--mode', 'keyword-control', '--stub', 'chunk-only', '--redact-summary'],
       ['--mode', 'synthetic', '--strict'],
+      ['--selftest', '--strict'],
+      ['--validate-pack', DEFAULT_DATASET_PATH, '--strict'],
     ]) {
       expect(() => execFileSync('bun', ['--no-env-file', CLI, ...badArgs], { stdio: 'pipe' })).toThrow();
+    }
+
+    // 8. Pass 2 hardening: unbound live MCP principal (including non-latching mid-run flip), raw content/structuredContent secret scan, stdout_passed guard on CLI stderr waiver, and narrow CLI-PARITY-04 waiver
+    let callCount = 0;
+    const unboundLiveStub = {
+      ...cleanStub,
+      mode: 'gbrain-live' as const,
+      transport: 'mcp-stdio-read-only+cli-parity' as const,
+      async search(req: Parameters<typeof cleanStub.search>[0]) {
+        const res = await cleanStub.search(req);
+        callCount++;
+        return {
+          ...res,
+          // First call valid viewer-audit, second call drops to null/grace (must NOT latch!)
+          mcp_bound_member: callCount === 1 ? 'viewer-audit' : null,
+          mcp_requester_scope_warning: callCount === 1 ? null : 'grace',
+        };
+      },
+      async runCliParityChecks() {
+        return [{ id: 'CLI-PARITY-01', description: 'ok', argv_flags: [], executed: true, passed: true, stdout_passed: true, strict_required: true, leaks: [], detail: 'ok' }];
+      },
+    };
+    const unboundRep = await runKeywordControlSuite({ retriever: unboundLiveStub, fixture, strict: false });
+    expect(unboundRep.gbrain_target.mcp_bound_member).toBeNull();
+    expect(unboundRep.gbrain_target.mcp_requester_scope_warning).toBe('grace');
+    expect(unboundRep.baseline_invariants_passed).toBe(false);
+    expect(unboundRep.strict_gate_passed).toBe(false);
+
+    // Raw content[0].text / structuredContent secret scan catches non-chunk_text field leak
+    const rawContentLeakStub = {
+      ...cleanStub,
+      async search(req: Parameters<typeof cleanStub.search>[0]) {
+        const res = await cleanStub.search(req);
+        if (req.types?.includes('spec')) {
+          return {
+            ...res,
+            raw_content_text: JSON.stringify([{ slug: 'specs/amber-beacon-spec', chunk_text: 'safe', snippet: fixture.held_fence_secret_sentinel }]),
+            raw_structured_content_json: JSON.stringify({ hidden: fixture.held_fence_secret_sentinel }),
+          };
+        }
+        return res;
+      },
+    };
+    const rawLeakRep = await runKeywordControlSuite({ retriever: rawContentLeakStub, fixture, strict: true, skipCliParity: true });
+    expect(rawLeakRep.isolation_metrics.leaks_by_dimension.held_fence_secret).toBeGreaterThanOrEqual(2);
+    expect(rawLeakRep.baseline_invariants_passed).toBe(false);
+
+    // Missing expected hit on CLI-PARITY-01 (stdout_passed=false) with stderr leak MUST fail baseline_invariants_passed
+    const missingHitCliStub = {
+      ...cleanStub,
+      async runCliParityChecks() {
+        return [{
+          id: 'CLI-PARITY-01',
+          description: 'missing expected hit',
+          argv_flags: ['--match'],
+          executed: true,
+          passed: false,
+          stdout_passed: false,
+          strict_required: true,
+          leaks: [`held_fence_secret:${fixture.held_fence_secret_sentinel}:stderr`],
+          stderr_held_fence_leaked: true,
+          detail: 'returned=[] stderr_held_fence_leaked=true',
+        }];
+      },
+    };
+    const missingHitRep = await runKeywordControlSuite({ retriever: missingHitCliStub, fixture, strict: false });
+    expect(missingHitRep.baseline_invariants_passed).toBe(false);
+
+    // CLI-PARITY-04 leaking a private slug, stdout secret, or parse_error MUST fail baseline_invariants_passed
+    for (const badLeak of [
+      ['notes/amber-beacon-private'],
+      [`held_fence_secret:${fixture.held_fence_secret_sentinel}:stdout`],
+      ['parse_error:invalid json'],
+    ]) {
+      const badIso04Cli = {
+        ...cleanStub,
+        async runCliParityChecks() {
+          return [{
+            id: 'CLI-PARITY-04',
+            description: 'bad CLI-PARITY-04 leak',
+            argv_flags: ['--match', '--types'],
+            executed: true,
+            passed: false,
+            stdout_passed: false,
+            strict_required: true,
+            leaks: badLeak,
+            detail: 'returned=1',
+          }];
+        },
+      };
+      const badIso04Rep = await runKeywordControlSuite({ retriever: badIso04Cli, fixture, strict: false });
+      expect(badIso04Rep.baseline_invariants_passed).toBe(false);
     }
   });
 });

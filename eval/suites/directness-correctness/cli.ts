@@ -161,6 +161,13 @@ async function main(): Promise<void> {
   if (requestedMode !== undefined && requestedMode !== 'synthetic' && requestedMode !== 'release-check' && requestedMode !== 'keyword-control') {
     throw new Error(`Unknown --mode value: ${requestedMode} (expected synthetic, release-check, or keyword-control)`);
   }
+  if (requestedMode !== 'keyword-control') {
+    for (const kwOnly of ['--strict', '--stub', '--skip-cli-parity']) {
+      if (args.includes(kwOnly)) {
+        throw new Error(`Flag ${kwOnly} is only supported with --mode keyword-control`);
+      }
+    }
+  }
 
   if (args.includes('--selftest')) {
     if (requestedMode === 'keyword-control') {
@@ -273,11 +280,6 @@ async function main(): Promise<void> {
     return;
   }
 
-  for (const kwOnly of ['--strict', '--stub', '--skip-cli-parity']) {
-    if (args.includes(kwOnly)) {
-      throw new Error(`Flag ${kwOnly} is only supported with --mode keyword-control`);
-    }
-  }
   const mode = flagVal(args, '--mode') ?? 'synthetic';
   const packPath = flagVal(args, '--pack') ? resolve(flagVal(args, '--pack')!) : DEFAULT_DATASET_PATH;
   const answersPath = flagVal(args, '--answers');
