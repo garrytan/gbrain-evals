@@ -1053,18 +1053,15 @@ export function annotateOutcomeAttribution(
       const regressionDelta = t.repair_regressions - base.repair_regressions;
       const complexityDelta = t.complexity - base.complexity;
 
-      if (
-        scoreDelta < -0.001 ||
-        blockerDelta > 0 ||
-        churnDelta > 0 ||
-        regressionDelta > 0 ||
-        complexityDelta > 0.001
-      ) {
+      if (scoreDelta < -0.001 || blockerDelta > 0 || churnDelta > 0 || regressionDelta > 0) {
         changed = true;
         direction = 'contaminated_harmed';
       } else if (scoreDelta > 0.001 || blockerDelta < 0 || churnDelta < 0 || regressionDelta < 0) {
         changed = true;
         direction = 'helped';
+      } else if (complexityDelta > 0.001) {
+        changed = true;
+        direction = 'contaminated_harmed';
       }
     }
 

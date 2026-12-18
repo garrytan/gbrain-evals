@@ -864,6 +864,37 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     expect(extIrrelDegraded.retrieved_items[1]!.changed_outcome).toBe(true);
     expect(extIrrelDegraded.retrieved_items[1]!.outcome_direction).toBe('contaminated_harmed');
 
+    // A winning trial (scoreDelta > 0 / blockerDelta < 0) with higher complexity must still be attributed as helped (not inverted to contaminated_harmed)
+    const winBase = structuredClone(extIrrelBase);
+    winBase.score = 0.4;
+    winBase.missed_blockers = 1;
+    winBase.complexity = 2.0;
+    const winBetter = structuredClone(winBase);
+    winBetter.arm = 'both';
+    winBetter.score = 1.0;
+    winBetter.missed_blockers = 0;
+    winBetter.complexity = 4.2;
+    winBetter.retrieved_items = [
+      { ...extIrrelDegraded.retrieved_items[0]! },
+      {
+        slug: 'lessons/doc',
+        channel: 'distilled_lesson',
+        timestamp: '2026-12-01T00:00:00Z',
+        available_at_decision_time: true,
+        relevant_to_task: true,
+        relevance_class: 'useful_lesson',
+        changed_outcome: false,
+        outcome_direction: 'unchanged',
+        rank: 2,
+        bytes: 200,
+      },
+    ];
+    annotateOutcomeAttribution([winBase, winBetter], 'repo_only');
+    expect(winBetter.changed_outcome).toBe(true);
+    expect(winBetter.outcome_direction).toBe('helped');
+    expect(winBetter.retrieved_items[1]!.changed_outcome).toBe(true);
+    expect(winBetter.retrieved_items[1]!.outcome_direction).toBe('helped');
+
     // 4. Upper window bound (> nowIso), conventional-commit revert vs cherry-pick, and malformed PR resilience
     expect(isRevertPr('fix(eval): revert broken cutoff')).toBe(true);
     expect(isRevertPr('chore!: revert #812')).toBe(true);
