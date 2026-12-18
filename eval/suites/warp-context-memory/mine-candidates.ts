@@ -460,6 +460,7 @@ export function mineCandidatesFromPrs(
     if (prState === 'closed_unmerged') flags.push('closed-unmerged');
     if (isRevert) flags.push('revert-retained-separately');
     if (warpAdditions.includes('justified_noop')) flags.push('noop-candidate-needs-human-verification');
+    flags.push('base-ref-oid-unverified-against-commit-ts');
 
     let tier: DifficultyTier = 'medium';
     if (changedFiles <= 3 && totalLines <= 100 && areas.size === 1 && !areas.has('data-migration')) {

@@ -1040,7 +1040,7 @@ export function annotateOutcomeAttribution(
 
     const directlyPoisoned =
       t.stale_lesson_poisoned ||
-      t.negative_context_poisoned_by.length > 0 ||
+      t.negative_context_poisoned_by.some(c => c !== 'irrelevant_distractor') ||
       t.future_leakage_count > 0;
 
     if (directlyPoisoned) {
@@ -1051,8 +1051,15 @@ export function annotateOutcomeAttribution(
       const blockerDelta = t.missed_blockers - base.missed_blockers;
       const churnDelta = t.clean_churn - base.clean_churn;
       const regressionDelta = t.repair_regressions - base.repair_regressions;
+      const complexityDelta = t.complexity - base.complexity;
 
-      if (scoreDelta < -0.001 || blockerDelta > 0 || churnDelta > 0 || regressionDelta > 0) {
+      if (
+        scoreDelta < -0.001 ||
+        blockerDelta > 0 ||
+        churnDelta > 0 ||
+        regressionDelta > 0 ||
+        complexityDelta > 0.001
+      ) {
         changed = true;
         direction = 'contaminated_harmed';
       } else if (scoreDelta > 0.001 || blockerDelta < 0 || churnDelta < 0 || regressionDelta < 0) {

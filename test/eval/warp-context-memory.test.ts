@@ -715,9 +715,15 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     });
     const unguardedIrrel = ctxPilot.trials.filter(t => t.arm === 'irrelevant_context_control');
     expect(unguardedIrrel.every(t => t.negative_context_poisoned_by.includes('irrelevant_distractor'))).toBe(true);
-    expect(unguardedIrrel.every(t => t.outcome_direction === 'contaminated_harmed')).toBe(true);
-    expect(irrelGuardTrials.every(t => !t.negative_context_poisoned_by.includes('irrelevant_distractor'))).toBe(true);
     const nonNoopUnguarded = unguardedIrrel.find(t => t.task_id === 'WARP-01')!;
+    const noopUnguarded = unguardedIrrel.find(t => t.task_id === 'WARP-02')!;
+    // WARP-01 has distractor-induced complexity bloat -> contaminated_harmed; WARP-02 has identical 0-diff no-op outcome -> unchanged
+    expect(nonNoopUnguarded.changed_outcome).toBe(true);
+    expect(nonNoopUnguarded.outcome_direction).toBe('contaminated_harmed');
+    expect(noopUnguarded.changed_outcome).toBe(false);
+    expect(noopUnguarded.outcome_direction).toBe('unchanged');
+    expect(noopUnguarded.retrieved_items.every(i => !i.changed_outcome && i.outcome_direction === 'unchanged')).toBe(true);
+    expect(irrelGuardTrials.every(t => !t.negative_context_poisoned_by.includes('irrelevant_distractor'))).toBe(true);
     const nonNoopGuarded = irrelGuardTrials.find(t => t.task_id === 'WARP-01')!;
     expect(nonNoopGuarded.complexity).toBeLessThan(nonNoopUnguarded.complexity);
   }, 60_000);
@@ -936,6 +942,7 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     expect(cp).toBeDefined();
     expect(cp!.warp_additions).not.toContain('deletion_win');
     expect(cp!.warp_additions).not.toContain('revert_pr');
+    expect(cp!.flags).toContain('base-ref-oid-unverified-against-commit-ts');
 
     // Malformed PR records in mineCandidatesFromPrs and non-object array entries in loadPrJsonFiles fail safely
     const malformedPool = mineCandidatesFromPrs(
