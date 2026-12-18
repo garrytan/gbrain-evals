@@ -20,7 +20,7 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   NOOP_PROVENANCE_CAVEAT,
@@ -55,18 +55,37 @@ export class CandidateInputError extends Error {
  * Canonicalize a path by resolving the deepest existing ancestor via realpathSync
  * and re-attaching any non-existent trailing segments, preventing symlink bypasses.
  */
-function canonicalizePathWithAncestors(targetPath: string): string {
+function canonicalizePathWithAncestors(targetPath: string, depth = 0): string {
+  if (depth > 40) {
+    throw new CandidateOutputBoundaryError(`Symlink resolution exceeded maximum depth while validating path: ${targetPath}`);
+  }
   const abs = resolve(targetPath);
   const missingSegments: string[] = [];
   let cursor = abs;
-  while (!existsSync(cursor)) {
+  while (true) {
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(cursor);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      if (st.isSymbolicLink()) {
+        // Resolve even dangling symlinks so their target inside a repo is caught fail-closed
+        const linkTarget = readlinkSync(cursor);
+        const resolvedTarget = isAbsolute(linkTarget) ? linkTarget : resolve(dirname(cursor), linkTarget);
+        const rejoined = missingSegments.length > 0 ? join(resolvedTarget, ...missingSegments) : resolvedTarget;
+        return canonicalizePathWithAncestors(rejoined, depth + 1);
+      }
+      const realBase = realpathSync(cursor);
+      return missingSegments.length > 0 ? join(realBase, ...missingSegments) : realBase;
+    }
     const parent = dirname(cursor);
     if (parent === cursor) break;
     missingSegments.unshift(cursor.slice(parent.length).replace(/^[/\\]+/, ''));
     cursor = parent;
   }
-  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
-  return missingSegments.length > 0 ? join(realBase, ...missingSegments) : realBase;
+  return missingSegments.length > 0 ? join(cursor, ...missingSegments) : cursor;
 }
 
 /**

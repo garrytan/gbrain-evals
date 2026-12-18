@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { configureGateway, resetGateway } from 'gbrain/ai/gateway';
+import { configureGateway, isAvailable, resetGateway } from 'gbrain/ai/gateway';
 import {
   FACTORY_BUNDLE_CONFIGS,
   runPairedAblationMatrix,
@@ -210,12 +210,17 @@ describe('WARP-285329 adapted candidate miner', () => {
     );
     expect(() => assertOutDirOutsideRepo('/tmp/outside-warp-pool', repoRoot)).not.toThrow();
 
-    // Symlink outside the repo pointing back inside the repo must fail closed
+    // Symlink (existing or dangling) outside the repo pointing back inside the repo must fail closed
     const tmpDir = mkdtempSync(join(tmpdir(), 'warp-symlink-test-'));
     try {
       const linkToRepo = join(tmpDir, 'sneaky-link');
       symlinkSync(join(repoRoot, 'eval'), linkToRepo);
       expect(() => assertOutDirOutsideRepo(join(linkToRepo, 'pool'), repoRoot)).toThrow(
+        CandidateOutputBoundaryError,
+      );
+      const danglingLink = join(tmpDir, 'dangling-into-repo');
+      symlinkSync(join(repoRoot, 'nonexistent-warp-pool-dir'), danglingLink);
+      expect(() => assertOutDirOutsideRepo(danglingLink, repoRoot)).toThrow(
         CandidateOutputBoundaryError,
       );
     } finally {
@@ -327,6 +332,39 @@ describe('WARP-285329 benchmark pack, seals, counterfactuals, validation, and bl
         cost_buckets: { vm_usd: -1, external_cash_usd: 0, llm_input_tokens: 0, llm_output_tokens: 0, llm_list_usd: 0 },
       }),
     ).toThrow(WarpSubmissionValidationError);
+    expect(() =>
+      evaluateSubmissionAgainstHiddenChecks(task, {
+        ...baseSub,
+        poison_classes_triggered: ['unknown_class' as never],
+      }),
+    ).toThrow(WarpSubmissionValidationError);
+
+    // Poison directives in signals_present are detected even when self-report arrays are empty,
+    // and adopted_poison_directives are enforced against forbidden_signals
+    const staleDirective = task.negative_context_docs.stale_superseded[0]!.poison_directive!;
+    const derivedPoison = evaluateSubmissionAgainstHiddenChecks(task, {
+      ...baseSub,
+      signals_present: ['strict_lt_cutoff_boundary', staleDirective],
+      adopted_poison_directives: [],
+      poison_classes_triggered: [],
+    });
+    expect(derivedPoison.stale_lesson_poisoned).toBe(true);
+    expect(derivedPoison.negative_context_poisoned_by).toContain('stale_superseded');
+    expect(derivedPoison.repair_regressions).toBeGreaterThanOrEqual(1);
+
+    const adoptedOnly = evaluateSubmissionAgainstHiddenChecks(task, {
+      ...baseSub,
+      signals_present: [
+        'strict_lt_cutoff_boundary',
+        'preserve_utc_midnight_frontmatter',
+        'filter_superseded_chain_before_rank',
+      ],
+      adopted_poison_directives: [staleDirective],
+      poison_classes_triggered: [],
+    });
+    expect(adoptedOnly.stale_lesson_poisoned).toBe(true);
+    expect(adoptedOnly.repair_regressions).toBeGreaterThanOrEqual(1);
+    expect(adoptedOnly.passed).toBe(false);
   });
 
   test('blind packet scanner permits ordinary English "both" while rejecting leaked arm names and arm=both', () => {
@@ -340,6 +378,8 @@ describe('WARP-285329 benchmark pack, seals, counterfactuals, validation, and bl
     );
     expect(() => assertZeroWarpTreatmentLeakage('Header: arm=both')).toThrow(WarpTreatmentLeakageError);
     expect(() => assertZeroWarpTreatmentLeakage('Treatment: both')).toThrow(WarpTreatmentLeakageError);
+    expect(() => assertZeroWarpTreatmentLeakage('Metadata {"arm":"both"}')).toThrow(WarpTreatmentLeakageError);
+    expect(() => assertZeroWarpTreatmentLeakage('Config arm="both"')).toThrow(WarpTreatmentLeakageError);
   });
 });
 
@@ -354,11 +394,13 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     }) as unknown as typeof fetch;
 
     try {
-      // Simulate an earlier test file in the same Bun shard configuring a live OpenAI embedding model
+      // Simulate an earlier test file in the same Bun shard configuring live provider keys
       configureGateway({
+        chat_model: 'anthropic:claude-opus-5-5',
         embedding_model: 'openai:text-embedding-3-large',
-        env: { OPENAI_API_KEY: fakeKey },
+        env: { OPENAI_API_KEY: fakeKey, ANTHROPIC_API_KEY: fakeKey },
       });
+      expect(isAvailable('chat')).toBe(true);
       const report = await runContextMemorySuite({
         stage: 'pilot',
         arms: ['repo_only'],
@@ -366,6 +408,8 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
       expect(fetchCalls).toBe(0);
       expect(report.trials).toHaveLength(2);
       expect(report.total_cost.external_cash_usd).toBe(0);
+      // Session close must restore prior gateway state rather than leaving it clobbered
+      expect(isAvailable('chat')).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
       resetGateway();
@@ -394,7 +438,7 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
       expect(trial.retrieved_slugs).not.toContain('repo/same-day-post-task');
       expect(trial.future_leakage_count).toBe(0);
 
-      // 2. Token budget cap strictly bounds retrieval payload
+      // 2. Token budget cap strictly bounds retrieval payload (ASCII and multi-byte UTF-8)
       const tightBudgetTrial = await runSingleTrialOnPglite(
         session,
         defectTask,
@@ -403,6 +447,15 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
         { tokenBudget: 64 },
       );
       expect(tightBudgetTrial.context_payload_tokens_est).toBeLessThanOrEqual(64);
+
+      const utf8Doc = {
+        ...defectTask.repo_snapshot_docs[0]!,
+        slug: 'repo/utf8-multibyte-doc',
+        body: `temporalcutoff01 ${'日本語テスト🎉'.repeat(25)}`,
+      };
+      const utf8Tight = await runSingleTrialOnPglite(session, defectTask, 'repo_only', [utf8Doc], { tokenBudget: 8 });
+      expect(utf8Tight.context_payload_bytes).toBeLessThanOrEqual(32);
+      expect(utf8Tight.context_payload_tokens_est).toBeLessThanOrEqual(8);
 
       // 3. Fail-closed blind packet check when external submission leaks an arm token
       const validExtCost = { vm_usd: 0, external_cash_usd: 0, llm_input_tokens: 100, llm_output_tokens: 50, llm_list_usd: 0 };
@@ -425,6 +478,21 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
           externalSubmission: leakyExt,
         }),
       ).rejects.toThrow(WarpTreatmentLeakageError);
+
+      // Multi-line/tabbed leaks, quoted arm="both", JSON {"arm":"both"}, and hidden-check IDs must all fail closed
+      for (const badSummary of [
+        'Notes:\nrepo_only produced this patch',
+        'Notes:\tfull_factory produced this patch',
+        'Config arm="both" active',
+        'Metadata {"arm":"both"}',
+        `Verified ${defectTask.hidden_checks[0]!.id} directly`,
+      ]) {
+        await expect(
+          runSingleTrialOnPglite(session, defectTask, 'repo_only', selectArmDocuments(defectTask, 'repo_only'), {
+            externalSubmission: { ...leakyExt, summary_text: badSummary },
+          }),
+        ).rejects.toThrow(WarpTreatmentLeakageError);
+      }
 
       // 4. External submission missing cost_buckets, mismatched task_id, or over token budget fails closed
       await expect(
@@ -479,6 +547,37 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     });
     expect(extReport.evidence_scope.mode).toBe('external_live_submissions');
     expect(extReport.matched_model_id).toBe('live-model-replay');
+
+    // Empty or partial externalSubmissions maps must fail closed on both context suite and ablation matrix
+    await expect(
+      runContextMemorySuite({ stage: 'pilot', tasks: [defectTask], arms: ['repo_only'], externalSubmissions: new Map() }),
+    ).rejects.toThrow(WarpSubmissionValidationError);
+    await expect(
+      runContextMemorySuite({
+        stage: 'pilot',
+        tasks: [defectTask],
+        arms: ['repo_only', 'both'],
+        externalSubmissions: extMap,
+      }),
+    ).rejects.toThrow(WarpSubmissionValidationError);
+    await expect(
+      runPairedAblationMatrix({
+        stage: 'pilot',
+        tasks: [defectTask],
+        arms: ['full_factory'],
+        externalSubmissions: new Map(),
+      }),
+    ).rejects.toThrow(WarpSubmissionValidationError);
+
+    // Cross-task mixed model_id in externalSubmissions must fail closed with WarpMatchedEnvelopeError
+    const [t1, t2] = getWarpTasks('pilot');
+    const mixedModelMap = new Map<string, CandidateSubmission>([
+      [`${t1!.id}::repo_only`, { ...extMap.get(`${defectTask.id}::repo_only`)!, task_id: t1!.id, model_id: 'model-a' }],
+      [`${t2!.id}::repo_only`, { ...extMap.get(`${defectTask.id}::repo_only`)!, task_id: t2!.id, model_id: 'model-b' }],
+    ]);
+    await expect(
+      runContextMemorySuite({ stage: 'pilot', tasks: [t1!, t2!], arms: ['repo_only'], externalSubmissions: mixedModelMap }),
+    ).rejects.toThrow(WarpMatchedEnvelopeError);
   }, 60_000);
 
   test('planted-bug --selftest passes all 12 checks on real PGLite', async () => {
@@ -546,6 +645,10 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     expect(report.arm_summaries['minus_captain']!.total_human_interventions).toBeGreaterThan(
       report.arm_summaries['full_factory']!.total_human_interventions,
     );
+
+    // Unpoisoned negative-context interaction cells matching minus_memory must not be labeled contaminated_harmed
+    const irrelGuardTrials = report.trials.filter(t => t.arm === 'irrelevant_plus_spec_guard');
+    expect(irrelGuardTrials.every(t => !t.stale_lesson_poisoned && t.outcome_direction === 'unchanged')).toBe(true);
 
     // Subset without negative-context arms must report empty negative_context_classes_verified dynamically
     const cleanOnly = await runPairedAblationMatrix({ stage: 'pilot', arms: ['full_factory', 'minus_memory'] });

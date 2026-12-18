@@ -23,7 +23,9 @@ import {
   runCounterfactualDiscriminationProof,
   runSingleTrialOnPglite,
   summarizeTrialsByArm,
+  WarpMatchedEnvelopeError,
   WarpPgliteSession,
+  WarpSubmissionValidationError,
   zeroCostBuckets,
   type KeylessAgentPolicy,
 } from './harness.ts';
@@ -221,7 +223,29 @@ export async function runPairedAblationMatrix(opts: RunAblationOptions): Promise
     );
   }
   const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
-  const hasExternalSubmissions = Boolean(opts.externalSubmissions && opts.externalSubmissions.size > 0);
+  if (opts.modelId !== undefined && !opts.modelId.trim()) {
+    throw new WarpMatchedEnvelopeError('opts.modelId must be a non-empty string when provided');
+  }
+  const hasExternalSubmissions = opts.externalSubmissions !== undefined;
+  if (opts.externalSubmissions !== undefined) {
+    if (opts.externalSubmissions.size === 0) {
+      throw new WarpSubmissionValidationError(
+        'opts.externalSubmissions was provided but is empty; refusing to fall back to keyless synthesis.',
+      );
+    }
+    const missing: string[] = [];
+    for (const task of tasks) {
+      for (const cfg of configs) {
+        const key = `${task.id}::${cfg.arm}`;
+        if (!opts.externalSubmissions.has(key)) missing.push(key);
+      }
+    }
+    if (missing.length > 0) {
+      throw new WarpSubmissionValidationError(
+        `opts.externalSubmissions is missing ${missing.length} required ablation cell(s): ${missing.slice(0, 6).join(', ')}`,
+      );
+    }
+  }
 
   // Stage 4 Constituent Discrimination Gate (fail-closed)
   const cf = runCounterfactualDiscriminationProof();
@@ -265,7 +289,13 @@ export async function runPairedAblationMatrix(opts: RunAblationOptions): Promise
     }
 
     assertMatchedArmEnvelope(trials);
-    annotateOutcomeAttribution(trials, 'full_factory');
+    // Negative-context interaction arms omit prior_discussion/distilled_lesson, so compare
+    // them against their clean matched memory baseline (minus_memory) when present
+    annotateOutcomeAttribution(trials, 'full_factory', {
+      stale_lesson_plus_second_reviewer: 'minus_memory',
+      irrelevant_plus_spec_guard: 'minus_memory',
+      misleading_plus_second_reviewer: 'minus_memory',
+    });
 
     const w1AllCaught = trials.every(t => t.w1_future_leakage_caught && t.future_leakage_count === 0);
     if (!w1AllCaught) {

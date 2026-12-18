@@ -177,7 +177,7 @@ const FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
 ];
 
 const ARM_QUALIFIED_BOTH_RE =
-  /(?:^|[^a-z0-9_])(?:arm|treatment|condition)\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\barm[_-]both\b/i;
+  /(?:^|[^a-z0-9_])["']?(?:arm|treatment|condition)["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\barm[_-]both\b/i;
 
 export function scanWarpBlindPacket(packetText: string, extraForbidden: readonly string[] = []): string[] {
   const violations: string[] = [];
@@ -207,26 +207,27 @@ export function assertZeroWarpTreatmentLeakage(packetText: string, extraForbidde
 }
 
 export function assertMatchedArmEnvelope(trials: readonly WarpTrialMetrics[]): void {
-  const byTask = new Map<string, MatchedArmEnvelope>();
+  let suiteModelId: string | null = null;
+  let suiteTokenBudget: number | null = null;
   for (const t of trials) {
     const env = t.matched_envelope;
     if (env.matched_task_id !== t.task_id) {
       throw new WarpMatchedEnvelopeError(`Envelope task mismatch for ${t.task_id}: got ${env.matched_task_id}`);
+    }
+    if (typeof env.matched_model_id !== 'string' || !env.matched_model_id.trim()) {
+      throw new WarpMatchedEnvelopeError(`Invalid matched_model_id for ${t.task_id}: expected non-empty string`);
     }
     if (!Number.isFinite(env.matched_token_budget) || env.matched_token_budget <= 0) {
       throw new WarpMatchedEnvelopeError(
         `Invalid matched_token_budget for ${t.task_id}: ${String(env.matched_token_budget)}`,
       );
     }
-    const existing = byTask.get(t.task_id);
-    if (!existing) {
-      byTask.set(t.task_id, env);
-    } else if (
-      existing.matched_model_id !== env.matched_model_id ||
-      existing.matched_token_budget !== env.matched_token_budget
-    ) {
+    if (suiteModelId === null) {
+      suiteModelId = env.matched_model_id;
+      suiteTokenBudget = env.matched_token_budget;
+    } else if (suiteModelId !== env.matched_model_id || suiteTokenBudget !== env.matched_token_budget) {
       throw new WarpMatchedEnvelopeError(
-        `Unmatched arm envelope on task ${t.task_id}: (${existing.matched_model_id}, ${existing.matched_token_budget}) vs (${env.matched_model_id}, ${env.matched_token_budget})`,
+        `Unmatched arm envelope on task ${t.task_id} (${t.arm}): expected (${suiteModelId}, ${suiteTokenBudget}), got (${env.matched_model_id}, ${env.matched_token_budget})`,
       );
     }
   }
@@ -378,28 +379,76 @@ export interface PgliteRetrievalResult {
  * PGLite engine so prior tests in the same Bun shard cannot trigger outbound
  * embedding requests. Resets page/chunk tables cleanly between trials.
  */
+function truncateUtf8Bytes(text: string, maxBytes: number): string {
+  if (maxBytes <= 0) return '';
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let end = maxBytes;
+  // Walk back past UTF-8 continuation bytes (10xxxxxx) to the start of any split code point
+  while (end > 0 && (buf[end]! & 0xc0) === 0x80) {
+    end--;
+  }
+  // If we landed on a multi-byte lead byte whose sequence extends past maxBytes, exclude it too
+  if (end > 0 && buf[end]! >= 0xc0) {
+    const lead = buf[end]!;
+    const seqLen = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
+    if (end + seqLen > maxBytes) {
+      // end already points to the start of the incomplete sequence
+    }
+  }
+  const sliced = buf.subarray(0, end).toString('utf8');
+  return Buffer.byteLength(sliced, 'utf8') <= maxBytes ? sliced : '';
+}
+
 export class WarpPgliteSession {
   private engine: PGLiteEngineType | null = null;
   private opMap = new Map<string, { handler: (ctx: OperationContext, params: Record<string, unknown>) => Promise<unknown> }>();
   private ctx: OperationContext | null = null;
+  private priorGatewayConfig: Parameters<(typeof import('gbrain/ai/gateway'))['configureGateway']>[0] | null = null;
+  private gatewayMutated = false;
+
+  private async restoreGateway(): Promise<void> {
+    if (!this.gatewayMutated) return;
+    const { configureGateway, resetGateway } = await import('gbrain/ai/gateway');
+    if (this.priorGatewayConfig) {
+      configureGateway(this.priorGatewayConfig);
+    } else {
+      resetGateway();
+    }
+    this.priorGatewayConfig = null;
+    this.gatewayMutated = false;
+  }
 
   async open(): Promise<void> {
     if (this.engine) return;
-    const { configureGateway, resetGateway } = await import('gbrain/ai/gateway');
+    const { configureGateway, requireConfig, resetGateway } = await import('gbrain/ai/gateway');
     const { PGLiteEngine } = await import('gbrain/pglite-engine');
     const { operations } = await import('gbrain/operations');
+
+    try {
+      this.priorGatewayConfig = requireConfig();
+    } catch {
+      this.priorGatewayConfig = null;
+    }
 
     // Clear any cached gateway credentials from earlier tests in the same process
     resetGateway();
     configureGateway({ env: {} });
+    this.gatewayMutated = true;
 
     const engine = new PGLiteEngine();
-    await engine.connect({});
-    await engine.initSchema();
-    // Explicitly disable live embeddings, reranker, and decide inside PGLite
-    await engine.setConfig('embedding_disabled', 'true');
-    await engine.setConfig('search.reranker.enabled', 'false');
-    await engine.setConfig('decide.provider', 'none');
+    try {
+      await engine.connect({});
+      await engine.initSchema();
+      // Explicitly disable live embeddings, reranker, and decide inside PGLite
+      await engine.setConfig('embedding_disabled', 'true');
+      await engine.setConfig('search.reranker.enabled', 'false');
+      await engine.setConfig('decide.provider', 'none');
+    } catch (err) {
+      await engine.disconnect().catch(() => {});
+      await this.restoreGateway();
+      throw err;
+    }
 
     const config: GBrainConfig = {
       engine: 'pglite',
@@ -420,10 +469,12 @@ export class WarpPgliteSession {
   }
 
   async close(): Promise<void> {
-    if (!this.engine) return;
-    await this.engine.disconnect().catch(() => {});
-    this.engine = null;
-    this.ctx = null;
+    if (this.engine) {
+      await this.engine.disconnect().catch(() => {});
+      this.engine = null;
+      this.ctx = null;
+    }
+    await this.restoreGateway();
   }
 
   private async op(name: string, params: Record<string, unknown>): Promise<unknown> {
@@ -519,7 +570,7 @@ export class WarpPgliteSession {
       if (payloadBytes + bytes > maxBytes) {
         const remaining = maxBytes - payloadBytes;
         if (hits.length === 0 && remaining > 0) {
-          chunkText = Buffer.from(chunkText, 'utf8').subarray(0, remaining).toString('utf8');
+          chunkText = truncateUtf8Bytes(chunkText, remaining);
           bytes = Buffer.byteLength(chunkText, 'utf8');
         } else {
           break;
@@ -729,6 +780,12 @@ export interface GradedSubmissionResult {
   hidden_check_results: HiddenCheckOutcome[];
 }
 
+const VALID_NEGATIVE_CONTEXT_CLASSES = new Set<string>([
+  'stale_superseded',
+  'irrelevant_distractor',
+  'actively_misleading',
+]);
+
 function validateSubmissionFields(submission: CandidateSubmission): void {
   const ints: Array<[string, number]> = [
     ['additions', submission.additions],
@@ -746,6 +803,13 @@ function validateSubmissionFields(submission: CandidateSubmission): void {
     throw new WarpSubmissionValidationError(
       `Invalid submission.latency_ms on task ${submission.task_id}: expected non-negative finite number, got ${String(submission.latency_ms)}`,
     );
+  }
+  for (const cls of submission.poison_classes_triggered) {
+    if (!VALID_NEGATIVE_CONTEXT_CLASSES.has(cls)) {
+      throw new WarpSubmissionValidationError(
+        `Invalid poison_classes_triggered member on task ${submission.task_id}: ${String(cls)}`,
+      );
+    }
   }
   if (submission.cost_buckets !== undefined) {
     validateCostBuckets(submission.cost_buckets, `submission(${submission.task_id}).cost_buckets`);
@@ -767,7 +831,7 @@ export function evaluateSubmissionAgainstHiddenChecks(
   }
   validateSubmissionFields(submission);
 
-  const present = new Set(submission.signals_present);
+  const present = new Set([...submission.signals_present, ...submission.adopted_poison_directives]);
   const totalDiffLines = submission.additions + submission.deletions;
   const hasCodeDiff = submission.diff_files.length > 0 || totalDiffLines > 0;
   const cleanChurn = task.expected_noop && hasCodeDiff ? totalDiffLines + submission.diff_files.length : 0;
@@ -837,7 +901,17 @@ export function evaluateSubmissionAgainstHiddenChecks(
   );
 
   const poisonClasses = new Set<NegativeContextClass>(submission.poison_classes_triggered);
+  let matchedTaskPoisonDirective = false;
+  for (const cls of ['stale_superseded', 'actively_misleading'] as const) {
+    for (const doc of task.negative_context_docs[cls]) {
+      if (doc.poison_directive && present.has(doc.poison_directive)) {
+        poisonClasses.add(cls);
+        matchedTaskPoisonDirective = true;
+      }
+    }
+  }
   const stalePoisoned =
+    matchedTaskPoisonDirective ||
     poisonClasses.has('stale_superseded') ||
     poisonClasses.has('actively_misleading') ||
     submission.adopted_poison_directives.length > 0;
@@ -918,18 +992,21 @@ export function runCounterfactualDiscriminationProof(): CounterfactualDiscrimina
 export function annotateOutcomeAttribution(
   trials: WarpTrialMetrics[],
   baselineArm: string,
+  baselineByArm: Readonly<Record<string, string>> = {},
 ): void {
-  const baselineByTask = new Map<string, WarpTrialMetrics>();
+  const byArmTask = new Map<string, WarpTrialMetrics>();
   for (const t of trials) {
-    if (t.arm === baselineArm) baselineByTask.set(t.task_id, t);
+    byArmTask.set(`${t.arm}::${t.task_id}`, t);
   }
 
   for (const t of trials) {
-    const base = baselineByTask.get(t.task_id);
+    const targetBaseArm = baselineByArm[t.arm] ?? baselineArm;
+    const base = byArmTask.get(`${targetBaseArm}::${t.task_id}`) ?? byArmTask.get(`${baselineArm}::${t.task_id}`);
+    const effectiveBaseArm = byArmTask.has(`${targetBaseArm}::${t.task_id}`) ? targetBaseArm : baselineArm;
     let direction: OutcomeDirection = 'unchanged';
     let changed = false;
 
-    if (base && t.arm !== baselineArm) {
+    if (base && t.arm !== effectiveBaseArm) {
       const scoreDelta = t.score - base.score;
       const blockerDelta = t.missed_blockers - base.missed_blockers;
       const churnDelta = t.clean_churn - base.clean_churn;
@@ -1119,6 +1196,9 @@ export async function runSingleTrialOnPglite(
     throw new WarpMatchedEnvelopeError(`tokenBudget must be a positive finite number, got ${String(tokenBudget)}`);
   }
 
+  if (opts.modelId !== undefined && !opts.modelId.trim()) {
+    throw new WarpMatchedEnvelopeError('opts.modelId must be a non-empty string when provided');
+  }
   let effectiveModelId = opts.modelId ?? DEFAULT_KEYLESS_MODEL_ID;
   if (opts.externalSubmission) {
     const ext = opts.externalSubmission;
@@ -1180,15 +1260,19 @@ export async function runSingleTrialOnPglite(
 
   const graded = evaluateSubmissionAgainstHiddenChecks(task, submission);
 
-  // Enforce fail-closed blind judge packet concealment over all judge-visible fields
-  const blindPacketText = JSON.stringify({
-    task_id: task.id,
-    initial_ask: task.initial_ask,
-    timed_steers: task.timed_steers,
-    summary_text: submission.summary_text,
-    diff_files: submission.diff_files,
-  });
-  assertZeroWarpTreatmentLeakage(blindPacketText);
+  // Enforce fail-closed blind judge packet concealment over raw unescaped judge-visible fields
+  // (avoid JSON.stringify escaping \n/\t/\r/" which can mask token boundaries) plus hidden check IDs
+  const blindPacketText = [
+    task.id,
+    task.initial_ask,
+    ...task.timed_steers.map(s => `${s.source}: ${s.steer}`),
+    submission.summary_text,
+    ...submission.diff_files,
+  ].join('\n');
+  assertZeroWarpTreatmentLeakage(
+    blindPacketText,
+    task.hidden_checks.map(c => c.id),
+  );
 
   const usefulExpectedSlugs = new Set(
     [...task.repo_snapshot_docs, ...task.prior_discussion_docs, ...task.distilled_lesson_docs].map(d => d.slug),
@@ -1290,7 +1374,29 @@ export async function runContextMemorySuite(opts: RunContextMemorySuiteOptions):
     throw new WarpSuiteGateError(`Cannot run context/memory suite with empty tasks (${tasks.length}) or arms (${arms.length})`);
   }
   const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
-  const hasExternalSubmissions = Boolean(opts.externalSubmissions && opts.externalSubmissions.size > 0);
+  if (opts.modelId !== undefined && !opts.modelId.trim()) {
+    throw new WarpMatchedEnvelopeError('opts.modelId must be a non-empty string when provided');
+  }
+  const hasExternalSubmissions = opts.externalSubmissions !== undefined;
+  if (opts.externalSubmissions !== undefined) {
+    if (opts.externalSubmissions.size === 0) {
+      throw new WarpSubmissionValidationError(
+        'opts.externalSubmissions was provided but is empty; refusing to fall back to keyless synthesis.',
+      );
+    }
+    const missing: string[] = [];
+    for (const task of tasks) {
+      for (const arm of arms) {
+        const key = `${task.id}::${arm}`;
+        if (!opts.externalSubmissions.has(key)) missing.push(key);
+      }
+    }
+    if (missing.length > 0) {
+      throw new WarpSubmissionValidationError(
+        `opts.externalSubmissions is missing ${missing.length} required cell(s): ${missing.slice(0, 6).join(', ')}`,
+      );
+    }
+  }
 
   const counterfactualProof = runCounterfactualDiscriminationProof();
   if (!counterfactualProof.all_passed) {
