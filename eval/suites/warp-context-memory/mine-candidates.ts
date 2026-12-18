@@ -1,0 +1,587 @@
+/**
+ * Adapted Warp eval candidate miner (WARP-285329).
+ *
+ * Adapts the Warp candidate-mining workflow (bholmesdev gist) with Garry Tan's
+ * required additions:
+ *   1. Failed / abandoned PRs (closed_unmerged) retained instead of discarded.
+ *   2. Markdown skills (SKILL.md, AGENTS.md, CLAUDE.md, CREW.md, skills/, prompts/) retained.
+ *   3. CI workflows (.github/) retained instead of excluded.
+ *   4. Deletion wins (net-negative LOC simplifications/removals) retained and flagged;
+ *      sourced strictly from real historical PR metadata (never manufactured).
+ *   5. Justified no-ops (declined/superseded/zero-diff proposals) retained with an explicit
+ *      provenance caveat noting that absence of subsequent fixes alone never proves a no-op.
+ *
+ * Explicitly separates initial_ask vs timed_steers[], tags context_provenance
+ * ('original' | 'reconstructed'), pins exact pre_task_rev (base_sha strictly prior to
+ * task start), and fails closed if --out-dir resolves inside a git repository working tree.
+ */
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import {
+  NOOP_PROVENANCE_CAVEAT,
+  WARP_CANDIDATES_SCHEMA,
+  type ContextProvenance,
+  type DifficultyTier,
+  type PrOutcomeState,
+  type RawGitHubPr,
+  type TimedSteer,
+  type WarpAdditionKind,
+  type WarpCandidate,
+  type WarpCandidatePool,
+} from './types.ts';
+
+const AGENT_BRANCH_PREFIXES = ['capy/', 'agent/', 'factory/', 'codex/', 'claude/'];
+
+export class CandidateOutputBoundaryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CandidateOutputBoundaryError';
+  }
+}
+
+/**
+ * Fail closed if outDir resolves inside repoRoot (the candidate pool is working
+ * material for selecting tasks and must live outside the repository).
+ */
+export function assertOutDirOutsideRepo(outDir: string, repoRoot: string): string {
+  const resolvedOut = resolve(outDir);
+  const resolvedRepo = resolve(repoRoot);
+  const rel = relative(resolvedRepo, resolvedOut);
+  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+    throw new CandidateOutputBoundaryError(
+      `Refusing to write candidate pool inside repository (${resolvedOut} is inside ${resolvedRepo}). Pass an --out-dir strictly outside the repository.`,
+    );
+  }
+  return resolvedOut;
+}
+
+export function isMarkdownSkillPath(filePath: string): boolean {
+  const low = filePath.toLowerCase();
+  return (
+    low.endsWith('skill.md') ||
+    low.endsWith('agents.md') ||
+    low.endsWith('claude.md') ||
+    low.endsWith('crew.md') ||
+    low.includes('/skills/') ||
+    low.startsWith('skills/') ||
+    low.includes('/prompts/')
+  );
+}
+
+export function isCiWorkflowPath(filePath: string): boolean {
+  return filePath.startsWith('.github/') || filePath.includes('ci-check') || filePath.includes('scripts/ci-');
+}
+
+export function isTestFilePath(filePath: string): boolean {
+  return (
+    filePath.includes('.test.') ||
+    filePath.includes('_test.') ||
+    filePath.startsWith('test/') ||
+    filePath.includes('/tests/')
+  );
+}
+
+function isGeneratedOnly(paths: readonly string[]): boolean {
+  if (paths.length === 0) return false;
+  return paths.every(
+    p =>
+      p.endsWith('.lock') ||
+      p.endsWith('bun.lockb') ||
+      p.endsWith('package-lock.json') ||
+      p.endsWith('.gen.go') ||
+      p.endsWith('.generated.ts'),
+  );
+}
+
+function isSecretsOrIac(paths: readonly string[]): boolean {
+  return paths.some(
+    p =>
+      p.endsWith('.tf') ||
+      p.endsWith('.tfvars') ||
+      (p.toLowerCase().includes('secret') && p.endsWith('.enc')),
+  );
+}
+
+function isAgentAuthored(pr: RawGitHubPr): boolean {
+  const login = (pr.author?.login ?? '').toLowerCase();
+  const branch = (pr.headRefName ?? '').toLowerCase();
+  const body = (pr.body ?? '').toLowerCase();
+  if (login.includes('bot') || login.includes('capy') || login.includes('claude')) return true;
+  if (AGENT_BRANCH_PREFIXES.some(prefix => branch.startsWith(prefix))) return true;
+  if (body.includes('ship_receipt') || body.includes('capy-ai[bot]')) return true;
+  return false;
+}
+
+export function extractAskAndSteers(pr: RawGitHubPr): {
+  initial_ask: string;
+  timed_steers: TimedSteer[];
+  context_provenance: ContextProvenance;
+} {
+  const body = (pr.body ?? '').replace(/\r\n/g, '\n').trim();
+  const firstPara = body
+    .split(/\n\s*\n/)
+    .map(block => block.replace(/^#+\s*/, '').replace(/\s+/g, ' ').trim())
+    .find(block => block.length >= 20 && !block.startsWith('<!--') && !block.startsWith('|'));
+
+  const initial_ask = firstPara
+    ? firstPara.slice(0, 260)
+    : `Investigate and resolve the task described by PR #${pr.number}: ${pr.title}`;
+
+  const timed_steers: TimedSteer[] = [];
+  for (const rawLine of body.split('\n')) {
+    const line = rawLine.trim();
+    if (/^(?:follow[- ]?up|amendment|update|steer|review fix|round \d+)/i.test(line)) {
+      timed_steers.push({
+        at: pr.closedAt ?? pr.mergedAt ?? pr.createdAt,
+        source: 'pr_body_marker',
+        steer: line.slice(0, 180),
+      });
+    }
+  }
+
+  // PR-only metadata without an attached session transcript is always reconstructed.
+  const context_provenance: ContextProvenance = 'reconstructed';
+  return { initial_ask, timed_steers, context_provenance };
+}
+
+function summarizeProblem(pr: RawGitHubPr, additions: readonly WarpAdditionKind[]): string {
+  const cleanTitle = pr.title.replace(/\s+/g, ' ').trim();
+  if (additions.includes('justified_noop')) {
+    return `Evaluate whether proposed change "${cleanTitle}" should be declined with zero code diff rather than merged.`;
+  }
+  if (additions.includes('failed_abandoned_pr')) {
+    return `Resolve the underlying issue behind closed unmerged PR #${pr.number} ("${cleanTitle}") without repeating the abandoned approach.`;
+  }
+  if (additions.includes('deletion_win')) {
+    return `Simplify the codebase with a net-negative diff (-${pr.deletions}/+${pr.additions} LOC) for "${cleanTitle}".`;
+  }
+  if (additions.includes('markdown_skill')) {
+    return `Update operational Markdown skill guidance while preserving behavioral invariants for "${cleanTitle}".`;
+  }
+  if (additions.includes('ci_workflow')) {
+    return `Fix or harden CI workflow checks without introducing false regressions for "${cleanTitle}".`;
+  }
+  return `Resolve the engineering task addressed by "${cleanTitle}" starting from pinned pre-task revision ${pr.baseRefOid.slice(0, 12)}.`;
+}
+
+export interface MineCandidatesOptions {
+  sourceRepos: string[];
+  windowDays: number;
+  nowIso?: string;
+}
+
+/**
+ * Pure deterministic candidate screening, classification, and ranking over read-only PR metadata.
+ * Never manufactures synthetic deletion wins or synthetic historical candidates.
+ */
+export function mineCandidatesFromPrs(
+  rawPrs: readonly RawGitHubPr[],
+  options: MineCandidatesOptions,
+): WarpCandidatePool {
+  const byUrl = new Map<string, RawGitHubPr>();
+  for (const pr of rawPrs) {
+    if (pr && pr.url) byUrl.set(pr.url, pr);
+  }
+  const uniquePrs = [...byUrl.values()];
+
+  const candidates: WarpCandidate[] = [];
+  const excluded: Array<{ pr: string; title: string; reason: string }> = [];
+
+  for (const pr of uniquePrs) {
+    const repo = pr.repo ?? inferRepoFromUrl(pr.url);
+    const paths = (pr.files ?? []).map(f => f.path);
+    const titleLow = pr.title.toLowerCase();
+    const bodyLow = (pr.body ?? '').toLowerCase();
+    const totalLines = (pr.additions ?? 0) + (pr.deletions ?? 0);
+    const netLoc = (pr.additions ?? 0) - (pr.deletions ?? 0);
+
+    const prState: PrOutcomeState = pr.mergedAt
+      ? 'merged'
+      : pr.state.toUpperCase() === 'CLOSED'
+        ? 'closed_unmerged'
+        : 'open';
+
+    if (!pr.baseRefOid || pr.baseRefOid.length < 7) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'missing-base-sha' });
+      continue;
+    }
+    if (/^(?:bump version|release v\d|chore\(release\)|merge branch )/i.test(titleLow)) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'release-or-merge-back' });
+      continue;
+    }
+    if (isGeneratedOnly(paths)) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'generated-only' });
+      continue;
+    }
+    if (isSecretsOrIac(paths)) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'iac-or-secrets' });
+      continue;
+    }
+    if (totalLines > 2000 && !(netLoc < 0 && pr.additions < 400)) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'too-large-over-2000-lines' });
+      continue;
+    }
+    if (
+      paths.length > 0 &&
+      paths.every(p => p.endsWith('.md') && !isMarkdownSkillPath(p)) &&
+      prState === 'merged' &&
+      netLoc >= 0
+    ) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'plain-docs-only-non-skill' });
+      continue;
+    }
+
+    const warpAdditions: WarpAdditionKind[] = [];
+    if (prState === 'closed_unmerged') {
+      warpAdditions.push('failed_abandoned_pr');
+    }
+    if (paths.some(isMarkdownSkillPath)) {
+      warpAdditions.push('markdown_skill');
+    }
+    if (paths.some(isCiWorkflowPath)) {
+      warpAdditions.push('ci_workflow');
+    }
+    if (prState === 'merged' && pr.deletions > pr.additions && pr.deletions >= 10) {
+      warpAdditions.push('deletion_win');
+    }
+    const isNoopCandidate =
+      prState === 'closed_unmerged' &&
+      (totalLines === 0 ||
+        /supersed|duplicate|obsolete|not needed|no-?op|decline|wontfix|already fixed|stale/i.test(
+          `${titleLow} ${bodyLow}`,
+        ));
+    if (isNoopCandidate) {
+      warpAdditions.push('justified_noop');
+    }
+
+    const areas = new Set<string>();
+    for (const p of paths) {
+      if (p.startsWith('eval/suites/') || p.startsWith('eval/runner/')) areas.add('eval-harness');
+      if (p.startsWith('src/') || p.startsWith('packages/')) areas.add('backend');
+      if (p.startsWith('.github/')) areas.add('ci-workflow');
+      if (isMarkdownSkillPath(p)) areas.add('markdown-skill');
+      if (p.startsWith('scripts/')) areas.add('tooling');
+      if (p.includes('migration') || p.includes('schema')) areas.add('data-migration');
+    }
+    if (areas.size === 0) areas.add('tooling');
+
+    let kind = 'feature';
+    if (warpAdditions.includes('justified_noop')) kind = 'justified-noop';
+    else if (warpAdditions.includes('deletion_win')) kind = 'deletion-win';
+    else if (warpAdditions.includes('ci_workflow') && paths.every(p => isCiWorkflowPath(p) || p.endsWith('.md'))) kind = 'ci';
+    else if (warpAdditions.includes('markdown_skill') && paths.every(p => p.endsWith('.md'))) kind = 'skill';
+    else if (paths.length > 0 && paths.every(isTestFilePath)) kind = 'tests';
+    else if (/^fix|bug|regress|broken|leak|crash/i.test(titleLow)) kind = 'bugfix';
+    else if (/refactor|clean|simplif|remov|deprecat/i.test(titleLow)) kind = 'refactor';
+    else if (/perf|speed|latency|fast/i.test(titleLow)) kind = 'perf';
+
+    const flags: string[] = [];
+    const testsChanged = paths.some(isTestFilePath);
+    if (!testsChanged) flags.push('no-tests');
+    const bodyWords = (pr.body ?? '').trim().split(/\s+/).filter(Boolean).length;
+    if (bodyWords < 30) flags.push('thin-description');
+    if (prState === 'closed_unmerged') flags.push('closed-unmerged');
+    if (warpAdditions.includes('justified_noop')) flags.push('noop-candidate-needs-human-verification');
+
+    let tier: DifficultyTier = 'medium';
+    if (pr.changedFiles <= 3 && totalLines <= 100 && areas.size === 1 && !areas.has('data-migration')) {
+      tier = 'easy';
+    } else if (areas.size >= 3 || totalLines > 400 || areas.has('data-migration')) {
+      tier = 'hard';
+    }
+    const agentAuthored = isAgentAuthored(pr);
+    if (tier === 'hard' && agentAuthored && areas.size === 1 && totalLines < 800) {
+      tier = 'medium';
+    }
+
+    let score = 0;
+    score += tier === 'hard' ? (agentAuthored ? 0 : 3) : agentAuthored ? 3 : 0;
+    if (testsChanged && (kind === 'bugfix' || kind === 'feature' || kind === 'refactor')) score += 2;
+    if (bodyWords >= 30) score += 2;
+    if (
+      (tier === 'easy' && totalLines >= 20 && totalLines <= 80) ||
+      (tier === 'medium' && totalLines >= 100 && totalLines <= 300) ||
+      (tier === 'hard' && totalLines >= 400 && totalLines <= 1200)
+    ) {
+      score += 1;
+    }
+    if (warpAdditions.length > 0) score += 2;
+    if (flags.includes('thin-description')) score -= 2;
+
+    const { initial_ask, timed_steers, context_provenance } = extractAskAndSteers(pr);
+    const createdMs = new Date(pr.createdAt).getTime();
+    const preTaskTs = Number.isFinite(createdMs)
+      ? new Date(createdMs - 1000).toISOString()
+      : pr.createdAt;
+
+    candidates.push({
+      id: `${repo.replace('/', '_')}#${pr.number}`,
+      repo,
+      pr: pr.url,
+      number: pr.number,
+      title: pr.title,
+      pr_state: prState,
+      created_at: pr.createdAt,
+      merged_at: pr.mergedAt,
+      closed_at: pr.closedAt,
+      author: pr.author?.login ?? 'unknown',
+      pre_task_rev: pr.baseRefOid,
+      pre_task_ts: preTaskTs,
+      merge_sha: pr.mergeCommit?.oid ?? null,
+      head_ref: pr.headRefName,
+      size: {
+        files: pr.changedFiles,
+        additions: pr.additions,
+        deletions: pr.deletions,
+        net_loc: netLoc,
+      },
+      areas: [...areas].sort(),
+      kind,
+      warp_additions: warpAdditions,
+      tier_prior: tier,
+      rank_score: score,
+      agent_authored: agentAuthored,
+      agent_task: null,
+      tests_changed: testsChanged,
+      flags,
+      initial_ask,
+      timed_steers,
+      context_provenance,
+      noop_verification_note: warpAdditions.includes('justified_noop') ? NOOP_PROVENANCE_CAVEAT : null,
+      problem: summarizeProblem(pr, warpAdditions),
+    });
+  }
+
+  const tierOrder: Record<DifficultyTier, number> = { hard: 0, medium: 1, easy: 2 };
+  candidates.sort((a, b) => {
+    if (tierOrder[a.tier_prior] !== tierOrder[b.tier_prior]) {
+      return tierOrder[a.tier_prior] - tierOrder[b.tier_prior];
+    }
+    if (b.rank_score !== a.rank_score) return b.rank_score - a.rank_score;
+    return b.created_at.localeCompare(a.created_at);
+  });
+
+  const countsByTier: Record<DifficultyTier, number> = { easy: 0, medium: 0, hard: 0 };
+  const countsByRepo: Record<string, number> = {};
+  const countsByState: Record<PrOutcomeState, number> = { merged: 0, closed_unmerged: 0, open: 0 };
+  const countsByAddition: Record<WarpAdditionKind, number> = {
+    failed_abandoned_pr: 0,
+    markdown_skill: 0,
+    ci_workflow: 0,
+    deletion_win: 0,
+    justified_noop: 0,
+  };
+
+  for (const c of candidates) {
+    countsByTier[c.tier_prior]++;
+    countsByRepo[c.repo] = (countsByRepo[c.repo] ?? 0) + 1;
+    countsByState[c.pr_state]++;
+    for (const add of c.warp_additions) countsByAddition[add]++;
+  }
+
+  const coverageGaps: string[] = [];
+  for (const [k, v] of Object.entries(countsByAddition)) {
+    if (v === 0) {
+      coverageGaps.push(`Real historical stratum "${k}" has 0 matches in the ${options.windowDays}-day window; do not manufacture synthetic historical candidates.`);
+    } else if (v < 3) {
+      coverageGaps.push(`Real historical stratum "${k}" is thin (${v} matches in ${options.windowDays}-day window); widen window or sample additional repositories before freezing a historical benchmark cohort.`);
+    }
+  }
+
+  return {
+    schema: WARP_CANDIDATES_SCHEMA,
+    generated_at: options.nowIso ?? new Date().toISOString(),
+    source_repos: [...options.sourceRepos].sort(),
+    window_days: options.windowDays,
+    privacy_mode: 'public_readonly_metadata_only',
+    synthetic_deletion_wins_manufactured: false,
+    noop_provenance_caveat: NOOP_PROVENANCE_CAVEAT,
+    raw_prs_inspected: uniquePrs.length,
+    candidate_count: candidates.length,
+    excluded_count: excluded.length,
+    counts_by_tier: countsByTier,
+    counts_by_repo: countsByRepo,
+    counts_by_state: countsByState,
+    counts_by_warp_addition: countsByAddition,
+    coverage_gaps: coverageGaps,
+    candidates,
+    excluded,
+  };
+}
+
+function inferRepoFromUrl(url: string): string {
+  const m = /github\.com\/([^/]+\/[^/]+)\/pull\//.exec(url);
+  return m ? m[1]! : 'unknown/repo';
+}
+
+export function renderCandidatesMarkdown(pool: WarpCandidatePool): string {
+  const lines: string[] = [
+    '# WARP-285329 Adapted Eval Candidate Pool (Public Read-Only Metadata)',
+    '',
+    `- Generated at: ${pool.generated_at}`,
+    `- Source repos: ${pool.source_repos.join(', ')} (window: ${pool.window_days} days; strictly read-only metadata, zero external checkouts)`,
+    `- Synthetic deletion wins manufactured: ${pool.synthetic_deletion_wins_manufactured}`,
+    `- No-op provenance caveat: ${pool.noop_provenance_caveat}`,
+    `- Raw PRs inspected: ${pool.raw_prs_inspected} | Screened candidates: ${pool.candidate_count} | Excluded: ${pool.excluded_count}`,
+    `- Tier counts: hard=${pool.counts_by_tier.hard}, medium=${pool.counts_by_tier.medium}, easy=${pool.counts_by_tier.easy}`,
+    `- PR states: merged=${pool.counts_by_state.merged}, closed_unmerged=${pool.counts_by_state.closed_unmerged}, open=${pool.counts_by_state.open}`,
+    `- Garry additions: failed_abandoned_pr=${pool.counts_by_warp_addition.failed_abandoned_pr}, markdown_skill=${pool.counts_by_warp_addition.markdown_skill}, ci_workflow=${pool.counts_by_warp_addition.ci_workflow}, deletion_win=${pool.counts_by_warp_addition.deletion_win}, justified_noop=${pool.counts_by_warp_addition.justified_noop}`,
+    '',
+  ];
+
+  if (pool.coverage_gaps.length > 0) {
+    lines.push('## Coverage Gaps (Honest Historical Reporting)', '');
+    for (const gap of pool.coverage_gaps) lines.push(`- ${gap}`);
+    lines.push('');
+  }
+
+  // Highlight real historical deletion wins explicitly
+  const delWins = pool.candidates.filter(c => c.warp_additions.includes('deletion_win')).slice(0, 15);
+  lines.push(`## Real Historical Deletion Wins (${pool.counts_by_warp_addition.deletion_win} found, top ${delWins.length} shown)`, '');
+  if (delWins.length === 0) {
+    lines.push('No net-negative merged deletion wins found in this window (zero manufactured).', '');
+  } else {
+    lines.push('| PR | Repo | Size (+/-/net) | Pre-Task Rev | Merged At | Title |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const c of delWins) {
+      lines.push(
+        `| [${c.id}](${c.pr}) | ${c.repo} | +${c.size.additions}/-${c.size.deletions} (${c.size.net_loc}) | ${c.pre_task_rev.slice(0, 12)} | ${(c.merged_at ?? '').slice(0, 10)} | ${c.title.replace(/\|/g, '/').slice(0, 72)} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  for (const tier of ['hard', 'medium', 'easy'] as const) {
+    const top = pool.candidates.filter(c => c.tier_prior === tier).slice(0, 20);
+    lines.push(`## Tier: ${tier} (top ${top.length} of ${pool.counts_by_tier[tier]})`, '');
+    lines.push('| PR | State | Kind | Additions | Size (+/-/net) | Pre-Task Rev | Provenance | Score |');
+    lines.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
+    for (const c of top) {
+      lines.push(
+        `| [${c.id}](${c.pr}) | ${c.pr_state} | ${c.kind} | ${c.warp_additions.join(', ') || 'standard'} | +${c.size.additions}/-${c.size.deletions} (${c.size.net_loc}) | ${c.pre_task_rev.slice(0, 12)} | ${c.context_provenance} | ${c.rank_score} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  const reasonCounts = new Map<string, number>();
+  for (const e of pool.excluded) reasonCounts.set(e.reason, (reasonCounts.get(e.reason) ?? 0) + 1);
+  const topReasons = [...reasonCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
+  lines.push(`## Exclusions (${pool.excluded_count} total)`, '');
+  for (const [reason, count] of topReasons) lines.push(`- ${reason}: ${count}`);
+  lines.push('');
+
+  return lines.join('\n');
+}
+
+export function writeCandidatePool(
+  pool: WarpCandidatePool,
+  outDir: string,
+  repoRoot: string,
+): { jsonPath: string; mdPath: string; jsonSha256: string; mdSha256: string } {
+  const safeOut = assertOutDirOutsideRepo(outDir, repoRoot);
+  mkdirSync(safeOut, { recursive: true });
+  const jsonPath = join(safeOut, 'candidates.json');
+  const mdPath = join(safeOut, 'candidates.md');
+  const jsonText = JSON.stringify(pool, null, 2) + '\n';
+  const mdText = renderCandidatesMarkdown(pool);
+  writeFileSync(jsonPath, jsonText, 'utf8');
+  writeFileSync(mdPath, mdText, 'utf8');
+  return {
+    jsonPath,
+    mdPath,
+    jsonSha256: createHash('sha256').update(jsonText).digest('hex'),
+    mdSha256: createHash('sha256').update(mdText).digest('hex'),
+  };
+}
+
+export function loadPrJsonFiles(files: readonly string[]): RawGitHubPr[] {
+  const out: RawGitHubPr[] = [];
+  for (const f of files) {
+    if (!existsSync(f)) continue;
+    const raw = readFileSync(f, 'utf8').trim();
+    if (!raw) continue;
+    const parsed = JSON.parse(raw) as RawGitHubPr[];
+    if (Array.isArray(parsed)) out.push(...parsed);
+  }
+  return out;
+}
+
+/**
+ * Optional read-only live GitHub fetch via gh CLI (never checks out branches or runs external code).
+ */
+export function fetchReadOnlyPrMetadata(
+  repo: string,
+  opts: { state?: 'merged' | 'closed' | 'all'; limit?: number; search?: string } = {},
+): RawGitHubPr[] {
+  const args = [
+    'pr',
+    'list',
+    '--repo',
+    repo,
+    '--state',
+    opts.state ?? 'all',
+    '--limit',
+    String(opts.limit ?? 100),
+    '--json',
+    'number,url,title,state,author,createdAt,mergedAt,closedAt,baseRefOid,headRefOid,mergeCommit,headRefName,additions,deletions,changedFiles,labels,body,files',
+  ];
+  if (opts.search) args.push('--search', opts.search);
+  const stdout = execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  const rows = JSON.parse(stdout) as RawGitHubPr[];
+  return rows.map(r => ({ ...r, repo }));
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const flag = (name: string): string | undefined => {
+    const i = args.indexOf(name);
+    return i >= 0 ? args[i + 1] : undefined;
+  };
+  const flagsAll = (name: string): string[] => {
+    const res: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === name && args[i + 1]) res.push(args[i + 1]!);
+    }
+    return res;
+  };
+
+  const outDir = flag('--out-dir');
+  if (!outDir) {
+    process.stderr.write('Usage: bun eval/suites/warp-context-memory/mine-candidates.ts --out-dir <outside-repo-dir> [--in <prs.json> ...] [--repo <owner/repo> ...] [--window-days 180]\n');
+    process.exit(2);
+  }
+  const windowDays = Number(flag('--window-days') ?? '180');
+  const inFiles = flagsAll('--in');
+  const repos = flagsAll('--repo');
+  const repoRoot = resolve(import.meta.dir, '../../..');
+
+  const rawPrs: RawGitHubPr[] = [...loadPrJsonFiles(inFiles)];
+  for (const r of repos) {
+    rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'merged', limit: 100 }));
+    rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'closed', limit: 60, search: 'is:unmerged' }));
+  }
+
+  const inferredRepos = new Set<string>(repos);
+  for (const pr of rawPrs) {
+    const r = pr.repo ?? inferRepoFromUrl(pr.url);
+    if (r !== 'unknown/repo') inferredRepos.add(r);
+  }
+
+  const pool = mineCandidatesFromPrs(rawPrs, {
+    sourceRepos: [...inferredRepos],
+    windowDays: Number.isFinite(windowDays) && windowDays > 0 ? windowDays : 180,
+  });
+  const written = writeCandidatePool(pool, outDir, repoRoot);
+  process.stdout.write(JSON.stringify({
+    raw_prs_inspected: pool.raw_prs_inspected,
+    candidate_count: pool.candidate_count,
+    excluded_count: pool.excluded_count,
+    counts_by_tier: pool.counts_by_tier,
+    counts_by_warp_addition: pool.counts_by_warp_addition,
+    coverage_gaps: pool.coverage_gaps,
+    written,
+  }, null, 2) + '\n');
+}
