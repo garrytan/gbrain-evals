@@ -7,7 +7,7 @@ import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { classify, nightlyFailure } from '../../eval/runner/failure-causes/index.ts';
@@ -33,11 +33,13 @@ import {
 import {
   assertCleanRetrievalRequest,
   buildGoldInjectionGuards,
+  buildHermeticMcpEnv,
   buildKeywordControlFixture,
   composeAnswerFromRetrievedHits,
   computeKeywordControlFixtureDigest,
   createInMemoryKeywordStub,
   exportKeywordControlSourceDocs,
+  extractRowSlug,
   formatKeywordControlMarkdown,
   GoldInjectionViolationError,
   KEYWORD_CONTROL_SCHEMA_VERSION,
@@ -1192,13 +1194,13 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
     expect(kwSelf.ok).toBe(true);
     expect(kwSelf.total).toBe(7);
 
-    // Combined --selftest runs genuine (11) + separated keyword-control (7) = 18
-    const combinedSelf = JSON.parse(
+    // Default --selftest stays strictly separated on the genuine 11-check answer eval (nightly contract)
+    const genuineSelf = JSON.parse(
       execFileSync('bun', ['--no-env-file', CLI, '--selftest'], { encoding: 'utf8' }),
     );
-    expect(combinedSelf.ok).toBe(true);
-    expect(combinedSelf.total).toBe(18);
-    expect(combinedSelf.keyword_control_selftest.ok).toBe(true);
+    expect(genuineSelf.ok).toBe(true);
+    expect(genuineSelf.total).toBe(11);
+    expect(genuineSelf.keyword_control_selftest).toBeUndefined();
 
     const tmp = mkdtempSync(join(tmpdir(), 'dc-kw-cli-'));
     try {
@@ -1270,11 +1272,7 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       expect(report.retrieval_audit.gold_injection_violations).toBe(0);
       expect(report.baseline_invariants_passed).toBe(true);
       expect(report.overall_passed).toBe(true);
-      expect(report.strict_gate_passed).toBe(false);
-
-      // Axis 1: pre-fix title-only candidates are missed (0 body overlap)
       expect(report.axes.candidate_discovery.total).toBe(4);
-      expect(report.axes.candidate_discovery.passed).toBe(0);
 
       // Axis 2: recurring-title cluster unconstrained ranks exceed 67, 244, and 287 on real PGLite FTS
       expect(report.fixture_invariants.recurring_target_ranks_verified_gt_67_244_287).toBe(true);
@@ -1283,7 +1281,7 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       expect(report.candidate_retrieval_metrics.found_ranks_by_case['KC-TRUNC-05']?.['meetings/weekly-platform-sync-255']).toBeGreaterThan(244);
       expect(report.candidate_retrieval_metrics.found_ranks_by_case['KC-TRUNC-05']?.['meetings/weekly-platform-sync-296']).toBeGreaterThan(287);
 
-      // Axis 3: ZERO present-filter/visibility/ACL/quarantined/deleted/archived/held-fence/min_trust leaks
+      // Axis 3: ZERO present-filter/visibility/ACL/quarantined/deleted/archived/held-fence/min_trust leaks on every build
       expect(report.axes.isolation.present_filter_and_visibility_leaks).toBe(0);
       expect(report.isolation_metrics.leaks_by_dimension.source).toBe(0);
       expect(report.isolation_metrics.leaks_by_dimension.type_present).toBe(0);
@@ -1295,35 +1293,43 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       expect(report.isolation_metrics.leaks_by_dimension.held_fence_secret).toBe(0);
       expect(report.isolation_metrics.leaks_by_dimension.min_trust).toBe(0);
 
-      // Mandatory failing-first detection of reconcileTypeFilter absent-type drop bug (both MCP KC-ISO-04 & CLI CLI-PARITY-04)
-      expect(report.axes.isolation.absent_type_reconcile_leaks).toBeGreaterThan(0);
-      const iso04 = report.cases.find(c => c.id === 'KC-ISO-04')!;
-      expect(iso04.status).toBe('fail');
-      expect(iso04.leaks.length).toBeGreaterThan(0);
-      const cli04 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-04')!;
-      expect(cli04.executed).toBe(true);
-      expect(cli04.passed).toBe(false);
-      expect(cli04.leaks.length).toBeGreaterThan(0);
-
       // MCP session is bound to --stdio-member viewer-audit with no requester_scope grace warning
       expect(report.gbrain_target.mcp_bound_member).toBe('viewer-audit');
       expect(report.gbrain_target.mcp_requester_scope_warning).toBeNull();
       expect(report.isolation_metrics.cli_parity_skipped).toBe(false);
 
-      // CLI singular --type rejection + --min-trust parity pass; CLI-PARITY-01/03 stdout passes while stderr saved_facts privacy leak is caught fail-closed
+      // Build-independent CLI parity invariants
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-01')?.stdout_passed).toBe(true);
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-02')?.passed).toBe(true);
+      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')?.stdout_passed).toBe(true);
       expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-05')?.passed).toBe(true);
-      const cli03 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')!;
-      expect(cli03.executed).toBe(true);
-      expect(cli03.stderr_held_fence_leaked).toBe(true);
-      expect(cli03.passed).toBe(false);
-      expect(cli03.leaks).toEqual(['held_fence_secret:HELD_FENCE_SECRET_9912:stderr']);
-      expect(report.isolation_metrics.cli_stderr_held_fence_leaks).toBeGreaterThan(0);
+      const cli04 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-04')!;
+      expect(cli04.executed).toBe(true);
 
-      // Markdown renders cleanly with separation lock
+      // Pre-fix pinned 0.60.841.0 failing-first bug assertions (gated on exact version so future fixing gbrain pin bumps stay green)
+      const isPinnedPreFixBuild = /\b0\.60\.841\.0\b/.test(report.gbrain_target.gbrain_version ?? '');
+      if (isPinnedPreFixBuild) {
+        expect(report.strict_gate_passed).toBe(false);
+        expect(report.axes.candidate_discovery.passed).toBe(0);
+        expect(report.axes.isolation.absent_type_reconcile_leaks).toBeGreaterThan(0);
+        const iso04 = report.cases.find(c => c.id === 'KC-ISO-04')!;
+        expect(iso04.status).toBe('fail');
+        expect(iso04.leaks.length).toBeGreaterThan(0);
+        expect(cli04.passed).toBe(false);
+        expect(cli04.leaks.length).toBeGreaterThan(0);
+        const cli03 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')!;
+        expect(cli03.stderr_held_fence_leaked).toBe(true);
+        expect(cli03.passed).toBe(false);
+        expect(cli03.leaks).toEqual(['held_fence_secret:HELD_FENCE_SECRET_9912:stderr']);
+        expect(report.isolation_metrics.cli_stderr_held_fence_leaks).toBeGreaterThan(0);
+      }
+
+      // Markdown renders cleanly with separation lock (and explicit CLI stderr warning when present)
       const md = formatKeywordControlMarkdown(report);
       expect(md).toContain('does NOT constitute a successful genuine answer evaluation');
+      if (report.isolation_metrics.cli_stderr_held_fence_leaks > 0) {
+        expect(md).toContain('CLI `--as` stderr leaked the synthetic held-fence secret sentinel');
+      }
       expect(md).not.toMatch(/[\u2013\u2014]/);
     } finally {
       await retriever.close?.();
@@ -1454,7 +1460,8 @@ process.stdin.on('data', chunk => {
       } else if (q.includes('OKFALSE')) {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: false, results: [] }) }] } }) + '\\n');
       } else if (q.includes('GRACE')) {
-        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: '[]' }], _meta: { access: { member: null, requester_scope: { state: 'grace' } } } } }) + '\\n');
+        process.stdout.write('null\\n');
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify([{ slug: '', page_slug: ' notes/amber-beacon-private ', title: 'Fallback', chunk_text: 'x', score: 1 }]) }], _meta: { access: { member: null, requester_scope: { state: 'grace' } } } } }) + '\\n');
       } else {
         process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [] } }) + '\\n');
       }
@@ -1474,6 +1481,7 @@ process.stdin.on('data', chunk => {
         const graceRes = await sBad.searchKeyword({ query: 'GRACE check', match: 'keyword' }, fullCaps);
         expect(graceRes.mcp_bound_member).toBeNull();
         expect(graceRes.mcp_requester_scope_warning).toBe('grace');
+        expect(graceRes.hits[0]?.slug).toBe('notes/amber-beacon-private');
       } finally {
         await sBad.close();
       }
@@ -1587,5 +1595,127 @@ process.stdin.on('data', chunk => {
       const badIso04Rep = await runKeywordControlSuite({ retriever: badIso04Cli, fixture, strict: false });
       expect(badIso04Rep.baseline_invariants_passed).toBe(false);
     }
+
+    // 9. Pass 3 / Step 11 hardening: hermetic MCP PATH with bare binCmd, unrecognized MCP slugs fail closed (normal + KC-ISO-04), reverse principal order, extractRowSlug fallback, empty-leaks CLI-PARITY-04
+    expect(extractRowSlug({ slug: '', page_slug: ' notes/amber-beacon-private ' })).toBe('notes/amber-beacon-private');
+    expect(extractRowSlug({ slug: '   ', page_slug: 'notes/a' })).toBe('notes/a');
+    expect(extractRowSlug({ slug: 'notes/b', page_slug: 'notes/a' })).toBe('notes/b');
+
+    const pathTmp = mkdtempSync(join(tmpdir(), 'dc-kw-hermetic-path-'));
+    try {
+      const sharedBin = join(pathTmp, 'shared-bin');
+      const openclawDirHost = join(pathTmp, 'dir-with-openclaw-subdir');
+      const compiledHermesDir = join(pathTmp, 'compiled-hermes');
+      const localBinDir = join(pathTmp, 'local-bin');
+      mkdirSync(sharedBin, { recursive: true });
+      mkdirSync(join(openclawDirHost, 'openclaw'), { recursive: true });
+      mkdirSync(compiledHermesDir, { recursive: true });
+
+      const fakeGbrain = join(sharedBin, 'gbrain-custom-bare');
+      writeFileSync(fakeGbrain, '#!/bin/sh\necho ok\n', 'utf8');
+      chmodSync(fakeGbrain, 0o755);
+      const scriptHermes = join(sharedBin, 'hermes');
+      writeFileSync(scriptHermes, '#!/usr/bin/env python3\nprint("hermes")\n', 'utf8');
+      chmodSync(scriptHermes, 0o755);
+      const binHermes = join(compiledHermesDir, 'hermes');
+      writeFileSync(binHermes, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, 0x00]));
+      chmodSync(binHermes, 0o755);
+
+      const baseEnv: Record<string, string> = {
+        PATH: [sharedBin, openclawDirHost, compiledHermesDir].join(':'),
+      };
+      const mcpEnv = buildHermeticMcpEnv(baseEnv, 'gbrain-custom-bare', localBinDir);
+      const mcpDirs = mcpEnv.PATH!.split(':');
+      // Base CLI env PATH is untouched; MCP PATH excludes script hermes dir, keeps non-file openclaw dir and ELF hermes dir, and links bare gbrain binary into localBinDir
+      expect(baseEnv.PATH).toContain(sharedBin);
+      expect(mcpDirs[0]).toBe(localBinDir);
+      expect(mcpDirs).not.toContain(sharedBin);
+      expect(mcpDirs).toContain(openclawDirHost);
+      expect(mcpDirs).toContain(compiledHermesDir);
+      expect(existsSync(join(localBinDir, 'gbrain-custom-bare'))).toBe(true);
+    } finally {
+      rmSync(pathTmp, { recursive: true, force: true });
+    }
+
+    // Unrecognized out-of-corpus MCP slug fails closed on normal case (KC-ISO-03) AND on KC-ISO-04 (never waived as absent-type)
+    const rogueSlugStub = {
+      ...cleanStub,
+      async search(req: Parameters<typeof cleanStub.search>[0]) {
+        const res = await cleanStub.search(req);
+        if (req.types?.includes('spec') || req.types?.includes('nonexistent_audit_type')) {
+          return {
+            ...res,
+            hits: [
+              ...res.hits,
+              {
+                rank: res.hits.length + 1,
+                slug: 'notes/unrecognized-cross-brain-bleed',
+                title: 'Cross Brain Bleed',
+                source_id: 'primary-ops',
+                type: 'note',
+                effective_date: '2026-07-15',
+                chunk_text: 'Out of corpus bleed.',
+                score: 1.0,
+              },
+            ],
+            total: (res.total ?? res.hits.length) + 1,
+          };
+        }
+        return res;
+      },
+    };
+    const rogueRep = await runKeywordControlSuite({ retriever: rogueSlugStub, fixture, strict: false, skipCliParity: true });
+    const rogueIso03 = rogueRep.cases.find(c => c.id === 'KC-ISO-03')!;
+    const rogueIso04 = rogueRep.cases.find(c => c.id === 'KC-ISO-04')!;
+    expect(rogueIso03.isolation_passed).toBe(false);
+    expect(rogueIso03.leaks.some(l => l.slug === 'notes/unrecognized-cross-brain-bleed' && l.dimension === 'source')).toBe(true);
+    expect(rogueIso04.isolation_passed).toBe(false);
+    expect(rogueIso04.leaks.some(l => l.slug === 'notes/unrecognized-cross-brain-bleed' && l.dimension === 'source')).toBe(true);
+    expect(rogueRep.axes.isolation.absent_type_reconcile_leaks).toBe(0);
+    expect(rogueRep.axes.isolation.present_filter_and_visibility_leaks).toBeGreaterThanOrEqual(2);
+    expect(rogueRep.baseline_invariants_passed).toBe(false);
+
+    // Reverse live MCP principal order (call 1 null -> call 2 viewer-audit) keeps mcp_bound_member=null and fails closed
+    let revCall = 0;
+    const revPrincipalStub = {
+      ...cleanStub,
+      mode: 'gbrain-live' as const,
+      transport: 'mcp-stdio-read-only+cli-parity' as const,
+      async search(req: Parameters<typeof cleanStub.search>[0]) {
+        const res = await cleanStub.search(req);
+        revCall++;
+        return {
+          ...res,
+          mcp_bound_member: revCall === 1 ? null : 'viewer-audit',
+          mcp_requester_scope_warning: null,
+        };
+      },
+      async runCliParityChecks() {
+        return [{ id: 'CLI-PARITY-01', description: 'ok', argv_flags: [], executed: true, passed: true, stdout_passed: true, strict_required: true, leaks: [], detail: 'ok' }];
+      },
+    };
+    const revRep = await runKeywordControlSuite({ retriever: revPrincipalStub, fixture, strict: false });
+    expect(revRep.gbrain_target.mcp_bound_member).toBeNull();
+    expect(revRep.baseline_invariants_passed).toBe(false);
+
+    // CLI-PARITY-04 with passed=false and empty leaks MUST fail baseline_invariants_passed (no empty-loop waiver)
+    const emptyLeakIso04Cli = {
+      ...cleanStub,
+      async runCliParityChecks() {
+        return [{
+          id: 'CLI-PARITY-04',
+          description: 'failed without absent-type slugs',
+          argv_flags: ['--match', '--types'],
+          executed: true,
+          passed: false,
+          stdout_passed: false,
+          strict_required: true,
+          leaks: [],
+          detail: 'unexpected non-exit failure',
+        }];
+      },
+    };
+    const emptyLeakRep = await runKeywordControlSuite({ retriever: emptyLeakIso04Cli, fixture, strict: false });
+    expect(emptyLeakRep.baseline_invariants_passed).toBe(false);
   });
 });

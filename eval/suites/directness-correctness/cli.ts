@@ -179,27 +179,10 @@ async function main(): Promise<void> {
       return;
     }
     const baseRes = runDirectnessCorrectnessSelftest();
-    const kwRes = await runKeywordControlSelftest();
-    const combinedChecks = [...baseRes.checks, ...kwRes.checks];
-    const combinedPassed = combinedChecks.filter(c => c.passed).length;
-    const combinedFailed = combinedChecks.length - combinedPassed;
-    const combined = {
-      ok: combinedFailed === 0,
-      total: combinedChecks.length,
-      passed: combinedPassed,
-      failed: combinedFailed,
-      checks: combinedChecks,
-      keyword_control_selftest: {
-        ok: kwRes.ok,
-        total: kwRes.total,
-        passed: kwRes.passed,
-        failed: kwRes.failed,
-      },
-    };
-    const out = JSON.stringify(combined, null, 2) + '\n';
+    const out = JSON.stringify(baseRes, null, 2) + '\n';
     if (jsonOut) writeOut(jsonOut, out);
     process.stdout.write(out);
-    if (!combined.ok) process.exit(1);
+    if (!baseRes.ok) process.exit(1);
     return;
   }
 

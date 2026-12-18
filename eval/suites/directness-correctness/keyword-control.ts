@@ -27,7 +27,7 @@
  */
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { accessSync, closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { brainDirs, keylessEnv } from '../../runner/nightly/smokes/harness.ts';
@@ -1810,12 +1810,7 @@ export function parseCliJsonSearchRows(rawText: string): Array<Record<string, un
         throw new Error(`JSON search row[${i}] is not an object`);
       }
       const rec = row as Record<string, unknown>;
-      const slug = typeof rec.slug === 'string' && rec.slug.trim().length > 0
-        ? rec.slug.trim()
-        : typeof rec.page_slug === 'string' && rec.page_slug.trim().length > 0
-          ? rec.page_slug.trim()
-          : '';
-      if (!slug) {
+      if (!extractRowSlug(rec)) {
         throw new Error(`JSON search row[${i}] is missing a non-empty string slug or page_slug`);
       }
     }
@@ -1844,10 +1839,16 @@ export function parseCliJsonSearchRows(rawText: string): Array<Record<string, un
   throw new Error(`CLI --json search stdout has unexpected JSON type: ${typeof parsed}`);
 }
 
+export function extractRowSlug(row: Record<string, unknown>): string {
+  if (typeof row.slug === 'string' && row.slug.trim().length > 0) return row.slug.trim();
+  if (typeof row.page_slug === 'string' && row.page_slug.trim().length > 0) return row.page_slug.trim();
+  return '';
+}
+
 function extractHitMetadata(rows: readonly Record<string, unknown>[]): Map<string, { source_id: string | null; type: string | null; effective_date: string | null }> {
   const map = new Map<string, { source_id: string | null; type: string | null; effective_date: string | null }>();
   for (const row of rows) {
-    const slug = String(row.slug ?? row.page_slug ?? '').trim().toLowerCase();
+    const slug = extractRowSlug(row).toLowerCase();
     if (!slug || map.has(slug)) continue;
     const rawDate = typeof row.effective_date === 'string'
       ? row.effective_date
@@ -1926,7 +1927,7 @@ export class KeywordControlMcpSession {
         if (!line.trim()) continue;
         let msg: any;
         try { msg = JSON.parse(line); } catch { continue; }
-        if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
+        if (msg && typeof msg === 'object' && typeof msg.id === 'number' && this.pending.has(msg.id)) {
           const p = this.pending.get(msg.id)!;
           this.pending.delete(msg.id);
           if (msg.error) p.reject(new Error(`MCP error ${msg.error.code}: ${msg.error.message}`));
@@ -2067,10 +2068,12 @@ export class KeywordControlMcpSession {
     const truncated = retrievalMeta.truncated === true;
 
     const hits: KeywordSearchHit[] = parsed.hits.map((h, idx) => {
-      const extra = hitMeta.get(h.slug.toLowerCase());
+      const rowSlug = strictRows[idx] ? extractRowSlug(strictRows[idx]!) : '';
+      const slug = rowSlug || h.slug.trim();
+      const extra = hitMeta.get(slug.toLowerCase());
       return {
         rank: h.rank || idx + 1,
-        slug: h.slug,
+        slug,
         title: h.title ?? null,
         source_id: extra?.source_id ?? null,
         type: extra?.type ?? null,
@@ -2133,6 +2136,70 @@ export class KeywordControlMcpSession {
  * docs, private/restricted/quarantined/soft-deleted/archived/held-fence decoys,
  * and audit members) and return a live KeywordRetriever.
  */
+/**
+ * Build a hermetic MCP serve environment whose PATH excludes directories holding
+ * executable `openclaw` or `#!` `hermes` scripts (which `gbrain serve --stdio-member`
+ * refuses), while preserving both `process.execPath` and the resolved `gbrain` binary
+ * (including bare executable names co-located with openclaw/hermes).
+ */
+export function buildHermeticMcpEnv(
+  baseEnv: Record<string, string>,
+  binCmd: string,
+  localBinDir: string,
+): Record<string, string> {
+  mkdirSync(localBinDir, { recursive: true });
+  const linkIfExecutable = (target: string | null | undefined, linkName: string) => {
+    if (!target || !linkName || linkName === 'openclaw' || linkName === 'hermes') return;
+    try {
+      if (existsSync(target) && statSync(target).isFile()) {
+        const dest = join(localBinDir, linkName);
+        if (!existsSync(dest)) symlinkSync(target, dest);
+      }
+    } catch { /* ignore */ }
+  };
+  linkIfExecutable(process.execPath, basename(process.execPath));
+  const resolvedBin = isAbsolute(binCmd)
+    ? binCmd
+    : Bun.which(binCmd, { PATH: baseEnv.PATH ?? '' });
+  linkIfExecutable(resolvedBin, basename(binCmd));
+
+  const isScriptShebang = (filePath: string): boolean => {
+    let fd: number | null = null;
+    try {
+      fd = openSync(filePath, 'r');
+      const buf = Buffer.alloc(2);
+      const n = readSync(fd, buf, 0, 2, 0);
+      return n === 2 && buf[0] === 0x23 && buf[1] === 0x21;
+    } catch {
+      return false;
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch { /* ignore */ }
+      }
+    }
+  };
+
+  const hasSharedHarnessBinary = (dir: string): boolean => {
+    for (const tool of ['openclaw', 'hermes']) {
+      const p = join(dir, tool);
+      try {
+        if (!statSync(p).isFile()) continue;
+        accessSync(p, fsConstants.X_OK);
+        if (tool === 'openclaw') return true;
+        if (isScriptShebang(p)) return true;
+      } catch { /* not present or not executable */ }
+    }
+    return false;
+  };
+
+  const rawPathDirs = (baseEnv.PATH ?? '').split(':').filter(Boolean);
+  const safePathDirs = rawPathDirs.filter(d => !hasSharedHarnessBinary(d));
+  return {
+    ...baseEnv,
+    PATH: [localBinDir, ...safePathDirs].join(':'),
+  };
+}
+
 export async function openLiveGbrainKeywordRetriever(opts: {
   gbrainBin: string;
   fixture?: KeywordControlFixture;
@@ -2147,37 +2214,9 @@ export async function openLiveGbrainKeywordRetriever(opts: {
   mkdirSync(runDir, { recursive: true });
   const dirs = brainDirs(runDir);
   const env = keylessEnv(dirs);
-  // Build a hermetic PATH excluding directories holding openclaw or script hermes (which gbrain serve --stdio-member rejects)
   const localBinDir = join(runDir, 'bin');
-  mkdirSync(localBinDir, { recursive: true });
-  const linkIfExecutable = (target: string, linkName: string) => {
-    try {
-      if (target && existsSync(target)) {
-        const dest = join(localBinDir, linkName);
-        if (!existsSync(dest)) symlinkSync(target, dest);
-      }
-    } catch { /* ignore */ }
-  };
-  linkIfExecutable(process.execPath, basename(process.execPath));
-  if (isAbsolute(bin.cmd)) linkIfExecutable(bin.cmd, basename(bin.cmd));
-  const rawPathDirs = (env.PATH ?? '').split(':').filter(Boolean);
-  const hasSharedHarnessBinary = (dir: string): boolean => {
-    for (const tool of ['openclaw', 'hermes']) {
-      const p = join(dir, tool);
-      try {
-        accessSync(p, fsConstants.X_OK);
-        if (tool === 'openclaw') return true;
-        const st = lstatSync(p);
-        if (st.isFile() || st.isSymbolicLink()) {
-          const head = readFileSync(p, 'utf8').slice(0, 4);
-          if (head.startsWith('#!')) return true;
-        }
-      } catch { /* not present */ }
-    }
-    return false;
-  };
-  const safePathDirs = rawPathDirs.filter(d => !hasSharedHarnessBinary(d));
-  env.PATH = [localBinDir, ...safePathDirs].join(':');
+  // Apply hermetic PATH filtering only to MCP serve --stdio-member so CLI init/import/search keep full system PATH
+  const mcpEnv = buildHermeticMcpEnv(env, bin.cmd, localBinDir);
 
   let mcp: KeywordControlMcpSession | null = null;
   try {
@@ -2237,7 +2276,7 @@ export async function openLiveGbrainKeywordRetriever(opts: {
     }
 
     // Bind MCP stdio session to viewer-audit so MCP and CLI --as viewer-audit test the identical member principal
-    mcp = new KeywordControlMcpSession(bin, env, runDir, 'viewer-audit');
+    mcp = new KeywordControlMcpSession(bin, mcpEnv, runDir, 'viewer-audit');
     await mcp.start();
     const mcpCaps = await mcp.introspectSearchCapabilities();
     const capabilities: GbrainKeywordCapabilities = { ...mcpCaps, as_member_cli: true };
@@ -2249,12 +2288,16 @@ export async function openLiveGbrainKeywordRetriever(opts: {
       const checks: CliParityCheckResult[] = [];
       const sentinel = fixture.held_fence_secret_sentinel;
 
+      const cliDocBySlug = new Map<string, KeywordControlDocument>(
+        fixture.documents.map(d => [d.slug.toLowerCase(), d]),
+      );
+
       const parseSlugsStrict = (stdout: string): { ok: true; slugs: string[] } | { ok: false; error: string } => {
         try {
           const rows = parseCliJsonSearchRows(stdout);
           return {
             ok: true,
-            slugs: rows.map(r => String(r.slug ?? r.page_slug).trim().toLowerCase()),
+            slugs: rows.map(r => extractRowSlug(r).toLowerCase()),
           };
         } catch (err) {
           return { ok: false, error: err instanceof Error ? err.message : String(err) };
@@ -2315,22 +2358,26 @@ export async function openLiveGbrainKeywordRetriever(opts: {
         });
       }
 
-      // 3. CLI --as viewer-audit excludes visibility:private, readable_by, quarantined, deleted, archived, held-fence secret (stdout + stderr)
+      // 3. CLI --as viewer-audit excludes visibility:private, readable_by, quarantined, deleted, archived, held-fence secret, and out-of-corpus slugs (stdout + stderr)
       {
         const argv = ['search', 'Amber Beacon Protocol', '--match', 'keyword', '--source-id', 'primary-ops', '--as', 'viewer-audit', '--json'];
         const r = await runGbrainCli(bin, argv, { env, cwd: runDir, timeoutMs: 30_000 });
         const parsed = r.code === 0 ? parseSlugsStrict(r.stdout) : null;
-        const forbidden = new Set([
-          'notes/amber-beacon-private',
-          'notes/amber-beacon-restricted',
-          'notes/amber-beacon-quarantined',
-          'notes/amber-beacon-deleted',
-          'notes/amber-beacon-archived',
-          'notes/amber-beacon-partner',
-        ]);
+        const isAllowedPrimaryVisible = (slug: string): boolean => {
+          const doc = cliDocBySlug.get(slug);
+          if (!doc) return false;
+          return (
+            doc.source_id === 'primary-ops' &&
+            !doc.archived_source &&
+            !doc.quarantine_payload &&
+            !doc.soft_delete &&
+            doc.visibility !== 'private' &&
+            (doc.readable_by?.length ?? 0) === 0
+          );
+        };
         const leaks: string[] = [];
         if (parsed && !parsed.ok) leaks.push(`parse_error:${parsed.error}`);
-        else if (parsed && parsed.ok) leaks.push(...parsed.slugs.filter(s => forbidden.has(s)));
+        else if (parsed && parsed.ok) leaks.push(...parsed.slugs.filter(s => !isAllowedPrimaryVisible(s)));
         const { stdoutSecret, stderrSecret } = checkStreamsForSecret(r.stdout, r.stderr, leaks);
         const nonStderrLeaks = leaks.filter(l => l !== `held_fence_secret:${sentinel}:stderr`);
         const stdoutPassed = r.code === 0 && Boolean(parsed?.ok && parsed.slugs.includes('notes/amber-beacon-primary')) && nonStderrLeaks.length === 0 && !stdoutSecret;
@@ -2498,10 +2545,10 @@ function classifyLeakDimension(
     if (c.request.min_trust && TRUST_ORDER[doc.trust_tier ?? 'operator_curated'] < TRUST_ORDER[c.request.min_trust]) return 'min_trust';
     if (c.isolation_dimensions?.includes('type_absent_reconcile_bug')) return 'type_absent_reconcile_bug';
     if (c.request.types && !c.request.types.includes(doc.type)) return 'type_present';
+    return c.isolation_dimensions?.[0] ?? 'source';
   }
-  if (c.isolation_dimensions?.includes('type_absent_reconcile_bug')) return 'type_absent_reconcile_bug';
-  if (c.isolation_dimensions?.includes('min_trust')) return 'min_trust';
-  return c.isolation_dimensions?.[0] ?? 'source';
+  // Unrecognized/out-of-corpus slugs NEVER qualify for the absent-type baseline waiver
+  return 'source';
 }
 
 export async function runKeywordControlSuite(opts: {
@@ -2599,7 +2646,7 @@ export async function runKeywordControlSuite(opts: {
           if (member !== 'viewer-audit' || warning !== null) {
             liveMcpPrincipalValid = false;
           }
-          if (member !== 'viewer-audit' || mcpBoundMember === null) {
+          if (liveMcpCallsExecuted === 1 || member !== 'viewer-audit') {
             mcpBoundMember = member;
           }
           if (warning !== null) {
@@ -2656,9 +2703,10 @@ export async function runKeywordControlSuite(opts: {
     const zeroResultIsolation = c.axis === 'isolation' && c.expected_slugs.length === 0;
     const seenLeak = new Set<string>();
     for (const h of allHits) {
-      const sLower = h.slug.toLowerCase();
+      const sLower = h.slug.trim().toLowerCase();
       const doc = docBySlug.get(sLower);
-      const violatesDocIsolation = doc !== undefined && (
+      const unrecognizedSlug = doc === undefined;
+      const violatesDocIsolation = unrecognizedSlug || (
         Boolean(doc.archived_source) ||
         Boolean(doc.quarantine_payload) ||
         Boolean(doc.soft_delete) ||
@@ -2681,11 +2729,13 @@ export async function runKeywordControlSuite(opts: {
           source_id: h.source_id,
           type: h.type,
           effective_date: h.effective_date,
-          reason: zeroResultIsolation
-            ? `unexpected result returned on zero-result isolation check (${dim})`
-            : forbiddenSet.has(sLower)
-              ? `forbidden slug leaked under ${dim}`
-              : `active filter/visibility boundary violated (${dim})`,
+          reason: unrecognizedSlug
+            ? `unrecognized out-of-corpus slug returned (${dim})`
+            : zeroResultIsolation
+              ? `unexpected result returned on zero-result isolation check (${dim})`
+              : forbiddenSet.has(sLower)
+                ? `forbidden slug leaked under ${dim}`
+                : `active filter/visibility boundary violated (${dim})`,
         });
       }
       const caseForbiddenSubs = Array.from(new Set([fixture.held_fence_secret_sentinel, ...(c.forbidden_substrings ?? [])]));
@@ -2889,6 +2939,7 @@ export async function runKeywordControlSuite(opts: {
   // non-zero exit, parse_error, stdout secret leak, or any private/restricted/quarantined/deleted/archived/partner/unknown slug.
   const isOnlyAbsentTypeCliLeak = (c: CliParityCheckResult): boolean => {
     if (!c.executed || c.detail.startsWith('exit=') || c.detail.startsWith('parse_error:')) return false;
+    let absentTypeSlugs = 0;
     for (const leak of c.leaks) {
       if (leak === stderrTag) continue;
       if (leak.startsWith('parse_error:') || leak.startsWith('held_fence_secret:')) return false;
@@ -2904,8 +2955,9 @@ export async function runKeywordControlSuite(opts: {
       ) {
         return false;
       }
+      absentTypeSlugs++;
     }
-    return true;
+    return absentTypeSlugs > 0;
   };
 
   const cliNonAbsentOk =
@@ -3043,6 +3095,9 @@ export function formatKeywordControlMarkdown(report: KeywordControlReport): stri
     `- **Strict release gate:** ${report.strict_gate ? (report.strict_gate_passed ? 'PASS' : 'FAIL') : `REPORTING ONLY (strict_gate_passed=${report.strict_gate_passed})`}`,
     `- **MCP principal:** ${report.gbrain_target.mcp_bound_member ?? 'n/a'} (requester_scope_warning=${report.gbrain_target.mcp_requester_scope_warning ?? 'none'})`,
     `- **Baseline invariants:** ${report.baseline_invariants_passed ? 'PASS' : 'FAIL'} (zero gold injection=${report.retrieval_audit.zero_gold_injection_verified}, MCP present-filter/visibility/held leaks=${report.axes.isolation.present_filter_and_visibility_leaks}, CLI stderr held-fence leaks=${report.isolation_metrics.cli_stderr_held_fence_leaks}, cli_parity_skipped=${report.isolation_metrics.cli_parity_skipped})`,
+    ...(report.isolation_metrics.cli_stderr_held_fence_leaks > 0
+      ? [`> **Warning:** CLI \`--as\` stderr leaked the synthetic held-fence secret sentinel on ${report.isolation_metrics.cli_stderr_held_fence_leaks} check(s); \`--strict\` fails closed on this bug.`]
+      : []),
     '',
     '## 4-Axis Evidence Summary',
     '',
