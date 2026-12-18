@@ -149,6 +149,7 @@ async function main(): Promise<void> {
           scoreboards_primary: Object.fromEntries(
             report.arms_evaluated.map(a => [a, report.scoreboards_by_arm[a].primary.first_attempt_completion_rate]),
           ),
+          four_way_stage_summary_by_arm: report.four_way_stage_summary_by_arm,
         },
         null,
         2,

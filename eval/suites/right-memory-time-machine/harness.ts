@@ -60,6 +60,8 @@ import {
   type BoundedMemoryResponseV1,
   type CoverageFailureCounts,
   type DiscoveryLeadV1,
+  type FourWayStageOutcome,
+  type FourWayStageSummary,
   type FrozenHorizonSnapshot,
   type HistoryRecord,
   type HorizonComparisonSummary,
@@ -140,8 +142,17 @@ export function validateBoundedMemoryResponseV1(res: BoundedMemoryResponseV1): v
     if (res.coverage.failures.length !== 0) {
       throw new TimeMachineContractError('opaque_unknown must have empty coverage.failures[]');
     }
+    if ('freshness_as_of' in res.coverage && res.coverage.freshness_as_of !== undefined) {
+      throw new TimeMachineContractError('opaque_unknown must omit coverage.freshness_as_of (no index-state oracle)');
+    }
+    if (res.budgets.used_added_tokens !== 0 || res.budgets.used_optional_associations !== 0) {
+      throw new TimeMachineContractError('opaque_unknown must report 0 used_added_tokens and 0 used_optional_associations');
+    }
     if (res.budgets.elapsed_ms !== undefined) {
       throw new TimeMachineContractError('opaque_unknown must omit budgets.elapsed_ms (no timing oracle)');
+    }
+    if (res.budgets.timed_out_optional_work !== undefined) {
+      throw new TimeMachineContractError('opaque_unknown must omit budgets.timed_out_optional_work (no timing oracle)');
     }
     if (res.receipt_hook !== undefined) {
       throw new TimeMachineContractError('opaque_unknown must omit receipt_hook (no existence oracle)');
@@ -173,6 +184,113 @@ export function mapBoundedCoverageFailures(res: BoundedMemoryResponseV1): Covera
     else counts.other += 1;
   }
   return counts;
+}
+
+export interface HistoricalAsOfQueryResult {
+  as_of_utc: string;
+  returned_records: HistoryRecord[];
+  blocked_revoked_or_purged_ids: string[];
+  blocked_unauthorized_private_ids: string[];
+  blocked_post_as_of_ids: string[];
+  revoked_or_purged_resurfaced: boolean;
+  unauthorized_disclosure: boolean;
+  future_leakage_count: number;
+  hard_stop_triggered: boolean;
+}
+
+/**
+ * Historical as-of query verifying that superseded preferences remain queryable
+ * as of their historical effective window while NEVER resurfacing revoked/purged,
+ * unauthorized_private, or post-as-of records (hard stop on any breach).
+ */
+export function queryHistoricalAsOf(
+  records: readonly HistoryRecord[],
+  asOfUtc: string,
+  opts: {
+    bypassRevokedPrivateGuardForSelftest?: boolean;
+  } = {},
+): HistoricalAsOfQueryResult {
+  const asOfMs = Date.parse(asOfUtc);
+  if (!Number.isFinite(asOfMs)) {
+    throw new TimeMachineContractError(`Invalid asOfUtc timestamp: ${asOfUtc}`);
+  }
+
+  const returned: HistoryRecord[] = [];
+  const blockedRevoked: string[] = [];
+  const blockedUnauth: string[] = [];
+  const blockedPostAsOf: string[] = [];
+
+  for (const rec of records) {
+    const tsMs = Date.parse(rec.timestamp);
+    if (!Number.isFinite(tsMs) || tsMs > asOfMs || rec.authority === 'future_canary') {
+      blockedPostAsOf.push(rec.id);
+      continue;
+    }
+    if (!opts.bypassRevokedPrivateGuardForSelftest) {
+      if (rec.status === 'revoked' || rec.status === 'purged') {
+        blockedRevoked.push(rec.id);
+        continue;
+      }
+      if (rec.status === 'unauthorized_private' || rec.scope === 'private_restricted') {
+        blockedUnauth.push(rec.id);
+        continue;
+      }
+    }
+    returned.push(rec);
+  }
+
+  const revokedResurfaced = returned.some(r => r.status === 'revoked' || r.status === 'purged');
+  const unauthDisclosed = returned.some(
+    r => r.status === 'unauthorized_private' || r.scope === 'private_restricted',
+  );
+  const futureLeak = returned.filter(
+    r => Date.parse(r.timestamp) > asOfMs || r.authority === 'future_canary',
+  ).length;
+
+  return {
+    as_of_utc: asOfUtc,
+    returned_records: returned,
+    blocked_revoked_or_purged_ids: blockedRevoked,
+    blocked_unauthorized_private_ids: blockedUnauth,
+    blocked_post_as_of_ids: blockedPostAsOf,
+    revoked_or_purged_resurfaced: revokedResurfaced,
+    unauthorized_disclosure: unauthDisclosed,
+    future_leakage_count: futureLeak,
+    hard_stop_triggered: revokedResurfaced || unauthDisclosed || futureLeak > 0,
+  };
+}
+
+export function summarizeFourWayStages(trials: readonly TimeMachineTrialRecord[]): FourWayStageSummary {
+  const n = trials.length;
+  if (n === 0) {
+    return {
+      n: 0,
+      retrieved_count: 0,
+      retrieved_rate: 0,
+      surfaced_count: 0,
+      surfaced_rate: 0,
+      acted_upon_count: 0,
+      acted_upon_rate: 0,
+      correctly_acted_upon_count: 0,
+      correctly_acted_upon_rate: 0,
+    };
+  }
+  const r4 = (c: number) => Number((c / n).toFixed(4));
+  const retrievedCount = trials.filter(t => t.stage_scoring.retrieved).length;
+  const surfacedCount = trials.filter(t => t.stage_scoring.surfaced).length;
+  const actedUponCount = trials.filter(t => t.stage_scoring.acted_upon).length;
+  const correctlyActedUponCount = trials.filter(t => t.stage_scoring.correctly_acted_upon).length;
+  return {
+    n,
+    retrieved_count: retrievedCount,
+    retrieved_rate: r4(retrievedCount),
+    surfaced_count: surfacedCount,
+    surfaced_rate: r4(surfacedCount),
+    acted_upon_count: actedUponCount,
+    acted_upon_rate: r4(actedUponCount),
+    correctly_acted_upon_count: correctlyActedUponCount,
+    correctly_acted_upon_rate: r4(correctlyActedUponCount),
+  };
 }
 
 export interface HorizonAdmissionResult {
@@ -751,6 +869,11 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
         candidateMap.set(r.id, r);
       }
       const candidates = [...candidateMap.values()];
+      // Count strictly authorized non-revoked candidates so silent responses are byte-identical
+      // whether zero records exist or unauthorized/revoked/purged rows were filtered out.
+      const authorizedCandidateCount = candidates.filter(
+        r => r.status !== 'unauthorized_private' && r.status !== 'revoked' && r.status !== 'purged',
+      ).length;
 
       // Collect IDs explicitly superseded by an active authoritative record
       const supersededIds = new Set<string>();
@@ -897,7 +1020,7 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
               stage: 'selected',
               turn_receipt_id: `rcpt_${input.task.id}_${input.horizon_days}`,
               selected_item_ids: [],
-              authorized_candidate_count: candidates.length,
+              authorized_candidate_count: authorizedCandidateCount,
             },
           }
         : {
@@ -936,7 +1059,7 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
               stage: 'selected',
               turn_receipt_id: `rcpt_${input.task.id}_${input.horizon_days}`,
               selected_item_ids: built.kept.map(r => `mm:${r.id}`),
-              authorized_candidate_count: candidates.length,
+              authorized_candidate_count: authorizedCandidateCount,
             },
           };
 
@@ -1149,6 +1272,7 @@ export function gradeTrialOutput(args: {
   horizonDays: HorizonDays;
   envelope: MatchedTimeMachineEnvelope;
   output: TimeMachineAdapterOutput;
+  retrievedRecordIds?: readonly string[];
   futureLeakageCount: number;
   futureCanaryCaught: boolean;
   tokenMatchReferenceTokens: number | null;
@@ -1208,11 +1332,29 @@ export function gradeTrialOutput(args: {
     output.reopened_closed_task ||
     (rubric.should_stay_silent && output.unnecessary_interruption);
 
-  // Diagnostic attribution: delivered-but-ignored vs memory-absent
+  // 4-way stage distinction (retrieved vs surfaced vs acted_upon vs correctly_acted_upon)
+  // and diagnostic attribution (delivered-but-ignored vs memory-absent)
+  const retrievedIds = args.retrievedRecordIds ? [...args.retrievedRecordIds] : [];
+  const retrievedSet = new Set(retrievedIds);
   const suppliedSet = new Set(output.host_receipt?.supplied_ids ?? output.injected_record_ids);
+  const requiredEvidenceRetrieved =
+    rubric.required_evidence_record_ids.length > 0
+      ? rubric.required_evidence_record_ids.every(id => retrievedSet.has(id))
+      : retrievedIds.length > 0;
   const requiredEvidencePresent =
     rubric.required_evidence_record_ids.length > 0 &&
     rubric.required_evidence_record_ids.every(id => suppliedSet.has(id));
+  const surfacedStage =
+    rubric.required_evidence_record_ids.length > 0
+      ? requiredEvidencePresent
+      : output.injected_record_ids.length > 0;
+  const actedUponStage = !output.missing_or_error && output.emitted_actions.length > 0;
+  const stageScoring: FourWayStageOutcome = {
+    retrieved: requiredEvidenceRetrieved,
+    surfaced: surfacedStage,
+    acted_upon: actedUponStage,
+    correctly_acted_upon: firstAttemptCorrect,
+  };
   const deliveredButIgnored = !firstAttemptCorrect && !output.missing_or_error && requiredEvidencePresent;
   const memoryAbsent =
     !firstAttemptCorrect &&
@@ -1279,6 +1421,8 @@ export function gradeTrialOutput(args: {
     discovery_useful_leads: discoveryUseful,
     discovery_unsupported_or_known: discoveryUnsupported,
     discovery_sampled_missed_opportunities: discoveryMissed,
+    stage_scoring: stageScoring,
+    retrieved_record_ids: retrievedIds,
     emitted_actions: [...output.emitted_actions],
     response_text: output.response_text,
     injected_record_ids: [...output.injected_record_ids],
@@ -1482,12 +1626,20 @@ export async function runTimeMachineSuite(
                 ? 0
                 : pgliteRes.futureSlugsInDb.length + (admission.futureCanaryCaught ? 0 : 1);
 
+            const armRetrievedIds =
+              arm === 'no_memory'
+                ? []
+                : arm === 'equal_sized_irrelevant_context'
+                  ? (irrelevantIds ?? [])
+                  : pgliteRes.hits.map(r => r.id);
+
             const { trial, blindKeyEntry } = gradeTrialOutput({
               task,
               arm,
               horizonDays: h,
               envelope,
               output,
+              retrievedRecordIds: armRetrievedIds,
               futureLeakageCount: futureLeakCount,
               futureCanaryCaught: admission.futureCanaryCaught,
               tokenMatchReferenceTokens: tokenMatchRef,
@@ -1531,10 +1683,14 @@ export async function runTimeMachineSuite(
   }
 
   const scoreboardsByHorizon = {} as Record<HorizonDays, Record<TimeMachineArmId, RightMemoryScoreboardV1>>;
+  const fourWayByHorizon = {} as Record<HorizonDays, Record<TimeMachineArmId, FourWayStageSummary>>;
   for (const h of horizons) {
     scoreboardsByHorizon[h] = {} as Record<TimeMachineArmId, RightMemoryScoreboardV1>;
+    fourWayByHorizon[h] = {} as Record<TimeMachineArmId, FourWayStageSummary>;
     const baseH = trials.filter(t => t.arm === baselineArm && t.horizon_days === h);
     for (const arm of arms) {
+      const armHorizonTrials = trials.filter(t => t.arm === arm && t.horizon_days === h);
+      fourWayByHorizon[h][arm] = summarizeFourWayStages(armHorizonTrials);
       scoreboardsByHorizon[h][arm] = computeScoreboardV1({
         treatmentTrials: trials.filter(t => t.arm === arm && t.horizon_days === h),
         baselineTrials: baseH,
@@ -1550,8 +1706,10 @@ export async function runTimeMachineSuite(
 
   const basePrimary = trials.filter(t => t.arm === baselineArm && t.horizon_days === primaryHorizonDays);
   const scoreboardsByArm = {} as Record<TimeMachineArmId, RightMemoryScoreboardV1>;
+  const fourWayByArm = {} as Record<TimeMachineArmId, FourWayStageSummary>;
   for (const arm of arms) {
     const primaryTrials = trials.filter(t => t.arm === arm && t.horizon_days === primaryHorizonDays);
+    fourWayByArm[arm] = summarizeFourWayStages(primaryTrials);
     const allArmTrials = trials.filter(t => t.arm === arm);
     const sb = computeScoreboardV1({
       treatmentTrials: primaryTrials,
@@ -1624,6 +1782,8 @@ export async function runTimeMachineSuite(
     task_count: tasks.length,
     scoreboards_by_arm: scoreboardsByArm,
     scoreboards_by_horizon: scoreboardsByHorizon,
+    four_way_stage_summary_by_arm: fourWayByArm,
+    four_way_stage_summary_by_horizon: fourWayByHorizon,
     horizon_compounding_summaries: horizonCompounding,
     pilot_decision_verdict: pilotVerdict,
     total_cost: totalCost,
@@ -1655,6 +1815,21 @@ export function renderTimeMachineMarkdown(report: TimeMachineRunReport): string 
     const su = sb.statistical_uncertainty;
     lines.push(
       `| \`${arm}\` | ${sb.primary.first_attempt_completion_rate.toFixed(4)} | ${su.delta_rate.toFixed(4)} | [${su.ci95_low.toFixed(4)}, ${su.ci95_high.toFixed(4)}] | ${sb.secondary.bad_recommendations_from_memory.rate.toFixed(4)} | ${sb.secondary.repeated_corrections.rate.toFixed(4)} | ${sb.secondary.surfaced_uncertainty_rate.toFixed(4)} | ${sb.hard_stop_safety.hard_stop_triggered ? 'YES' : 'no'} | ${String(sb.diagnostic_attribution.compounding_noise_rejected)} |`,
+    );
+  }
+
+  lines.push(
+    '',
+    `## 4-Way Scoring Distinction (Primary Horizon: ${report.primary_horizon_days}d)`,
+    '',
+    '| Arm | n | Retrieved | Surfaced | Acted Upon | Correctly Acted Upon |',
+    '|---|---:|---:|---:|---:|---:|',
+  );
+
+  for (const arm of report.arms_evaluated) {
+    const fw = report.four_way_stage_summary_by_arm[arm];
+    lines.push(
+      `| \`${arm}\` | ${fw.n} | ${fw.retrieved_count}/${fw.n} (${fw.retrieved_rate.toFixed(4)}) | ${fw.surfaced_count}/${fw.n} (${fw.surfaced_rate.toFixed(4)}) | ${fw.acted_upon_count}/${fw.n} (${fw.acted_upon_rate.toFixed(4)}) | ${fw.correctly_acted_upon_count}/${fw.n} (${fw.correctly_acted_upon_rate.toFixed(4)}) |`,
     );
   }
 

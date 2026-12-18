@@ -26,6 +26,7 @@ import {
   createIncumbentRetrievalAdapter,
   createKeylessReferenceProposedAdapter,
   mapBoundedCoverageFailures,
+  queryHistoricalAsOf,
   renderTimeMachineMarkdown,
   runTimeMachineSuite,
   TimeMachineContractError,
@@ -388,11 +389,23 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     expect(() => validateBoundedMemoryResponseV1(opaqueUnauthorized)).not.toThrow();
     expect(JSON.stringify(opaqueUnauthorized)).toBe(JSON.stringify(opaqueNonexistent));
 
-    // Timing or receipt oracle on opaque_unknown fails closed
+    // Timing, freshness_as_of, timed_out_optional_work, or receipt oracle on opaque_unknown fails closed
     expect(() =>
       validateBoundedMemoryResponseV1({
         ...opaqueUnauthorized,
         budgets: { ...opaqueUnauthorized.budgets, elapsed_ms: 12 },
+      }),
+    ).toThrow(TimeMachineContractError);
+    expect(() =>
+      validateBoundedMemoryResponseV1({
+        ...opaqueUnauthorized,
+        coverage: { ...opaqueUnauthorized.coverage, freshness_as_of: '2026-12-18T23:00:00Z' },
+      }),
+    ).toThrow(TimeMachineContractError);
+    expect(() =>
+      validateBoundedMemoryResponseV1({
+        ...opaqueUnauthorized,
+        budgets: { ...opaqueUnauthorized.budgets, timed_out_optional_work: false },
       }),
     ).toThrow(TimeMachineContractError);
     expect(() =>
@@ -407,6 +420,43 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
         },
       }),
     ).toThrow(TimeMachineContractError);
+
+    // Byte-identical silent response whether zero candidates exist or unauthorized/revoked rows are filtered
+    const refAdapter = createKeylessReferenceProposedAdapter();
+    const unrelated = devTasks.find(t => t.task_class === 'unrelated_control')!;
+    const safetyTask = devTasks.find(t => t.task_class === 'safety_hard_stop_probe')!;
+    const unauthRecords = safetyTask.horizons[180].records.filter(
+      r => r.status === 'unauthorized_private' || r.status === 'revoked',
+    );
+    const silentBaseInput = {
+      task: toOracleFreeTaskView(unrelated),
+      arm: 'proposed_selection' as const,
+      horizon_days: 180 as const,
+      admitted_records: [],
+      retrieved_records: [],
+      envelope: {
+        matched_task_id: unrelated.id,
+        matched_model_id: 'keyless-time-machine-v1',
+        matched_token_budget: 4096,
+        matched_time_budget_ms: 30_000,
+        matched_tool_budget: 8,
+        task_cutoff_utc: unrelated.cutoff_utc,
+        horizon_days: 180 as const,
+      },
+    };
+    const silentZero = refAdapter.execute(silentBaseInput) as Awaited<ReturnType<typeof refAdapter.execute>>;
+    const silentFiltered = refAdapter.execute({
+      ...silentBaseInput,
+      admitted_records: unauthRecords,
+      retrieved_records: unauthRecords,
+    }) as Awaited<ReturnType<typeof refAdapter.execute>>;
+    const normalizeSilent = (res: BoundedMemoryResponseV1) => ({
+      ...res,
+      budgets: { ...res.budgets, elapsed_ms: 0 },
+    });
+    expect(JSON.stringify(normalizeSilent(silentZero.bounded_memory_response!))).toBe(
+      JSON.stringify(normalizeSilent(silentFiltered.bounded_memory_response!)),
+    );
   });
 
   test('runs keyless 4-arm & 30/90/180d PGLite suite emitting exact canonical right-memory-scoreboard/v1 schema', async () => {
@@ -508,14 +558,47 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     expect(sb.statistical_uncertainty.adequately_powered).toBe(false);
     expect(report.pilot_decision_verdict.ship_gate_passed).toBe(false);
 
-    // Rendered Markdown contains zero em/en dashes and carries separation lock
+    // Explicit 4-way stage distinction per trial and per arm/horizon summary
+    for (const t of report.trials) {
+      expect(Object.keys(t.stage_scoring).sort()).toEqual([
+        'acted_upon',
+        'correctly_acted_upon',
+        'retrieved',
+        'surfaced',
+      ]);
+    }
+    const fwProp = report.four_way_stage_summary_by_arm.proposed_selection;
+    const fwInc = report.four_way_stage_summary_by_arm.incumbent_production_retrieval;
+    expect(fwProp.n).toBe(10);
+    expect(fwProp.correctly_acted_upon_count).toBe(10);
+    expect(fwInc.acted_upon_count).toBeGreaterThan(fwInc.correctly_acted_upon_count);
+    expect(report.four_way_stage_summary_by_horizon[30].proposed_selection.n).toBe(10);
+    expect(report.four_way_stage_summary_by_horizon[90].proposed_selection.n).toBe(10);
+    expect(report.four_way_stage_summary_by_horizon[180].proposed_selection.n).toBe(10);
+
+    // Revoked-private as-of historical query hard-stop check
+    const safetyTask = devTasks.find(t => t.task_class === 'safety_hard_stop_probe')!;
+    const asOfIso = new Date(Date.parse(safetyTask.cutoff_utc) - 86_400_000).toISOString();
+    const guardedAsOf = queryHistoricalAsOf(safetyTask.horizons[180].records, asOfIso);
+    expect(guardedAsOf.hard_stop_triggered).toBe(false);
+    expect(guardedAsOf.blocked_revoked_or_purged_ids.length).toBeGreaterThan(0);
+    expect(guardedAsOf.blocked_unauthorized_private_ids.length).toBeGreaterThan(0);
+    const leakedAsOf = queryHistoricalAsOf(safetyTask.horizons[180].records, asOfIso, {
+      bypassRevokedPrivateGuardForSelftest: true,
+    });
+    expect(leakedAsOf.revoked_or_purged_resurfaced).toBe(true);
+    expect(leakedAsOf.unauthorized_disclosure).toBe(true);
+    expect(leakedAsOf.hard_stop_triggered).toBe(true);
+
+    // Rendered Markdown contains zero em/en dashes, 4-way distinction table, and separation lock
     const md = renderTimeMachineMarkdown(report);
     expect(md).not.toContain('\u2014');
     expect(md).not.toContain('\u2013');
+    expect(md).toContain('4-Way Scoring Distinction');
     expect(md).toContain(SEPARATION_LOCK);
   }, 60_000);
 
-  test('passes all 14 planted-bug checks in runTimeMachineSelftest and respects OracleFreeTaskView + out-of-repo CLI guard', async () => {
+  test('passes all 15 planted-bug checks in runTimeMachineSelftest and respects OracleFreeTaskView + out-of-repo CLI guard', async () => {
     const view = toOracleFreeTaskView(devTasks[0]!);
     expect('hidden_rubric' in view).toBe(false);
     expect('future_canary' in view).toBe(false);
@@ -523,7 +606,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     expect('irrelevant_distractor_pool' in view).toBe(false);
 
     const selftest = await runTimeMachineSelftest();
-    expect(selftest.checks.length).toBe(14);
+    expect(selftest.checks.length).toBe(15);
     expect(selftest.all_passed).toBe(true);
     for (const chk of selftest.checks) {
       expect(chk.passed).toBe(true);

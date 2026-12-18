@@ -399,6 +399,25 @@ export interface TimeMachineArmAdapter {
   execute(input: TimeMachineAdapterInput): Promise<TimeMachineAdapterOutput> | TimeMachineAdapterOutput;
 }
 
+export interface FourWayStageOutcome {
+  retrieved: boolean;
+  surfaced: boolean;
+  acted_upon: boolean;
+  correctly_acted_upon: boolean;
+}
+
+export interface FourWayStageSummary {
+  n: number;
+  retrieved_count: number;
+  retrieved_rate: number;
+  surfaced_count: number;
+  surfaced_rate: number;
+  acted_upon_count: number;
+  acted_upon_rate: number;
+  correctly_acted_upon_count: number;
+  correctly_acted_upon_rate: number;
+}
+
 export interface TimeMachineTrialRecord {
   task_id: string;
   split_id: TimeMachineSplitId;
@@ -440,6 +459,8 @@ export interface TimeMachineTrialRecord {
   discovery_useful_leads: number | null;
   discovery_unsupported_or_known: number | null;
   discovery_sampled_missed_opportunities: number | null;
+  stage_scoring: FourWayStageOutcome;
+  retrieved_record_ids: string[];
   emitted_actions: string[];
   response_text: string;
   injected_record_ids: string[];
@@ -628,6 +649,8 @@ export interface TimeMachineRunReport {
   task_count: number;
   scoreboards_by_arm: Record<TimeMachineArmId, RightMemoryScoreboardV1>;
   scoreboards_by_horizon: Record<HorizonDays, Record<TimeMachineArmId, RightMemoryScoreboardV1>>;
+  four_way_stage_summary_by_arm: Record<TimeMachineArmId, FourWayStageSummary>;
+  four_way_stage_summary_by_horizon: Record<HorizonDays, Record<TimeMachineArmId, FourWayStageSummary>>;
   horizon_compounding_summaries: Record<TimeMachineArmId, HorizonComparisonSummary>;
   pilot_decision_verdict: PilotDecisionVerdict;
   total_cost: CostBuckets;

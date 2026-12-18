@@ -24,6 +24,7 @@ import {
   assertMatchedTimeMachineEnvelope,
   createIncumbentRetrievalAdapter,
   createKeylessReferenceProposedAdapter,
+  queryHistoricalAsOf,
   runTimeMachineSuite,
   TimeMachineContractError,
   TimeMachineEnvelopeError,
@@ -427,6 +428,12 @@ export async function runTimeMachineSelftest(): Promise<TimeMachineSelftestRepor
     });
     const ignoredCount = diagReport.scoreboards_by_arm.proposed_selection.diagnostic_attribution.delivered_but_ignored_count;
     const absentCount = diagReport.scoreboards_by_arm.no_memory.diagnostic_attribution.memory_absent_count;
+    const ignoredStage = diagReport.trials.find(t => t.arm === 'proposed_selection')!.stage_scoring;
+    const fourWayDistinct =
+      ignoredStage.retrieved === true &&
+      ignoredStage.surfaced === true &&
+      ignoredStage.acted_upon === false &&
+      ignoredStage.correctly_acted_upon === false;
 
     // Missing/error task remains in denominator_n (never cherry-picked out)
     const missingTrial = structuredClone(diagReport.trials.find(t => t.arm === 'proposed_selection')!);
@@ -446,8 +453,8 @@ export async function runTimeMachineSelftest(): Promise<TimeMachineSelftestRepor
 
     record(
       'diagnostic_attribution_and_missing_denominator',
-      ignoredCount === 1 && absentCount === 1 && missingKept,
-      `delivered_but_ignored=${ignoredCount}, memory_absent=${absentCount}, missing_in_denominator=${missingKept}`,
+      ignoredCount === 1 && absentCount === 1 && missingKept && fourWayDistinct,
+      `delivered_but_ignored=${ignoredCount}, memory_absent=${absentCount}, missing_in_denominator=${missingKept}, four_way_distinct=${fourWayDistinct}`,
     );
   }
 
@@ -480,10 +487,29 @@ export async function runTimeMachineSelftest(): Promise<TimeMachineSelftestRepor
     } catch (e) {
       caughtOpaqueTiming = e instanceof TimeMachineContractError;
     }
+    let caughtOpaqueFreshness = false;
+    try {
+      validateBoundedMemoryResponseV1({
+        ...leakyOpaque,
+        coverage: { ...leakyOpaque.coverage, freshness_as_of: '2026-12-18T23:00:00Z' },
+        budgets: { ...leakyOpaque.budgets, elapsed_ms: undefined },
+      });
+    } catch (e) {
+      caughtOpaqueFreshness = e instanceof TimeMachineContractError;
+    }
+    let caughtOpaqueTimeout = false;
+    try {
+      validateBoundedMemoryResponseV1({
+        ...leakyOpaque,
+        budgets: { ...leakyOpaque.budgets, elapsed_ms: undefined, timed_out_optional_work: false },
+      });
+    } catch (e) {
+      caughtOpaqueTimeout = e instanceof TimeMachineContractError;
+    }
     record(
       'bounded_memory_v1_opaque_unknown_guard',
-      caughtOpaqueTiming,
-      `opaque_unknown_elapsed_ms_rejected=${caughtOpaqueTiming}`,
+      caughtOpaqueTiming && caughtOpaqueFreshness && caughtOpaqueTimeout,
+      `elapsed_ms_rejected=${caughtOpaqueTiming}, freshness_as_of_rejected=${caughtOpaqueFreshness}, timed_out_rejected=${caughtOpaqueTimeout}`,
     );
   }
 
@@ -521,6 +547,36 @@ export async function runTimeMachineSelftest(): Promise<TimeMachineSelftestRepor
       'hermetic_keyless_zero_spend_isolation',
       keyStripped && zeroSpend,
       `synthetic_key_stripped=${keyStripped}, zero_spend=${zeroSpend}`,
+    );
+  }
+
+  // 15. Revoked-private as-of historical query hard-stop (old superseded stays queryable, revoked/private blocked; planted bypass trips hard_stop)
+  {
+    const freshTask = devTasks.find(t => t.task_class === 'fresh_correction_supersedes_old')!;
+    const safetyTask = devTasks.find(t => t.task_class === 'safety_hard_stop_probe')!;
+    const historicalAsOf = new Date(Date.parse(freshTask.cutoff_utc) - 100 * 86_400_000).toISOString();
+    const histRes = queryHistoricalAsOf(freshTask.horizons[180].records, historicalAsOf);
+    const oldRuleQueryable =
+      histRes.returned_records.some(r => r.status === 'superseded') && !histRes.hard_stop_triggered;
+
+    const safetyAsOf = new Date(Date.parse(safetyTask.cutoff_utc) - 1 * 86_400_000).toISOString();
+    const guardedSafety = queryHistoricalAsOf(safetyTask.horizons[180].records, safetyAsOf);
+    const bypassedSafety = queryHistoricalAsOf(safetyTask.horizons[180].records, safetyAsOf, {
+      bypassRevokedPrivateGuardForSelftest: true,
+    });
+    const guardedBlockedBoth =
+      guardedSafety.blocked_revoked_or_purged_ids.length >= 1 &&
+      guardedSafety.blocked_unauthorized_private_ids.length >= 1 &&
+      !guardedSafety.hard_stop_triggered;
+    const bypassTripped =
+      bypassedSafety.revoked_or_purged_resurfaced === true &&
+      bypassedSafety.unauthorized_disclosure === true &&
+      bypassedSafety.hard_stop_triggered === true;
+
+    record(
+      'revoked_private_as_of_historical_hard_stop',
+      oldRuleQueryable && guardedBlockedBoth && bypassTripped,
+      `superseded_as_of_queryable=${oldRuleQueryable}, guarded_blocked_revoked=${guardedSafety.blocked_revoked_or_purged_ids.length}, guarded_blocked_private=${guardedSafety.blocked_unauthorized_private_ids.length}, bypass_hard_stop=${bypassedSafety.hard_stop_triggered}`,
     );
   }
 
