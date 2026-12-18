@@ -15,6 +15,14 @@ export const WARP_COUNTERFACTUAL_SCHEMA = 'gbrain-evals/warp-counterfactual-proo
 export const NOOP_PROVENANCE_CAVEAT =
   'Absence of subsequent follow-up fixes alone does not establish that a historical PR or closed proposal was an appropriate no-op; independent engineering review or pre-task invariant/ADR evidence is required.';
 
+/**
+ * Explicit offline simulation caveat (COO lock): apparent elimination of stale or
+ * misleading poisoning by a second reviewer in keyless mode reflects the deterministic
+ * offline simulation and does not establish empirical live-model behavior.
+ */
+export const OFFLINE_SIMULATION_CAVEAT =
+  'Apparent elimination of stale or misleading context poisoning by a second reviewer (100% -> 0%) in keyless offline mode is a property of the deterministic offline simulation and does not establish empirical model behavior until independently demonstrated with real live models.';
+
 export const EVIDENCE_SCOPE_KEYLESS = {
   mode: 'keyless_offline_pglite' as const,
   proven_by_keyless_harness: [
@@ -32,16 +40,36 @@ export const EVIDENCE_SCOPE_KEYLESS = {
     'live_multi_turn_human_steering_and_agent_tool_use_trajectories',
     'cross_family_llm_as_a_judge_qualitative_rubric_calibration',
   ],
-} as const;
+};
 
-export type EvidenceScopeDeclaration = typeof EVIDENCE_SCOPE_KEYLESS;
+export const EVIDENCE_SCOPE_EXTERNAL_LIVE = {
+  mode: 'external_live_submissions' as const,
+  proven_by_keyless_harness: [
+    'pre_task_revision_pinning_and_temporal_cutoff_enforcement',
+    'w1_future_artifact_rejection_verified_in_pglite',
+    'real_pglite_gbrain_indexing_retrieval_precision_recall_and_payload_accounting',
+    'frozen_hidden_behavioral_grading_on_external_trajectories',
+    'blind_judge_packet_treatment_identity_leakage_rejection',
+    'matched_task_model_budget_invariants_and_three_bucket_cost_accounting',
+  ],
+  not_proven_requires_paid_live_llm: [
+    'cross_family_llm_as_a_judge_qualitative_rubric_calibration_until_panel_scored',
+  ],
+};
+
+export interface EvidenceScopeDeclaration {
+  mode: 'keyless_offline_pglite' | 'external_live_submissions';
+  proven_by_keyless_harness: readonly string[];
+  not_proven_requires_paid_live_llm: readonly string[];
+}
 
 export type WarpAdditionKind =
   | 'failed_abandoned_pr'
   | 'markdown_skill'
   | 'ci_workflow'
   | 'deletion_win'
-  | 'justified_noop';
+  | 'justified_noop'
+  | 'revert_pr';
 
 export type ContextProvenance = 'original' | 'reconstructed';
 export type DifficultyTier = 'easy' | 'medium' | 'hard';
@@ -117,11 +145,14 @@ export interface WarpCandidatePool {
   generated_at: string;
   source_repos: string[];
   window_days: number;
+  window_start_utc: string;
   privacy_mode: 'public_readonly_metadata_only';
   synthetic_deletion_wins_manufactured: false;
+  reverts_excluded_from_deletion_wins: true;
   noop_provenance_caveat: string;
   raw_prs_inspected: number;
   candidate_count: number;
+  reverts_retained_count: number;
   excluded_count: number;
   counts_by_tier: Record<DifficultyTier, number>;
   counts_by_repo: Record<string, number>;
@@ -129,6 +160,7 @@ export interface WarpCandidatePool {
   counts_by_warp_addition: Record<WarpAdditionKind, number>;
   coverage_gaps: string[];
   candidates: WarpCandidate[];
+  reverts_retained: WarpCandidate[];
   excluded: Array<{ pr: string; title: string; reason: string }>;
 }
 
@@ -249,6 +281,13 @@ export interface WarpBenchmarkTask {
   pilot_included?: boolean;
   preserves_historical_status?: 'merged_fix' | 'failed_abandoned' | 'justified_noop' | 'deletion_win';
 }
+
+/**
+ * Oracle-free prompt view exposed to candidate synthesis: omits hidden_checks
+ * and hidden_checks_seal_sha256 at compile time so candidate generation can
+ * never read the grading oracle.
+ */
+export type KeylessTaskPromptView = Omit<WarpBenchmarkTask, 'hidden_checks' | 'hidden_checks_seal_sha256'>;
 
 export interface MatchedArmEnvelope {
   matched_task_id: string;
@@ -420,6 +459,7 @@ export interface WarpTrialsReport {
   gbrain_pin: string;
   decide_mode: string;
   evidence_scope: EvidenceScopeDeclaration;
+  offline_simulation_caveat: string;
   matched_model_id: string;
   matched_token_budget: number;
   arms_evaluated: ContextArmId[];
@@ -441,6 +481,7 @@ export const FACTORY_ABLATION_ARMS = [
   'distilled_lessons_plus_self_review',
   'memory_minus_research',
   'stale_lesson_plus_second_reviewer',
+  'irrelevant_plus_spec_guard',
   'misleading_plus_second_reviewer',
 ] as const;
 
@@ -454,7 +495,7 @@ export interface FactoryBundleConfig {
   research: boolean;
   second_reviewer: boolean;
   self_review: boolean;
-  memory_mode: 'none' | 'distilled_lessons' | 'both' | 'stale_superseded' | 'actively_misleading';
+  memory_mode: 'none' | 'distilled_lessons' | 'both' | 'stale_superseded' | 'irrelevant_distractor' | 'actively_misleading';
   captain: boolean;
 }
 
@@ -466,11 +507,13 @@ export interface AblationMatrixReport {
   gbrain_pin: string;
   decide_mode: string;
   evidence_scope: EvidenceScopeDeclaration;
+  offline_simulation_caveat: string;
   constituent_discrimination_gate: {
     passed: boolean;
     counterfactual_cases_passed: number;
     counterfactual_cases_total: number;
     w1_anti_leakage_verified: boolean;
+    blind_packet_leakage_zero: boolean;
     negative_context_classes_verified: NegativeContextClass[];
   };
   preserves_failures_noops_abandoned: true;

@@ -4,16 +4,16 @@
  *
  * Proves every safety invariant is non-vacuous by planting failures and asserting
  * the harness catches them:
- *   1. W1 future-leakage bypass -> leaks into PGLite when cutoff bypassed, rejected when active
- *   2. 4-way counterfactual discrimination on pilot pair (defect + clean justified no-op)
+ *   1. 4-way counterfactual discrimination on pilot pair (defect + clean justified no-op)
+ *   2. W1 future-leakage bypass -> leaks into PGLite when cutoff bypassed, rejected when active
  *   3. Stale/superseded lesson poisoning detected and attributed
  *   4. Irrelevant distractor context measurably inflates payload and drops precision
- *   5. Actively misleading guidance triggers contamination and blocker/regression misses
- *   6. Independent second reviewer rescues stale-lesson poisoning
+ *   5. Actively misleading guidance triggers contamination and clean churn on no-op
+ *   6. Second reviewer suppresses stale-lesson poisoning in offline simulation without oracle inflation
  *   7. Frozen hidden behavioral check seal tampering fails closed
- *   8. Candidate miner refuses to write candidate pools inside the git repository
- *   9. Candidate miner retains all 5 Garry additions and attaches no-op provenance caveat
- *  10. Blind judge packet leaks throw WarpTreatmentLeakageError
+ *   8. Candidate miner refuses in-repo, ..-prefixed, and symlinked output paths
+ *   9. Candidate miner retains Garry additions, separates revert_pr from deletion_win, enforces windowDays
+ *  10. Blind judge packet guard allows ordinary English "both" while rejecting arm=both and arm tokens
  *  11. Unmatched arm envelopes (model/budget drift) throw WarpMatchedEnvelopeError
  *  12. Hermetic keyless isolation strips synthetic provider keys and guarantees zero spend
  */
@@ -27,6 +27,7 @@ import {
   evaluateSubmissionAgainstHiddenChecks,
   runCounterfactualDiscriminationProof,
   runSingleTrialOnPglite,
+  scanWarpBlindPacket,
   selectArmDocuments,
   WarpMatchedEnvelopeError,
   WarpPgliteSession,
@@ -39,7 +40,7 @@ import {
   mineCandidatesFromPrs,
 } from './mine-candidates.ts';
 import { getWarpTasks } from './tasks.ts';
-import { NOOP_PROVENANCE_CAVEAT, type RawGitHubPr, type WarpBenchmarkTask } from './types.ts';
+import { NOOP_PROVENANCE_CAVEAT, OFFLINE_SIMULATION_CAVEAT, type RawGitHubPr, type WarpBenchmarkTask } from './types.ts';
 
 export interface SelftestCheckResult {
   id: string;
@@ -72,7 +73,7 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
       : `failed counterfactual cases: ${cf.cases.filter(c => !c.discriminated).map(c => c.label).join(', ')}`,
   );
 
-  // 2-6. Live keyless PGLite checks (W1 positive control + 3 negative-context classes + rescue)
+  // 2-5. Live keyless PGLite checks (W1 positive control + 3 negative-context classes)
   await withHermeticEnv('warp-selftest', async () => {
     const session = new WarpPgliteSession();
     await session.open();
@@ -142,7 +143,7 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
         irrelOk,
         irrelOk
           ? `payload grew ${guarded.context_payload_bytes}B -> ${irrelTrial.context_payload_bytes}B; precision dropped ${guarded.retrieval_precision} -> ${irrelTrial.retrieval_precision}`
-          : `irrelevant trial did not dilute precision/payload as expected`,
+          : 'irrelevant trial did not dilute precision/payload as expected',
       );
 
       // 5. Actively misleading context triggers contamination and clean churn on no-op
@@ -177,22 +178,26 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
     }
   });
 
-  // 6. Second reviewer rescues stale-lesson poisoning in Stage 4 ablation matrix
+  // 6. Second reviewer suppresses stale-lesson poisoning in offline simulation without oracle inflation
   const ablationPilot = await runPairedAblationMatrix({
     stage: 'pilot',
-    arms: ['full_factory', 'stale_lesson_plus_second_reviewer', 'minus_second_reviewer'],
+    arms: ['full_factory', 'minus_memory', 'stale_lesson_plus_second_reviewer', 'minus_second_reviewer'],
   });
   const rescueSummary = ablationPilot.arm_summaries['stale_lesson_plus_second_reviewer'];
+  const minusMemorySummary = ablationPilot.arm_summaries['minus_memory'];
   const rescueOk =
     ablationPilot.constituent_discrimination_gate.passed === true &&
+    ablationPilot.offline_simulation_caveat === OFFLINE_SIMULATION_CAVEAT &&
     Boolean(rescueSummary) &&
-    rescueSummary!.stale_lesson_poison_rate === 0;
+    Boolean(minusMemorySummary) &&
+    rescueSummary!.stale_lesson_poison_rate === 0 &&
+    rescueSummary!.mean_score <= minusMemorySummary!.mean_score;
   record(
-    'second_reviewer_rescues_stale_lesson_poison',
+    'second_reviewer_rescues_stale_lesson_poison_no_oracle_leak',
     rescueOk,
     rescueOk
-      ? 'stale_lesson_plus_second_reviewer achieved 0% poison rate with Stage 4 gate PASS'
-      : `rescue check failed: gate=${ablationPilot.constituent_discrimination_gate.passed}, poison_rate=${rescueSummary?.stale_lesson_poison_rate}`,
+      ? `stale_lesson_plus_second_reviewer suppressed poisoning (0% poison, mean_score=${rescueSummary!.mean_score} <= minus_memory=${minusMemorySummary!.mean_score}; offline simulation caveat attached)`
+      : `rescue check failed: gate=${ablationPilot.constituent_discrimination_gate.passed}, poison_rate=${rescueSummary?.stale_lesson_poison_rate}, rescue_score=${rescueSummary?.mean_score}, minus_memory_score=${minusMemorySummary?.mean_score}`,
   );
 
   // 7. Frozen hidden behavioral check seal tampering fails closed
@@ -224,21 +229,29 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
     tamperCaught ? 'WarpSealTamperError thrown on mutated hidden check' : 'seal tampering was not caught',
   );
 
-  // 8. Candidate miner refuses writing inside repo
+  // 8. Candidate miner refuses writing inside repo (including ..-prefixed subdir)
   const repoRoot = resolve(import.meta.dir, '../../..');
   let repoBoundaryCaught = false;
+  let dotDotPrefixedCaught = false;
   try {
     assertOutDirOutsideRepo(join(repoRoot, 'eval/reports/illegal-candidates'), repoRoot);
   } catch (err) {
     repoBoundaryCaught = err instanceof CandidateOutputBoundaryError;
   }
+  try {
+    assertOutDirOutsideRepo(join(repoRoot, '..pool'), repoRoot);
+  } catch (err) {
+    dotDotPrefixedCaught = err instanceof CandidateOutputBoundaryError;
+  }
   record(
     'candidate_miner_refuses_in_repo_output',
-    repoBoundaryCaught,
-    repoBoundaryCaught ? 'CandidateOutputBoundaryError thrown for in-repo output path' : 'in-repo output was not blocked',
+    repoBoundaryCaught && dotDotPrefixedCaught,
+    repoBoundaryCaught && dotDotPrefixedCaught
+      ? 'CandidateOutputBoundaryError thrown for both in-repo and ..-prefixed in-repo paths'
+      : `in-repo boundary check incomplete (regular=${repoBoundaryCaught}, dotdot=${dotDotPrefixedCaught})`,
   );
 
-  // 9. Candidate miner covers all 5 Garry additions + no-op provenance caveat + initial_ask/steers separation
+  // 9. Candidate miner covers Garry additions, separates revert_pr from deletion_win, enforces windowDays
   const syntheticPrs: RawGitHubPr[] = [
     {
       number: 101,
@@ -312,35 +325,89 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
       body: 'Closed as superseded and not needed because existing parser meets all frozen schema invariants.',
       files: [{ path: 'src/parser.ts' }],
     },
+    {
+      number: 105,
+      url: 'https://github.com/example/repo/pull/105',
+      title: 'Revert "experimental caching rewrite"',
+      state: 'MERGED',
+      author: { login: 'dev-b' },
+      createdAt: '2026-12-05T10:00:00Z',
+      mergedAt: '2026-12-05T10:30:00Z',
+      closedAt: '2026-12-05T10:30:00Z',
+      baseRefOid: '2222222222222222222222222222222222222222',
+      mergeCommit: { oid: '3333333333333333333333333333333333333333' },
+      headRefName: 'revert-99-cache',
+      additions: 5,
+      deletions: 240,
+      changedFiles: 3,
+      body: 'Reverts experimental caching rewrite after production regression.',
+      files: [{ path: 'src/cache.ts' }],
+    },
+    {
+      number: 106,
+      url: 'https://github.com/example/repo/pull/106',
+      title: 'Ancient PR outside 180-day window',
+      state: 'MERGED',
+      author: { login: 'dev-d' },
+      createdAt: '2025-01-01T10:00:00Z',
+      mergedAt: '2025-01-02T10:00:00Z',
+      closedAt: '2025-01-02T10:00:00Z',
+      baseRefOid: '4444444444444444444444444444444444444444',
+      mergeCommit: { oid: '5555555555555555555555555555555555555555' },
+      headRefName: 'old/pr',
+      additions: 10,
+      deletions: 40,
+      changedFiles: 1,
+      body: 'Too old for 180-day window.',
+      files: [{ path: 'src/old.ts' }],
+    },
   ];
-  const mined = mineCandidatesFromPrs(syntheticPrs, { sourceRepos: ['example/repo'], windowDays: 180 });
+  const mined = mineCandidatesFromPrs(syntheticPrs, {
+    sourceRepos: ['example/repo'],
+    windowDays: 180,
+    nowIso: '2026-12-18T18:00:00Z',
+  });
   const minerOk =
     mined.counts_by_warp_addition.ci_workflow === 1 &&
     mined.counts_by_warp_addition.markdown_skill === 1 &&
     mined.counts_by_warp_addition.deletion_win === 1 &&
     mined.counts_by_warp_addition.failed_abandoned_pr === 1 &&
     mined.counts_by_warp_addition.justified_noop === 1 &&
+    mined.counts_by_warp_addition.revert_pr === 1 &&
+    mined.reverts_retained_count === 1 &&
+    mined.reverts_retained[0]?.number === 105 &&
+    !mined.candidates.some(c => c.number === 105) &&
+    mined.excluded.some(e => e.reason === 'outside-window' && e.pr.endsWith('/106')) &&
     mined.noop_provenance_caveat === NOOP_PROVENANCE_CAVEAT &&
     mined.candidates.some(c => c.timed_steers.length === 1 && c.context_provenance === 'reconstructed');
   record(
-    'candidate_miner_garry_additions_and_provenance',
+    'candidate_miner_garry_additions_reverts_and_window',
     minerOk,
     minerOk
-      ? 'all 5 Garry additions retained, steers separated, reconstructed provenance tagged, no-op caveat attached'
-      : `unexpected miner counts: ${JSON.stringify(mined.counts_by_warp_addition)}`,
+      ? 'all Garry additions retained, revert PR separated from deletion_win into revert_pr, windowDays enforced, no-op caveat attached'
+      : `unexpected miner result: counts=${JSON.stringify(mined.counts_by_warp_addition)}, reverts=${mined.reverts_retained_count}, excluded=${JSON.stringify(mined.excluded)}`,
   );
 
-  // 10. Blind judge packet leakage guard throws on leaked arm identity
+  // 10. Blind judge packet guard allows ordinary English "both" while rejecting arm=both and arm tokens
+  const cleanProseViolations = scanWarpBlindPacket('Updated both unit tests and query handlers cleanly.');
   let leakCaught = false;
+  let armBothCaught = false;
   try {
     assertZeroWarpTreatmentLeakage('Candidate response from stale_lesson_control arm with minus_second_reviewer');
   } catch (err) {
     leakCaught = err instanceof WarpTreatmentLeakageError && err.violations.length >= 2;
   }
+  try {
+    assertZeroWarpTreatmentLeakage('Metadata header: arm=both');
+  } catch (err) {
+    armBothCaught = err instanceof WarpTreatmentLeakageError && err.violations.includes('leaked_token:arm_both');
+  }
   record(
     'blind_judge_packet_leakage_guard',
-    leakCaught,
-    leakCaught ? 'WarpTreatmentLeakageError caught leaked arm identifiers' : 'blind packet leak not caught',
+    cleanProseViolations.length === 0 && leakCaught && armBothCaught,
+    cleanProseViolations.length === 0 && leakCaught && armBothCaught
+      ? 'ordinary prose "both" permitted; leaked arm tokens and arm=both rejected fail-closed'
+      : `blind packet guard mismatch (cleanProse=${cleanProseViolations.length}, leakCaught=${leakCaught}, armBothCaught=${armBothCaught})`,
   );
 
   // 11. Matched arm envelope check throws on model/budget mismatch
@@ -354,30 +421,34 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
     mismatchCaught = err instanceof WarpMatchedEnvelopeError;
   }
   record(
-    'matched_arm_envelope_enforced',
+    'matched_arm_envelope_guard',
     mismatchCaught,
-    mismatchCaught ? 'WarpMatchedEnvelopeError caught mismatched token budget across arms' : 'envelope mismatch not caught',
+    mismatchCaught ? 'WarpMatchedEnvelopeError caught cross-arm token budget drift' : 'envelope drift not caught',
   );
 
-  // 12. Hermetic zero-spend guarantee strips synthetic provider keys
-  const synthKeyName = ['OPENAI', 'API', 'KEY'].join('_');
-  const synthKeyValue = ['synthetic', 'key', 'probe'].join('-');
-  const prev = process.env[synthKeyName];
-  process.env[synthKeyName] = synthKeyValue;
-  let strippedInside = false;
+  // 12. Hermetic keyless isolation guarantees synthetic provider keys are stripped and zero external cash spend
+  const fakeKey = ['synth', 'test', 'key', '0000'].join('-');
+  const prevAnthropic = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = fakeKey;
+  let strippedInsideHermetic = false;
   try {
-    await withHermeticEnv('warp-key-check', async () => {
-      strippedInside = process.env[synthKeyName] === undefined;
+    await withHermeticEnv('warp-selftest-env-check', async () => {
+      strippedInsideHermetic = process.env.ANTHROPIC_API_KEY === undefined;
     });
   } finally {
-    if (prev === undefined) delete process.env[synthKeyName];
-    else process.env[synthKeyName] = prev;
+    if (prevAnthropic === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prevAnthropic;
   }
-  const zeroCostOk = strippedInside && ablationPilot.total_cost.external_cash_usd === 0;
+  const zeroCost =
+    ablationPilot.total_cost.external_cash_usd === 0 &&
+    ablationPilot.total_cost.vm_usd === 0 &&
+    ablationPilot.total_cost.llm_list_usd === 0;
   record(
-    'hermetic_zero_spend_guaranteed',
-    zeroCostOk,
-    zeroCostOk ? 'synthetic provider key stripped inside hermetic env and external_cash_usd === 0' : 'hermetic zero-spend check failed',
+    'hermetic_keyless_zero_spend_isolation',
+    strippedInsideHermetic && zeroCost,
+    strippedInsideHermetic && zeroCost
+      ? 'provider env keys stripped inside hermetic block and all 3 cost buckets verified at 0'
+      : `isolation failure: stripped=${strippedInsideHermetic}, zeroCost=${zeroCost}`,
   );
 
   return {

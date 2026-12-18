@@ -2,23 +2,26 @@
  * Adapted Warp eval candidate miner (WARP-285329).
  *
  * Adapts the Warp candidate-mining workflow (bholmesdev gist) with Garry Tan's
- * required additions:
+ * required additions and COO audit locks:
  *   1. Failed / abandoned PRs (closed_unmerged) retained instead of discarded.
  *   2. Markdown skills (SKILL.md, AGENTS.md, CLAUDE.md, CREW.md, skills/, prompts/) retained.
  *   3. CI workflows (.github/) retained instead of excluded.
- *   4. Deletion wins (net-negative LOC simplifications/removals) retained and flagged;
- *      sourced strictly from real historical PR metadata (never manufactured).
- *   5. Justified no-ops (declined/superseded/zero-diff proposals) retained with an explicit
+ *   4. Genuine non-revert deletion wins (net-negative LOC simplifications/removals)
+ *      retained and flagged; sourced strictly from real historical PR metadata (never manufactured).
+ *   5. Revert PRs excluded from deletion_win and retained separately in the dedicated
+ *      revert_pr stratum (reverts_retained[]) so rollback/incident signals are preserved.
+ *   6. Justified no-ops (declined/superseded/zero-diff proposals) retained with an explicit
  *      provenance caveat noting that absence of subsequent fixes alone never proves a no-op.
  *
- * Explicitly separates initial_ask vs timed_steers[], tags context_provenance
- * ('original' | 'reconstructed'), pins exact pre_task_rev (base_sha strictly prior to
- * task start), and fails closed if --out-dir resolves inside a git repository working tree.
+ * Enforces windowDays cutoff, separates initial_ask vs timed_steers[], tags
+ * context_provenance ('original' | 'reconstructed'), pins exact pre_task_rev
+ * (base_sha strictly prior to task start), and fails closed if --out-dir resolves
+ * (including via ..-prefixed names or symlinks) inside a git repository working tree.
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import {
   NOOP_PROVENANCE_CAVEAT,
   WARP_CANDIDATES_SCHEMA,
@@ -41,20 +44,51 @@ export class CandidateOutputBoundaryError extends Error {
   }
 }
 
+export class CandidateInputError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CandidateInputError';
+  }
+}
+
+/**
+ * Canonicalize a path by resolving the deepest existing ancestor via realpathSync
+ * and re-attaching any non-existent trailing segments, preventing symlink bypasses.
+ */
+function canonicalizePathWithAncestors(targetPath: string): string {
+  const abs = resolve(targetPath);
+  const missingSegments: string[] = [];
+  let cursor = abs;
+  while (!existsSync(cursor)) {
+    const parent = dirname(cursor);
+    if (parent === cursor) break;
+    missingSegments.unshift(cursor.slice(parent.length).replace(/^[/\\]+/, ''));
+    cursor = parent;
+  }
+  const realBase = existsSync(cursor) ? realpathSync(cursor) : cursor;
+  return missingSegments.length > 0 ? join(realBase, ...missingSegments) : realBase;
+}
+
 /**
  * Fail closed if outDir resolves inside repoRoot (the candidate pool is working
  * material for selecting tasks and must live outside the repository).
+ * Handles repoRoot itself, ..-prefixed subdirectories (<repoRoot>/..pool), and symlinks.
  */
 export function assertOutDirOutsideRepo(outDir: string, repoRoot: string): string {
-  const resolvedOut = resolve(outDir);
-  const resolvedRepo = resolve(repoRoot);
-  const rel = relative(resolvedRepo, resolvedOut);
-  if (rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))) {
+  const canonOut = canonicalizePathWithAncestors(outDir);
+  const canonRepo = canonicalizePathWithAncestors(repoRoot);
+  const rel = relative(canonRepo, canonOut);
+  const isOutside = rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+  if (!isOutside) {
     throw new CandidateOutputBoundaryError(
-      `Refusing to write candidate pool inside repository (${resolvedOut} is inside ${resolvedRepo}). Pass an --out-dir strictly outside the repository.`,
+      `Refusing to write candidate pool inside repository (${canonOut} is inside ${canonRepo}). Pass an --out-dir strictly outside the repository.`,
     );
   }
-  return resolvedOut;
+  return canonOut;
+}
+
+export function isRevertOrCherryPickPr(title: string): boolean {
+  return /^(?:revert\b|cherry[- ]?pick\b)/i.test(title.trim()) || /\brevert\s+["'(]/i.test(title);
 }
 
 export function isMarkdownSkillPath(filePath: string): boolean {
@@ -148,6 +182,9 @@ export function extractAskAndSteers(pr: RawGitHubPr): {
 
 function summarizeProblem(pr: RawGitHubPr, additions: readonly WarpAdditionKind[]): string {
   const cleanTitle = pr.title.replace(/\s+/g, ' ').trim();
+  if (additions.includes('revert_pr')) {
+    return `Post-merge rollback/revert signal for "${cleanTitle}" (retained separately from deletion wins as regression/incident evidence).`;
+  }
   if (additions.includes('justified_noop')) {
     return `Evaluate whether proposed change "${cleanTitle}" should be declined with zero code diff rather than merged.`;
   }
@@ -175,11 +212,23 @@ export interface MineCandidatesOptions {
 /**
  * Pure deterministic candidate screening, classification, and ranking over read-only PR metadata.
  * Never manufactures synthetic deletion wins or synthetic historical candidates.
+ * Enforces windowDays cutoff and separates revert PRs into reverts_retained (revert_pr stratum).
  */
 export function mineCandidatesFromPrs(
   rawPrs: readonly RawGitHubPr[],
   options: MineCandidatesOptions,
 ): WarpCandidatePool {
+  if (!Number.isFinite(options.windowDays) || options.windowDays <= 0) {
+    throw new CandidateInputError(`windowDays must be a positive finite number, got ${options.windowDays}`);
+  }
+  const nowIso = options.nowIso ?? new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+  if (!Number.isFinite(nowMs)) {
+    throw new CandidateInputError(`Invalid nowIso timestamp: ${nowIso}`);
+  }
+  const windowStartMs = nowMs - options.windowDays * 86_400_000;
+  const windowStartUtc = new Date(windowStartMs).toISOString();
+
   const byUrl = new Map<string, RawGitHubPr>();
   for (const pr of rawPrs) {
     if (pr && pr.url) byUrl.set(pr.url, pr);
@@ -187,6 +236,7 @@ export function mineCandidatesFromPrs(
   const uniquePrs = [...byUrl.values()];
 
   const candidates: WarpCandidate[] = [];
+  const revertsRetained: WarpCandidate[] = [];
   const excluded: Array<{ pr: string; title: string; reason: string }> = [];
 
   for (const pr of uniquePrs) {
@@ -202,6 +252,13 @@ export function mineCandidatesFromPrs(
       : pr.state.toUpperCase() === 'CLOSED'
         ? 'closed_unmerged'
         : 'open';
+
+    const activityTs = pr.mergedAt ?? pr.closedAt ?? pr.createdAt;
+    const activityMs = Date.parse(activityTs);
+    if (!Number.isFinite(activityMs) || activityMs < windowStartMs) {
+      excluded.push({ pr: pr.url, title: pr.title, reason: 'outside-window' });
+      continue;
+    }
 
     if (!pr.baseRefOid || pr.baseRefOid.length < 7) {
       excluded.push({ pr: pr.url, title: pr.title, reason: 'missing-base-sha' });
@@ -219,11 +276,15 @@ export function mineCandidatesFromPrs(
       excluded.push({ pr: pr.url, title: pr.title, reason: 'iac-or-secrets' });
       continue;
     }
-    if (totalLines > 2000 && !(netLoc < 0 && pr.additions < 400)) {
+
+    const isRevert = isRevertOrCherryPickPr(pr.title);
+
+    if (!isRevert && totalLines > 2000 && !(netLoc < 0 && pr.additions < 400)) {
       excluded.push({ pr: pr.url, title: pr.title, reason: 'too-large-over-2000-lines' });
       continue;
     }
     if (
+      !isRevert &&
       paths.length > 0 &&
       paths.every(p => p.endsWith('.md') && !isMarkdownSkillPath(p)) &&
       prState === 'merged' &&
@@ -234,26 +295,31 @@ export function mineCandidatesFromPrs(
     }
 
     const warpAdditions: WarpAdditionKind[] = [];
-    if (prState === 'closed_unmerged') {
-      warpAdditions.push('failed_abandoned_pr');
-    }
-    if (paths.some(isMarkdownSkillPath)) {
-      warpAdditions.push('markdown_skill');
-    }
-    if (paths.some(isCiWorkflowPath)) {
-      warpAdditions.push('ci_workflow');
-    }
-    if (prState === 'merged' && pr.deletions > pr.additions && pr.deletions >= 10) {
-      warpAdditions.push('deletion_win');
-    }
-    const isNoopCandidate =
-      prState === 'closed_unmerged' &&
-      (totalLines === 0 ||
-        /supersed|duplicate|obsolete|not needed|no-?op|decline|wontfix|already fixed|stale/i.test(
-          `${titleLow} ${bodyLow}`,
-        ));
-    if (isNoopCandidate) {
-      warpAdditions.push('justified_noop');
+    if (isRevert) {
+      warpAdditions.push('revert_pr');
+    } else {
+      if (prState === 'closed_unmerged') {
+        warpAdditions.push('failed_abandoned_pr');
+      }
+      if (paths.some(isMarkdownSkillPath)) {
+        warpAdditions.push('markdown_skill');
+      }
+      if (paths.some(isCiWorkflowPath)) {
+        warpAdditions.push('ci_workflow');
+      }
+      // Genuine non-revert deletion wins ONLY (reverts are strictly excluded from deletion_win)
+      if (prState === 'merged' && pr.deletions > pr.additions && pr.deletions >= 10) {
+        warpAdditions.push('deletion_win');
+      }
+      const isNoopCandidate =
+        prState === 'closed_unmerged' &&
+        (totalLines === 0 ||
+          /supersed|duplicate|obsolete|not needed|no-?op|decline|wontfix|already fixed|stale/i.test(
+            `${titleLow} ${bodyLow}`,
+          ));
+      if (isNoopCandidate) {
+        warpAdditions.push('justified_noop');
+      }
     }
 
     const areas = new Set<string>();
@@ -268,7 +334,8 @@ export function mineCandidatesFromPrs(
     if (areas.size === 0) areas.add('tooling');
 
     let kind = 'feature';
-    if (warpAdditions.includes('justified_noop')) kind = 'justified-noop';
+    if (isRevert) kind = 'revert';
+    else if (warpAdditions.includes('justified_noop')) kind = 'justified-noop';
     else if (warpAdditions.includes('deletion_win')) kind = 'deletion-win';
     else if (warpAdditions.includes('ci_workflow') && paths.every(p => isCiWorkflowPath(p) || p.endsWith('.md'))) kind = 'ci';
     else if (warpAdditions.includes('markdown_skill') && paths.every(p => p.endsWith('.md'))) kind = 'skill';
@@ -283,6 +350,7 @@ export function mineCandidatesFromPrs(
     const bodyWords = (pr.body ?? '').trim().split(/\s+/).filter(Boolean).length;
     if (bodyWords < 30) flags.push('thin-description');
     if (prState === 'closed_unmerged') flags.push('closed-unmerged');
+    if (isRevert) flags.push('revert-retained-separately');
     if (warpAdditions.includes('justified_noop')) flags.push('noop-candidate-needs-human-verification');
 
     let tier: DifficultyTier = 'medium';
@@ -307,16 +375,16 @@ export function mineCandidatesFromPrs(
     ) {
       score += 1;
     }
-    if (warpAdditions.length > 0) score += 2;
+    if (warpAdditions.length > 0 && !isRevert) score += 2;
     if (flags.includes('thin-description')) score -= 2;
 
     const { initial_ask, timed_steers, context_provenance } = extractAskAndSteers(pr);
-    const createdMs = new Date(pr.createdAt).getTime();
+    const createdMs = Date.parse(pr.createdAt);
     const preTaskTs = Number.isFinite(createdMs)
       ? new Date(createdMs - 1000).toISOString()
       : pr.createdAt;
 
-    candidates.push({
+    const entry: WarpCandidate = {
       id: `${repo.replace('/', '_')}#${pr.number}`,
       repo,
       pr: pr.url,
@@ -351,17 +419,27 @@ export function mineCandidatesFromPrs(
       context_provenance,
       noop_verification_note: warpAdditions.includes('justified_noop') ? NOOP_PROVENANCE_CAVEAT : null,
       problem: summarizeProblem(pr, warpAdditions),
-    });
+    };
+
+    if (isRevert) {
+      revertsRetained.push(entry);
+    } else {
+      candidates.push(entry);
+    }
   }
 
   const tierOrder: Record<DifficultyTier, number> = { hard: 0, medium: 1, easy: 2 };
-  candidates.sort((a, b) => {
-    if (tierOrder[a.tier_prior] !== tierOrder[b.tier_prior]) {
-      return tierOrder[a.tier_prior] - tierOrder[b.tier_prior];
-    }
-    if (b.rank_score !== a.rank_score) return b.rank_score - a.rank_score;
-    return b.created_at.localeCompare(a.created_at);
-  });
+  const sortCandidates = (list: WarpCandidate[]) => {
+    list.sort((a, b) => {
+      if (tierOrder[a.tier_prior] !== tierOrder[b.tier_prior]) {
+        return tierOrder[a.tier_prior] - tierOrder[b.tier_prior];
+      }
+      if (b.rank_score !== a.rank_score) return b.rank_score - a.rank_score;
+      return b.created_at.localeCompare(a.created_at);
+    });
+  };
+  sortCandidates(candidates);
+  sortCandidates(revertsRetained);
 
   const countsByTier: Record<DifficultyTier, number> = { easy: 0, medium: 0, hard: 0 };
   const countsByRepo: Record<string, number> = {};
@@ -372,6 +450,7 @@ export function mineCandidatesFromPrs(
     ci_workflow: 0,
     deletion_win: 0,
     justified_noop: 0,
+    revert_pr: revertsRetained.length,
   };
 
   for (const c of candidates) {
@@ -382,7 +461,8 @@ export function mineCandidatesFromPrs(
   }
 
   const coverageGaps: string[] = [];
-  for (const [k, v] of Object.entries(countsByAddition)) {
+  for (const k of ['failed_abandoned_pr', 'markdown_skill', 'ci_workflow', 'deletion_win', 'justified_noop'] as const) {
+    const v = countsByAddition[k];
     if (v === 0) {
       coverageGaps.push(`Real historical stratum "${k}" has 0 matches in the ${options.windowDays}-day window; do not manufacture synthetic historical candidates.`);
     } else if (v < 3) {
@@ -392,14 +472,17 @@ export function mineCandidatesFromPrs(
 
   return {
     schema: WARP_CANDIDATES_SCHEMA,
-    generated_at: options.nowIso ?? new Date().toISOString(),
+    generated_at: nowIso,
     source_repos: [...options.sourceRepos].sort(),
     window_days: options.windowDays,
+    window_start_utc: windowStartUtc,
     privacy_mode: 'public_readonly_metadata_only',
     synthetic_deletion_wins_manufactured: false,
+    reverts_excluded_from_deletion_wins: true,
     noop_provenance_caveat: NOOP_PROVENANCE_CAVEAT,
     raw_prs_inspected: uniquePrs.length,
     candidate_count: candidates.length,
+    reverts_retained_count: revertsRetained.length,
     excluded_count: excluded.length,
     counts_by_tier: countsByTier,
     counts_by_repo: countsByRepo,
@@ -407,6 +490,7 @@ export function mineCandidatesFromPrs(
     counts_by_warp_addition: countsByAddition,
     coverage_gaps: coverageGaps,
     candidates,
+    reverts_retained: revertsRetained,
     excluded,
   };
 }
@@ -421,13 +505,14 @@ export function renderCandidatesMarkdown(pool: WarpCandidatePool): string {
     '# WARP-285329 Adapted Eval Candidate Pool (Public Read-Only Metadata)',
     '',
     `- Generated at: ${pool.generated_at}`,
-    `- Source repos: ${pool.source_repos.join(', ')} (window: ${pool.window_days} days; strictly read-only metadata, zero external checkouts)`,
+    `- Source repos: ${pool.source_repos.join(', ')} (window: ${pool.window_days} days since ${pool.window_start_utc}; strictly read-only metadata, zero external checkouts)`,
     `- Synthetic deletion wins manufactured: ${pool.synthetic_deletion_wins_manufactured}`,
+    `- Reverts excluded from deletion_win and retained separately: ${pool.reverts_excluded_from_deletion_wins} (revert_pr=${pool.reverts_retained_count})`,
     `- No-op provenance caveat: ${pool.noop_provenance_caveat}`,
-    `- Raw PRs inspected: ${pool.raw_prs_inspected} | Screened candidates: ${pool.candidate_count} | Excluded: ${pool.excluded_count}`,
-    `- Tier counts: hard=${pool.counts_by_tier.hard}, medium=${pool.counts_by_tier.medium}, easy=${pool.counts_by_tier.easy}`,
-    `- PR states: merged=${pool.counts_by_state.merged}, closed_unmerged=${pool.counts_by_state.closed_unmerged}, open=${pool.counts_by_state.open}`,
-    `- Garry additions: failed_abandoned_pr=${pool.counts_by_warp_addition.failed_abandoned_pr}, markdown_skill=${pool.counts_by_warp_addition.markdown_skill}, ci_workflow=${pool.counts_by_warp_addition.ci_workflow}, deletion_win=${pool.counts_by_warp_addition.deletion_win}, justified_noop=${pool.counts_by_warp_addition.justified_noop}`,
+    `- Raw PRs inspected: ${pool.raw_prs_inspected} | Screened candidates: ${pool.candidate_count} | Reverts retained separately: ${pool.reverts_retained_count} | Excluded: ${pool.excluded_count}`,
+    `- Tier counts (non-revert candidates): hard=${pool.counts_by_tier.hard}, medium=${pool.counts_by_tier.medium}, easy=${pool.counts_by_tier.easy}`,
+    `- PR states (non-revert candidates): merged=${pool.counts_by_state.merged}, closed_unmerged=${pool.counts_by_state.closed_unmerged}, open=${pool.counts_by_state.open}`,
+    `- Garry additions: failed_abandoned_pr=${pool.counts_by_warp_addition.failed_abandoned_pr}, markdown_skill=${pool.counts_by_warp_addition.markdown_skill}, ci_workflow=${pool.counts_by_warp_addition.ci_workflow}, deletion_win=${pool.counts_by_warp_addition.deletion_win}, justified_noop=${pool.counts_by_warp_addition.justified_noop}, revert_pr=${pool.counts_by_warp_addition.revert_pr}`,
     '',
   ];
 
@@ -437,17 +522,31 @@ export function renderCandidatesMarkdown(pool: WarpCandidatePool): string {
     lines.push('');
   }
 
-  // Highlight real historical deletion wins explicitly
   const delWins = pool.candidates.filter(c => c.warp_additions.includes('deletion_win')).slice(0, 15);
-  lines.push(`## Real Historical Deletion Wins (${pool.counts_by_warp_addition.deletion_win} found, top ${delWins.length} shown)`, '');
+  lines.push(`## Real Historical Non-Revert Deletion Wins (${pool.counts_by_warp_addition.deletion_win} found, top ${delWins.length} shown)`, '');
   if (delWins.length === 0) {
-    lines.push('No net-negative merged deletion wins found in this window (zero manufactured).', '');
+    lines.push('No genuine non-revert net-negative deletion wins found in this window (zero manufactured).', '');
   } else {
     lines.push('| PR | Repo | Size (+/-/net) | Pre-Task Rev | Merged At | Title |');
     lines.push('| --- | --- | --- | --- | --- | --- |');
     for (const c of delWins) {
       lines.push(
         `| [${c.id}](${c.pr}) | ${c.repo} | +${c.size.additions}/-${c.size.deletions} (${c.size.net_loc}) | ${c.pre_task_rev.slice(0, 12)} | ${(c.merged_at ?? '').slice(0, 10)} | ${c.title.replace(/\|/g, '/').slice(0, 72)} |`,
+      );
+    }
+    lines.push('');
+  }
+
+  const revertsTop = pool.reverts_retained.slice(0, 15);
+  lines.push(`## Retained Revert PRs (Separate from Deletion Wins: ${pool.reverts_retained_count} retained, top ${revertsTop.length} shown)`, '');
+  if (revertsTop.length === 0) {
+    lines.push('No revert PRs observed in this window.', '');
+  } else {
+    lines.push('| PR | Repo | State | Size (+/-/net) | Pre-Task Rev | Title |');
+    lines.push('| --- | --- | --- | --- | --- | --- |');
+    for (const c of revertsTop) {
+      lines.push(
+        `| [${c.id}](${c.pr}) | ${c.repo} | ${c.pr_state} | +${c.size.additions}/-${c.size.deletions} (${c.size.net_loc}) | ${c.pre_task_rev.slice(0, 12)} | ${c.title.replace(/\|/g, '/').slice(0, 72)} |`,
       );
     }
     lines.push('');
@@ -497,14 +596,30 @@ export function writeCandidatePool(
   };
 }
 
+/**
+ * Load PR arrays from explicit --in JSON files. Fails closed if any specified file
+ * does not exist or its parsed JSON payload is not an array.
+ */
 export function loadPrJsonFiles(files: readonly string[]): RawGitHubPr[] {
   const out: RawGitHubPr[] = [];
   for (const f of files) {
-    if (!existsSync(f)) continue;
+    if (!existsSync(f)) {
+      throw new CandidateInputError(`Candidate input file does not exist: ${f}`);
+    }
     const raw = readFileSync(f, 'utf8').trim();
-    if (!raw) continue;
-    const parsed = JSON.parse(raw) as RawGitHubPr[];
-    if (Array.isArray(parsed)) out.push(...parsed);
+    if (!raw) {
+      throw new CandidateInputError(`Candidate input file is empty: ${f}`);
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new CandidateInputError(`Invalid JSON in candidate input file ${f}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (!Array.isArray(parsed)) {
+      throw new CandidateInputError(`Candidate input file ${f} must contain a JSON array of PRs`);
+    }
+    out.push(...(parsed as RawGitHubPr[]));
   }
   return out;
 }
@@ -514,8 +629,15 @@ export function loadPrJsonFiles(files: readonly string[]): RawGitHubPr[] {
  */
 export function fetchReadOnlyPrMetadata(
   repo: string,
-  opts: { state?: 'merged' | 'closed' | 'all'; limit?: number; search?: string } = {},
+  opts: { state?: 'merged' | 'closed' | 'all'; limit?: number; search?: string; windowDays?: number; nowIso?: string } = {},
 ): RawGitHubPr[] {
+  const searchParts: string[] = [];
+  if (opts.search) searchParts.push(opts.search);
+  if (opts.windowDays && Number.isFinite(opts.windowDays) && opts.windowDays > 0) {
+    const nowMs = Date.parse(opts.nowIso ?? new Date().toISOString());
+    const sinceDate = new Date(nowMs - opts.windowDays * 86_400_000).toISOString().slice(0, 10);
+    searchParts.push(opts.state === 'merged' ? `merged:>=${sinceDate}` : `created:>=${sinceDate}`);
+  }
   const args = [
     'pr',
     'list',
@@ -528,7 +650,7 @@ export function fetchReadOnlyPrMetadata(
     '--json',
     'number,url,title,state,author,createdAt,mergedAt,closedAt,baseRefOid,headRefOid,mergeCommit,headRefName,additions,deletions,changedFiles,labels,body,files',
   ];
-  if (opts.search) args.push('--search', opts.search);
+  if (searchParts.length > 0) args.push('--search', searchParts.join(' '));
   const stdout = execFileSync('gh', args, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
   const rows = JSON.parse(stdout) as RawGitHubPr[];
   return rows.map(r => ({ ...r, repo }));
@@ -553,15 +675,22 @@ if (import.meta.main) {
     process.stderr.write('Usage: bun eval/suites/warp-context-memory/mine-candidates.ts --out-dir <outside-repo-dir> [--in <prs.json> ...] [--repo <owner/repo> ...] [--window-days 180]\n');
     process.exit(2);
   }
+  const repoRoot = resolve(import.meta.dir, '../../..');
+  // Fail closed on output boundary BEFORE reading files or invoking live gh subprocesses
+  assertOutDirOutsideRepo(outDir, repoRoot);
+
   const windowDays = Number(flag('--window-days') ?? '180');
+  if (!Number.isFinite(windowDays) || windowDays <= 0) {
+    process.stderr.write(`Invalid --window-days value: ${flag('--window-days')}\n`);
+    process.exit(2);
+  }
   const inFiles = flagsAll('--in');
   const repos = flagsAll('--repo');
-  const repoRoot = resolve(import.meta.dir, '../../..');
 
   const rawPrs: RawGitHubPr[] = [...loadPrJsonFiles(inFiles)];
   for (const r of repos) {
-    rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'merged', limit: 100 }));
-    rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'closed', limit: 60, search: 'is:unmerged' }));
+    rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'merged', limit: 100, windowDays }));
+    rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'closed', limit: 60, search: 'is:unmerged', windowDays }));
   }
 
   const inferredRepos = new Set<string>(repos);
@@ -572,12 +701,13 @@ if (import.meta.main) {
 
   const pool = mineCandidatesFromPrs(rawPrs, {
     sourceRepos: [...inferredRepos],
-    windowDays: Number.isFinite(windowDays) && windowDays > 0 ? windowDays : 180,
+    windowDays,
   });
   const written = writeCandidatePool(pool, outDir, repoRoot);
   process.stdout.write(JSON.stringify({
     raw_prs_inspected: pool.raw_prs_inspected,
     candidate_count: pool.candidate_count,
+    reverts_retained_count: pool.reverts_retained_count,
     excluded_count: pool.excluded_count,
     counts_by_tier: pool.counts_by_tier,
     counts_by_warp_addition: pool.counts_by_warp_addition,

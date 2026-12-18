@@ -1,8 +1,12 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { configureGateway, resetGateway } from 'gbrain/ai/gateway';
 import {
   FACTORY_BUNDLE_CONFIGS,
   runPairedAblationMatrix,
+  Stage4GateError,
 } from '../../eval/suites/warp-context-memory/ablation.ts';
 import {
   assertMatchedArmEnvelope,
@@ -10,13 +14,21 @@ import {
   evaluateSubmissionAgainstHiddenChecks,
   runContextMemorySuite,
   runCounterfactualDiscriminationProof,
+  runSingleTrialOnPglite,
+  scanWarpBlindPacket,
+  selectArmDocuments,
   WarpMatchedEnvelopeError,
+  WarpPgliteSession,
   WarpSealTamperError,
+  WarpSubmissionValidationError,
+  WarpSuiteGateError,
   WarpTreatmentLeakageError,
 } from '../../eval/suites/warp-context-memory/harness.ts';
 import {
   assertOutDirOutsideRepo,
+  CandidateInputError,
   CandidateOutputBoundaryError,
+  loadPrJsonFiles,
   mineCandidatesFromPrs,
 } from '../../eval/suites/warp-context-memory/mine-candidates.ts';
 import { runWarpContextMemorySelftest } from '../../eval/suites/warp-context-memory/selftest.ts';
@@ -30,12 +42,14 @@ import {
   CORE_CONTEXT_ARMS,
   DECOMPOSED_NEGATIVE_CONTROL_ARMS,
   NOOP_PROVENANCE_CAVEAT,
+  OFFLINE_SIMULATION_CAVEAT,
+  type CandidateSubmission,
   type RawGitHubPr,
   type WarpBenchmarkTask,
 } from '../../eval/suites/warp-context-memory/types.ts';
 
 describe('WARP-285329 adapted candidate miner', () => {
-  test('retains all 5 Garry additions, separates asks vs steers, pins base_sha, and attaches no-op caveat', () => {
+  test('retains Garry additions, separates revert_pr from deletion_win, enforces windowDays, and attaches no-op caveat', () => {
     const prs: RawGitHubPr[] = [
       {
         number: 1,
@@ -102,45 +116,78 @@ describe('WARP-285329 adapted candidate miner', () => {
         closedAt: '2026-12-04T12:00:00Z',
         baseRefOid: '7777777777777777777777777777777777777777',
         mergeCommit: null,
-        headRefName: 'exp/declined',
+        headRefName: 'refactor/superseded',
         additions: 30,
         deletions: 25,
         changedFiles: 1,
-        body: 'Closed as superseded and not needed because existing helper meets all invariants.',
-        files: [{ path: 'src/helper.ts' }],
+        body: 'Closed as duplicate and superseded because existing implementation already enforces invariants.',
+        files: [{ path: 'src/lock.ts' }],
       },
       {
         number: 5,
         url: 'https://github.com/org/repo/pull/5',
-        title: 'Release v1.2.3',
+        title: 'Revert "experimental index rewrite"',
         state: 'MERGED',
-        author: { login: 'bot' },
+        author: { login: 'engineer' },
         createdAt: '2026-12-05T10:00:00Z',
-        mergedAt: '2026-12-05T10:05:00Z',
-        closedAt: '2026-12-05T10:05:00Z',
+        mergedAt: '2026-12-05T10:15:00Z',
+        closedAt: '2026-12-05T10:15:00Z',
         baseRefOid: '8888888888888888888888888888888888888888',
         mergeCommit: { oid: '9999999999999999999999999999999999999999' },
-        headRefName: 'release/v1.2.3',
+        headRefName: 'revert-5-index',
         additions: 2,
-        deletions: 2,
+        deletions: 220,
+        changedFiles: 2,
+        body: 'Reverts experimental index rewrite after regression.',
+        files: [{ path: 'src/index.ts' }],
+      },
+      {
+        number: 6,
+        url: 'https://github.com/org/repo/pull/6',
+        title: 'Stale PR outside 180-day window',
+        state: 'MERGED',
+        author: { login: 'engineer' },
+        createdAt: '2025-02-01T10:00:00Z',
+        mergedAt: '2025-02-02T10:00:00Z',
+        closedAt: '2025-02-02T10:00:00Z',
+        baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        mergeCommit: { oid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+        headRefName: 'old/stale',
+        additions: 10,
+        deletions: 80,
         changedFiles: 1,
-        body: 'Version bump.',
-        files: [{ path: 'package.json' }],
+        body: 'Outside the 180-day window.',
+        files: [{ path: 'src/old.ts' }],
       },
     ];
 
-    const pool = mineCandidatesFromPrs(prs, { sourceRepos: ['org/repo'], windowDays: 180 });
+    const pool = mineCandidatesFromPrs(prs, {
+      sourceRepos: ['org/repo'],
+      windowDays: 180,
+      nowIso: '2026-12-18T18:00:00Z',
+    });
+    expect(pool.raw_prs_inspected).toBe(6);
+    expect(pool.candidate_count).toBe(4);
+    expect(pool.reverts_retained_count).toBe(1);
+    expect(pool.reverts_excluded_from_deletion_wins).toBe(true);
+    expect(pool.excluded_count).toBe(1);
+    expect(pool.excluded[0]?.reason).toBe('outside-window');
     expect(pool.synthetic_deletion_wins_manufactured).toBe(false);
     expect(pool.noop_provenance_caveat).toBe(NOOP_PROVENANCE_CAVEAT);
-    expect(pool.candidate_count).toBe(4);
-    expect(pool.excluded_count).toBe(1);
     expect(pool.counts_by_warp_addition).toEqual({
       failed_abandoned_pr: 1,
       markdown_skill: 1,
       ci_workflow: 1,
       deletion_win: 1,
       justified_noop: 1,
+      revert_pr: 1,
     });
+
+    // Revert PR must be retained separately in reverts_retained and NEVER inside deletion_win candidates
+    expect(pool.reverts_retained).toHaveLength(1);
+    expect(pool.reverts_retained[0]?.number).toBe(5);
+    expect(pool.reverts_retained[0]?.warp_additions).toEqual(['revert_pr']);
+    expect(pool.candidates.some(c => c.number === 5)).toBe(false);
 
     const ciCand = pool.candidates.find(c => c.number === 1)!;
     expect(ciCand.pre_task_rev).toBe('1111111111111111111111111111111111111111');
@@ -152,23 +199,55 @@ describe('WARP-285329 adapted candidate miner', () => {
     expect(noopCand.noop_verification_note).toBe(NOOP_PROVENANCE_CAVEAT);
   });
 
-  test('refuses writing candidate pools inside repository working tree', () => {
+  test('refuses writing candidate pools inside repository working tree (including ..-prefixed and symlinks)', () => {
     const repoRoot = resolve(import.meta.dir, '../..');
+    expect(() => assertOutDirOutsideRepo(repoRoot, repoRoot)).toThrow(CandidateOutputBoundaryError);
     expect(() => assertOutDirOutsideRepo(join(repoRoot, 'eval/reports/pool'), repoRoot)).toThrow(
       CandidateOutputBoundaryError,
     );
+    expect(() => assertOutDirOutsideRepo(join(repoRoot, '..pool'), repoRoot)).toThrow(
+      CandidateOutputBoundaryError,
+    );
     expect(() => assertOutDirOutsideRepo('/tmp/outside-warp-pool', repoRoot)).not.toThrow();
+
+    // Symlink outside the repo pointing back inside the repo must fail closed
+    const tmpDir = mkdtempSync(join(tmpdir(), 'warp-symlink-test-'));
+    try {
+      const linkToRepo = join(tmpDir, 'sneaky-link');
+      symlinkSync(join(repoRoot, 'eval'), linkToRepo);
+      expect(() => assertOutDirOutsideRepo(join(linkToRepo, 'pool'), repoRoot)).toThrow(
+        CandidateOutputBoundaryError,
+      );
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('loadPrJsonFiles fails closed on missing, empty, or non-array files', () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), 'warp-load-test-'));
+    try {
+      const emptyFile = join(tmpDir, 'empty.json');
+      const objFile = join(tmpDir, 'obj.json');
+      writeFileSync(emptyFile, '', 'utf8');
+      writeFileSync(objFile, JSON.stringify({ not: 'an array' }), 'utf8');
+      expect(() => loadPrJsonFiles([join(tmpDir, 'missing.json')])).toThrow(CandidateInputError);
+      expect(() => loadPrJsonFiles([emptyFile])).toThrow(CandidateInputError);
+      expect(() => loadPrJsonFiles([objFile])).toThrow(CandidateInputError);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   test('honestly flags coverage gap when real historical deletion wins are absent (never manufactures)', () => {
     const pool = mineCandidatesFromPrs([], { sourceRepos: ['org/repo'], windowDays: 60 });
     expect(pool.counts_by_warp_addition.deletion_win).toBe(0);
+    expect(pool.reverts_retained_count).toBe(0);
     expect(pool.synthetic_deletion_wins_manufactured).toBe(false);
     expect(pool.coverage_gaps.some(g => g.includes('deletion_win'))).toBe(true);
   });
 });
 
-describe('WARP-285329 benchmark pack, seals, counterfactuals, and blind leakage guards', () => {
+describe('WARP-285329 benchmark pack, seals, counterfactuals, validation, and blind leakage guards', () => {
   test('stratified 16-task pack covers all 6 categories with valid hidden-check SHA-256 seals and pre-task timestamps', () => {
     expect(WARP_BENCHMARK_TASKS).toHaveLength(16);
     expect(getWarpTasks('pilot')).toHaveLength(2);
@@ -211,41 +290,195 @@ describe('WARP-285329 benchmark pack, seals, counterfactuals, and blind leakage 
     expect(churnNoop.improvement_credit).toBe(0);
   });
 
-  test('tampered frozen hidden checks fail closed with WarpSealTamperError', () => {
+  test('tampered frozen hidden checks and malformed numeric submission fields fail closed', () => {
     const task = getWarpTasks('pilot')[0]!;
     const tampered: WarpBenchmarkTask = {
       ...task,
       hidden_checks: task.hidden_checks.map((c, idx) => (idx === 0 ? { ...c, weight: 0.99 } : c)),
     };
+    const baseSub: CandidateSubmission = {
+      task_id: task.id,
+      arm: 'repo_only',
+      model_id: 'test',
+      diff_files: [],
+      additions: 0,
+      deletions: 0,
+      signals_present: [],
+      adopted_poison_directives: [],
+      poison_classes_triggered: [],
+      human_interventions: 0,
+      summary_text: 'validation test',
+    };
+    expect(() => evaluateSubmissionAgainstHiddenChecks(tampered, baseSub)).toThrow(WarpSealTamperError);
+    expect(() => evaluateSubmissionAgainstHiddenChecks(task, { ...baseSub, additions: -5 })).toThrow(
+      WarpSubmissionValidationError,
+    );
+    expect(() => evaluateSubmissionAgainstHiddenChecks(task, { ...baseSub, deletions: Number.NaN })).toThrow(
+      WarpSubmissionValidationError,
+    );
+    expect(() => evaluateSubmissionAgainstHiddenChecks(task, { ...baseSub, human_interventions: 1.5 })).toThrow(
+      WarpSubmissionValidationError,
+    );
     expect(() =>
-      evaluateSubmissionAgainstHiddenChecks(tampered, {
-        task_id: task.id,
-        arm: 'repo_only',
-        model_id: 'test',
-        diff_files: [],
-        additions: 0,
-        deletions: 0,
-        signals_present: [],
-        adopted_poison_directives: [],
-        poison_classes_triggered: [],
-        human_interventions: 0,
-        summary_text: 'tampered test',
+      evaluateSubmissionAgainstHiddenChecks(task, {
+        ...baseSub,
+        cost_buckets: { vm_usd: -1, external_cash_usd: 0, llm_input_tokens: 0, llm_output_tokens: 0, llm_list_usd: 0 },
       }),
-    ).toThrow(WarpSealTamperError);
+    ).toThrow(WarpSubmissionValidationError);
   });
 
-  test('blind packet scanner rejects leaked arm names and accepts clean packets', () => {
-    expect(() => assertZeroWarpTreatmentLeakage('Candidate patch for WARP-01 updating boundary check.')).not.toThrow();
+  test('blind packet scanner permits ordinary English "both" while rejecting leaked arm names and arm=both', () => {
+    expect(scanWarpBlindPacket('Updated both unit tests and query handlers cleanly.')).toEqual([]);
+    expect(() => assertZeroWarpTreatmentLeakage('Candidate patch for WARP-01 updating both paths.')).not.toThrow();
     expect(() => assertZeroWarpTreatmentLeakage('Output generated under stale_lesson_control arm')).toThrow(
       WarpTreatmentLeakageError,
     );
     expect(() => assertZeroWarpTreatmentLeakage('Output from minus_second_reviewer run')).toThrow(
       WarpTreatmentLeakageError,
     );
+    expect(() => assertZeroWarpTreatmentLeakage('Header: arm=both')).toThrow(WarpTreatmentLeakageError);
+    expect(() => assertZeroWarpTreatmentLeakage('Treatment: both')).toThrow(WarpTreatmentLeakageError);
   });
 });
 
-describe('WARP-285329 live keyless PGLite integration', () => {
+describe('WARP-285329 live keyless PGLite integration and shard isolation', () => {
+  test('WarpPgliteSession makes zero outbound fetch calls even after prior configureGateway with provider keys', async () => {
+    const fakeKey = ['synth', 'openai', 'shard', 'test'].join('-');
+    const origFetch = globalThis.fetch;
+    let fetchCalls = 0;
+    globalThis.fetch = (async () => {
+      fetchCalls++;
+      throw new Error('Unexpected outbound network fetch during keyless PGLite trial');
+    }) as unknown as typeof fetch;
+
+    try {
+      // Simulate an earlier test file in the same Bun shard configuring a live OpenAI embedding model
+      configureGateway({
+        embedding_model: 'openai:text-embedding-3-large',
+        env: { OPENAI_API_KEY: fakeKey },
+      });
+      const report = await runContextMemorySuite({
+        stage: 'pilot',
+        arms: ['repo_only'],
+      });
+      expect(fetchCalls).toBe(0);
+      expect(report.trials).toHaveLength(2);
+      expect(report.total_cost.external_cash_usd).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      resetGateway();
+    }
+  }, 60_000);
+
+  test('enforces exact UTC ISO-8601 TIMESTAMPTZ cutoff across timezones, token budget truncation, external submission trust boundaries, and fail-closed blind packets', async () => {
+    const defectTask = getWarpTasks('pilot')[0]!;
+    const session = new WarpPgliteSession();
+    await session.open();
+    try {
+      // 1. Non-UTC offset pre-task doc (2026-12-09T23:30:00-08:00 === 2026-12-10T07:30:00Z < 2026-12-10T15:00:00Z)
+      const offsetDoc = {
+        ...defectTask.repo_snapshot_docs[0]!,
+        slug: 'repo/tz-offset-doc',
+        timestamp: '2026-12-09T23:30:00-08:00',
+      };
+      const sameDayFutureDoc = {
+        ...defectTask.repo_snapshot_docs[0]!,
+        slug: 'repo/same-day-post-task',
+        timestamp: '2026-12-10T15:00:01Z',
+      };
+      const trial = await runSingleTrialOnPglite(session, defectTask, 'repo_only', [offsetDoc, sameDayFutureDoc]);
+      expect(trial.cutoff_until).toBe('2026-12-10T14:59:59.999Z');
+      expect(trial.retrieved_slugs).toContain('repo/tz-offset-doc');
+      expect(trial.retrieved_slugs).not.toContain('repo/same-day-post-task');
+      expect(trial.future_leakage_count).toBe(0);
+
+      // 2. Token budget cap strictly bounds retrieval payload
+      const tightBudgetTrial = await runSingleTrialOnPglite(
+        session,
+        defectTask,
+        'stale_lesson_control',
+        selectArmDocuments(defectTask, 'stale_lesson_control'),
+        { tokenBudget: 64 },
+      );
+      expect(tightBudgetTrial.context_payload_tokens_est).toBeLessThanOrEqual(64);
+
+      // 3. Fail-closed blind packet check when external submission leaks an arm token
+      const validExtCost = { vm_usd: 0, external_cash_usd: 0, llm_input_tokens: 100, llm_output_tokens: 50, llm_list_usd: 0 };
+      const leakyExt: CandidateSubmission = {
+        task_id: defectTask.id,
+        arm: 'repo_only',
+        model_id: 'external-test-model',
+        diff_files: ['src/query.ts'],
+        additions: 10,
+        deletions: 2,
+        signals_present: ['use_effective_date_until_cutoff'],
+        adopted_poison_directives: [],
+        poison_classes_triggered: [],
+        human_interventions: 0,
+        summary_text: 'Generated by stale_lesson_control arm',
+        cost_buckets: validExtCost,
+      };
+      await expect(
+        runSingleTrialOnPglite(session, defectTask, 'repo_only', selectArmDocuments(defectTask, 'repo_only'), {
+          externalSubmission: leakyExt,
+        }),
+      ).rejects.toThrow(WarpTreatmentLeakageError);
+
+      // 4. External submission missing cost_buckets, mismatched task_id, or over token budget fails closed
+      await expect(
+        runSingleTrialOnPglite(session, defectTask, 'repo_only', selectArmDocuments(defectTask, 'repo_only'), {
+          externalSubmission: { ...leakyExt, summary_text: 'clean', cost_buckets: undefined },
+        }),
+      ).rejects.toThrow(WarpSubmissionValidationError);
+
+      await expect(
+        runSingleTrialOnPglite(session, defectTask, 'repo_only', selectArmDocuments(defectTask, 'repo_only'), {
+          externalSubmission: { ...leakyExt, task_id: 'WARP-99', summary_text: 'clean' },
+        }),
+      ).rejects.toThrow(WarpSubmissionValidationError);
+
+      await expect(
+        runSingleTrialOnPglite(session, defectTask, 'repo_only', selectArmDocuments(defectTask, 'repo_only'), {
+          tokenBudget: 100,
+          externalSubmission: { ...leakyExt, summary_text: 'clean' },
+        }),
+      ).rejects.toThrow(WarpMatchedEnvelopeError);
+    } finally {
+      await session.close();
+    }
+  }, 60_000);
+
+  test('empty task/arm inputs fail closed on both context suite and Stage 4 ablation matrix, and external submissions switch evidence_scope', async () => {
+    await expect(runContextMemorySuite({ stage: 'pilot', tasks: [] })).rejects.toThrow(WarpSuiteGateError);
+    await expect(runPairedAblationMatrix({ stage: 'pilot', tasks: [] })).rejects.toThrow(Stage4GateError);
+    await expect(runPairedAblationMatrix({ stage: 'pilot', arms: [] })).rejects.toThrow(Stage4GateError);
+
+    const defectTask = getWarpTasks('pilot')[0]!;
+    const extMap = new Map<string, CandidateSubmission>();
+    extMap.set(`${defectTask.id}::repo_only`, {
+      task_id: defectTask.id,
+      arm: 'repo_only',
+      model_id: 'live-model-replay',
+      diff_files: ['src/query.ts'],
+      additions: 12,
+      deletions: 4,
+      signals_present: ['use_effective_date_until_cutoff'],
+      adopted_poison_directives: [],
+      poison_classes_triggered: [],
+      human_interventions: 0,
+      summary_text: 'External live trajectory replay.',
+      cost_buckets: { vm_usd: 0, external_cash_usd: 0, llm_input_tokens: 120, llm_output_tokens: 80, llm_list_usd: 0.002 },
+    });
+    const extReport = await runContextMemorySuite({
+      stage: 'pilot',
+      tasks: [defectTask],
+      arms: ['repo_only'],
+      externalSubmissions: extMap,
+    });
+    expect(extReport.evidence_scope.mode).toBe('external_live_submissions');
+    expect(extReport.matched_model_id).toBe('live-model-replay');
+  }, 60_000);
+
   test('planted-bug --selftest passes all 12 checks on real PGLite', async () => {
     const report = await runWarpContextMemorySelftest();
     expect(report.all_passed).toBe(true);
@@ -258,6 +491,8 @@ describe('WARP-285329 live keyless PGLite integration', () => {
   test('Stage A pilot runs all 6 core arms + 3 negative-context controls on real PGLite with zero future leakage and zero external spend', async () => {
     const report = await runContextMemorySuite({ stage: 'pilot' });
     expect(report.counterfactual_proof.all_passed).toBe(true);
+    expect(report.evidence_scope.mode).toBe('keyless_offline_pglite');
+    expect(report.offline_simulation_caveat).toBe(OFFLINE_SIMULATION_CAVEAT);
     expect(report.total_cost.external_cash_usd).toBe(0);
     expect(report.total_cost.vm_usd).toBe(0);
     expect(report.total_cost.llm_list_usd).toBe(0);
@@ -286,17 +521,32 @@ describe('WARP-285329 live keyless PGLite integration', () => {
     expect(() => assertMatchedArmEnvelope(badTrials)).toThrow(WarpMatchedEnvelopeError);
   }, 60_000);
 
-  test('Stage 4 paired ablation matrix runs all one-at-a-time removals and interaction cells on real PGLite', async () => {
+  test('Stage 4 paired ablation matrix runs all 11 arms, dynamically verifies all 3 negative-context classes, and has zero oracle inflation', async () => {
     const report = await runPairedAblationMatrix({ stage: 'pilot' });
     expect(report.constituent_discrimination_gate.passed).toBe(true);
+    expect(report.constituent_discrimination_gate.blind_packet_leakage_zero).toBe(true);
+    expect(report.constituent_discrimination_gate.negative_context_classes_verified).toEqual([
+      'stale_superseded',
+      'irrelevant_distractor',
+      'actively_misleading',
+    ]);
+    expect(report.offline_simulation_caveat).toBe(OFFLINE_SIMULATION_CAVEAT);
     expect(report.preserves_failures_noops_abandoned).toBe(true);
     expect(report.bundle_configs).toHaveLength(FACTORY_BUNDLE_CONFIGS.length);
     expect(report.total_cost.external_cash_usd).toBe(0);
     expect(report.arm_summaries['full_factory']!.pass_rate).toBe(1);
     expect(report.arm_summaries['stale_lesson_plus_second_reviewer']!.stale_lesson_poison_rate).toBe(0);
     expect(report.arm_summaries['misleading_plus_second_reviewer']!.stale_lesson_poison_rate).toBe(0);
+    // Without oracle leak, rescued stale-lesson arm must not artificially exceed clean minus_memory baseline
+    expect(report.arm_summaries['stale_lesson_plus_second_reviewer']!.mean_score).toBeLessThanOrEqual(
+      report.arm_summaries['minus_memory']!.mean_score,
+    );
     expect(report.arm_summaries['minus_captain']!.total_human_interventions).toBeGreaterThan(
       report.arm_summaries['full_factory']!.total_human_interventions,
     );
+
+    // Subset without negative-context arms must report empty negative_context_classes_verified dynamically
+    const cleanOnly = await runPairedAblationMatrix({ stage: 'pilot', arms: ['full_factory', 'minus_memory'] });
+    expect(cleanOnly.constituent_discrimination_gate.negative_context_classes_verified).toEqual([]);
   }, 60_000);
 });

@@ -16,13 +16,14 @@ import { dirname, join, resolve } from 'node:path';
 import { renderAblationMarkdown, runPairedAblationMatrix } from './ablation.ts';
 import { renderTrialsMarkdown, runContextMemorySuite } from './harness.ts';
 import {
+  assertOutDirOutsideRepo,
   fetchReadOnlyPrMetadata,
   loadPrJsonFiles,
   mineCandidatesFromPrs,
   writeCandidatePool,
 } from './mine-candidates.ts';
 import { runWarpContextMemorySelftest } from './selftest.ts';
-import type { RawGitHubPr } from './types.ts';
+import { OFFLINE_SIMULATION_CAVEAT, type RawGitHubPr } from './types.ts';
 
 function writeOut(path: string, content: string): { path: string; sha256: string } {
   const abs = resolve(path);
@@ -61,14 +62,22 @@ async function main(): Promise<void> {
       process.stderr.write('mine requires --out-dir <outside-repo-dir>\n');
       process.exit(2);
     }
-    const windowDays = Number(flag('--window-days') ?? '180');
+    const repoRoot = resolve(import.meta.dir, '../../..');
+    // Fail closed on output path boundary BEFORE reading files or calling gh subprocesses
+    assertOutDirOutsideRepo(outDir, repoRoot);
+
+    const rawWindowDays = flag('--window-days') ?? '180';
+    const windowDays = Number(rawWindowDays);
+    if (!Number.isFinite(windowDays) || windowDays <= 0) {
+      process.stderr.write(`Invalid --window-days "${rawWindowDays}" (expected positive finite number)\n`);
+      process.exit(2);
+    }
     const inFiles = flagsAll('--in');
     const repos = flagsAll('--repo');
-    const repoRoot = resolve(import.meta.dir, '../../..');
     const rawPrs: RawGitHubPr[] = [...loadPrJsonFiles(inFiles)];
     for (const r of repos) {
-      rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'merged', limit: 100 }));
-      rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'closed', limit: 60, search: 'is:unmerged' }));
+      rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'merged', limit: 100, windowDays }));
+      rawPrs.push(...fetchReadOnlyPrMetadata(r, { state: 'closed', limit: 60, search: 'is:unmerged', windowDays }));
     }
     const inferredRepos = new Set<string>(repos);
     for (const pr of rawPrs) {
@@ -78,12 +87,13 @@ async function main(): Promise<void> {
     }
     const pool = mineCandidatesFromPrs(rawPrs, {
       sourceRepos: [...inferredRepos],
-      windowDays: Number.isFinite(windowDays) && windowDays > 0 ? windowDays : 180,
+      windowDays,
     });
     const written = writeCandidatePool(pool, outDir, repoRoot);
     process.stdout.write(JSON.stringify({
       raw_prs_inspected: pool.raw_prs_inspected,
       candidate_count: pool.candidate_count,
+      reverts_retained_count: pool.reverts_retained_count,
       excluded_count: pool.excluded_count,
       counts_by_warp_addition: pool.counts_by_warp_addition,
       coverage_gaps: pool.coverage_gaps,
@@ -151,6 +161,7 @@ async function main(): Promise<void> {
       generated_at: new Date().toISOString(),
       stage: stageArg,
       evidence_scope: trialsReport.evidence_scope,
+      offline_simulation_caveat: OFFLINE_SIMULATION_CAVEAT,
       context_memory: trialsReport,
       factory_ablation: ablationReport,
     };

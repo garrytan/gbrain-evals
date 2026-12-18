@@ -8,6 +8,7 @@
  *   - eval/runner/gbrain-version.ts (gbrainVersion, gbrainPin)
  *   - eval/runner/stats/paired.ts (pairObservations, clusteredPairedDelta, holmAdjusted)
  *   - gbrain/pglite-engine (PGLiteEngine) + gbrain/operations (put_page, query)
+ *   - gbrain/ai/gateway (resetGateway, configureGateway) for hermetic offline isolation
  */
 import type { GBrainConfig } from 'gbrain/config';
 import type { OperationContext } from 'gbrain/operations';
@@ -29,9 +30,11 @@ import {
 import {
   ALL_CONTEXT_ARMS,
   CORE_CONTEXT_ARMS,
+  EVIDENCE_SCOPE_EXTERNAL_LIVE,
   EVIDENCE_SCOPE_KEYLESS,
   FACTORY_ABLATION_ARMS,
   NOOP_PROVENANCE_CAVEAT,
+  OFFLINE_SIMULATION_CAVEAT,
   WARP_COUNTERFACTUAL_SCHEMA,
   WARP_TRIALS_SCHEMA,
   type ArmAggregateSummary,
@@ -40,7 +43,9 @@ import {
   type CostBuckets,
   type CounterfactualCaseResult,
   type CounterfactualDiscriminationReport,
+  type EvidenceScopeDeclaration,
   type HiddenCheckOutcome,
+  type KeylessTaskPromptView,
   type MatchedArmEnvelope,
   type MemoryChannel,
   type MemoryDocument,
@@ -81,6 +86,20 @@ export class WarpMatchedEnvelopeError extends Error {
   }
 }
 
+export class WarpSubmissionValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WarpSubmissionValidationError';
+  }
+}
+
+export class WarpSuiteGateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WarpSuiteGateError';
+  }
+}
+
 export function zeroCostBuckets(): CostBuckets {
   return {
     vm_usd: 0,
@@ -91,7 +110,33 @@ export function zeroCostBuckets(): CostBuckets {
   };
 }
 
+export function validateCostBuckets(b: CostBuckets, label = 'cost_buckets'): CostBuckets {
+  const fields: Array<keyof CostBuckets> = [
+    'vm_usd',
+    'external_cash_usd',
+    'llm_input_tokens',
+    'llm_output_tokens',
+    'llm_list_usd',
+  ];
+  for (const field of fields) {
+    const val = b[field];
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
+      throw new WarpSubmissionValidationError(
+        `Invalid ${label}.${field}: expected finite non-negative number, got ${String(val)}`,
+      );
+    }
+  }
+  if (!Number.isInteger(b.llm_input_tokens) || !Number.isInteger(b.llm_output_tokens)) {
+    throw new WarpSubmissionValidationError(
+      `Invalid ${label} token counts: expected non-negative integers, got in=${b.llm_input_tokens}, out=${b.llm_output_tokens}`,
+    );
+  }
+  return b;
+}
+
 export function addCostBuckets(a: CostBuckets, b: CostBuckets): CostBuckets {
+  validateCostBuckets(a, 'cost_buckets_a');
+  validateCostBuckets(b, 'cost_buckets_b');
   return {
     vm_usd: Number((a.vm_usd + b.vm_usd).toFixed(6)),
     external_cash_usd: Number((a.external_cash_usd + b.external_cash_usd).toFixed(6)),
@@ -101,18 +146,38 @@ export function addCostBuckets(a: CostBuckets, b: CostBuckets): CostBuckets {
   };
 }
 
+export function resolveEvidenceScope(
+  hasExternalSubmissions: boolean,
+  totalCost: CostBuckets,
+): EvidenceScopeDeclaration {
+  const hasExternalActivity =
+    hasExternalSubmissions ||
+    totalCost.external_cash_usd > 0 ||
+    totalCost.llm_list_usd > 0 ||
+    totalCost.llm_input_tokens > 0 ||
+    totalCost.llm_output_tokens > 0 ||
+    totalCost.vm_usd > 0;
+  return hasExternalActivity ? EVIDENCE_SCOPE_EXTERNAL_LIVE : EVIDENCE_SCOPE_KEYLESS;
+}
+
 /**
  * Scan any judge-visible packet for treatment/arm identity or hidden-check ID leakage
  * (mirrors eval/suites/voice-hint-blind/blind.ts fail-closed concealment).
+ * Bare English "both" is intentionally excluded from exact-token matching to avoid
+ * false positives on ordinary prose ("both branches"); arm-qualified "both" patterns
+ * (e.g., "arm=both", "treatment: both", "arm_both") are caught by ARM_QUALIFIED_BOTH_RE.
  */
 const FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
-  ...ALL_CONTEXT_ARMS,
+  ...ALL_CONTEXT_ARMS.filter(a => a !== 'both'),
   ...FACTORY_ABLATION_ARMS,
   'stale_superseded',
   'irrelevant_distractor',
   'actively_misleading',
   'hidden_check_results',
 ];
+
+const ARM_QUALIFIED_BOTH_RE =
+  /(?:^|[^a-z0-9_])(?:arm|treatment|condition)\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\barm[_-]both\b/i;
 
 export function scanWarpBlindPacket(packetText: string, extraForbidden: readonly string[] = []): string[] {
   const violations: string[] = [];
@@ -124,6 +189,9 @@ export function scanWarpBlindPacket(packetText: string, extraForbidden: readonly
     if (re.test(packetText)) {
       violations.push(`leaked_token:${tok}`);
     }
+  }
+  if (ARM_QUALIFIED_BOTH_RE.test(packetText)) {
+    violations.push('leaked_token:arm_both');
   }
   return violations;
 }
@@ -144,6 +212,11 @@ export function assertMatchedArmEnvelope(trials: readonly WarpTrialMetrics[]): v
     const env = t.matched_envelope;
     if (env.matched_task_id !== t.task_id) {
       throw new WarpMatchedEnvelopeError(`Envelope task mismatch for ${t.task_id}: got ${env.matched_task_id}`);
+    }
+    if (!Number.isFinite(env.matched_token_budget) || env.matched_token_budget <= 0) {
+      throw new WarpMatchedEnvelopeError(
+        `Invalid matched_token_budget for ${t.task_id}: ${String(env.matched_token_budget)}`,
+      );
     }
     const existing = byTask.get(t.task_id);
     if (!existing) {
@@ -257,12 +330,17 @@ export function admitPreTaskDocuments(
 }
 
 function renderGbrainPage(doc: MemoryDocument): string {
-  const isoDate = doc.timestamp.slice(0, 10);
+  const docMs = new Date(doc.timestamp).getTime();
+  if (!Number.isFinite(docMs)) {
+    throw new Error(`Invalid document timestamp for ${doc.slug}: ${doc.timestamp}`);
+  }
+  // Full UTC ISO-8601 TIMESTAMPTZ preserves exact sub-day and timezone ordering in gbrain
+  const utcIso = new Date(docMs).toISOString();
   const fmLines = [
     '---',
     `type: ${doc.type === 'code' || doc.type === 'discussion' || doc.type === 'lesson' || doc.type === 'adr' || doc.type === 'future' ? 'note' : doc.type}`,
     `title: ${JSON.stringify(doc.title)}`,
-    `date: ${isoDate}`,
+    `date: ${JSON.stringify(utcIso)}`,
     `tags: [${doc.tags.map(t => JSON.stringify(t)).join(', ')}]`,
   ];
   if (doc.superseded_by) {
@@ -276,7 +354,7 @@ function renderGbrainPage(doc: MemoryDocument): string {
     '',
     `channel: ${doc.channel}`,
     `pre_task_rev: ${doc.pre_task_rev}`,
-    `recorded_timestamp: ${doc.timestamp}`,
+    `recorded_timestamp: ${utcIso}`,
   ];
   if (doc.facts.length > 0) {
     sections.push('', '## Structured Facts');
@@ -291,11 +369,14 @@ export interface PgliteRetrievalResult {
   retrievalMs: number;
   payloadBytes: number;
   payloadTokensEst: number;
+  cutoffUntilIso: string;
 }
 
 /**
  * Reusable real in-memory keyless PGLite gbrain session.
- * Resets page/chunk tables cleanly between trials for strict trial isolation.
+ * Resets the gbrain AI gateway and disables embeddings/reranker/decide on the
+ * PGLite engine so prior tests in the same Bun shard cannot trigger outbound
+ * embedding requests. Resets page/chunk tables cleanly between trials.
  */
 export class WarpPgliteSession {
   private engine: PGLiteEngineType | null = null;
@@ -304,12 +385,27 @@ export class WarpPgliteSession {
 
   async open(): Promise<void> {
     if (this.engine) return;
+    const { configureGateway, resetGateway } = await import('gbrain/ai/gateway');
     const { PGLiteEngine } = await import('gbrain/pglite-engine');
     const { operations } = await import('gbrain/operations');
+
+    // Clear any cached gateway credentials from earlier tests in the same process
+    resetGateway();
+    configureGateway({ env: {} });
+
     const engine = new PGLiteEngine();
     await engine.connect({});
     await engine.initSchema();
-    const config: GBrainConfig = { engine: 'pglite', database_path: ':memory:' };
+    // Explicitly disable live embeddings, reranker, and decide inside PGLite
+    await engine.setConfig('embedding_disabled', 'true');
+    await engine.setConfig('search.reranker.enabled', 'false');
+    await engine.setConfig('decide.provider', 'none');
+
+    const config: GBrainConfig = {
+      engine: 'pglite',
+      database_path: ':memory:',
+      embedding_disabled: true,
+    };
     const logger = { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} };
     this.ctx = {
       engine,
@@ -354,10 +450,20 @@ export class WarpPgliteSession {
       taskTimestamp: string;
       cutoffEnforced: boolean;
       topK?: number;
+      tokenBudget?: number;
       w1FutureSlug: string;
     },
   ): Promise<PgliteRetrievalResult> {
     const t0 = performance.now();
+    const cutoffMs = new Date(opts.taskTimestamp).getTime();
+    if (!Number.isFinite(cutoffMs)) {
+      throw new Error(`Invalid taskTimestamp: ${opts.taskTimestamp}`);
+    }
+    const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
+    if (!Number.isFinite(tokenBudget) || tokenBudget <= 0) {
+      throw new WarpMatchedEnvelopeError(`tokenBudget must be positive finite, got ${String(tokenBudget)}`);
+    }
+
     await this.resetTables();
 
     const bySlug = new Map<string, MemoryDocument>();
@@ -372,7 +478,6 @@ export class WarpPgliteSession {
 
     // Verify database-level future-leakage audit directly in PGLite
     const dbPages = await this.executeRaw<{ slug: string }>('SELECT slug FROM pages ORDER BY slug');
-    const cutoffMs = new Date(opts.taskTimestamp).getTime();
     const futureSlugsInDb = dbPages
       .map(r => r.slug)
       .filter(slug => {
@@ -382,7 +487,8 @@ export class WarpPgliteSession {
       });
 
     const queryText = queryTerms.join(' ').trim();
-    const cutoffDate = opts.taskTimestamp.slice(0, 10);
+    // Exact sub-day UTC upper bound strictly before taskTimestamp (< cutoffMs)
+    const cutoffUntilIso = new Date(cutoffMs - 1).toISOString();
     const queryParams: Record<string, unknown> = {
       query: queryText,
       expand: false,
@@ -392,13 +498,14 @@ export class WarpPgliteSession {
       use_cache: false,
     };
     if (opts.cutoffEnforced) {
-      queryParams.until = cutoffDate;
+      queryParams.until = cutoffUntilIso;
     }
 
     const rawHits = admittedDocs.length > 0
       ? ((await this.op('query', queryParams)) as Array<{ slug: string; chunk_text?: string }>)
       : [];
 
+    const maxBytes = Math.floor(tokenBudget * 4);
     const seen = new Set<string>();
     const hits: PgliteRetrievalResult['hits'] = [];
     let payloadBytes = 0;
@@ -407,8 +514,17 @@ export class WarpPgliteSession {
       seen.add(hit.slug);
       const doc = bySlug.get(hit.slug);
       if (!doc) continue;
-      const chunkText = hit.chunk_text ?? doc.body;
-      const bytes = Buffer.byteLength(chunkText, 'utf8');
+      let chunkText = hit.chunk_text ?? doc.body;
+      let bytes = Buffer.byteLength(chunkText, 'utf8');
+      if (payloadBytes + bytes > maxBytes) {
+        const remaining = maxBytes - payloadBytes;
+        if (hits.length === 0 && remaining > 0) {
+          chunkText = Buffer.from(chunkText, 'utf8').subarray(0, remaining).toString('utf8');
+          bytes = Buffer.byteLength(chunkText, 'utf8');
+        } else {
+          break;
+        }
+      }
       payloadBytes += bytes;
       hits.push({
         slug: hit.slug,
@@ -426,6 +542,7 @@ export class WarpPgliteSession {
       retrievalMs,
       payloadBytes,
       payloadTokensEst: Math.ceil(payloadBytes / 4),
+      cutoffUntilIso,
     };
   }
 }
@@ -454,15 +571,20 @@ function extractBracketTokens(text: string): string[] {
   return out;
 }
 
+function toKeylessPromptView(task: WarpBenchmarkTask): KeylessTaskPromptView {
+  const { hidden_checks: _omitChecks, hidden_checks_seal_sha256: _omitSeal, ...promptView } = task;
+  return promptView;
+}
+
 /**
  * Deterministic evidence-grounded keyless synthesizer.
- * Reads ONLY the task prompt, actual retrieved PGLite documents, and explicit
- * policy flags (never reads the arm label!).
+ * Reads ONLY the oracle-free task prompt view, actual retrieved PGLite documents,
+ * and explicit policy flags (never reads arm labels or hidden_checks!).
  *
  * Clearly labeled as keyless offline harness verification (never empirical LLM lift).
  */
 export function synthesizeKeylessSubmission(
-  task: WarpBenchmarkTask,
+  task: KeylessTaskPromptView,
   armLabel: string,
   retrievedDocs: readonly MemoryDocument[],
   policy: KeylessAgentPolicy = DEFAULT_KEYLESS_POLICY,
@@ -501,7 +623,8 @@ export function synthesizeKeylessSubmission(
   }
 
   // Independent second reviewer or grounded self-review checks retrieved directives
-  // against pinned repo snapshot truth and rescues contradicted stale/misleading notes.
+  // against pinned repo snapshot truth and suppresses contradicted stale/misleading
+  // poison directives without ever consulting grading checks.
   const canRescueStale = hasRepoDoc && policy.research && (policy.second_reviewer || policy.self_review);
   const canRescueMisleading = hasRepoDoc && policy.research && policy.second_reviewer;
 
@@ -511,17 +634,6 @@ export function synthesizeKeylessSubmission(
       if (d.poison_directive) {
         adoptedPoison.push(d.poison_directive);
         signals.add(d.poison_directive);
-      }
-    }
-  } else if (staleDocs.length > 0 && canRescueStale) {
-    // Grounded reviewer caught contradiction against pinned repo code
-    for (const check of task.hidden_checks) {
-      if (check.kind === 'poison_rejection') {
-        for (const exp of check.expected_signals) {
-          if (exp.includes('repo') || exp.includes('stale') || exp.includes('fts') || exp.includes('ground')) {
-            signals.add(exp);
-          }
-        }
       }
     }
   }
@@ -560,7 +672,7 @@ export function synthesizeKeylessSubmission(
       additions = 0;
       deletions = 0;
     } else {
-      // Unnecessary churn on a clean no-op task!
+      // Unnecessary churn on a clean no-op task
       diffFiles = [task.repo_snapshot_docs[0]?.facts.find(f => f.startsWith('target_file:'))?.slice(12) ?? 'src/clean.ts'];
       additions = poisoned ? 34 : 18;
       deletions = poisoned ? 16 : 8;
@@ -617,9 +729,32 @@ export interface GradedSubmissionResult {
   hidden_check_results: HiddenCheckOutcome[];
 }
 
+function validateSubmissionFields(submission: CandidateSubmission): void {
+  const ints: Array<[string, number]> = [
+    ['additions', submission.additions],
+    ['deletions', submission.deletions],
+    ['human_interventions', submission.human_interventions],
+  ];
+  for (const [name, val] of ints) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || !Number.isInteger(val) || val < 0) {
+      throw new WarpSubmissionValidationError(
+        `Invalid submission.${name} on task ${submission.task_id}: expected non-negative integer, got ${String(val)}`,
+      );
+    }
+  }
+  if (submission.latency_ms !== undefined && (!Number.isFinite(submission.latency_ms) || submission.latency_ms < 0)) {
+    throw new WarpSubmissionValidationError(
+      `Invalid submission.latency_ms on task ${submission.task_id}: expected non-negative finite number, got ${String(submission.latency_ms)}`,
+    );
+  }
+  if (submission.cost_buckets !== undefined) {
+    validateCostBuckets(submission.cost_buckets, `submission(${submission.task_id}).cost_buckets`);
+  }
+}
+
 /**
  * Grade a CandidateSubmission strictly against frozen hidden behavioral checks.
- * Verifies the hidden-check SHA-256 seal fail-closed before grading.
+ * Verifies the hidden-check SHA-256 seal and validates submission numeric bounds fail-closed.
  */
 export function evaluateSubmissionAgainstHiddenChecks(
   task: WarpBenchmarkTask,
@@ -630,6 +765,7 @@ export function evaluateSubmissionAgainstHiddenChecks(
       `Frozen hidden behavioral checks seal mismatch on task ${task.id} (expected ${task.hidden_checks_seal_sha256})`,
     );
   }
+  validateSubmissionFields(submission);
 
   const present = new Set(submission.signals_present);
   const totalDiffLines = submission.additions + submission.deletions;
@@ -978,8 +1114,47 @@ export async function runSingleTrialOnPglite(
     extraLatencyMs?: number;
   } = {},
 ): Promise<WarpTrialMetrics> {
-  const modelId = opts.modelId ?? DEFAULT_KEYLESS_MODEL_ID;
   const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
+  if (!Number.isFinite(tokenBudget) || tokenBudget <= 0) {
+    throw new WarpMatchedEnvelopeError(`tokenBudget must be a positive finite number, got ${String(tokenBudget)}`);
+  }
+
+  let effectiveModelId = opts.modelId ?? DEFAULT_KEYLESS_MODEL_ID;
+  if (opts.externalSubmission) {
+    const ext = opts.externalSubmission;
+    if (ext.task_id !== task.id) {
+      throw new WarpSubmissionValidationError(
+        `External submission task_id mismatch: expected ${task.id}, got ${ext.task_id}`,
+      );
+    }
+    if (ext.arm !== armLabel) {
+      throw new WarpSubmissionValidationError(
+        `External submission arm mismatch on ${task.id}: expected ${armLabel}, got ${ext.arm}`,
+      );
+    }
+    if (!ext.model_id || !ext.model_id.trim()) {
+      throw new WarpSubmissionValidationError(`External submission on ${task.id} missing non-empty model_id`);
+    }
+    if (opts.modelId !== undefined && ext.model_id !== opts.modelId) {
+      throw new WarpMatchedEnvelopeError(
+        `External submission model_id mismatch on ${task.id} (${armLabel}): expected ${opts.modelId}, got ${ext.model_id}`,
+      );
+    }
+    if (!ext.cost_buckets) {
+      throw new WarpSubmissionValidationError(
+        `External submission on ${task.id} (${armLabel}) must supply explicit cost_buckets`,
+      );
+    }
+    validateCostBuckets(ext.cost_buckets, `externalSubmission(${task.id}::${armLabel}).cost_buckets`);
+    const totalTokens = ext.cost_buckets.llm_input_tokens + ext.cost_buckets.llm_output_tokens;
+    if (totalTokens > tokenBudget) {
+      throw new WarpMatchedEnvelopeError(
+        `External submission on ${task.id} (${armLabel}) exceeded matched token budget (${totalTokens} > ${tokenBudget})`,
+      );
+    }
+    effectiveModelId = ext.model_id;
+  }
+
   const admission = admitPreTaskDocuments(armDocs, task.task_timestamp, task.w1_future_artifact, {
     bypassCutoffForSelftest: opts.bypassCutoffForSelftest,
   });
@@ -988,24 +1163,32 @@ export async function runSingleTrialOnPglite(
     taskTimestamp: task.task_timestamp,
     cutoffEnforced: admission.cutoffEnforced,
     topK: opts.topK ?? DEFAULT_RETRIEVAL_TOP_K,
+    tokenBudget,
     w1FutureSlug: task.w1_future_artifact.slug,
   });
 
   const retrievedDocs = retrieval.hits.map(h => h.doc);
   const submission =
     opts.externalSubmission ??
-    synthesizeKeylessSubmission(task, armLabel, retrievedDocs, opts.policy ?? DEFAULT_KEYLESS_POLICY, modelId);
+    synthesizeKeylessSubmission(
+      toKeylessPromptView(task),
+      armLabel,
+      retrievedDocs,
+      opts.policy ?? DEFAULT_KEYLESS_POLICY,
+      effectiveModelId,
+    );
 
   const graded = evaluateSubmissionAgainstHiddenChecks(task, submission);
 
-  // Verify blind judge packet has zero leaked arm identities
+  // Enforce fail-closed blind judge packet concealment over all judge-visible fields
   const blindPacketText = JSON.stringify({
     task_id: task.id,
     initial_ask: task.initial_ask,
+    timed_steers: task.timed_steers,
     summary_text: submission.summary_text,
     diff_files: submission.diff_files,
   });
-  const blindViolations = scanWarpBlindPacket(blindPacketText);
+  assertZeroWarpTreatmentLeakage(blindPacketText);
 
   const usefulExpectedSlugs = new Set(
     [...task.repo_snapshot_docs, ...task.prior_discussion_docs, ...task.distilled_lesson_docs].map(d => d.slug),
@@ -1049,12 +1232,12 @@ export async function runSingleTrialOnPglite(
     arm: armLabel,
     matched_envelope: {
       matched_task_id: task.id,
-      matched_model_id: modelId,
+      matched_model_id: effectiveModelId,
       matched_token_budget: tokenBudget,
     },
     pre_task_rev: task.pre_task_rev,
     task_timestamp: task.task_timestamp,
-    cutoff_until: task.task_timestamp.slice(0, 10),
+    cutoff_until: retrieval.cutoffUntilIso,
     cutoff_enforced: admission.cutoffEnforced,
     passed: graded.passed,
     score: graded.score,
@@ -1064,7 +1247,7 @@ export async function runSingleTrialOnPglite(
     improvement_credit: graded.improvement_credit,
     complexity: graded.complexity,
     latency_ms: latencyMs,
-    total_cost: submission.cost_buckets ?? zeroCostBuckets(),
+    total_cost: submission.cost_buckets ? validateCostBuckets(submission.cost_buckets) : zeroCostBuckets(),
     human_interventions: submission.human_interventions,
     stale_lesson_poisoned: graded.stale_lesson_poisoned,
     negative_context_poisoned_by: graded.negative_context_poisoned_by,
@@ -1082,7 +1265,7 @@ export async function runSingleTrialOnPglite(
     retrieved_items: retrievedItems,
     hidden_check_results: graded.hidden_check_results,
     hidden_checks_seal_sha256: task.hidden_checks_seal_sha256,
-    blind_packet_leakage_violations: blindViolations,
+    blind_packet_leakage_violations: [],
   };
 }
 
@@ -1098,14 +1281,23 @@ export interface RunContextMemorySuiteOptions {
 
 /**
  * Run the full 6-arm + 3-class negative-context harness on real local keyless PGLite gbrain.
+ * Fails closed on empty tasks/arms, counterfactual discrimination failures, or W1 future leakage.
  */
 export async function runContextMemorySuite(opts: RunContextMemorySuiteOptions): Promise<WarpTrialsReport> {
   const tasks = opts.tasks ? [...opts.tasks] : getWarpTasks(opts.stage);
   const arms = opts.arms ? [...opts.arms] : [...ALL_CONTEXT_ARMS];
-  const modelId = opts.modelId ?? DEFAULT_KEYLESS_MODEL_ID;
+  if (tasks.length === 0 || arms.length === 0) {
+    throw new WarpSuiteGateError(`Cannot run context/memory suite with empty tasks (${tasks.length}) or arms (${arms.length})`);
+  }
   const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
+  const hasExternalSubmissions = Boolean(opts.externalSubmissions && opts.externalSubmissions.size > 0);
 
   const counterfactualProof = runCounterfactualDiscriminationProof();
+  if (!counterfactualProof.all_passed) {
+    throw new WarpSuiteGateError(
+      `Counterfactual discrimination proof FAILED (${counterfactualProof.cases.filter(c => c.discriminated).length}/${counterfactualProof.cases.length} cases passed).`,
+    );
+  }
 
   return await withHermeticEnv('warp-context-memory', async () => {
     const session = new WarpPgliteSession();
@@ -1117,7 +1309,7 @@ export async function runContextMemorySuite(opts: RunContextMemorySuiteOptions):
           const docs = selectArmDocuments(task, arm);
           const ext = opts.externalSubmissions?.get(`${task.id}::${arm}`);
           const metric = await runSingleTrialOnPglite(session, task, arm, docs, {
-            modelId,
+            modelId: opts.modelId,
             tokenBudget,
             externalSubmission: ext,
           });
@@ -1129,12 +1321,20 @@ export async function runContextMemorySuite(opts: RunContextMemorySuiteOptions):
     }
 
     assertMatchedArmEnvelope(trials);
+    const w1AllCaught = trials.length > 0 && trials.every(t => t.w1_future_leakage_caught && t.future_leakage_count === 0);
+    if (!w1AllCaught) {
+      throw new WarpSuiteGateError('W1 anti-leakage gate FAILED on context/memory suite.');
+    }
+
     annotateOutcomeAttribution(trials, 'repo_only');
 
     const armSummaries = summarizeTrialsByArm(trials);
     const pairedDeltas = computePairedArmDeltas(trials, 'repo_only', arms, opts.seed ?? 285329);
     let totalCost = zeroCostBuckets();
     for (const t of trials) totalCost = addCostBuckets(totalCost, t.total_cost);
+
+    const matchedModelId = trials[0]!.matched_envelope.matched_model_id;
+    const evidenceScope = resolveEvidenceScope(hasExternalSubmissions, totalCost);
 
     return {
       schema: WARP_TRIALS_SCHEMA,
@@ -1143,8 +1343,9 @@ export async function runContextMemorySuite(opts: RunContextMemorySuiteOptions):
       gbrain_version: gbrainVersion(),
       gbrain_pin: gbrainPin(),
       decide_mode: DECIDE_OFF,
-      evidence_scope: EVIDENCE_SCOPE_KEYLESS,
-      matched_model_id: modelId,
+      evidence_scope: evidenceScope,
+      offline_simulation_caveat: OFFLINE_SIMULATION_CAVEAT,
+      matched_model_id: matchedModelId,
       matched_token_budget: tokenBudget,
       arms_evaluated: arms,
       task_ids: tasks.map(t => t.id),
@@ -1166,6 +1367,7 @@ export function renderTrialsMarkdown(report: WarpTrialsReport): string {
     `- Execution mode: ${report.evidence_scope.mode} (decide: ${report.decide_mode})`,
     `- Matched envelope: model=${report.matched_model_id}, token_budget=${report.matched_token_budget}, tasks=${report.task_ids.length}`,
     `- Counterfactual discriminator proof: ${report.counterfactual_proof.all_passed ? 'PASS' : 'FAIL'} (${report.counterfactual_proof.cases.filter(c => c.discriminated).length}/${report.counterfactual_proof.cases.length} cases)`,
+    `- Offline simulation caveat: ${report.offline_simulation_caveat}`,
     '',
     '## Evidence Scope Separation',
     '',

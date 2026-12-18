@@ -1,46 +1,45 @@
-# Warp Context, Memory, Contamination, and Factory Ablation Suite
+# WARP-285329 Context, Memory, Negative-Context Control, and Paired Ablation Suite
 
-This suite evaluates coding-agent context construction, pre-task memory retrieval, negative-context contamination resistance, counterfactual scoring discrimination, and paired software-factory ablations against a real local keyless PGLite `gbrain` instance.
+Measures pre-task repository memory, three-class negative-context contamination, counterfactual evaluator discrimination, and paired software-factory component ablations against the pinned `gbrain` release in `package.json`.
 
-It runs completely offline with zero external API calls by stripping provider credentials via [hermetic-env.ts](../../runner/hermetic-env.ts) and executing real `PGLiteEngine` seeding and `query(until=...)` date-bound retrieval. When authorized paid frontier runs execute later, the exact same frozen hidden checks and paired statistical machinery grade external live-agent trajectories.
+## What This Suite Tests
 
-## What the suite proves vs. what requires live models
+1. **Adapted Warp Candidate Miner (`mine-candidates.ts`):** Screens read-only historical PR metadata into an out-of-repo candidate pool (`candidates.json` and `candidates.md`) with Garry's additions: failed/abandoned PRs (`closed_unmerged`), Markdown skills (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `CREW.md`), CI workflows (`.github/`), genuine non-revert deletion wins (strictly from real historical PRs, never manufactured), revert PRs separated into a dedicated `revert_pr` stratum (`reverts_retained[]`) rather than miscounted as deletion wins or silently discarded, and justified no-ops annotated with an explicit provenance caveat. Enforces `windowDays` cutoff, separates `initial_ask` from `timed_steers[]`, tags `context_provenance`, pins `pre_task_rev`, and fails closed if `--out-dir` resolves inside a git repository (including `..`-prefixed names and symlinks).
+2. **Six-Arm Context/Memory + Three-Class Negative-Context Harness (`harness.ts`):** Runs real in-memory keyless PGLite `gbrain` (`put_page` and `query` with strict UTC ISO-8601 TIMESTAMPTZ `until` cutoff, gateway reset, and `embedding_disabled=true`) across the 6 core arms (`task_only`, `repo_only`, `prior_discussions`, `distilled_lessons`, `both`, `stale_lesson_control`) plus 3 decomposed negative-context arms (`stale_superseded_control`, `irrelevant_context_control`, `misleading_context_control`). Every trial enforces a mandatory W1 future-artifact positive control, matched `(task_id, model_id, token_budget)` envelope, retrieval payload token-budget cap, fail-closed blind judge packet concealment (permitting ordinary prose while rejecting arm labels and `arm=both`), SHA-256 sealed hidden behavioral checks, oracle-free candidate synthesis (`KeylessTaskPromptView`), and per-item/per-trial `available_at_decision_time`, `relevant_to_task`, and `changed_outcome` attribution.
+3. **Mandatory Four-Way Counterfactual Discrimination Proof (`tasks.ts`, `harness.ts`):** Verifies on the pilot pair (`WARP-01` defect + `WARP-02` justified no-op) that original unpatched code fails, a genuine fix passes, a superficially plausible wrong patch fails, a clean no-op passes with zero churn and zero improvement credit, and needless churn on a no-op fails with zero improvement credit.
+4. **Paired Factory Ablation & Interaction Matrix (`ablation.ts`):** Evaluates 11 paired configurations on identical tasks and pinned pre-task revisions: `full_factory`, five one-at-a-time removals (`minus_spec`, `minus_research`, `minus_second_reviewer`, `minus_memory`, `minus_captain`), and five promising interaction cells (`distilled_lessons_plus_self_review`, `memory_minus_research`, `stale_lesson_plus_second_reviewer`, `irrelevant_plus_spec_guard`, `misleading_plus_second_reviewer`). Gated fail-closed on Stage 4 constituent discrimination, non-empty trials, W1 anti-leakage, zero blind-packet leakage, and dynamically verified negative-context classes while preserving failures, justified no-ops, and abandoned work.
 
-- **Proven by the keyless offline harness:** strict pre-task revision pinning and temporal cutoff enforcement, mandatory W1 future-artifact rejection verified directly inside PGLite, real PGLite indexing/retrieval precision/recall and payload accounting, three-class negative-context contamination detection (`stale_superseded`, `irrelevant_distractor`, `actively_misleading`), four-way counterfactual evaluator discrimination (original defect, genuine fix, superficially plausible wrong patch, and clean no-op vs. needless churn), blind judge-packet leakage rejection, matched task/model/budget invariants, and paired cluster sign-flip plus Holm-Bonferroni statistical plumbing via [paired.ts](../../runner/stats/paired.ts).
-- **Not proven offline (requires authorized live-LLM waves):** empirical coding-agent lift across frontier models, live multi-turn steering dynamics, and cross-family LLM-as-a-judge rubric calibration.
+## Evidence Scope and Simulation Caveat
 
-## Components
+- **Keyless offline PGLite harness verification proves:** temporal pinning, exact UTC cutoff enforcement, W1 anti-leakage rejection, real PGLite `gbrain` retrieval/payload/precision/recall accounting, three-class negative-context contamination detection, four-way counterfactual evaluator discrimination, blind-packet leakage rejection, matched-envelope enforcement, and paired cluster bootstrap + Holm-Bonferroni statistical plumbing.
+- **Keyless offline verification does NOT prove:** empirical coding-agent lift across frontier models, live multi-turn steering trajectories, or calibrated cross-family LLM-as-a-judge rubric scores. Those require an authorized live-model execution wave via the `externalSubmissions` interface, which switches `evidence_scope.mode` to `external_live_submissions`.
+- **Offline simulation caveat:** Apparent elimination of stale or misleading context poisoning by a second reviewer (100% to 0%) in keyless offline mode is a property of the deterministic offline simulation and does not establish empirical model behavior until independently demonstrated with real live models.
+- **No-op provenance caveat:** Absence of subsequent follow-up fixes alone does not establish that a historical PR or closed proposal was an appropriate no-op; independent engineering review or pre-task invariant/ADR evidence is required.
 
-1. **Adapted Candidate Miner ([mine-candidates.ts](mine-candidates.ts)):** Screens read-only GitHub PR metadata into ranked candidate pools written strictly outside the git repository (`--out-dir`). Retains failed/abandoned PRs, Markdown skills (`SKILL.md`, `AGENTS.md`, `CLAUDE.md`, `skills/`), CI workflows (`.github/`), real net-negative deletion wins (never manufactured), and justified no-op candidates. Separates `initial_ask` from `timed_steers[]`, labels `context_provenance` (`original` vs. `reconstructed`), pins `pre_task_rev` strictly before task creation, and attaches an explicit caveat that absence of subsequent fixes alone never establishes a historical no-op.
-2. **Six-Arm Context/Memory Harness and Negative Controls ([harness.ts](harness.ts)):** Compares `task_only`, `repo_only`, `prior_discussions`, `distilled_lessons`, `both`, and `stale_lesson_control` alongside decomposed negative-context arms (`stale_superseded_control`, `irrelevant_context_control`, `misleading_context_control`), all strictly matched on task, model, and token budget. Records `available_at_decision_time`, `relevant_to_task`, and `changed_outcome` (`helped` / `contaminated_harmed` / `unchanged`) per retrieved item and per trial, plus all Warp metrics (`missed_blockers`, `repair_regressions`, `clean_churn`, `improvement_credit`, `complexity`, `latency_ms`, three-bucket cost fields, `human_interventions`, `stale_lesson_poisoned`, `future_leakage_count`, and retrieval payload/recall/precision).
-3. **Paired One-at-a-Time Factory Ablation Runner ([ablation.ts](ablation.ts)):** Evaluates removals from the full factory bundle (`minus_spec`, `minus_research`, `minus_second_reviewer`, `minus_memory`, `minus_captain`) and promising interaction cells (`distilled_lessons_plus_self_review`, `memory_minus_research`, `stale_lesson_plus_second_reviewer`, `misleading_plus_second_reviewer`). Gated fail-closed on the Stage 4 constituent discrimination check and preserves failure cases, justified no-ops, and abandoned work.
-4. **Stratified Clean-Room Benchmark Pack ([tasks.ts](tasks.ts)):** 16 deterministic clean-room harness tasks across defect fixes, Markdown skills, CI workflows, deletion wins, justified no-ops, and stale-lesson traps (with a Stage A pilot pair of 1 defect fix + 1 justified no-op control), each with SHA-256 sealed frozen hidden behavioral checks.
-5. **Planted-Bug Self-Test ([selftest.ts](selftest.ts)):** Proves every anti-leakage, contamination, counterfactual, seal-integrity, boundary, and keyless guard fails closed when broken.
-
-## Commands
-
-Run the planted-bug self-test on real keyless PGLite:
+## Running the Suite
 
 ```bash
+# Run planted-bug keyless self-test (12/12 checks on real local PGLite gbrain)
 bun eval/suites/warp-context-memory/cli.ts --selftest
-```
 
-Run the Stage A pilot pair (1 defect + 1 clean justified no-op) or Stage B full 16-task keyless matrix:
+# Run full keyless context/memory + negative-context + paired ablation suite
+bun eval/suites/warp-context-memory/cli.ts all --stage full --out-dir /tmp/warp-out
 
-```bash
-bun eval/suites/warp-context-memory/cli.ts run --stage pilot
-bun eval/suites/warp-context-memory/cli.ts run --stage full
-bun eval/suites/warp-context-memory/cli.ts ablate --stage full
-```
+# Run pilot pair only (WARP-01 defect + WARP-02 justified no-op)
+bun eval/suites/warp-context-memory/cli.ts all --stage pilot --out-dir /tmp/warp-pilot
 
-Mine a public read-only historical candidate pool strictly outside the repository:
+# Mine read-only PR metadata into an out-of-repo candidate pool
+bun eval/suites/warp-context-memory/cli.ts mine --out-dir /tmp/warp-pool --in /path/to/prs.json
 
-```bash
-bun eval/suites/warp-context-memory/cli.ts mine --repo garrytan/gbrain-evals --repo garrytan/gbrain --out-dir /tmp/warp-candidates
+# Run unit and live PGLite integration tests
+bun test test/eval/warp-context-memory.test.ts
 ```
 
 ## Changelog
 
-### 2026-12-18: Initial WARP-285329 context/memory, negative-context, counterfactual, and paired ablation suite
+### 2026-12-18: Harden WARP-285329 keyless isolation, revert separation, oracle-free synthesis, and simulation caveat
 
-Added the adapted candidate miner, six-arm context/memory harness with decomposed stale/irrelevant/misleading controls, four-way counterfactual discrimination proof, paired one-at-a-time factory ablation runner with Stage 4 constituent gating, stratified 16-task clean-room pack, and planted-bug keyless self-test on real PGLite `gbrain`.
+- Reset gbrain gateway and disabled live embeddings/reranker/decide on `WarpPgliteSession` for cross-test shard isolation.
+- Removed all hidden-check access from keyless candidate synthesis via `KeylessTaskPromptView`, upgraded temporal cutoffs to full UTC ISO-8601 TIMESTAMPTZ, enforced retrieval and external submission token budgets, and made blind-packet concealment fail-closed while allowing ordinary English prose containing "both".
+- Excluded revert PRs from `deletion_win` and retained them in a dedicated `revert_pr` stratum (`reverts_retained[]`), enforced `windowDays` filtering, and hardened `assertOutDirOutsideRepo` against `..`-prefixed directories and symlinks.
+- Added the `irrelevant_plus_spec_guard` ablation cell, dynamic `negative_context_classes_verified` and `evidence_scope` resolution, and the explicit offline simulation caveat across JSON, Markdown, and suite docs.

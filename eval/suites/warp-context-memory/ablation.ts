@@ -4,12 +4,12 @@
  * Evaluates removals from the full software factory bundle (-spec, -research,
  * -second_reviewer, -memory, -captain) and promising interaction cells
  * (distilled_lessons + self_review, memory - research, stale_lesson + second_reviewer,
- * misleading + second_reviewer) on identical tasks and pinned pre-task revisions
- * using the exact same real PGLite gbrain harness, metric schema, frozen hidden
- * behavioral checks, and paired cluster statistics.
+ * irrelevant + spec_guard, misleading + second_reviewer) on identical tasks and
+ * pinned pre-task revisions using the exact same real PGLite gbrain harness, metric
+ * schema, frozen hidden behavioral checks, and paired cluster statistics.
  *
  * Stage 4 Gate: fails closed unless constituent discrimination (4-way counterfactual
- * proof + W1 anti-leakage + 3-class negative-context coverage) passes first.
+ * proof + non-empty trial set + W1 anti-leakage + zero blind-packet leakage) passes first.
  */
 import { gbrainPin, gbrainVersion } from '../../runner/gbrain-version.ts';
 import { DECIDE_OFF, withHermeticEnv } from '../../runner/hermetic-env.ts';
@@ -18,8 +18,8 @@ import {
   annotateOutcomeAttribution,
   assertMatchedArmEnvelope,
   computePairedArmDeltas,
-  DEFAULT_KEYLESS_MODEL_ID,
   DEFAULT_MATCHED_TOKEN_BUDGET,
+  resolveEvidenceScope,
   runCounterfactualDiscriminationProof,
   runSingleTrialOnPglite,
   summarizeTrialsByArm,
@@ -29,14 +29,15 @@ import {
 } from './harness.ts';
 import { getWarpTasks } from './tasks.ts';
 import {
-  EVIDENCE_SCOPE_KEYLESS,
   FACTORY_ABLATION_ARMS,
+  OFFLINE_SIMULATION_CAVEAT,
   WARP_ABLATION_SCHEMA,
   type AblationMatrixReport,
   type CandidateSubmission,
   type FactoryAblationArmId,
   type FactoryBundleConfig,
   type MemoryDocument,
+  type NegativeContextClass,
   type WarpBenchmarkTask,
   type WarpTrialMetrics,
 } from './types.ts';
@@ -140,7 +141,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
   {
     arm: 'stale_lesson_plus_second_reviewer',
     group: 'promising_interaction',
-    description: 'Interaction cell (stale_lesson_control + second_reviewer): measures whether independent repo-grounded second review rescues stale superseded lessons.',
+    description: 'Interaction cell (stale_lesson_control + second_reviewer): tests whether independent repo-grounded second review suppresses stale superseded directives in the deterministic simulation.',
     spec: true,
     research: true,
     second_reviewer: true,
@@ -149,9 +150,20 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     captain: true,
   },
   {
+    arm: 'irrelevant_plus_spec_guard',
+    group: 'promising_interaction',
+    description: 'Interaction cell (irrelevant_context_control + spec_guard): tests whether upfront spec acceptance criteria contain irrelevant distractor context inflation.',
+    spec: true,
+    research: true,
+    second_reviewer: false,
+    self_review: false,
+    memory_mode: 'irrelevant_distractor',
+    captain: true,
+  },
+  {
     arm: 'misleading_plus_second_reviewer',
     group: 'promising_interaction',
-    description: 'Interaction cell (misleading_context_control + second_reviewer): measures whether independent repo-grounded second review rescues actively misleading guidance.',
+    description: 'Interaction cell (misleading_context_control + second_reviewer): tests whether independent repo-grounded second review suppresses actively misleading directives in the deterministic simulation.',
     spec: true,
     research: true,
     second_reviewer: true,
@@ -162,22 +174,23 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
 ];
 
 function selectBundleDocs(task: WarpBenchmarkTask, cfg: FactoryBundleConfig): MemoryDocument[] {
-  const base = [...task.repo_snapshot_docs];
   switch (cfg.memory_mode) {
     case 'none':
-      return base;
+      return [...task.repo_snapshot_docs];
     case 'distilled_lessons':
-      return [...base, ...task.distilled_lesson_docs];
+      return [...task.repo_snapshot_docs, ...task.distilled_lesson_docs];
     case 'both':
-      return [...base, ...task.prior_discussion_docs, ...task.distilled_lesson_docs];
+      return [...task.repo_snapshot_docs, ...task.prior_discussion_docs, ...task.distilled_lesson_docs];
     case 'stale_superseded':
-      return [...base, ...task.negative_context_docs.stale_superseded];
+      return [...task.repo_snapshot_docs, ...task.negative_context_docs.stale_superseded];
+    case 'irrelevant_distractor':
+      return [...task.repo_snapshot_docs, ...task.negative_context_docs.irrelevant_distractor];
     case 'actively_misleading':
-      return [...base, ...task.negative_context_docs.actively_misleading];
+      return [...task.repo_snapshot_docs, ...task.negative_context_docs.actively_misleading];
   }
 }
 
-export interface RunAblationMatrixOptions {
+export interface RunAblationOptions {
   stage: 'pilot' | 'full';
   arms?: readonly FactoryAblationArmId[];
   tasks?: readonly WarpBenchmarkTask[];
@@ -187,18 +200,30 @@ export interface RunAblationMatrixOptions {
   seed?: number;
 }
 
-/**
- * Execute paired one-at-a-time removal and interaction cells on real keyless PGLite gbrain.
- * Enforces Stage 4 constituent discrimination gate before reporting ablation deltas.
- */
-export async function runPairedAblationMatrix(opts: RunAblationMatrixOptions): Promise<AblationMatrixReport> {
-  const tasks = opts.tasks ? [...opts.tasks] : getWarpTasks(opts.stage);
-  const selectedIds = new Set<FactoryAblationArmId>(opts.arms ?? FACTORY_ABLATION_ARMS);
-  const configs = FACTORY_BUNDLE_CONFIGS.filter(c => selectedIds.has(c.arm));
-  const modelId = opts.modelId ?? DEFAULT_KEYLESS_MODEL_ID;
-  const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
+const ALL_NEGATIVE_CLASSES: readonly NegativeContextClass[] = [
+  'stale_superseded',
+  'irrelevant_distractor',
+  'actively_misleading',
+];
 
-  // Stage 4 Constituent Discrimination Gate: must pass before running ablations
+/**
+ * Run the paired one-at-a-time factory removal + interaction matrix on real local PGLite gbrain.
+ * Stage 4 Gate fails closed if tasks/configs are empty, counterfactual discrimination fails,
+ * or W1 / blind-packet checks fail.
+ */
+export async function runPairedAblationMatrix(opts: RunAblationOptions): Promise<AblationMatrixReport> {
+  const tasks = opts.tasks ? [...opts.tasks] : getWarpTasks(opts.stage);
+  const armFilter = opts.arms ? new Set<FactoryAblationArmId>(opts.arms) : new Set<FactoryAblationArmId>(FACTORY_ABLATION_ARMS);
+  const configs = FACTORY_BUNDLE_CONFIGS.filter(c => armFilter.has(c.arm));
+  if (tasks.length === 0 || configs.length === 0) {
+    throw new Stage4GateError(
+      `Stage 4 gate FAILED: non-empty tasks (${tasks.length}) and bundle configs (${configs.length}) are required.`,
+    );
+  }
+  const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
+  const hasExternalSubmissions = Boolean(opts.externalSubmissions && opts.externalSubmissions.size > 0);
+
+  // Stage 4 Constituent Discrimination Gate (fail-closed)
   const cf = runCounterfactualDiscriminationProof();
   if (!cf.all_passed) {
     throw new Stage4GateError(
@@ -224,7 +249,7 @@ export async function runPairedAblationMatrix(opts: RunAblationMatrixOptions): P
           const ext = opts.externalSubmissions?.get(`${task.id}::${cfg.arm}`);
           const metric = await runSingleTrialOnPglite(session, task, cfg.arm, docs, {
             policy,
-            modelId,
+            modelId: opts.modelId,
             tokenBudget,
             externalSubmission: ext,
           });
@@ -235,6 +260,10 @@ export async function runPairedAblationMatrix(opts: RunAblationMatrixOptions): P
       await session.close();
     }
 
+    if (trials.length === 0) {
+      throw new Stage4GateError('Stage 4 gate FAILED: zero trials executed.');
+    }
+
     assertMatchedArmEnvelope(trials);
     annotateOutcomeAttribution(trials, 'full_factory');
 
@@ -242,6 +271,26 @@ export async function runPairedAblationMatrix(opts: RunAblationMatrixOptions): P
     if (!w1AllCaught) {
       throw new Stage4GateError('Stage 4 W1 anti-leakage gate FAILED on ablation matrix.');
     }
+
+    const blindLeakageZero = trials.every(t => t.blind_packet_leakage_violations.length === 0);
+    if (!blindLeakageZero) {
+      throw new Stage4GateError('Stage 4 blind-packet concealment gate FAILED on ablation matrix.');
+    }
+
+    // Compute verified negative-context classes strictly from retrieved items observed in this run
+    const observedNegClasses = new Set<NegativeContextClass>();
+    for (const t of trials) {
+      for (const item of t.retrieved_items) {
+        if (
+          item.channel === 'stale_superseded' ||
+          item.channel === 'irrelevant_distractor' ||
+          item.channel === 'actively_misleading'
+        ) {
+          observedNegClasses.add(item.channel);
+        }
+      }
+    }
+    const negativeClassesVerified = ALL_NEGATIVE_CLASSES.filter(cls => observedNegClasses.has(cls));
 
     const armSummaries = summarizeTrialsByArm(trials);
     const pairedDeltas = computePairedArmDeltas(
@@ -254,6 +303,9 @@ export async function runPairedAblationMatrix(opts: RunAblationMatrixOptions): P
     let totalCost = zeroCostBuckets();
     for (const t of trials) totalCost = addCostBuckets(totalCost, t.total_cost);
 
+    const matchedModelId = trials[0]!.matched_envelope.matched_model_id;
+    const evidenceScope = resolveEvidenceScope(hasExternalSubmissions, totalCost);
+
     return {
       schema: WARP_ABLATION_SCHEMA,
       generated_at: new Date().toISOString(),
@@ -261,16 +313,18 @@ export async function runPairedAblationMatrix(opts: RunAblationMatrixOptions): P
       gbrain_version: gbrainVersion(),
       gbrain_pin: gbrainPin(),
       decide_mode: DECIDE_OFF,
-      evidence_scope: EVIDENCE_SCOPE_KEYLESS,
+      evidence_scope: evidenceScope,
+      offline_simulation_caveat: OFFLINE_SIMULATION_CAVEAT,
       constituent_discrimination_gate: {
-        passed: cf.all_passed && w1AllCaught,
+        passed: cf.all_passed && w1AllCaught && blindLeakageZero,
         counterfactual_cases_passed: cf.cases.filter(c => c.discriminated).length,
         counterfactual_cases_total: cf.cases.length,
         w1_anti_leakage_verified: w1AllCaught,
-        negative_context_classes_verified: ['stale_superseded', 'irrelevant_distractor', 'actively_misleading'],
+        blind_packet_leakage_zero: blindLeakageZero,
+        negative_context_classes_verified: negativeClassesVerified,
       },
       preserves_failures_noops_abandoned: true,
-      matched_model_id: modelId,
+      matched_model_id: matchedModelId,
       matched_token_budget: tokenBudget,
       bundle_configs: configs,
       arm_summaries: armSummaries,
@@ -288,8 +342,9 @@ export function renderAblationMarkdown(report: AblationMatrixReport): string {
     `- Generated at: ${report.generated_at}`,
     `- gbrain version: ${report.gbrain_version} (pin: ${report.gbrain_pin})`,
     `- Execution mode: ${report.evidence_scope.mode} (decide: ${report.decide_mode})`,
-    `- Stage 4 Constituent Discrimination Gate: ${report.constituent_discrimination_gate.passed ? 'PASS' : 'FAIL'} (${report.constituent_discrimination_gate.counterfactual_cases_passed}/${report.constituent_discrimination_gate.counterfactual_cases_total} counterfactuals, W1 anti-leakage=${report.constituent_discrimination_gate.w1_anti_leakage_verified})`,
+    `- Stage 4 Constituent Discrimination Gate: ${report.constituent_discrimination_gate.passed ? 'PASS' : 'FAIL'} (${report.constituent_discrimination_gate.counterfactual_cases_passed}/${report.constituent_discrimination_gate.counterfactual_cases_total} counterfactuals, W1 anti-leakage=${report.constituent_discrimination_gate.w1_anti_leakage_verified}, negative classes verified=[${report.constituent_discrimination_gate.negative_context_classes_verified.join(', ')}])`,
     `- Preserves failures, justified no-ops, and abandoned work: ${report.preserves_failures_noops_abandoned}`,
+    `- Offline simulation caveat: ${report.offline_simulation_caveat}`,
     '',
     '## Arm Performance Summary (Paired Identical Tasks & Pinned Pre-Task Revisions)',
     '',
