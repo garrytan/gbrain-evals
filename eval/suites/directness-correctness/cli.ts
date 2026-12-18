@@ -11,13 +11,24 @@
  *   bun eval/suites/directness-correctness/cli.ts --mode release-check --gbrain-bin <path>
  *       [--install-path fresh|upgrade|existing] [--from-gbrain-bin <path>] [--existing-brain-home <dir>]
  *       [--pack <path>] [--baseline <file>] [--redact-summary] [--json-out <file>] [--md-out <file>]
+ *   bun eval/suites/directness-correctness/cli.ts --mode keyword-control --selftest [--json-out <file>]
+ *   bun eval/suites/directness-correctness/cli.ts --mode keyword-control (--gbrain-bin <path> | --stub chunk-only|title-prefix)
+ *       [--strict] [--skip-cli-parity] [--work-dir <dir>] [--json-out <file>] [--md-out <file>]
  *
- * Zero live API spend ($0.00): runs strictly offline with hermetic keylessEnv isolation.
+ * Zero live API spend: runs strictly offline with hermetic keylessEnv isolation.
  */
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import type { SliceBaseline } from '../../runner/lanes.ts';
 import { loadAnswersFile, runGbrainReleaseCheck, runSyntheticAdapter } from './adapter.ts';
+import {
+  buildKeywordControlFixture,
+  createInMemoryKeywordStub,
+  formatKeywordControlMarkdown,
+  openLiveGbrainKeywordRetriever,
+  runKeywordControlSelftest,
+  runKeywordControlSuite,
+} from './keyword-control.ts';
 import { DEFAULT_DATASET_PATH, loadDirectnessCorrectnessPack } from './loader.ts';
 import { formatScorecardMarkdown, scorePackRun } from './scorer.ts';
 import { runDirectnessCorrectnessSelftest } from './selftest.ts';
@@ -35,8 +46,9 @@ const VALUE_FLAGS = new Set([
   '--from-gbrain-bin',
   '--existing-brain-home',
   '--work-dir',
+  '--stub',
 ]);
-const BOOL_FLAGS = new Set(['--selftest', '--redact-summary', '--help', '-h']);
+const BOOL_FLAGS = new Set(['--selftest', '--redact-summary', '--strict', '--skip-cli-parity', '--help', '-h']);
 
 function validateCliArgs(args: readonly string[]): void {
   for (let i = 0; i < args.length; i++) {
@@ -140,18 +152,93 @@ async function main(): Promise<void> {
   const args = process.argv.slice(2);
   validateCliArgs(args);
   if (args.includes('--help') || args.includes('-h')) {
-    console.log('Usage: bun eval/suites/directness-correctness/cli.ts --selftest | --validate-pack <file> | --mode synthetic|release-check ...');
+    console.log('Usage: bun eval/suites/directness-correctness/cli.ts --selftest | --validate-pack <file> | --mode synthetic|release-check|keyword-control ...');
     return;
   }
   const jsonOut = flagVal(args, '--json-out');
   const mdOut = flagVal(args, '--md-out');
+  const requestedMode = flagVal(args, '--mode');
+  if (requestedMode !== undefined && requestedMode !== 'synthetic' && requestedMode !== 'release-check' && requestedMode !== 'keyword-control') {
+    throw new Error(`Unknown --mode value: ${requestedMode} (expected synthetic, release-check, or keyword-control)`);
+  }
+  if (requestedMode !== 'keyword-control') {
+    for (const kwOnly of ['--strict', '--stub', '--skip-cli-parity']) {
+      if (args.includes(kwOnly)) {
+        throw new Error(`Flag ${kwOnly} is only supported with --mode keyword-control`);
+      }
+    }
+  }
 
   if (args.includes('--selftest')) {
-    const res = runDirectnessCorrectnessSelftest();
-    const out = JSON.stringify(res, null, 2) + '\n';
+    if (requestedMode === 'keyword-control') {
+      const kwRes = await runKeywordControlSelftest();
+      const out = JSON.stringify(kwRes, null, 2) + '\n';
+      if (jsonOut) writeOut(jsonOut, out);
+      process.stdout.write(out);
+      if (!kwRes.ok) process.exit(1);
+      return;
+    }
+    const baseRes = runDirectnessCorrectnessSelftest();
+    const out = JSON.stringify(baseRes, null, 2) + '\n';
     if (jsonOut) writeOut(jsonOut, out);
     process.stdout.write(out);
-    if (!res.ok) process.exit(1);
+    if (!baseRes.ok) process.exit(1);
+    return;
+  }
+
+  if (requestedMode === 'keyword-control') {
+    const incompatibleKwFlags = ['--pack', '--redact-summary', '--baseline', '--answers', '--install-path', '--from-gbrain-bin', '--existing-brain-home', '--validate-pack'];
+    for (const bad of incompatibleKwFlags) {
+      if (args.includes(bad)) {
+        throw new Error(`Flag ${bad} is not supported with --mode keyword-control`);
+      }
+    }
+    const gbrainBin = flagVal(args, '--gbrain-bin');
+    const stubKind = flagVal(args, '--stub');
+    const strict = args.includes('--strict');
+    const skipCliParity = args.includes('--skip-cli-parity');
+    const workDir = flagVal(args, '--work-dir');
+    if (Boolean(gbrainBin) === Boolean(stubKind)) {
+      throw new Error('--mode keyword-control requires exactly one of --gbrain-bin <path> or --stub chunk-only|title-prefix');
+    }
+    if (strict && skipCliParity && gbrainBin) {
+      throw new Error('--strict cannot be combined with --skip-cli-parity on a live --gbrain-bin run');
+    }
+    const fixture = buildKeywordControlFixture();
+    let retriever;
+    if (stubKind) {
+      if (stubKind !== 'chunk-only' && stubKind !== 'title-prefix') {
+        throw new Error(`--stub must be chunk-only or title-prefix (got ${stubKind})`);
+      }
+      retriever = createInMemoryKeywordStub(fixture, {
+        enableTitlePrefixArm: stubKind === 'title-prefix',
+        dropAbsentTypeFilter: stubKind === 'chunk-only',
+      });
+    } else {
+      retriever = await openLiveGbrainKeywordRetriever({
+        gbrainBin: gbrainBin!,
+        fixture,
+        workDir,
+      });
+    }
+    let report;
+    try {
+      report = await runKeywordControlSuite({
+        retriever,
+        fixture,
+        strict,
+        skipCliParity,
+      });
+    } finally {
+      await retriever.close?.();
+    }
+    const jsonText = JSON.stringify(report, null, 2) + '\n';
+    const mdText = formatKeywordControlMarkdown(report);
+    if (jsonOut) writeOut(jsonOut, jsonText);
+    if (mdOut) writeOut(mdOut, mdText);
+    if (!jsonOut) process.stdout.write(jsonText);
+    else process.stdout.write(mdText);
+    if (!report.overall_passed) process.exit(1);
     return;
   }
 
@@ -252,7 +339,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.error('Usage: bun eval/suites/directness-correctness/cli.ts --selftest | --validate-pack <file> | --mode synthetic|release-check ...');
+  console.error('Usage: bun eval/suites/directness-correctness/cli.ts --selftest | --validate-pack <file> | --mode synthetic|release-check|keyword-control ...');
   process.exit(2);
 }
 

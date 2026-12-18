@@ -148,6 +148,36 @@ Clean-room synthetic example of a minimal private opt-in pack:
 }
 ```
 
+## Separated keyword and title-prefix control (`--mode keyword-control`)
+
+[keyword-control.ts](keyword-control.ts) provides a strictly separated, keyless clean-room synthetic control for `gbrain search --match keyword` candidate selection.
+
+- **Separation lock:** Keyword/title-prefix candidate-selection control is strictly separated from the genuine 100-question Directness and Correctness answer evaluation and is never merged or averaged into it. Passing this control does NOT constitute a successful genuine answer evaluation.
+- **Target surface:** `gbrain search --match keyword` (MCP stdio `gbrain serve --surface full --access read-only` plus CLI `--as` parity, using verified flags `--source-id`, `--source-ids`, `--types`, `--since`, `--until`, and `--min-trust`; singular `--type` is verified rejected).
+- **4-axis evidence rubric:**
+  1. **Candidate discovery:** 4 title-only target pages whose title-phrase tokens have zero occurrences in body or chunks, surrounded by title-matching decoys across isolation classes.
+  2. **Truncation resistance:** 310 recurring-title pages (`Weekly Platform Sync`) with tiered body term frequency placing target documents past unconstrained ranks 67, 244, and 287.
+  3. **Isolation:** 5-dimension filter binding (source, present and absent type including the `reconcileTypeFilter` absent-type drop regression, date range, `visibility: private` and `readable_by` ACLs, `min_trust`) plus content-sanity quarantined, soft-deleted, archived-source, and private facts-fence held records.
+  4. **Answer correctness:** Unchanged [scorer.ts](scorer.ts) `scoreAnswer()` grades answer, date, section, and citation strictly from naturally retrieved candidates with an enforced zero-gold-injection choke point. Candidate recall and rank are reported strictly separately from final answer quality in both JSON and Markdown.
+
+```bash
+# Run the 7-check planted-bug keyword-control self-test
+bun eval/suites/directness-correctness/cli.ts --mode keyword-control --selftest
+
+# Baseline reporting mode (exits 0 when zero gold-injection and zero present-filter/visibility/held leaks hold)
+bun eval/suites/directness-correctness/cli.ts \
+  --mode keyword-control \
+  --gbrain-bin /path/to/gbrain \
+  --json-out eval/reports/dc-keyword-control.json \
+  --md-out eval/reports/dc-keyword-control.md
+
+# Strict release gate mode (requires 100% pass across all 4 axes, 0 leaks including absent-type, and all CLI parity checks)
+bun eval/suites/directness-correctness/cli.ts \
+  --mode keyword-control \
+  --gbrain-bin /path/to/gbrain \
+  --strict
+```
+
 ## CI and nightly integration
 
 - **CI validation:** [validate-data.ts](../../runner/validate-data.ts) checks dataset schema, 100-question stratified counts, pinned SHA-256 digest, clean-room hygiene, gold baseline pass, and absence of any `.json` private pack on disk under `eval/suites/directness-correctness/` on every `bun run validate`.
@@ -155,6 +185,10 @@ Clean-room synthetic example of a minimal private opt-in pack:
 - **Nightly keyless check:** Registered in [eval/runner/nightly/select-devset.ts](../../runner/nightly/select-devset.ts) and [eval/runner/nightly/run.ts](../../runner/nightly/run.ts) (`TIERS.nightly`) as `directness-correctness`, running `--selftest` and `--mode release-check --install-path fresh` against the nightly `gbrain` overlay under strict `keylessEnv` isolation.
 
 ## Changelog
+
+### 2026-12-18: Add separated clean-room synthetic keyword and title-prefix candidate-selection control (GST-6987)
+
+Added [keyword-control.ts](keyword-control.ts) and `--mode keyword-control` (`--strict`, `--selftest`, `--stub`) in [cli.ts](cli.ts) to test `gbrain search --match keyword` across 4 axes (title-only zero-body-overlap candidate discovery, 310-page recurring-title truncation past ranks 67/244/287, 5-dimension plus held and absent-type isolation across MCP and CLI parity, and independent unchanged `scorer.ts` answer verification with zero gold injection) while remaining strictly separated from the genuine 100-question Directness and Correctness answer evaluation.
 
 ### 2026-12-15: Add portable 100-question Directness and Correctness benchmark and private opt-in pack contract
 
