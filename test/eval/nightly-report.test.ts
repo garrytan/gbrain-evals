@@ -72,6 +72,13 @@ describe('the diff against an earlier night', () => {
     expect(c.suites[0]).toMatchObject({ suite: 'suite-a', compared: true, pass_diff: { mean: -0.3, items: 20 } });
   });
 
+  test('a suite with the same digest but no item scored on both nights is not compared, with the counts', () => {
+    const tonight = { manifest: manifest([{ id: 'suite-a' }]), rows: trials(Array(20).fill(3)).map(r => ({ ...r, item: `other-${r.item}` })) };
+    const c = compareNights(tonight, previous, 'previous');
+    expect(c.suites[0]).toMatchObject({ suite: 'suite-a', compared: false, reason: expect.stringMatching(/^no item scored on both nights \(20 tonight, 20 on .*, 0 paired\)$/) });
+    expect(c.flags.filter(f => f.kind === 'pass_rate' || f.kind === 'strong_flip')).toEqual([]);
+  });
+
   test('against a stable leg run at fewer trials, items compare at pass^1 over all trials and no strong flip is filed; equal trials still flip', () => {
     const stable = { manifest: manifest([{ id: 'suite-a', k: 1 }], { night: '2026-11-09', ref: 'stable', sha: 'e'.repeat(40) }), rows: trials(Array(20).fill(1), 1) };
     const master = { manifest: manifest([{ id: 'suite-a' }]), rows: trials([...Array(14).fill(3), ...Array(6).fill(0)], 3, { cost_usd: null }) };
