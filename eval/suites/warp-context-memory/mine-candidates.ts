@@ -57,8 +57,26 @@ export class CandidateInputError extends Error {
  * Prevents lexical `..` collapse past symlinked directories and catches
  * symlink loops fail-closed (> 40 hops).
  */
+function lstatAllowMissing(p: string, contextLabel: string): ReturnType<typeof lstatSync> | null {
+  try {
+    return lstatSync(p);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') {
+      return null;
+    }
+    throw new CandidateOutputBoundaryError(
+      `Unable to validate ${contextLabel} path (${code ?? 'ERR'}): ${p}`,
+    );
+  }
+}
+
 function canonicalizePathWithAncestors(targetPath: string): string {
-  const splitSegs = (p: string): string[] => p.split(/[/\\]+/).filter(Boolean);
+  if (targetPath.includes('\0')) {
+    throw new CandidateOutputBoundaryError('Refusing path containing NUL byte');
+  }
+  const splitSegs = (p: string): string[] =>
+    (sep === '/' ? p.split('/') : p.split(/[/\\]+/)).filter(Boolean);
   const resolved: string[] = isAbsolute(targetPath)
     ? []
     : splitSegs(realpathSync.native(process.cwd()));
@@ -73,12 +91,7 @@ function canonicalizePathWithAncestors(targetPath: string): string {
       continue;
     }
     const candidate = sep + [...resolved, seg].join(sep);
-    let st: ReturnType<typeof lstatSync> | null = null;
-    try {
-      st = lstatSync(candidate);
-    } catch {
-      st = null;
-    }
+    const st = lstatAllowMissing(candidate, 'candidate-output');
     if (st?.isSymbolicLink()) {
       hops++;
       if (hops > 40) {
@@ -93,7 +106,22 @@ function canonicalizePathWithAncestors(targetPath: string): string {
       queue.unshift(...splitSegs(linkTarget));
       continue;
     }
-    resolved.push(seg);
+    if (st) {
+      try {
+        resolved.splice(0, resolved.length, ...splitSegs(realpathSync.native(candidate)));
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT' || code === 'ENOTDIR') {
+          resolved.push(seg);
+        } else {
+          throw new CandidateOutputBoundaryError(
+            `Unable to canonicalize path (${code ?? 'ERR'}): ${candidate}`,
+          );
+        }
+      }
+    } else {
+      resolved.push(seg);
+    }
   }
   return sep + resolved.join(sep);
 }
@@ -605,16 +633,18 @@ export function renderCandidatesMarkdown(pool: WarpCandidatePool): string {
 }
 
 function assertOutputFileSafe(filePath: string, repoRoot: string): void {
-  let st: ReturnType<typeof lstatSync> | null = null;
-  try {
-    st = lstatSync(filePath);
-  } catch {
-    st = null;
-  }
-  if (st?.isSymbolicLink()) {
-    throw new CandidateOutputBoundaryError(
-      `Refusing to write candidate pool through symlinked output file: ${filePath}`,
-    );
+  const st = lstatAllowMissing(filePath, 'output-file');
+  if (st) {
+    if (st.isSymbolicLink()) {
+      throw new CandidateOutputBoundaryError(
+        `Refusing to write candidate pool through symlinked output file: ${filePath}`,
+      );
+    }
+    if (!st.isFile() || st.nlink > 1) {
+      throw new CandidateOutputBoundaryError(
+        `Refusing to overwrite non-regular or multi-linked output file (nlink=${st.nlink}): ${filePath}`,
+      );
+    }
   }
   assertOutDirOutsideRepo(filePath, repoRoot);
 }

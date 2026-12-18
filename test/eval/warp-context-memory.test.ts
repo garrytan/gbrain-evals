@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { configureGateway, isAvailable, resetGateway } from 'gbrain/ai/gateway';
@@ -252,6 +252,27 @@ describe('WARP-285329 adapted candidate miner', () => {
       const emptyPool = mineCandidatesFromPrs([], { sourceRepos: [], windowDays: 30, nowIso: '2026-12-18T00:00:00Z' });
       expect(() => writeCandidatePool(emptyPool, safeOut, fakeRepo)).toThrow(CandidateOutputBoundaryError);
       expect(existsSync(leaked)).toBe(false);
+
+      // Symlink cycle must fail closed on hop limit
+      const loopA = join(tmpDir, 'loop-a');
+      const loopB = join(tmpDir, 'loop-b');
+      symlinkSync(loopB, loopA);
+      symlinkSync(loopA, loopB);
+      expect(() => assertOutDirOutsideRepo(loopA, fakeRepo)).toThrow(CandidateOutputBoundaryError);
+
+      // POSIX backslash literal inside repo and NUL-byte paths must fail closed
+      expect(() => assertOutDirOutsideRepo(join(fakeRepo, 'a\\..\\..'), fakeRepo)).toThrow(
+        CandidateOutputBoundaryError,
+      );
+      expect(() => assertOutDirOutsideRepo('/tmp/bad\0path', fakeRepo)).toThrow(CandidateOutputBoundaryError);
+
+      // Pre-existing hard link in outside dir pointing to an in-repo file must fail closed
+      const hardOut = join(tmpDir, 'hard-out');
+      mkdirSync(hardOut, { recursive: true });
+      const inRepoTarget = join(fakeRepo, 'tracked.txt');
+      writeFileSync(inRepoTarget, 'original', 'utf8');
+      linkSync(inRepoTarget, join(hardOut, 'candidates.json'));
+      expect(() => writeCandidatePool(emptyPool, hardOut, fakeRepo)).toThrow(CandidateOutputBoundaryError);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }
