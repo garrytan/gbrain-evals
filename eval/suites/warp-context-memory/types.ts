@@ -48,11 +48,12 @@ export const EVIDENCE_SCOPE_EXTERNAL_LIVE = {
     'pre_task_revision_pinning_and_temporal_cutoff_enforcement',
     'w1_future_artifact_rejection_verified_in_pglite',
     'real_pglite_gbrain_indexing_retrieval_precision_recall_and_payload_accounting',
-    'frozen_hidden_behavioral_grading_on_external_trajectories',
+    'frozen_hidden_check_scoring_on_submitted_signals_until_diff_extractor_wired',
     'blind_judge_packet_treatment_identity_leakage_rejection',
     'matched_task_model_budget_invariants_and_three_bucket_cost_accounting',
   ],
   not_proven_requires_paid_live_llm: [
+    'automated_diff_to_signal_extraction_from_raw_patches',
     'cross_family_llm_as_a_judge_qualitative_rubric_calibration_until_panel_scored',
   ],
 };
@@ -283,11 +284,20 @@ export interface WarpBenchmarkTask {
 }
 
 /**
- * Oracle-free prompt view exposed to candidate synthesis: omits hidden_checks
- * and hidden_checks_seal_sha256 at compile time so candidate generation can
- * never read the grading oracle.
+ * Oracle-free, unretrieved-channel-free prompt view exposed to candidate synthesis:
+ * omits hidden_checks, seal, W1 future artifact, and all unretrieved document corpora
+ * at compile time so candidate generation sees only the task prompt + retrieved PGLite docs.
  */
-export type KeylessTaskPromptView = Omit<WarpBenchmarkTask, 'hidden_checks' | 'hidden_checks_seal_sha256'>;
+export type KeylessTaskPromptView = Omit<
+  WarpBenchmarkTask,
+  | 'hidden_checks'
+  | 'hidden_checks_seal_sha256'
+  | 'w1_future_artifact'
+  | 'repo_snapshot_docs'
+  | 'prior_discussion_docs'
+  | 'distilled_lesson_docs'
+  | 'negative_context_docs'
+>;
 
 export interface MatchedArmEnvelope {
   matched_task_id: string;
@@ -492,6 +502,7 @@ export interface FactoryBundleConfig {
   group: 'baseline' | 'one_at_a_time_removal' | 'promising_interaction';
   description: string;
   spec: boolean;
+  distractor_filter: boolean;
   research: boolean;
   second_reviewer: boolean;
   self_review: boolean;

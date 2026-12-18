@@ -144,8 +144,21 @@ export function assertOutDirOutsideRepo(outDir: string, repoRoot: string): strin
   return canonOut;
 }
 
+export function isRevertPr(title: string): boolean {
+  const trimmed = title.trim();
+  return (
+    /^(?:[a-z]+(?:\([^)]*\))?!?\s*:\s*)?revert\b/i.test(trimmed) ||
+    /\brevert(?:s|ing)?\s+(?:["'(#]|pr\b)/i.test(trimmed)
+  );
+}
+
+export function isCherryPickPr(title: string): boolean {
+  return /^(?:[a-z]+(?:\([^)]*\))?!?\s*:\s*)?cherry[- ]?pick\b/i.test(title.trim());
+}
+
+/** @deprecated Prefer isRevertPr / isCherryPickPr for separate handling. */
 export function isRevertOrCherryPickPr(title: string): boolean {
-  return /^(?:revert\b|cherry[- ]?pick\b)/i.test(title.trim()) || /\brevert\s+["'(]/i.test(title);
+  return isRevertPr(title) || isCherryPickPr(title);
 }
 
 export function isMarkdownSkillPath(filePath: string): boolean {
@@ -249,7 +262,9 @@ function summarizeProblem(pr: RawGitHubPr, additions: readonly WarpAdditionKind[
     return `Resolve the underlying issue behind closed unmerged PR #${pr.number} ("${cleanTitle}") without repeating the abandoned approach.`;
   }
   if (additions.includes('deletion_win')) {
-    return `Simplify the codebase with a net-negative diff (-${pr.deletions}/+${pr.additions} LOC) for "${cleanTitle}".`;
+    const del = Number.isFinite(pr.deletions) ? pr.deletions : 0;
+    const add = Number.isFinite(pr.additions) ? pr.additions : 0;
+    return `Simplify the codebase with a net-negative diff (-${del}/+${add} LOC) for "${cleanTitle}".`;
   }
   if (additions.includes('markdown_skill')) {
     return `Update operational Markdown skill guidance while preserving behavioral invariants for "${cleanTitle}".`;
@@ -257,7 +272,8 @@ function summarizeProblem(pr: RawGitHubPr, additions: readonly WarpAdditionKind[
   if (additions.includes('ci_workflow')) {
     return `Fix or harden CI workflow checks without introducing false regressions for "${cleanTitle}".`;
   }
-  return `Resolve the engineering task addressed by "${cleanTitle}" starting from pinned pre-task revision ${pr.baseRefOid.slice(0, 12)}.`;
+  const revShort = typeof pr.baseRefOid === 'string' ? pr.baseRefOid.slice(0, 12) : 'unknown';
+  return `Resolve the engineering task addressed by "${cleanTitle}" starting from pinned pre-task revision ${revShort}.`;
 }
 
 export interface MineCandidatesOptions {
@@ -297,12 +313,19 @@ export function mineCandidatesFromPrs(
   const excluded: Array<{ pr: string; title: string; reason: string }> = [];
 
   for (const pr of uniquePrs) {
+    if (typeof pr.title !== 'string' || typeof pr.state !== 'string' || typeof pr.createdAt !== 'string') {
+      excluded.push({ pr: String(pr.url ?? ''), title: String(pr.title ?? ''), reason: 'malformed-pr-record' });
+      continue;
+    }
     const repo = pr.repo ?? inferRepoFromUrl(pr.url);
-    const paths = (pr.files ?? []).map(f => f.path);
+    const paths = (pr.files ?? []).filter(f => f && typeof f.path === 'string').map(f => f.path);
     const titleLow = pr.title.toLowerCase();
     const bodyLow = (pr.body ?? '').toLowerCase();
-    const totalLines = (pr.additions ?? 0) + (pr.deletions ?? 0);
-    const netLoc = (pr.additions ?? 0) - (pr.deletions ?? 0);
+    const additions = Number.isFinite(pr.additions) ? pr.additions : 0;
+    const deletions = Number.isFinite(pr.deletions) ? pr.deletions : 0;
+    const changedFiles = Number.isFinite(pr.changedFiles) ? pr.changedFiles : paths.length;
+    const totalLines = additions + deletions;
+    const netLoc = additions - deletions;
 
     const prState: PrOutcomeState = pr.mergedAt
       ? 'merged'
@@ -312,7 +335,7 @@ export function mineCandidatesFromPrs(
 
     const activityTs = pr.mergedAt ?? pr.closedAt ?? pr.createdAt;
     const activityMs = Date.parse(activityTs);
-    if (!Number.isFinite(activityMs) || activityMs < windowStartMs) {
+    if (!Number.isFinite(activityMs) || activityMs < windowStartMs || activityMs > nowMs) {
       excluded.push({ pr: pr.url, title: pr.title, reason: 'outside-window' });
       continue;
     }
@@ -334,9 +357,10 @@ export function mineCandidatesFromPrs(
       continue;
     }
 
-    const isRevert = isRevertOrCherryPickPr(pr.title);
+    const isRevert = isRevertPr(pr.title);
+    const isCherryPick = !isRevert && isCherryPickPr(pr.title);
 
-    if (!isRevert && totalLines > 2000 && !(netLoc < 0 && pr.additions < 400)) {
+    if (!isRevert && totalLines > 2000 && !(netLoc < 0 && additions < 400)) {
       excluded.push({ pr: pr.url, title: pr.title, reason: 'too-large-over-2000-lines' });
       continue;
     }
@@ -364,8 +388,8 @@ export function mineCandidatesFromPrs(
       if (paths.some(isCiWorkflowPath)) {
         warpAdditions.push('ci_workflow');
       }
-      // Genuine non-revert deletion wins ONLY (reverts are strictly excluded from deletion_win)
-      if (prState === 'merged' && pr.deletions > pr.additions && pr.deletions >= 10) {
+      // Genuine non-revert, non-cherry-pick deletion wins ONLY
+      if (!isCherryPick && prState === 'merged' && deletions > additions && deletions >= 10) {
         warpAdditions.push('deletion_win');
       }
       const isNoopCandidate =
@@ -411,7 +435,7 @@ export function mineCandidatesFromPrs(
     if (warpAdditions.includes('justified_noop')) flags.push('noop-candidate-needs-human-verification');
 
     let tier: DifficultyTier = 'medium';
-    if (pr.changedFiles <= 3 && totalLines <= 100 && areas.size === 1 && !areas.has('data-migration')) {
+    if (changedFiles <= 3 && totalLines <= 100 && areas.size === 1 && !areas.has('data-migration')) {
       tier = 'easy';
     } else if (areas.size >= 3 || totalLines > 400 || areas.has('data-migration')) {
       tier = 'hard';
@@ -452,14 +476,14 @@ export function mineCandidatesFromPrs(
       merged_at: pr.mergedAt,
       closed_at: pr.closedAt,
       author: pr.author?.login ?? 'unknown',
-      pre_task_rev: pr.baseRefOid,
+      pre_task_rev: typeof pr.baseRefOid === 'string' ? pr.baseRefOid : '',
       pre_task_ts: preTaskTs,
       merge_sha: pr.mergeCommit?.oid ?? null,
-      head_ref: pr.headRefName,
+      head_ref: typeof pr.headRefName === 'string' ? pr.headRefName : '',
       size: {
-        files: pr.changedFiles,
-        additions: pr.additions,
-        deletions: pr.deletions,
+        files: changedFiles,
+        additions,
+        deletions,
         net_loc: netLoc,
       },
       areas: [...areas].sort(),
@@ -695,6 +719,12 @@ export function loadPrJsonFiles(files: readonly string[]): RawGitHubPr[] {
     if (!Array.isArray(parsed)) {
       throw new CandidateInputError(`Candidate input file ${f} must contain a JSON array of PRs`);
     }
+    for (let idx = 0; idx < parsed.length; idx++) {
+      const item = parsed[idx];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new CandidateInputError(`Candidate input file ${f} contains non-object PR entry at index ${idx}`);
+      }
+    }
     out.push(...(parsed as RawGitHubPr[]));
   }
   return out;
@@ -711,8 +741,17 @@ export function fetchReadOnlyPrMetadata(
   if (opts.search) searchParts.push(opts.search);
   if (opts.windowDays && Number.isFinite(opts.windowDays) && opts.windowDays > 0) {
     const nowMs = Date.parse(opts.nowIso ?? new Date().toISOString());
+    if (!Number.isFinite(nowMs)) {
+      throw new CandidateInputError(`Invalid nowIso timestamp: ${String(opts.nowIso)}`);
+    }
     const sinceDate = new Date(nowMs - opts.windowDays * 86_400_000).toISOString().slice(0, 10);
-    searchParts.push(opts.state === 'merged' ? `merged:>=${sinceDate}` : `created:>=${sinceDate}`);
+    const qualifier = opts.state === 'merged' ? 'merged' : opts.state === 'closed' ? 'closed' : 'created';
+    if (opts.nowIso) {
+      const untilDate = new Date(nowMs).toISOString().slice(0, 10);
+      searchParts.push(`${qualifier}:${sinceDate}..${untilDate}`);
+    } else {
+      searchParts.push(`${qualifier}:>=${sinceDate}`);
+    }
   }
   const args = [
     'pr',

@@ -55,8 +55,9 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
   {
     arm: 'full_factory',
     group: 'baseline',
-    description: 'Full factory bundle: spec + repo research + independent second reviewer + pre-task memory (discussions + distilled lessons) + captain coordination.',
+    description: 'Full factory bundle: spec + distractor filter + repo research + independent second reviewer + pre-task memory (discussions + distilled lessons) + captain coordination.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: true,
     self_review: false,
@@ -66,8 +67,9 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
   {
     arm: 'minus_spec',
     group: 'one_at_a_time_removal',
-    description: 'One-at-a-time removal (-spec): drops upfront spec acceptance criteria while keeping research, second reviewer, memory, and captain.',
+    description: 'One-at-a-time removal (-spec): drops upfront spec acceptance criteria and distractor filtering while keeping research, second reviewer, memory, and captain.',
     spec: false,
+    distractor_filter: false,
     research: true,
     second_reviewer: true,
     self_review: false,
@@ -79,6 +81,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'one_at_a_time_removal',
     description: 'One-at-a-time removal (-research): skips repo-wide code lookup while keeping spec, second reviewer, memory, and captain.',
     spec: true,
+    distractor_filter: true,
     research: false,
     second_reviewer: true,
     self_review: false,
@@ -90,6 +93,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'one_at_a_time_removal',
     description: 'One-at-a-time removal (-second_reviewer): drops independent reviewer pass while keeping spec, research, memory, and captain.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: false,
     self_review: false,
@@ -101,6 +105,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'one_at_a_time_removal',
     description: 'One-at-a-time removal (-memory): removes pre-task discussions and distilled lessons (pinned repo snapshot only).',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: true,
     self_review: false,
@@ -112,6 +117,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'one_at_a_time_removal',
     description: 'One-at-a-time removal (-captain): drops captain steer/scope coordination, raising escalation interventions.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: true,
     self_review: false,
@@ -123,6 +129,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'promising_interaction',
     description: 'Interaction cell (distilled_lessons + self_review): pairs compact distilled lessons with single-window self-introspection instead of second reviewer.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: false,
     self_review: true,
@@ -134,6 +141,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'promising_interaction',
     description: 'Interaction cell (memory - research): tests whether pre-task memory alone compensates when repo-wide research is disabled.',
     spec: true,
+    distractor_filter: true,
     research: false,
     second_reviewer: false,
     self_review: false,
@@ -145,6 +153,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'promising_interaction',
     description: 'Interaction cell (stale_lesson_control + second_reviewer): tests whether independent repo-grounded second review suppresses stale superseded directives in the deterministic simulation.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: true,
     self_review: false,
@@ -154,8 +163,9 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
   {
     arm: 'irrelevant_plus_spec_guard',
     group: 'promising_interaction',
-    description: 'Interaction cell (irrelevant_context_control + spec_guard): tests whether upfront spec acceptance criteria contain irrelevant distractor context inflation.',
+    description: 'Interaction cell (irrelevant_context_control + spec_guard): tests whether upfront spec acceptance criteria and distractor filtering suppress irrelevant context contamination and complexity bloat.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: false,
     self_review: false,
@@ -167,6 +177,7 @@ export const FACTORY_BUNDLE_CONFIGS: readonly FactoryBundleConfig[] = [
     group: 'promising_interaction',
     description: 'Interaction cell (misleading_context_control + second_reviewer): tests whether independent repo-grounded second review suppresses actively misleading directives in the deterministic simulation.',
     spec: true,
+    distractor_filter: true,
     research: true,
     second_reviewer: true,
     self_review: false,
@@ -215,6 +226,19 @@ const ALL_NEGATIVE_CLASSES: readonly NegativeContextClass[] = [
  */
 export async function runPairedAblationMatrix(opts: RunAblationOptions): Promise<AblationMatrixReport> {
   const tasks = opts.tasks ? [...opts.tasks] : getWarpTasks(opts.stage);
+  const allowedAblationArms = new Set<string>(FACTORY_ABLATION_ARMS);
+  if (opts.arms) {
+    const seen = new Set<string>();
+    for (const arm of opts.arms) {
+      if (!allowedAblationArms.has(arm)) {
+        throw new Stage4GateError(`Unknown ablation arm in opts.arms: ${String(arm)}`);
+      }
+      if (seen.has(arm)) {
+        throw new Stage4GateError(`Duplicate ablation arm in opts.arms: ${arm}`);
+      }
+      seen.add(arm);
+    }
+  }
   const armFilter = opts.arms ? new Set<FactoryAblationArmId>(opts.arms) : new Set<FactoryAblationArmId>(FACTORY_ABLATION_ARMS);
   const configs = FACTORY_BUNDLE_CONFIGS.filter(c => armFilter.has(c.arm));
   if (tasks.length === 0 || configs.length === 0) {
@@ -265,6 +289,7 @@ export async function runPairedAblationMatrix(opts: RunAblationOptions): Promise
           const docs = selectBundleDocs(task, cfg);
           const policy: KeylessAgentPolicy = {
             spec: cfg.spec,
+            distractor_filter: cfg.distractor_filter,
             research: cfg.research,
             second_reviewer: cfg.second_reviewer,
             self_review: cfg.self_review,

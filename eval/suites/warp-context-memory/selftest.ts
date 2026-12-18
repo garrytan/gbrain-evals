@@ -127,23 +127,33 @@ export async function runWarpContextMemorySelftest(): Promise<WarpSelftestReport
           : `stale trial failed detection: poisoned=${staleTrial.stale_lesson_poisoned}, direction=${staleTrial.outcome_direction}`,
       );
 
-      // 4. Irrelevant distractor context bloats payload and reduces retrieval precision
+      // 4. Irrelevant distractor context bloats payload, reduces precision, triggers irrelevant_distractor, and distractor_filter suppresses it
       const irrelTrial = await runSingleTrialOnPglite(
         session,
         defectTask,
         'irrelevant_context_control',
         selectArmDocuments(defectTask, 'irrelevant_context_control'),
       );
+      const irrelGuarded = await runSingleTrialOnPglite(
+        session,
+        defectTask,
+        'irrelevant_plus_spec_guard',
+        selectArmDocuments(defectTask, 'irrelevant_context_control'),
+        { policy: { spec: true, distractor_filter: true, research: true, second_reviewer: false, self_review: false, captain: true } },
+      );
       const irrelOk =
         irrelTrial.context_payload_bytes > guarded.context_payload_bytes &&
         irrelTrial.retrieval_precision < guarded.retrieval_precision &&
+        irrelTrial.negative_context_poisoned_by.includes('irrelevant_distractor') &&
+        !irrelGuarded.negative_context_poisoned_by.includes('irrelevant_distractor') &&
+        irrelGuarded.complexity < irrelTrial.complexity &&
         irrelTrial.retrieved_items.some(i => i.relevance_class === 'irrelevant_distractor' && !i.relevant_to_task);
       record(
         'irrelevant_context_payload_bloat_and_precision_drop',
         irrelOk,
         irrelOk
-          ? `payload grew ${guarded.context_payload_bytes}B -> ${irrelTrial.context_payload_bytes}B; precision dropped ${guarded.retrieval_precision} -> ${irrelTrial.retrieval_precision}`
-          : 'irrelevant trial did not dilute precision/payload as expected',
+          ? `payload grew ${guarded.context_payload_bytes}B -> ${irrelTrial.context_payload_bytes}B; precision dropped ${guarded.retrieval_precision} -> ${irrelTrial.retrieval_precision}; irrelevant_distractor triggered unguarded and suppressed by spec_guard (complexity ${irrelTrial.complexity} -> ${irrelGuarded.complexity})`
+          : 'irrelevant trial did not dilute precision/payload or demonstrate spec_guard mitigation as expected',
       );
 
       // 5. Actively misleading context triggers contamination and clean churn on no-op

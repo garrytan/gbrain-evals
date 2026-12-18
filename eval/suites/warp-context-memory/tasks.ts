@@ -1295,10 +1295,10 @@ const BLUEPRINTS: readonly TaskBlueprint[] = [
 export const WARP_BENCHMARK_TASKS: readonly WarpBenchmarkTask[] = BLUEPRINTS.map(materializeTask);
 
 export function getWarpTasks(stage: 'pilot' | 'full'): WarpBenchmarkTask[] {
-  if (stage === 'pilot') {
-    return WARP_BENCHMARK_TASKS.filter(t => t.pilot_included);
-  }
-  return [...WARP_BENCHMARK_TASKS];
+  const selected = stage === 'pilot'
+    ? WARP_BENCHMARK_TASKS.filter(t => t.pilot_included)
+    : WARP_BENCHMARK_TASKS;
+  return selected.map(t => structuredClone(t));
 }
 
 /**

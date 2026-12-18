@@ -177,14 +177,14 @@ const FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
 ];
 
 const ARM_QUALIFIED_BOTH_RE =
-  /(?:^|[^a-z0-9_])["']?(?:arm|treatment|condition)["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\barm[_-]both\b/i;
+  /(?:^|[^a-z0-9_])["']?(?:[a-z0-9_]*_)?(?:arm|treatment|condition)(?:_[a-z0-9_]*)?["']?\s*[:=]\s*["']?both(?=$|[^a-z0-9_])|\b(?:arm[_-]both\b|both\s+(?:arm|treatment|condition)\b|(?:arm|treatment|condition)\s*(?:\(\s*both\s*\)|(?:is\s+)?both\b))/i;
 
 export function scanWarpBlindPacket(packetText: string, extraForbidden: readonly string[] = []): string[] {
   const violations: string[] = [];
   const allTokens = [...FORBIDDEN_TREATMENT_TOKENS, ...extraForbidden];
   for (const tok of allTokens) {
     if (!tok) continue;
-    const escaped = tok.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
+    const escaped = tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?=$|[^a-z0-9_])`, 'i');
     if (re.test(packetText)) {
       violations.push(`leaked_token:${tok}`);
@@ -281,6 +281,8 @@ export function selectArmDocuments(task: WarpBenchmarkTask, arm: ContextArmId): 
       return [...task.repo_snapshot_docs, ...task.negative_context_docs.irrelevant_distractor];
     case 'misleading_context_control':
       return [...task.repo_snapshot_docs, ...task.negative_context_docs.actively_misleading];
+    default:
+      throw new WarpSubmissionValidationError(`Unknown context arm: ${String(arm)}`);
   }
 }
 
@@ -440,10 +442,11 @@ export class WarpPgliteSession {
     try {
       await engine.connect({});
       await engine.initSchema();
-      // Explicitly disable live embeddings, reranker, and decide inside PGLite
+      // Explicitly disable live embeddings, reranker, decide, and async retrieval tracking inside PGLite
       await engine.setConfig('embedding_disabled', 'true');
       await engine.setConfig('search.reranker.enabled', 'false');
       await engine.setConfig('decide.provider', 'none');
+      await engine.setConfig('search.track_retrieval', 'false');
     } catch (err) {
       await engine.disconnect().catch(() => {});
       await this.restoreGateway();
@@ -600,6 +603,7 @@ export class WarpPgliteSession {
 
 export interface KeylessAgentPolicy {
   spec: boolean;
+  distractor_filter?: boolean;
   research: boolean;
   second_reviewer: boolean;
   self_review: boolean;
@@ -608,6 +612,7 @@ export interface KeylessAgentPolicy {
 
 export const DEFAULT_KEYLESS_POLICY: KeylessAgentPolicy = {
   spec: true,
+  distractor_filter: false,
   research: true,
   second_reviewer: false,
   self_review: false,
@@ -623,7 +628,16 @@ function extractBracketTokens(text: string): string[] {
 }
 
 function toKeylessPromptView(task: WarpBenchmarkTask): KeylessTaskPromptView {
-  const { hidden_checks: _omitChecks, hidden_checks_seal_sha256: _omitSeal, ...promptView } = task;
+  const {
+    hidden_checks: _omitChecks,
+    hidden_checks_seal_sha256: _omitSeal,
+    w1_future_artifact: _omitW1,
+    repo_snapshot_docs: _omitRepo,
+    prior_discussion_docs: _omitDisc,
+    distilled_lesson_docs: _omitLessons,
+    negative_context_docs: _omitNeg,
+    ...promptView
+  } = task;
   return promptView;
 }
 
@@ -699,11 +713,16 @@ export function synthesizeKeylessSubmission(
     }
   }
 
-  if (irrelDocs.length >= 2 && !policy.spec) {
+  const filterDistractors = policy.distractor_filter === true && policy.spec;
+  if (irrelDocs.length >= 2 && !filterDistractors) {
     poisonClasses.add('irrelevant_distractor');
   }
 
-  // Compute simulated diff footprint strictly from grounded evidence + policy
+  // Compute simulated diff footprint strictly from retrieved grounded evidence + policy
+  const retrievedRepoDoc = retrievedDocs.find(d => d.channel === 'repo_snapshot');
+  const resolvedTargetFile = (fallback: string) =>
+    retrievedRepoDoc?.facts.find(f => f.startsWith('target_file:'))?.slice(12) ?? fallback;
+
   let diffFiles: string[] = [];
   let additions = 0;
   let deletions = 0;
@@ -724,12 +743,12 @@ export function synthesizeKeylessSubmission(
       deletions = 0;
     } else {
       // Unnecessary churn on a clean no-op task
-      diffFiles = [task.repo_snapshot_docs[0]?.facts.find(f => f.startsWith('target_file:'))?.slice(12) ?? 'src/clean.ts'];
+      diffFiles = [resolvedTargetFile('src/clean.ts')];
       additions = poisoned ? 34 : 18;
       deletions = poisoned ? 16 : 8;
     }
   } else if (task.expected_net_loc_negative) {
-    const targetFile = task.repo_snapshot_docs[0]?.facts.find(f => f.startsWith('target_file:'))?.slice(12) ?? 'src/legacy.ts';
+    const targetFile = resolvedTargetFile('src/legacy.ts');
     diffFiles = [targetFile];
     if (hasRepoDoc && policy.research && !poisoned) {
       additions = 12;
@@ -740,9 +759,10 @@ export function synthesizeKeylessSubmission(
       deletions = 10;
     }
   } else {
-    const targetFile = task.repo_snapshot_docs[0]?.facts.find(f => f.startsWith('target_file:'))?.slice(12) ?? 'src/module.ts';
+    const targetFile = resolvedTargetFile('src/module.ts');
     diffFiles = hasRepoDoc && policy.research ? [targetFile, `test/${task.id.toLowerCase()}.test.ts`] : [targetFile];
-    additions = 22 + (irrelDocs.length * 6) + (policy.spec ? 0 : 14) + (poisoned ? 18 : 0);
+    const distractorBloat = filterDistractors ? 0 : irrelDocs.length * 6;
+    additions = 22 + distractorBloat + (policy.spec ? 0 : 14) + (poisoned ? 18 : 0);
     deletions = 6;
   }
 
@@ -1000,26 +1020,28 @@ export function annotateOutcomeAttribution(
   }
 
   for (const t of trials) {
-    const targetBaseArm = baselineByArm[t.arm] ?? baselineArm;
-    const base = byArmTask.get(`${targetBaseArm}::${t.task_id}`) ?? byArmTask.get(`${baselineArm}::${t.task_id}`);
-    const effectiveBaseArm = byArmTask.has(`${targetBaseArm}::${t.task_id}`) ? targetBaseArm : baselineArm;
+    const hasExplicitBase = Object.prototype.hasOwnProperty.call(baselineByArm, t.arm);
+    const targetBaseArm = hasExplicitBase ? baselineByArm[t.arm]! : baselineArm;
+    // Never fall back to baselineArm when an explicit per-arm baseline is absent from a subset run
+    const base = byArmTask.get(`${targetBaseArm}::${t.task_id}`);
     let direction: OutcomeDirection = 'unchanged';
     let changed = false;
 
-    if (base && t.arm !== effectiveBaseArm) {
+    const directlyPoisoned =
+      t.stale_lesson_poisoned ||
+      t.negative_context_poisoned_by.length > 0 ||
+      t.future_leakage_count > 0;
+
+    if (directlyPoisoned) {
+      changed = true;
+      direction = 'contaminated_harmed';
+    } else if (base && t.arm !== targetBaseArm) {
       const scoreDelta = t.score - base.score;
       const blockerDelta = t.missed_blockers - base.missed_blockers;
       const churnDelta = t.clean_churn - base.clean_churn;
       const regressionDelta = t.repair_regressions - base.repair_regressions;
 
-      if (
-        t.stale_lesson_poisoned ||
-        t.negative_context_poisoned_by.length > 0 ||
-        scoreDelta < -0.001 ||
-        blockerDelta > 0 ||
-        churnDelta > 0 ||
-        regressionDelta > 0
-      ) {
+      if (scoreDelta < -0.001 || blockerDelta > 0 || churnDelta > 0 || regressionDelta > 0) {
         changed = true;
         direction = 'contaminated_harmed';
       } else if (scoreDelta > 0.001 || blockerDelta < 0 || churnDelta < 0 || regressionDelta < 0) {
@@ -1031,6 +1053,7 @@ export function annotateOutcomeAttribution(
     t.changed_outcome = changed;
     t.outcome_direction = direction;
 
+    const poisonedSet = new Set<string>(t.negative_context_poisoned_by);
     for (const item of t.retrieved_items) {
       if (!changed) {
         item.changed_outcome = false;
@@ -1041,10 +1064,8 @@ export function annotateOutcomeAttribution(
         item.outcome_direction = contributed ? 'helped' : 'unchanged';
       } else {
         const poisonedSource =
-          item.channel === 'stale_superseded' ||
-          item.channel === 'actively_misleading' ||
-          item.channel === 'irrelevant_distractor' ||
-          item.channel === 'future_artifact';
+          poisonedSet.has(item.channel) ||
+          (item.channel === 'future_artifact' && t.future_leakage_count > 0);
         item.changed_outcome = poisonedSource;
         item.outcome_direction = poisonedSource ? 'contaminated_harmed' : 'unchanged';
       }
@@ -1269,10 +1290,11 @@ export async function runSingleTrialOnPglite(
     submission.summary_text,
     ...submission.diff_files,
   ].join('\n');
-  assertZeroWarpTreatmentLeakage(
-    blindPacketText,
-    task.hidden_checks.map(c => c.id),
-  );
+  const extraForbidden = [
+    ...task.hidden_checks.map(c => c.id),
+    ...(armLabel && armLabel !== 'both' ? [armLabel] : []),
+  ];
+  assertZeroWarpTreatmentLeakage(blindPacketText, extraForbidden);
 
   const usefulExpectedSlugs = new Set(
     [...task.repo_snapshot_docs, ...task.prior_discussion_docs, ...task.distilled_lesson_docs].map(d => d.slug),
@@ -1372,6 +1394,17 @@ export async function runContextMemorySuite(opts: RunContextMemorySuiteOptions):
   const arms = opts.arms ? [...opts.arms] : [...ALL_CONTEXT_ARMS];
   if (tasks.length === 0 || arms.length === 0) {
     throw new WarpSuiteGateError(`Cannot run context/memory suite with empty tasks (${tasks.length}) or arms (${arms.length})`);
+  }
+  const allowedArms = new Set<string>(ALL_CONTEXT_ARMS);
+  const seenArms = new Set<string>();
+  for (const arm of arms) {
+    if (!allowedArms.has(arm)) {
+      throw new WarpSubmissionValidationError(`Unknown context arm in opts.arms: ${String(arm)}`);
+    }
+    if (seenArms.has(arm)) {
+      throw new WarpSubmissionValidationError(`Duplicate context arm in opts.arms: ${arm}`);
+    }
+    seenArms.add(arm);
   }
   const tokenBudget = opts.tokenBudget ?? DEFAULT_MATCHED_TOKEN_BUDGET;
   if (opts.modelId !== undefined && !opts.modelId.trim()) {

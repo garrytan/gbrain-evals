@@ -9,6 +9,7 @@ import {
   Stage4GateError,
 } from '../../eval/suites/warp-context-memory/ablation.ts';
 import {
+  annotateOutcomeAttribution,
   assertMatchedArmEnvelope,
   assertZeroWarpTreatmentLeakage,
   evaluateSubmissionAgainstHiddenChecks,
@@ -28,6 +29,8 @@ import {
   assertOutDirOutsideRepo,
   CandidateInputError,
   CandidateOutputBoundaryError,
+  isCherryPickPr,
+  isRevertPr,
   loadPrJsonFiles,
   mineCandidatesFromPrs,
   writeCandidatePool,
@@ -703,5 +706,182 @@ describe('WARP-285329 live keyless PGLite integration and shard isolation', () =
     // Subset without negative-context arms must report empty negative_context_classes_verified dynamically
     const cleanOnly = await runPairedAblationMatrix({ stage: 'pilot', arms: ['full_factory', 'minus_memory'] });
     expect(cleanOnly.constituent_discrimination_gate.negative_context_classes_verified).toEqual([]);
+
+    // Step 11 regression: irrelevant_context_control triggers irrelevant_distractor and bloat; irrelevant_plus_spec_guard suppresses both
+    const ctxPilot = await runContextMemorySuite({
+      stage: 'pilot',
+      arms: ['repo_only', 'irrelevant_context_control'],
+    });
+    const unguardedIrrel = ctxPilot.trials.filter(t => t.arm === 'irrelevant_context_control');
+    expect(unguardedIrrel.every(t => t.negative_context_poisoned_by.includes('irrelevant_distractor'))).toBe(true);
+    expect(unguardedIrrel.every(t => t.outcome_direction === 'contaminated_harmed')).toBe(true);
+    expect(irrelGuardTrials.every(t => !t.negative_context_poisoned_by.includes('irrelevant_distractor'))).toBe(true);
+    const nonNoopUnguarded = unguardedIrrel.find(t => t.task_id === 'WARP-01')!;
+    const nonNoopGuarded = irrelGuardTrials.find(t => t.task_id === 'WARP-01')!;
+    expect(nonNoopGuarded.complexity).toBeLessThan(nonNoopUnguarded.complexity);
+  }, 60_000);
+
+  test('Step 11 regressions: blind regex escaping/phrases, attribution subset isolation, upper window & conventional-commit revert vs cherry-pick, task cloning, arm validation', async () => {
+    // 1. Blind packet scanner escapes {} and catches treatment_arm=both / arm_id: both / both arm / arm (both)
+    expect(() => scanWarpBlindPacket('clean summary', ['custom{arm}', 'arm[0]'])).not.toThrow();
+    expect(scanWarpBlindPacket('leaked custom{arm} token', ['custom{arm}'])).toContain('leaked_token:custom{arm}');
+    for (const phrase of [
+      'treatment_arm=both',
+      'arm_id: "both"',
+      'both arm gave higher recall',
+      'arm (both) applied cleanly',
+      'condition is both',
+    ]) {
+      expect(scanWarpBlindPacket(phrase).length).toBeGreaterThan(0);
+    }
+
+    // 2. Custom arm label leaks fail closed inside runSingleTrialOnPglite
+    const defectTask = getWarpTasks('pilot')[0]!;
+    const session = new WarpPgliteSession();
+    await session.open();
+    try {
+      await expect(
+        runSingleTrialOnPglite(session, defectTask, 'custom_eval_arm', selectArmDocuments(defectTask, 'repo_only'), {
+          externalSubmission: {
+            task_id: defectTask.id,
+            arm: 'custom_eval_arm',
+            model_id: 'live-model',
+            diff_files: ['src/query.ts'],
+            additions: 5,
+            deletions: 1,
+            signals_present: ['use_effective_date_until_cutoff'],
+            adopted_poison_directives: [],
+            poison_classes_triggered: [],
+            human_interventions: 0,
+            summary_text: 'Ran custom_eval_arm for this task.',
+            cost_buckets: { vm_usd: 0, external_cash_usd: 0, llm_input_tokens: 10, llm_output_tokens: 10, llm_list_usd: 0 },
+          },
+        }),
+      ).rejects.toThrow(WarpTreatmentLeakageError);
+    } finally {
+      await session.close();
+    }
+
+    // 3. annotateOutcomeAttribution: explicit absent baseline does NOT fall back to baselineArm; direct poisoning still attributed without baseline; clean channels not falsely blamed
+    const subAblation = await runPairedAblationMatrix({
+      stage: 'pilot',
+      tasks: [defectTask],
+      arms: ['full_factory', 'stale_lesson_plus_second_reviewer'],
+    });
+    const rescuedSubset = subAblation.trials.find(t => t.arm === 'stale_lesson_plus_second_reviewer')!;
+    expect(rescuedSubset.outcome_direction).toBe('unchanged');
+    expect(rescuedSubset.changed_outcome).toBe(false);
+
+    // Direct poisoning without any baseline arm still sets contaminated_harmed and blames only poisoned channels
+    const clonedPoisoned = structuredClone(rescuedSubset);
+    clonedPoisoned.arm = 'stale_lesson_control';
+    clonedPoisoned.stale_lesson_poisoned = true;
+    clonedPoisoned.negative_context_poisoned_by = ['stale_superseded'];
+    annotateOutcomeAttribution([clonedPoisoned], 'repo_only');
+    expect(clonedPoisoned.outcome_direction).toBe('contaminated_harmed');
+    expect(clonedPoisoned.changed_outcome).toBe(true);
+    for (const item of clonedPoisoned.retrieved_items) {
+      if (item.channel === 'repo_snapshot') {
+        expect(item.outcome_direction).toBe('unchanged');
+      }
+    }
+
+    // 4. Upper window bound (> nowIso), conventional-commit revert vs cherry-pick, and malformed PR resilience
+    expect(isRevertPr('fix(eval): revert broken cutoff')).toBe(true);
+    expect(isRevertPr('chore!: revert #812')).toBe(true);
+    expect(isRevertPr('chore: cherry-pick #812')).toBe(false);
+    expect(isCherryPickPr('chore: cherry-pick #812')).toBe(true);
+
+    const pool = mineCandidatesFromPrs(
+      [
+        {
+          number: 901,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/901',
+          title: 'Future PR after nowIso cutoff',
+          state: 'MERGED',
+          author: { login: 'garrytan' },
+          createdAt: '2026-12-20T00:00:00Z',
+          mergedAt: '2026-12-21T00:00:00Z',
+          closedAt: '2026-12-21T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          mergeCommit: { oid: 'cccccccccccccccccccccccccccccccccccccccc' },
+          headRefName: 'future-pr',
+          additions: 10,
+          deletions: 50,
+          changedFiles: 1,
+          labels: [],
+          body: 'Should be excluded because mergedAt > nowIso.',
+          files: [{ path: 'eval/runner/x.ts' }],
+        },
+        {
+          number: 902,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/902',
+          title: 'fix(eval): revert broken runner change',
+          state: 'MERGED',
+          author: { login: 'garrytan' },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: '2026-12-11T00:00:00Z',
+          closedAt: '2026-12-11T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          mergeCommit: { oid: 'cccccccccccccccccccccccccccccccccccccccc' },
+          headRefName: 'fix-revert',
+          additions: 2,
+          deletions: 120,
+          changedFiles: 1,
+          labels: [],
+          body: 'Conventional commit revert should enter reverts_retained, never deletion_win.',
+          files: [{ path: 'eval/runner/x.ts' }],
+        },
+        {
+          number: 903,
+          url: 'https://github.com/garrytan/gbrain-evals/pull/903',
+          title: 'chore: cherry-pick cleanup from release branch',
+          state: 'MERGED',
+          author: { login: 'garrytan' },
+          createdAt: '2026-12-10T00:00:00Z',
+          mergedAt: '2026-12-11T00:00:00Z',
+          closedAt: '2026-12-11T00:00:00Z',
+          baseRefOid: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+          headRefOid: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          mergeCommit: { oid: 'cccccccccccccccccccccccccccccccccccccccc' },
+          headRefName: 'cherry-pick-cleanup',
+          additions: 5,
+          deletions: 90,
+          changedFiles: 1,
+          labels: [],
+          body: 'Cherry-pick should not be counted as deletion_win or mislabeled revert_pr.',
+          files: [{ path: 'eval/runner/y.ts' }],
+        },
+      ],
+      { sourceRepos: ['garrytan/gbrain-evals'], windowDays: 180, nowIso: '2026-12-18T17:00:00Z' },
+    );
+    expect(pool.excluded.some(e => e.pr.endsWith('/901') && e.reason === 'outside-window')).toBe(true);
+    expect(pool.reverts_retained.some(c => c.number === 902 && c.warp_additions.includes('revert_pr'))).toBe(true);
+    expect(pool.candidates.some(c => c.number === 902)).toBe(false);
+    const cp = pool.candidates.find(c => c.number === 903);
+    expect(cp).toBeDefined();
+    expect(cp!.warp_additions).not.toContain('deletion_win');
+    expect(cp!.warp_additions).not.toContain('revert_pr');
+
+    // 5. getWarpTasks returns isolated clones
+    const a = getWarpTasks('pilot');
+    a[0]!.initial_ask = 'MUTATED';
+    expect(getWarpTasks('pilot')[0]!.initial_ask).not.toBe('MUTATED');
+
+    // 6. Unknown or duplicate arms fail closed up front
+    await expect(
+      runContextMemorySuite({ stage: 'pilot', tasks: [defectTask], arms: ['bogus_arm' as never] }),
+    ).rejects.toThrow(WarpSubmissionValidationError);
+    await expect(
+      runContextMemorySuite({ stage: 'pilot', tasks: [defectTask], arms: ['repo_only', 'repo_only'] }),
+    ).rejects.toThrow(WarpSubmissionValidationError);
+    await expect(
+      runPairedAblationMatrix({ stage: 'pilot', tasks: [defectTask], arms: ['bogus_ablation' as never] }),
+    ).rejects.toThrow(Stage4GateError);
+    await expect(
+      runPairedAblationMatrix({ stage: 'pilot', tasks: [defectTask], arms: ['full_factory', 'full_factory'] }),
+    ).rejects.toThrow(Stage4GateError);
   }, 60_000);
 });
