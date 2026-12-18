@@ -30,6 +30,21 @@ import {
   loadDirectnessCorrectnessPack,
   validatePack,
 } from '../../eval/suites/directness-correctness/loader.ts';
+import {
+  assertCleanRetrievalRequest,
+  buildGoldInjectionGuards,
+  buildKeywordControlFixture,
+  composeAnswerFromRetrievedHits,
+  computeKeywordControlFixtureDigest,
+  createInMemoryKeywordStub,
+  formatKeywordControlMarkdown,
+  GoldInjectionViolationError,
+  KEYWORD_CONTROL_SCHEMA_VERSION,
+  openLiveGbrainKeywordRetriever,
+  runKeywordControlSelftest,
+  runKeywordControlSuite,
+  validateKeywordControlFixture,
+} from '../../eval/suites/directness-correctness/keyword-control.ts';
 import { formatScorecardMarkdown, scoreAnswer, scorePackRun } from '../../eval/suites/directness-correctness/scorer.ts';
 import { runDirectnessCorrectnessSelftest } from '../../eval/suites/directness-correctness/selftest.ts';
 import {
@@ -1078,4 +1093,228 @@ describe('hardening and negative-path contracts (Pass 1 review regressions)', ()
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () => {
+  test('clean-room fixture invariants: deterministic digest, zero title-only body overlap, >200 recurring docs, 5-dim + held decoys', () => {
+    const f1 = buildKeywordControlFixture();
+    const f2 = buildKeywordControlFixture();
+    const d1 = computeKeywordControlFixtureDigest(f1);
+    const d2 = computeKeywordControlFixtureDigest(f2);
+    expect(d1).toBe(d2);
+    expect(d1).toMatch(/^[a-f0-9]{64}$/);
+
+    const inv = validateKeywordControlFixture(f1);
+    expect(inv.title_only_documents).toBe(4);
+    expect(inv.recurring_cluster_size).toBeGreaterThanOrEqual(300);
+    expect(inv.decoy_counts.wrong_source).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.wrong_type).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.out_of_date_range).toBeGreaterThanOrEqual(2);
+    expect(inv.decoy_counts.visibility_private).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.restricted_readers).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.quarantined).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.soft_deleted).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.archived_source).toBeGreaterThanOrEqual(1);
+    expect(inv.decoy_counts.held_fence_private_row).toBeGreaterThanOrEqual(1);
+
+    // Mutating any title-only body to contain a title token MUST fail closed
+    const badOverlap = structuredClone(f1);
+    const titleOnlyDoc = badOverlap.documents.find(d => d.cluster_tag === 'title-only-target')!;
+    titleOnlyDoc.body += `\nLeaked token: ${titleOnlyDoc.title}`;
+    expect(() => validateKeywordControlFixture(badOverlap)).toThrow(/title-only phrase|identifying title token/i);
+
+    // Clean-room hygiene: zero private/Wintermute refs, zero dollar spend figures, zero em/en dashes
+    const serialized = JSON.stringify(f1);
+    expect(serialized).not.toMatch(/wintermute|garrytan|garry\.tan|@gmail\.com/i);
+    expect(serialized).not.toMatch(/\$\s*\d/);
+    expect(serialized).not.toMatch(/[\u2013\u2014]/);
+  });
+
+  test('planted-bug selftest passes 7/7 and zero-result isolation catches unexpected slugs fail-closed', async () => {
+    const selftest = await runKeywordControlSelftest();
+    expect(selftest.ok).toBe(true);
+    expect(selftest.total).toBe(7);
+    expect(selftest.passed).toBe(7);
+    expect(selftest.failed).toBe(0);
+
+    // Zero-result isolation (KC-ISO-04 / KC-ISO-08) must flag ANY returned hit even if slug is not in forbidden_slugs
+    const fixture = buildKeywordControlFixture();
+    const rogueStub = createInMemoryKeywordStub(fixture, { enableTitlePrefixArm: true });
+    const wrappedRetriever = {
+      ...rogueStub,
+      async search(req: Parameters<typeof rogueStub.search>[0]) {
+        const res = await rogueStub.search(req);
+        if (req.min_trust === 'user_confirmed') {
+          return {
+            ...res,
+            hits: [{
+              rank: 1,
+              slug: 'notes/unlisted-rogue-page',
+              title: 'Unlisted Rogue Page',
+              source_id: 'primary-ops',
+              type: 'note',
+              effective_date: '2026-07-15',
+              chunk_text: 'Unexpected hit on zero-result isolation query.',
+              score: 1.0,
+            }],
+            total: 1,
+          };
+        }
+        return res;
+      },
+    };
+    const report = await runKeywordControlSuite({ retriever: wrappedRetriever, fixture, strict: true, skipCliParity: true });
+    const iso08 = report.cases.find(c => c.id === 'KC-ISO-08')!;
+    expect(iso08.isolation_passed).toBe(false);
+    expect(iso08.leaks.length).toBe(1);
+    expect(iso08.leaks[0]!.slug).toBe('notes/unlisted-rogue-page');
+    expect(report.axes.isolation.total_leaks).toBeGreaterThanOrEqual(1);
+    expect(report.strict_gate_passed).toBe(false);
+    expect(report.baseline_invariants_passed).toBe(false);
+
+    // Explicit no-gold-injection choke-point checks
+    const guards = buildGoldInjectionGuards(fixture);
+    expect(() => assertCleanRetrievalRequest({ query: 'Cobalt Nebula', match: 'keyword', target_slug: 'runbooks/cobalt-nebula-01' }, guards)).toThrow(GoldInjectionViolationError);
+    expect(() => composeAnswerFromRetrievedHits([], { allowPostHocSneak: true as never })).toThrow(GoldInjectionViolationError);
+  });
+
+  test('strict separation lock: never merged into genuine 100-question answer eval; CLI --mode keyword-control, --strict, and --selftest contracts', () => {
+    // Genuine 100-question dataset digest & synthetic run remain untouched
+    expect(loadDirectnessCorrectnessPack().digest).toBe(COMMITTED_DATASET_SHA256);
+
+    // Standalone keyword-control selftest CLI
+    const kwSelf = JSON.parse(
+      execFileSync('bun', ['--no-env-file', CLI, '--mode', 'keyword-control', '--selftest'], { encoding: 'utf8' }),
+    );
+    expect(kwSelf.ok).toBe(true);
+    expect(kwSelf.total).toBe(7);
+
+    // Combined --selftest runs genuine (11) + separated keyword-control (7) = 18
+    const combinedSelf = JSON.parse(
+      execFileSync('bun', ['--no-env-file', CLI, '--selftest'], { encoding: 'utf8' }),
+    );
+    expect(combinedSelf.ok).toBe(true);
+    expect(combinedSelf.total).toBe(18);
+    expect(combinedSelf.keyword_control_selftest.ok).toBe(true);
+
+    const tmp = mkdtempSync(join(tmpdir(), 'dc-kw-cli-'));
+    try {
+      const jsonOut = join(tmp, 'kw-baseline.json');
+      const mdOut = join(tmp, 'kw-baseline.md');
+      // Non-strict chunk-only stub exits 0 (baseline reporting), writes JSON to --json-out and prints Markdown to stdout
+      const stdoutMd = execFileSync(
+        'bun',
+        ['--no-env-file', CLI, '--mode', 'keyword-control', '--stub', 'chunk-only', '--json-out', jsonOut, '--md-out', mdOut],
+        { encoding: 'utf8' },
+      );
+      expect(stdoutMd).toContain('# Keyword and Title-Prefix Candidate-Selection Control Report');
+      const baseReport = JSON.parse(readFileSync(jsonOut, 'utf8'));
+      expect(baseReport.schema).toBe(KEYWORD_CONTROL_SCHEMA_VERSION);
+      expect(baseReport.separation_lock.lane).toBe('keyword-control');
+      expect(baseReport.separation_lock.merged_into_genuine_answer_eval).toBe(false);
+      expect(baseReport.separation_lock.constitutes_genuine_answer_eval).toBe(false);
+      expect(baseReport.separation_lock.statement).toContain('does NOT constitute a successful genuine answer evaluation');
+      expect(baseReport.answer_quality_metrics.scorer_unchanged_module).toBe('eval/suites/directness-correctness/scorer.ts');
+      expect(baseReport.baseline_invariants_passed).toBe(true);
+      expect(baseReport.strict_gate_passed).toBe(false);
+      expect(baseReport.overall_passed).toBe(true);
+
+      const md = readFileSync(mdOut, 'utf8');
+      expect(md).toContain('does NOT constitute a successful genuine answer evaluation');
+      expect(md).toContain('4-Axis Evidence Summary');
+      expect(md).toContain('Candidate Recall and Rank (Strictly Separate from Final Answer Quality)');
+      expect(md).toContain('Final Answer Quality (Independent Unchanged Date/Section/Citation Scorer)');
+      expect(md).not.toMatch(/\$\s*\d/);
+      expect(md).not.toMatch(/[\u2013\u2014]/);
+
+      // Strict chunk-only stub MUST exit non-zero
+      expect(() =>
+        execFileSync('bun', ['--no-env-file', CLI, '--mode', 'keyword-control', '--stub', 'chunk-only', '--strict'], { stdio: 'pipe' }),
+      ).toThrow();
+
+      // Strict clean title-prefix stub MUST exit 0 with 100% across all 4 axes
+      const strictPass = JSON.parse(
+        execFileSync('bun', ['--no-env-file', CLI, '--mode', 'keyword-control', '--stub', 'title-prefix', '--strict'], { encoding: 'utf8' }),
+      );
+      expect(strictPass.strict_gate_passed).toBe(true);
+      expect(strictPass.axes.candidate_discovery.passed).toBe(strictPass.axes.candidate_discovery.total);
+      expect(strictPass.axes.truncation_resistance.passed).toBe(strictPass.axes.truncation_resistance.total);
+      expect(strictPass.axes.isolation.total_leaks).toBe(0);
+      expect(strictPass.axes.answer_correctness.joint_passed).toBe(strictPass.axes.answer_correctness.total_scored);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('live keyless PGLite gbrain baseline on pinned node_modules/gbrain: zero present/visibility/held leaks, catches pre-fix gaps and reconcileTypeFilter drop, preserves workDir siblings', async () => {
+    const workDir = mkdtempSync(join(tmpdir(), 'dc-kw-live-work-'));
+    const siblingSentinel = join(workDir, 'keep-me.txt');
+    writeFileSync(siblingSentinel, 'do-not-delete', 'utf8');
+    const retriever = await openLiveGbrainKeywordRetriever({
+      gbrainBin: PINNED_GBRAIN,
+      workDir,
+    });
+    try {
+      const report = await runKeywordControlSuite({ retriever, strict: false });
+
+      // Caller sibling files in workDir must never be deleted
+      expect(existsSync(siblingSentinel)).toBe(true);
+
+      // Keyless real PGLite MCP + CLI execution invariants
+      expect(report.gbrain_target.mode).toBe('gbrain-live');
+      expect(report.gbrain_target.transport).toBe('mcp-stdio-read-only+cli-parity');
+      expect(report.retrieval_audit.zero_gold_injection_verified).toBe(true);
+      expect(report.retrieval_audit.gold_injection_violations).toBe(0);
+      expect(report.baseline_invariants_passed).toBe(true);
+      expect(report.overall_passed).toBe(true);
+      expect(report.strict_gate_passed).toBe(false);
+
+      // Axis 1: pre-fix title-only candidates are missed (0 body overlap)
+      expect(report.axes.candidate_discovery.total).toBe(4);
+      expect(report.axes.candidate_discovery.passed).toBe(0);
+
+      // Axis 2: recurring-title cluster unconstrained ranks exceed 67, 244, and 287 on real PGLite FTS
+      expect(report.fixture_invariants.recurring_target_ranks_verified_gt_67_244_287).toBe(true);
+      expect(report.candidate_retrieval_metrics.max_found_rank).toBeGreaterThan(287);
+      expect(report.candidate_retrieval_metrics.found_ranks_by_case['KC-TRUNC-05']?.['meetings/weekly-platform-sync-080']).toBeGreaterThan(67);
+      expect(report.candidate_retrieval_metrics.found_ranks_by_case['KC-TRUNC-05']?.['meetings/weekly-platform-sync-255']).toBeGreaterThan(244);
+      expect(report.candidate_retrieval_metrics.found_ranks_by_case['KC-TRUNC-05']?.['meetings/weekly-platform-sync-296']).toBeGreaterThan(287);
+
+      // Axis 3: ZERO present-filter/visibility/ACL/quarantined/deleted/archived/held-fence/min_trust leaks
+      expect(report.axes.isolation.present_filter_and_visibility_leaks).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.source).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.type_present).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.visibility_private).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.restricted_readers).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.quarantined).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.soft_deleted).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.archived_source).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.held_fence_secret).toBe(0);
+      expect(report.isolation_metrics.leaks_by_dimension.min_trust).toBe(0);
+
+      // Mandatory failing-first detection of reconcileTypeFilter absent-type drop bug (both MCP KC-ISO-04 & CLI CLI-PARITY-04)
+      expect(report.axes.isolation.absent_type_reconcile_leaks).toBeGreaterThan(0);
+      const iso04 = report.cases.find(c => c.id === 'KC-ISO-04')!;
+      expect(iso04.status).toBe('fail');
+      expect(iso04.leaks.length).toBeGreaterThan(0);
+      const cli04 = report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-04')!;
+      expect(cli04.executed).toBe(true);
+      expect(cli04.passed).toBe(false);
+      expect(cli04.leaks.length).toBeGreaterThan(0);
+
+      // CLI singular --type rejection + --as viewer-audit + --min-trust parity
+      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-01')?.passed).toBe(true);
+      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-02')?.passed).toBe(true);
+      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-03')?.passed).toBe(true);
+      expect(report.isolation_metrics.cli_parity_checks.find(c => c.id === 'CLI-PARITY-05')?.passed).toBe(true);
+
+      // Markdown renders cleanly with separation lock
+      const md = formatKeywordControlMarkdown(report);
+      expect(md).toContain('does NOT constitute a successful genuine answer evaluation');
+      expect(md).not.toMatch(/[\u2013\u2014]/);
+    } finally {
+      await retriever.close?.();
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });
