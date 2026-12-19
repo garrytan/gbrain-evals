@@ -3651,7 +3651,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     expect(returnedErrTrial.response_text).toBe('Adapter execution unavailable.');
     expect(returnedErrTrial.emitted_actions).toEqual([]);
 
-    const synthUrlSecret = ['https://ops:', 'topSecretPwd99', '@db.internal.test/m'].join('');
+    const synthUrlSecret = ['https://ops:', 'topSecretPwd99', '@db.example.test/m'].join('');
     const { trial: redactedTrial } = gradeTrialOutput({
       task: sample,
       arm: 'no_memory',
