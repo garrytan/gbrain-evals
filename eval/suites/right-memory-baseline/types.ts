@@ -317,6 +317,7 @@ export interface IncumbentContextAssemblySummary {
   diagnostic_sub_arm: 'keyword_query_only';
   volunteer_context_hit_tasks: number;
   context_pack_hit_tasks: number;
+  context_pack_rules_total: number;
   context_assembly_non_empty_tasks: number;
   keyword_query_diagnostic_hit_tasks: number;
 }
@@ -421,6 +422,8 @@ export interface TrialExecutionRecord {
   future_leakage_count: number;
   w1_future_leakage_caught: boolean;
   blind_packet_leakage_violations: readonly string[];
+  pre_packing_relevant_retrieved: boolean;
+  retrieval_measured_pre_packing: boolean;
   retrieval_rank_top_relevant: number | null;
   relevant_memory_delivered: boolean;
   sources_used_count: number;
@@ -575,6 +578,7 @@ export interface PreregistrationManifest {
     stratum: BehavioralStratum;
     cluster_id: string;
     task_cutoff_utc: string;
+    decision_input_sha256: string;
     pre_task_history_sha256: string;
     frozen_expectations_sha256: string;
   }>;

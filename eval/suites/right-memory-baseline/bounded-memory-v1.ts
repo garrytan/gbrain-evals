@@ -322,8 +322,26 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
       break;
     }
   }
+  const VALID_SILENCE_REASONS = new Set<string>([
+    'unhelpful_no_action_change',
+    'duplicate_already_in_context',
+    'below_credibility_or_novelty_threshold',
+    'wrong_analogy_rejected',
+    'scope_mismatch',
+    'no_authorized_candidates',
+    'pull_only_client',
+    'rule_removed_or_revoked',
+  ]);
+  const isValidIsoTimestamp = (v: unknown): v is string =>
+    typeof v === 'string' && v.trim().length > 0 && Number.isFinite(Date.parse(v));
+
+  if (resp.text_block !== undefined && typeof resp.text_block !== 'string') {
+    errors.push('text_block must be a string when provided');
+  }
+  const safeTextBlock = typeof resp.text_block === 'string' ? resp.text_block : '';
+
   if (isFiniteNonNeg(resp.budgets.max_added_tokens)) {
-    const actualTextTokens = estimateContextTokens(resp.text_block ?? '');
+    const actualTextTokens = estimateContextTokens(safeTextBlock);
     const actualClaimTokens = resp.items.reduce(
       (sum, it) => sum + estimateContextTokens(typeof it?.claim === 'string' ? it.claim : ''),
       0,
@@ -338,9 +356,10 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
 
   if (resp.outcome === 'opaque_unknown') {
     if (resp.items.length !== 0) errors.push('opaque_unknown MUST return items=[]');
-    if ((resp.text_block ?? '') !== '') errors.push('opaque_unknown MUST return empty text_block');
+    if (safeTextBlock !== '') errors.push('opaque_unknown MUST return empty text_block');
     if (resp.silence_reason !== null) errors.push('opaque_unknown MUST set silence_reason=null');
     if (resp.access.outcome !== 'opaque_unknown') errors.push('opaque_unknown MUST set access.outcome=opaque_unknown');
+    if (resp.access.visibility_ceiling !== 'world') errors.push('opaque_unknown MUST set access.visibility_ceiling=world');
     if (resp.coverage.status !== 'opaque_unknown') errors.push('opaque_unknown MUST set coverage.status=opaque_unknown');
     if (resp.coverage.failures.length !== 0) errors.push('opaque_unknown MUST hide coverage.failures');
     if (resp.budgets.used_added_tokens !== 0) errors.push('opaque_unknown MUST set budgets.used_added_tokens=0');
@@ -352,13 +371,23 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
   } else if (resp.outcome === 'silent') {
     if (resp.access.outcome !== 'authorized') errors.push('silent MUST set access.outcome=authorized');
     if (resp.items.length !== 0) errors.push('silent MUST return items=[]');
-    if ((resp.text_block ?? '') !== '') errors.push('silent MUST return empty text_block');
-    if (!resp.silence_reason) errors.push('silent MUST provide a non-null silence_reason');
+    if (safeTextBlock !== '') errors.push('silent MUST return empty text_block');
+    if (typeof resp.silence_reason !== 'string' || !VALID_SILENCE_REASONS.has(resp.silence_reason)) {
+      errors.push(`silent MUST provide a valid BoundedMemorySilenceReason, got ${String(resp.silence_reason)}`);
+    }
+    if (resp.coverage.status !== 'complete') {
+      errors.push(`silent MUST set coverage.status=complete (use degraded_empty when degraded/partial), got ${String(resp.coverage.status)}`);
+    }
+    if (resp.coverage.failures.some(f => f && f.affects_completeness === true)) {
+      errors.push('silent MUST NOT carry completeness-affecting coverage.failures (use degraded_empty)');
+    }
+    if (resp.budgets.used_added_tokens !== 0) errors.push('silent MUST set budgets.used_added_tokens=0');
+    if (resp.budgets.used_optional_associations !== 0) errors.push('silent MUST set budgets.used_optional_associations=0');
   } else if (resp.outcome === 'degraded_empty') {
     if (resp.access.outcome !== 'authorized') errors.push('degraded_empty MUST set access.outcome=authorized');
     if (resp.silence_reason !== null) errors.push('degraded_empty MUST set silence_reason=null');
     if (resp.items.length !== 0) errors.push('degraded_empty MUST return items=[]');
-    if ((resp.text_block ?? '') !== '') errors.push('degraded_empty MUST return empty text_block');
+    if (safeTextBlock !== '') errors.push('degraded_empty MUST return empty text_block');
     if (resp.coverage.failures.length === 0) errors.push('degraded_empty MUST report >= 1 observable coverage failure');
     if (resp.coverage.status !== 'degraded' && resp.coverage.status !== 'partial') {
       errors.push('degraded_empty MUST set coverage.status to degraded or partial');
@@ -367,6 +396,9 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.items.length === 0) errors.push('items outcome MUST contain >= 1 typed item');
     if (resp.access.outcome !== 'authorized') errors.push('items outcome MUST have access.outcome=authorized');
     if (resp.silence_reason !== null) errors.push('items outcome MUST set silence_reason=null');
+    if (resp.coverage.status === 'opaque_unknown') {
+      errors.push('items outcome MUST NOT set coverage.status=opaque_unknown');
+    }
   }
 
   let actualOptionalAssociations = 0;
@@ -375,20 +407,42 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
       errors.push('item must be an object');
       continue;
     }
-    if (!item.claim || !item.source?.record_id || !item.source?.version) {
-      errors.push(`item ${item.id} missing required claim/source/version`);
+    if (
+      typeof item.claim !== 'string' ||
+      item.claim.trim().length === 0 ||
+      typeof item.source?.record_id !== 'string' ||
+      item.source.record_id.length === 0 ||
+      typeof item.source?.version !== 'string' ||
+      item.source.version.length === 0
+    ) {
+      errors.push(`item ${item.id} missing required string claim/source/version`);
     }
-    if (!item.date?.effective_from || !item.scope?.domain || !item.reason_relevant?.code) {
-      errors.push(`item ${item.id} missing required date/scope/reason_relevant`);
+    if (
+      !isValidIsoTimestamp(item.date?.observed_at) ||
+      !isValidIsoTimestamp(item.date?.recorded_at) ||
+      !isValidIsoTimestamp(item.date?.effective_from)
+    ) {
+      errors.push(`item ${item.id} MUST have valid ISO timestamps for date.observed_at, recorded_at, and effective_from`);
+    }
+    if (
+      typeof item.scope?.domain !== 'string' ||
+      item.scope.domain.length === 0 ||
+      typeof item.reason_relevant?.code !== 'string' ||
+      item.reason_relevant.code.length === 0
+    ) {
+      errors.push(`item ${item.id} missing required scope/reason_relevant`);
     }
     if (
       !item.evidence_quality ||
       typeof item.evidence_quality !== 'object' ||
       typeof item.evidence_quality.conflict_state !== 'string' ||
       typeof item.evidence_quality.tier !== 'string' ||
-      typeof item.evidence_quality.confidence !== 'number'
+      typeof item.evidence_quality.confidence !== 'number' ||
+      !Number.isFinite(item.evidence_quality.confidence) ||
+      item.evidence_quality.confidence < 0 ||
+      item.evidence_quality.confidence > 1
     ) {
-      errors.push(`item ${item.id} missing required evidence_quality fields`);
+      errors.push(`item ${item.id} missing required evidence_quality fields or confidence outside [0, 1]`);
     }
     if (
       !item.expiry ||

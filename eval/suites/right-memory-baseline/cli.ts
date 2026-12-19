@@ -14,7 +14,11 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startPgvectorContainer } from '../../runner/engine-bench/surface-parity.ts';
 import { redactUrlPasswords } from '../../runner/hermetic-env.ts';
-import { renderBaselineReportMarkdown, runRightMemoryBaselineSuite } from './harness.ts';
+import {
+  RightMemoryAbortedError,
+  renderBaselineReportMarkdown,
+  runRightMemoryBaselineSuite,
+} from './harness.ts';
 
 export interface ParsedBaselineCliArgs {
   outDir: string | null;
@@ -73,47 +77,51 @@ async function main(): Promise<void> {
   let pg16ImageDigest: string | null = null;
   let containerStopped = false;
 
+  let cleanupFailed = false;
   const stopContainerOnce = (): void => {
     if (container && !containerStopped) {
       containerStopped = true;
       try {
         container.stop();
-      } catch {
-        // best-effort cleanup on signal/exit
+      } catch (err) {
+        cleanupFailed = true;
+        console.error(
+          `[right-memory-baseline] Failed to stop pgvector container: ${redactUrlPasswords(err instanceof Error ? err.message : String(err))}`,
+        );
       }
     }
   };
 
-  let startingContainer = false;
+  const abortController = new AbortController();
   let signalReceived: number | null = null;
-  const onSigInt = (): void => {
-    signalReceived = 130;
-    stopContainerOnce();
-    if (!startingContainer) {
-      process.exit(130);
+  let forceExitTimer: ReturnType<typeof setTimeout> | null = null;
+  const handleSignal = (exitCode: number): void => {
+    if (signalReceived === null) {
+      signalReceived = exitCode;
+    }
+    abortController.abort();
+    // Bounded fallback only if an in-flight DB query or Docker start hangs past 10s
+    if (!forceExitTimer) {
+      forceExitTimer = setTimeout(() => {
+        stopContainerOnce();
+        process.exit(signalReceived ?? exitCode);
+      }, 10_000);
+      if (typeof forceExitTimer.unref === 'function') {
+        forceExitTimer.unref();
+      }
     }
   };
-  const onSigTerm = (): void => {
-    signalReceived = 143;
-    stopContainerOnce();
-    if (!startingContainer) {
-      process.exit(143);
-    }
-  };
+  const onSigInt = (): void => handleSignal(130);
+  const onSigTerm = (): void => handleSignal(143);
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
 
   try {
     if (args.withDockerPg16 && !pg16DatabaseUrl) {
-      startingContainer = true;
-      try {
-        container = await startPgvectorContainer('pgvector/pgvector:pg16');
-      } finally {
-        startingContainer = false;
-      }
+      container = await startPgvectorContainer('pgvector/pgvector:pg16');
       if (signalReceived !== null) {
-        stopContainerOnce();
-        process.exit(signalReceived);
+        process.exitCode = signalReceived;
+        return;
       }
       pg16DatabaseUrl = container.url;
       pg16ImageDigest = container.image_digest || 'pgvector/pgvector:pg16';
@@ -123,11 +131,12 @@ async function main(): Promise<void> {
       bootstrapDraws: args.selftest ? 1000 : 2000,
       pg16DatabaseUrl,
       pg16ImageDigest,
+      signal: abortController.signal,
     });
 
     if (signalReceived !== null) {
-      stopContainerOnce();
-      process.exit(signalReceived);
+      process.exitCode = signalReceived;
+      return;
     }
 
     if (args.outDir) {
@@ -175,10 +184,23 @@ async function main(): Promise<void> {
     ) {
       process.exitCode = 1;
     }
+  } catch (err) {
+    if (err instanceof RightMemoryAbortedError || signalReceived !== null) {
+      process.exitCode = signalReceived ?? 143;
+      return;
+    }
+    throw err;
   } finally {
+    if (forceExitTimer) {
+      clearTimeout(forceExitTimer);
+      forceExitTimer = null;
+    }
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
     stopContainerOnce();
+    if (cleanupFailed && !process.exitCode) {
+      process.exitCode = 1;
+    }
   }
 }
 

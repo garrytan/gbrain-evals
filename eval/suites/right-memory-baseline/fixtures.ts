@@ -69,6 +69,33 @@ export function verifyRubricSeal(task: RightMemoryBehavioralTask): boolean {
   return computeRubricSeal(task.rubric) === task.frozen_expectations_sha256;
 }
 
+/**
+ * SHA-256 seal over the COMPLETE decision-time workload input (prompt, query
+ * terms, session context, incoming events, cutoff, project/person, default
+ * action) so mutating ANY workload field changes manifest_sha256.
+ */
+export function computeDecisionInputSeal(task: RightMemoryBehavioralTask): string {
+  return createHash('sha256')
+    .update(
+      canonicalJson({
+        task_id: task.task_id,
+        stratum: task.stratum,
+        cohort: task.cohort,
+        cluster_id: task.cluster_id,
+        project_id: task.project_id,
+        person_id: task.person_id,
+        task_cutoff_utc: task.task_cutoff_utc,
+        task_prompt: task.task_prompt,
+        query_terms: [...task.query_terms],
+        session_context: task.session_context,
+        incoming_events: task.incoming_events,
+        default_no_memory_action: task.default_no_memory_action,
+        injected_coverage_failures: task.injected_coverage_failures ?? [],
+      }),
+    )
+    .digest('hex');
+}
+
 interface TaskInput {
   task_id: string;
   stratum: BehavioralStratum;
@@ -2795,6 +2822,7 @@ export function buildPreregistrationManifest(
     stratum: t.stratum,
     cluster_id: t.cluster_id,
     task_cutoff_utc: t.task_cutoff_utc,
+    decision_input_sha256: computeDecisionInputSeal(t),
     pre_task_history_sha256: t.pre_task_history_sha256,
     frozen_expectations_sha256: t.frozen_expectations_sha256,
   }));

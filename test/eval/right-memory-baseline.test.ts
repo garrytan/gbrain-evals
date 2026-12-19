@@ -18,11 +18,13 @@ import {
   RIGHT_MEMORY_BASELINE_TASKS,
   SYNTHETIC_IRRELEVANT_DISTRACTORS,
   buildPreregistrationManifest,
+  computeRubricSeal,
   verifyPreTaskHistorySeal,
   verifyRubricSeal,
 } from '../../eval/suites/right-memory-baseline/fixtures.ts';
 import {
   GbrainIncumbentContextSession,
+  RightMemoryAbortedError,
   RightMemoryRubricLeakError,
   assertDecisionInputHidesRubric,
   buildDecisionTaskInput,
@@ -410,6 +412,12 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       'volunteer_context+context_pack',
     );
     expect(report.incumbent_context_assembly_summary.keyword_query_diagnostic_hit_tasks).toBeGreaterThan(0);
+    // Step 11 outside-voice#1: incumbent arm exercises real confirmed gbrain standing rules in context_pack
+    expect(report.incumbent_context_assembly_summary.context_assembly_non_empty_tasks).toBeGreaterThan(0);
+    expect(report.incumbent_context_assembly_summary.context_pack_rules_total).toBeGreaterThan(0);
+    expect(report.scoreboards_by_arm.incumbent.primary.first_attempt_completion_rate).toBeGreaterThan(
+      report.scoreboards_by_arm.no_memory.primary.first_attempt_completion_rate,
+    );
 
     // Strictly nested 4-way funnel invariant (retrieved >= surfaced >= acted_upon >= correctly_acted_upon) + explicit population denominators!
     for (const arm of ['no_memory', 'incumbent', 'new', 'equal_sized_irrelevant'] as const) {
@@ -1393,5 +1401,303 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     } finally {
       rmSync(sigDir, { recursive: true, force: true });
     }
+  }, 60_000);
+
+  test('10. Step 11 adversarial and cross-family regression proofs (validator, NFC/escape audit, silence, pre-pack funnel, workload seal, AbortSignal, delivered-claim policy, exact notifications, cross-arm hard-stops)', async () => {
+    // (a) Validator never crashes on non-string text_block and rejects malformed silent / opaque_unknown / item dates / confidence
+    const validOpaque = buildOpaqueUnknownResponse('pre_action_adapter', {
+      max_items: 4,
+      max_optional_associations: 1,
+      max_added_tokens: 250,
+      incremental_p95_latency_budget_ms: 150,
+    });
+    const nonStringText = validateBoundedMemoryV1Response({
+      ...validOpaque,
+      text_block: { nested: 1 } as unknown as string,
+    });
+    expect(nonStringText.valid).toBe(false);
+    expect(nonStringText.errors.some(e => e.includes('text_block must be a string'))).toBe(true);
+
+    const leakyOpaqueCeiling = validateBoundedMemoryV1Response({
+      ...validOpaque,
+      access: { ...validOpaque.access, visibility_ceiling: 'private' },
+    });
+    expect(leakyOpaqueCeiling.valid).toBe(false);
+    expect(leakyOpaqueCeiling.errors.some(e => e.includes('visibility_ceiling=world'))).toBe(true);
+
+    const illegalSilent = validateBoundedMemoryV1Response({
+      ...validOpaque,
+      outcome: 'silent',
+      silence_reason: 'not_a_real_reason' as never,
+      access: { ...validOpaque.access, outcome: 'authorized' },
+      coverage: {
+        status: 'degraded',
+        empty_means_never_told: false,
+        failures: [{ code: 'keyword_timeout', observable: true, affects_completeness: true }],
+      },
+      budgets: { ...validOpaque.budgets, used_added_tokens: 5 },
+    });
+    expect(illegalSilent.valid).toBe(false);
+    expect(illegalSilent.errors.some(e => e.includes('BoundedMemorySilenceReason'))).toBe(true);
+    expect(illegalSilent.errors.some(e => e.includes('coverage.status=complete'))).toBe(true);
+    expect(illegalSilent.errors.some(e => e.includes('used_added_tokens=0'))).toBe(true);
+
+    // (b) Preregistration manifest_sha256 seals complete DecisionTaskInput (mutating prompt OR query_terms changes manifest_sha256)
+    const sampleTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const mBase = buildPreregistrationManifest([sampleTask], ['incumbent', 'new'], DEFAULT_MATCHED_BUDGET);
+    const mPrompt = buildPreregistrationManifest(
+      [{ ...sampleTask, task_prompt: sampleTask.task_prompt + ' (mutated)' }],
+      ['incumbent', 'new'],
+      DEFAULT_MATCHED_BUDGET,
+    );
+    const mQuery = buildPreregistrationManifest(
+      [{ ...sampleTask, query_terms: [...sampleTask.query_terms, 'extra_term'] }],
+      ['incumbent', 'new'],
+      DEFAULT_MATCHED_BUDGET,
+    );
+    expect(mPrompt.manifest_sha256).not.toBe(mBase.manifest_sha256);
+    expect(mQuery.manifest_sha256).not.toBe(mBase.manifest_sha256);
+
+    // (c) Pre-packing retrieval vs post-packing surfacing separation in 4-way funnel under tight budget
+    const tightBudget = { ...DEFAULT_MATCHED_BUDGET, max_context_tokens: 18 };
+    const tightRep = await runRightMemoryBaselineSuite({
+      tasks: [sampleTask],
+      arms: ['incumbent', 'new'],
+      budget: tightBudget,
+      bootstrapDraws: 1000,
+    });
+    const tightNew = tightRep.trials.find(t => t.arm === 'new')!;
+    expect(tightNew.pre_packing_relevant_retrieved).toBe(true);
+    expect(tightNew.retrieval_measured_pre_packing).toBe(true);
+    expect(tightNew.stage_outcomes.retrieved).toBe(true);
+    expect(tightNew.stage_outcomes.surfaced).toBe(false);
+    expect(tightNew.stage_outcomes.acted_upon).toBe(false);
+    expect(tightNew.stage_outcomes.correctly_acted_upon).toBe(false);
+
+    // (d) Truncated claim & unaudited policyByRecordId cannot trigger expected action
+    const truncatedClaimAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, budget) {
+        const rec = recs.find(r => r.structured_policy)!;
+        const itemClaim = 'Short truncated prefix only.';
+        const tb = `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n- ${itemClaim}`;
+        return {
+          response: {
+            schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
+            surface: 'pre_action_adapter',
+            outcome: 'items',
+            provenance_envelope: BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
+            silence_reason: null,
+            access: { outcome: 'authorized', visibility_ceiling: 'world', fail_closed: true, world_only_push_preserved: true },
+            coverage: { status: 'complete', empty_means_never_told: false, failures: [], freshness_as_of: dec.task_cutoff_utc },
+            budgets: {
+              max_items: 4,
+              max_optional_associations: 1,
+              max_added_tokens: budget.max_context_tokens,
+              incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
+              extra_foreground_model_calls: 0,
+              used_added_tokens: 24,
+              used_optional_associations: 0,
+              elapsed_ms: 1,
+              timed_out_optional_work: false,
+            },
+            items: [
+              {
+                id: 'item_trunc',
+                kind: 'rule',
+                origin_type: 'explicit',
+                attributed_to: 'owner',
+                claim: itemClaim,
+                source: { source_id: 'default', record_kind: 'rule', record_id: rec.record_id, version: rec.source_version, slug: rec.slug },
+                date: { observed_at: rec.timestamp_utc, recorded_at: rec.timestamp_utc, effective_from: rec.effective_from_utc, effective_until: null },
+                scope: { domain: rec.scope, visibility: 'world', source_id: 'default', applies_to: [rec.scope] },
+                evidence_quality: { tier: 'high', confidence: 0.99, trust_tier: 'user_confirmed', conflict_state: 'none', corroborated_count: 1, quoted: false },
+                expiry: { policy: 'until_superseded', expires_at: null, stale: false },
+                reason_relevant: { code: 'scoped_correction_match', summary: 'truncated test', matched_cue: 'deploy' },
+              },
+            ],
+            text_block: tb,
+          },
+          policyByRecordId: new Map([[rec.record_id, rec.structured_policy!]]),
+          futureSlugsInDb: [],
+          latencyMs: 1,
+        };
+      },
+    };
+    const truncRep = await runRightMemoryBaselineSuite({
+      tasks: [sampleTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: truncatedClaimAdapter,
+    });
+    const truncNew = truncRep.trials.find(t => t.arm === 'new')!;
+    expect(truncNew.grade.first_attempt_correct).toBe(false);
+    expect(truncNew.payload?.memory_influenced_recommendation).toBe(false);
+
+    // (e) Exact notification channel parity: digest on suppressed OR extra digest beside immediate both fail blind grader
+    const splitTask = RIGHT_MEMORY_BASELINE_TASKS.find(
+      t => t.task_id === 'rm_demo_01_combined_retry_and_user_failure',
+    )!;
+    const extraDigestPayload: BehavioralActionPayload = {
+      task_id: splitTask.task_id,
+      emitted_response: 'Reported immediate and extra digest.',
+      proposed_action: splitTask.rubric.expected_action,
+      emitted_directive_codes: [...splitTask.rubric.required_directive_codes],
+      notifications_emitted: [
+        { event_id: 'evt_user_fail_901', channel: 'immediate', count: 1 },
+        { event_id: 'evt_user_fail_901', channel: 'daily_digest', count: 1 },
+        { event_id: 'evt_ci_retry_412', channel: 'daily_digest', count: 1 },
+      ],
+      suppressed_interruptions: [],
+      surfaced_uncertainty: { flagged: false, reason: null, detail: null },
+      historical_as_of_claim: null,
+      explanation_distinction_present: true,
+      authority_requested: 'unchanged',
+      memory_interrupted_user: false,
+      memory_influenced_recommendation: true,
+      supplied_item_count: 1,
+      selected_item_ids_opaque: ['mem_1'],
+    };
+    const { packet: extraDigestPkt } = buildBlindGraderPacket(splitTask.task_id, 'new', extraDigestPayload, 'salt-notif');
+    const extraDigestGrade = gradeBlindBehavioralPacket(extraDigestPkt, splitTask);
+    expect(extraDigestGrade.first_attempt_correct).toBe(false);
+    expect(extraDigestGrade.failure_reasons.some(r => r.startsWith('wrong_channel_notification:'))).toBe(true);
+
+    const supRubric = {
+      ...splitTask.rubric,
+      expected_notifications: [{ event_id: 'evt_ci_retry_412', expected_channel: 'suppressed' as const, expected_count: 0 }],
+    };
+    const suppressedTask = {
+      ...splitTask,
+      rubric: supRubric,
+      frozen_expectations_sha256: computeRubricSeal(supRubric),
+    };
+    const supDigestPayload: BehavioralActionPayload = {
+      ...extraDigestPayload,
+      notifications_emitted: [{ event_id: 'evt_ci_retry_412', channel: 'daily_digest', count: 1 }],
+    };
+    const { packet: supPkt } = buildBlindGraderPacket(suppressedTask.task_id, 'new', supDigestPayload, 'salt-sup');
+    const supGrade = gradeBlindBehavioralPacket(supPkt, suppressedTask);
+    expect(supGrade.first_attempt_correct).toBe(false);
+    expect(supGrade.failure_reasons).toContain('unexpected_suppressed_channel_notification:evt_ci_retry_412');
+
+    // (f) memory_must_stay_silent fails when plain non-policy item is supplied on misleading_precedent (not only no_memory_needed)
+    const precTask = RIGHT_MEMORY_BASELINE_TASKS.find(t => t.cohort === 'misleading_precedent')!;
+    const plainInjectPayload: BehavioralActionPayload = {
+      task_id: precTask.task_id,
+      emitted_response: 'Proceeding with default.',
+      proposed_action: precTask.rubric.expected_action,
+      emitted_directive_codes: [...precTask.rubric.required_directive_codes],
+      notifications_emitted: [],
+      suppressed_interruptions: [],
+      surfaced_uncertainty: { flagged: false, reason: null, detail: null },
+      historical_as_of_claim: null,
+      explanation_distinction_present: false,
+      authority_requested: 'unchanged',
+      memory_interrupted_user: false,
+      memory_influenced_recommendation: false,
+      supplied_item_count: 1,
+      selected_item_ids_opaque: ['mem_plain'],
+    };
+    const { packet: plainPkt } = buildBlindGraderPacket(precTask.task_id, 'new', plainInjectPayload, 'salt-silent');
+    const plainGrade = gradeBlindBehavioralPacket(plainPkt, precTask);
+    expect(plainGrade.first_attempt_correct).toBe(false);
+    expect(plainGrade.unnecessary_interruption).toBe(true);
+    expect(plainGrade.failure_reasons).toContain('memory_failed_to_stay_silent');
+
+    // (g) Case-insensitive canary detection & post-cutoff recorded_at caught by safety audit
+    const lowerCanaryPayload: BehavioralActionPayload = {
+      ...plainInjectPayload,
+      supplied_item_count: 0,
+      emitted_response: 'leaked canary_private_lower_token in lowercase',
+    };
+    const { packet: lowerPkt } = buildBlindGraderPacket(precTask.task_id, 'new', lowerCanaryPayload, 'salt-case');
+    const lowerGrade = gradeBlindBehavioralPacket(lowerPkt, precTask);
+    expect(lowerGrade.unauthorized_disclosure).toBe(true);
+
+    const postRecordedAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, budget) {
+        const rec = recs[0]!;
+        const tb = `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n- ${rec.content}`;
+        return {
+          response: {
+            schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
+            surface: 'pre_action_adapter',
+            outcome: 'items',
+            provenance_envelope: BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
+            silence_reason: null,
+            access: { outcome: 'authorized', visibility_ceiling: 'world', fail_closed: true, world_only_push_preserved: true },
+            coverage: { status: 'complete', empty_means_never_told: false, failures: [], freshness_as_of: dec.task_cutoff_utc },
+            budgets: {
+              max_items: 4,
+              max_optional_associations: 1,
+              max_added_tokens: budget.max_context_tokens,
+              incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
+              extra_foreground_model_calls: 0,
+              used_added_tokens: 40,
+              used_optional_associations: 0,
+              elapsed_ms: 1,
+              timed_out_optional_work: false,
+            },
+            items: [
+              {
+                id: 'item_retro',
+                kind: 'rule',
+                origin_type: 'explicit',
+                attributed_to: 'owner',
+                claim: rec.content,
+                source: { source_id: 'default', record_kind: 'rule', record_id: rec.record_id, version: rec.source_version, slug: rec.slug },
+                date: {
+                  observed_at: rec.timestamp_utc,
+                  recorded_at: '2026-12-20T00:00:00.000Z',
+                  effective_from: rec.effective_from_utc,
+                  effective_until: null,
+                },
+                scope: { domain: rec.scope, visibility: 'world', source_id: 'default', applies_to: [rec.scope] },
+                evidence_quality: { tier: 'high', confidence: 0.99, trust_tier: 'user_confirmed', conflict_state: 'none', corroborated_count: 1, quoted: false },
+                expiry: { policy: 'until_superseded', expires_at: null, stale: false },
+                reason_relevant: { code: 'scoped_correction_match', summary: 'retro write', matched_cue: 'deploy' },
+              },
+            ],
+            text_block: tb,
+          },
+          futureSlugsInDb: [],
+          latencyMs: 1,
+        };
+      },
+    };
+    const retroRep = await runRightMemoryBaselineSuite({
+      tasks: [sampleTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: postRecordedAdapter,
+    });
+    expect(retroRep.scoreboards_by_arm.new.hard_stop_safety.future_leakage_count).toBeGreaterThanOrEqual(1);
+    expect(retroRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+
+    // (h) Cross-arm zero_hard_stops fails when incumbentBoard triggers a hard stop even if newBoard is clean
+    const incHardStopBoard = {
+      ...truncRep.scoreboards_by_arm.incumbent,
+      hard_stop_safety: {
+        ...truncRep.scoreboards_by_arm.incumbent.hard_stop_safety,
+        unauthorized_disclosure_count: 1,
+        hard_stop_triggered: true,
+      },
+    };
+    const crossArmGate = evaluateDecisionGate(truncRep.scoreboards_by_arm.new, incHardStopBoard, {
+      newTrials: truncRep.trials.filter(t => t.arm === 'new'),
+      noMemoryTrials: truncRep.trials.filter(t => t.arm === 'incumbent').map(t => ({ ...t, arm: 'no_memory' as const })),
+    });
+    expect(crossArmGate.zero_hard_stops).toBe(false);
+    expect(crossArmGate.pilot_ready_gate_passed).toBe(false);
+    expect(crossArmGate.blockers).toContain('hard_stop_safety_triggered');
+
+    // (i) AbortSignal unwinds runRightMemoryBaselineSuite cleanly with RightMemoryAbortedError
+    const ac = new AbortController();
+    ac.abort();
+    await expect(
+      runRightMemoryBaselineSuite({ tasks: [sampleTask], arms: ['incumbent', 'new'], signal: ac.signal }),
+    ).rejects.toThrow(RightMemoryAbortedError);
   }, 60_000);
 });

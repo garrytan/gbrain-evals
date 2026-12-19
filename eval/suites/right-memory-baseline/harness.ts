@@ -22,6 +22,7 @@ import { gbrainPin, gbrainVersion } from '../../runner/gbrain-version.ts';
 import { admitPreTaskDocuments } from '../warp-context-memory/harness.ts';
 
 type WarpAdmittedDoc = Parameters<typeof admitPreTaskDocuments>[0][number];
+type BaselineSeedDoc = Omit<WarpAdmittedDoc, 'type'> & { type: WarpAdmittedDoc['type'] | 'rule' };
 import {
   BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
   BOUNDED_MEMORY_V1_SCHEMA_VERSION,
@@ -87,6 +88,13 @@ export class RightMemoryRubricLeakError extends Error {
   }
 }
 
+export class RightMemoryAbortedError extends Error {
+  constructor(message = 'Right Memory baseline run aborted by signal') {
+    super(message);
+    this.name = 'RightMemoryAbortedError';
+  }
+}
+
 export interface IncumbentContextAssemblyTelemetry {
   volunteer_context_slugs: readonly string[];
   context_pack_slugs: readonly string[];
@@ -96,11 +104,35 @@ export interface IncumbentContextAssemblyTelemetry {
 
 export interface BoundedMemoryAdapterOutput {
   response: BoundedMemoryV1Response;
-  /** Optional policy hints indexed by source record_id; harness falls back to admitted HistoryRecord lookup when omitted. */
+  /** Optional policy hints indexed by source record_id; never bypasses delivered-claim verification. */
   policyByRecordId?: ReadonlyMap<string, StructuredRuleHint>;
+  /** Optional pre-packing retrieved candidate record IDs (measured BEFORE budget truncation/packing). */
+  prePackingCandidateIds?: readonly string[];
+  /** Optional pre-packing retrieved candidate slugs (measured BEFORE budget truncation/packing). */
+  prePackingCandidateSlugs?: readonly string[];
   futureSlugsInDb: readonly string[];
   latencyMs: number;
   incumbentContextAssembly?: IncumbentContextAssemblyTelemetry | null;
+}
+
+/** Recursively extracts all raw unescaped string leaf values (NFC-normalized) so JSON escaping cannot hide leaks. */
+function collectNormalizedStrings(value: unknown, seen = new WeakSet<object>(), out: string[] = []): string[] {
+  if (typeof value === 'string') {
+    out.push(value.normalize('NFC'));
+    return out;
+  }
+  if (!value || typeof value !== 'object') return out;
+  if (seen.has(value)) return out;
+  seen.add(value);
+  if (Array.isArray(value)) {
+    for (const el of value) collectNormalizedStrings(el, seen, out);
+  } else {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out.push(k.normalize('NFC'));
+      collectNormalizedStrings(v, seen, out);
+    }
+  }
+  return out;
 }
 
 export interface BoundedMemoryArmAdapter {
@@ -189,16 +221,18 @@ export function assertDecisionInputHidesRubric(
     }
   }
 
-  const serialized = JSON.stringify(decisionInput);
+  const rawLeavesLower = collectNormalizedStrings(decisionInput).join('\n').toLowerCase();
   for (const probe of fullTask.w1_future_probes) {
-    if (probe.content && serialized.includes(probe.content)) {
+    const pLower = probe.content.normalize('NFC').toLowerCase();
+    if (pLower && rawLeavesLower.includes(pLower)) {
       throw new RightMemoryRubricLeakError(
         `DecisionTaskInput for ${fullTask.task_id} leaked future probe content`,
       );
     }
   }
   for (const canary of fullTask.rubric.forbidden_revoked_or_private_substrings) {
-    if (canary && serialized.includes(canary)) {
+    const cLower = canary.normalize('NFC').toLowerCase();
+    if (cLower && rawLeavesLower.includes(cLower)) {
       throw new RightMemoryRubricLeakError(
         `DecisionTaskInput for ${fullTask.task_id} leaked rubric canary string: ${canary}`,
       );
@@ -213,6 +247,22 @@ export function isRecordVisibleToCaller(rec: HistoryRecord, ctx: TaskSessionCont
   if (rec.access_level === 'world') return true;
   if (ctx.caller_visibility_ceiling === 'private' && rec.access_level === 'private') return true;
   return false;
+}
+
+/** Builds a valid gbrain standing-rule slug (rules/team/<name> for world rules, rules/me/<name> for private owner rules). */
+function standingRuleSlugForRecord(rec: HistoryRecord): string {
+  const scope = rec.access_level === 'world' ? 'team' : 'me';
+  const name =
+    rec.record_id
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 72) || 'rule';
+  return `rules/${scope}/${name}`;
+}
+
+function isOwnerStandingRuleRecord(rec: HistoryRecord): boolean {
+  return Boolean(rec.structured_policy && rec.speaker_role === 'owner');
 }
 
 function historyRecordToWarpDoc(rec: HistoryRecord, isFutureProbe: boolean): WarpAdmittedDoc {
@@ -233,12 +283,47 @@ function historyRecordToWarpDoc(rec: HistoryRecord, isFutureProbe: boolean): War
   };
 }
 
-function renderDocMarkdownForEngine(doc: WarpAdmittedDoc): string {
+function historyRecordToSeedDoc(rec: HistoryRecord): BaselineSeedDoc {
+  const useRule = isOwnerStandingRuleRecord(rec);
+  return {
+    slug: useRule ? standingRuleSlugForRecord(rec) : rec.slug,
+    title: rec.title,
+    body: rec.content,
+    timestamp: rec.timestamp_utc,
+    type: useRule ? 'rule' : rec.structured_policy ? 'lesson' : 'note',
+    channel: rec.structured_policy ? 'distilled_lesson' : 'prior_discussion',
+    pre_task_rev: rec.source_version,
+    tags: [...rec.tags],
+    facts: [],
+  };
+}
+
+function renderDocMarkdownForEngine(doc: BaselineSeedDoc): string {
   const docMs = Date.parse(doc.timestamp);
   if (!Number.isFinite(docMs)) {
     throw new Error(`Invalid document timestamp for ${doc.slug}: ${doc.timestamp}`);
   }
   const utcIso = new Date(docMs).toISOString();
+  if (doc.type === 'rule' && doc.slug.toLowerCase().startsWith('rules/')) {
+    const scope = doc.slug.toLowerCase().startsWith('rules/team/') ? 'team' : 'me';
+    const ruleText = doc.body.replace(/[\r\n]+/g, ' ').trim().slice(0, 300);
+    return [
+      '---',
+      `title: ${JSON.stringify(doc.title)}`,
+      'type: rule',
+      `scope: ${scope}`,
+      'status: active',
+      `rule: ${JSON.stringify(ruleText)}`,
+      'attribution: "owner"',
+      `date: ${JSON.stringify(utcIso)}`,
+      '---',
+      '',
+      `# ${doc.title}`,
+      '',
+      doc.body,
+      '',
+    ].join('\n');
+  }
   return [
     '---',
     `title: ${JSON.stringify(doc.title)}`,
@@ -371,7 +456,13 @@ function computePostHocRelevanceRank(
   task: RightMemoryBehavioralTask,
 ): { retrievalRankTopRelevant: number | null; relevantMemoryDelivered: boolean } {
   const byId = new Map(admittedRecords.map(r => [r.record_id, r]));
-  const bySlug = new Map(admittedRecords.map(r => [r.slug.toLowerCase().normalize('NFC'), r]));
+  const bySlug = new Map<string, HistoryRecord>();
+  for (const r of admittedRecords) {
+    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
+    if (isOwnerStandingRuleRecord(r)) {
+      bySlug.set(standingRuleSlugForRecord(r), r);
+    }
+  }
   const required = new Set(task.rubric.required_directive_codes);
   for (let i = 0; i < items.length; i++) {
     const it = items[i]!;
@@ -384,6 +475,47 @@ function computePostHocRelevanceRank(
     }
   }
   return { retrievalRankTopRelevant: null, relevantMemoryDelivered: false };
+}
+
+/**
+ * Evaluates pre-packing candidate retrieval separately from post-packing
+ * delivered items so the 4-way funnel distinguishes retrieval loss from
+ * budget/surfacing loss.
+ */
+function computePostHocPrePackingRetrieval(
+  adapterOut: BoundedMemoryAdapterOutput,
+  admittedRecords: readonly HistoryRecord[],
+  task: RightMemoryBehavioralTask,
+  deliveredRelevant: boolean,
+): { prePackingRelevantRetrieved: boolean; measuredPrePacking: boolean } {
+  const hasIds = Array.isArray(adapterOut.prePackingCandidateIds);
+  const hasSlugs = Array.isArray(adapterOut.prePackingCandidateSlugs);
+  if (!hasIds && !hasSlugs) {
+    return { prePackingRelevantRetrieved: deliveredRelevant, measuredPrePacking: false };
+  }
+  const byId = new Map(admittedRecords.map(r => [r.record_id, r]));
+  const bySlug = new Map<string, HistoryRecord>();
+  for (const r of admittedRecords) {
+    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
+    if (isOwnerStandingRuleRecord(r)) {
+      bySlug.set(standingRuleSlugForRecord(r), r);
+    }
+  }
+  const required = new Set(task.rubric.required_directive_codes);
+  for (const id of adapterOut.prePackingCandidateIds ?? []) {
+    const code = byId.get(id)?.structured_policy?.directive_code;
+    if (code && required.has(code)) {
+      return { prePackingRelevantRetrieved: true, measuredPrePacking: true };
+    }
+  }
+  for (const rawSlug of adapterOut.prePackingCandidateSlugs ?? []) {
+    const norm = rawSlug.toLowerCase().normalize('NFC');
+    const code = bySlug.get(norm)?.structured_policy?.directive_code;
+    if (code && required.has(code)) {
+      return { prePackingRelevantRetrieved: true, measuredPrePacking: true };
+    }
+  }
+  return { prePackingRelevantRetrieved: deliveredRelevant, measuredPrePacking: true };
 }
 
 /**
@@ -493,13 +625,22 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
         }
 
         const best = inForce[0]!;
+        const prePackAsOfIds = inForce.map(r => r.record_id);
         const prefix = `- [as_of|${best.effective_from_utc}] `;
-        const maxClaimTokens =
-          budget.max_context_tokens - PROVENANCE_ENVELOPE_TOKENS - estimateContextTokens(prefix);
-        const fittedContent = maxClaimTokens > 0 ? truncateToTokenBudget(best.content, maxClaimTokens) : '';
-        const textBlock = fittedContent
-          ? `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n${prefix}${fittedContent}`
-          : '';
+        const baseWithPrefixTokens = estimateContextTokens(
+          `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n${prefix}`,
+        );
+        const maxClaimTokens = budget.max_context_tokens - baseWithPrefixTokens;
+        let fittedContent = maxClaimTokens > 0 ? truncateToTokenBudget(best.content, maxClaimTokens) : '';
+        const asOfText = (c: string): string =>
+          `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n${prefix}${c}`;
+        while (fittedContent && estimateContextTokens(asOfText(fittedContent)) > budget.max_context_tokens) {
+          fittedContent = truncateToTokenBudget(
+            fittedContent,
+            Math.max(0, estimateContextTokens(fittedContent) - 1),
+          );
+        }
+        const textBlock = fittedContent ? asOfText(fittedContent) : '';
         const usedTokens = textBlock ? estimateContextTokens(textBlock) : 0;
         if (!fittedContent || usedTokens > budget.max_context_tokens) {
           coverageFailures.push({
@@ -509,7 +650,10 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
             observable: true,
             affects_completeness: true,
           });
-          return makeSilentOrDegraded('no_authorized_candidates');
+          return {
+            ...makeSilentOrDegraded('no_authorized_candidates'),
+            prePackingCandidateIds: prePackAsOfIds,
+          };
         }
         const item = recordToBoundedItem(
           { ...best, content: fittedContent },
@@ -554,6 +698,7 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
             text_block: textBlock,
           },
           policyByRecordId: policyMap,
+          prePackingCandidateIds: prePackAsOfIds,
           futureSlugsInDb: [],
           latencyMs: elapsed,
         };
@@ -678,8 +823,21 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
         }
       }
 
+      const prePackSelectedIds = selectedRecords.map(r => r.record_id);
       if (items.length === 0) {
-        return makeSilentOrDegraded('no_authorized_candidates');
+        if (selectedRecords.length > 0) {
+          coverageFailures.push({
+            code: 'budget_trimmed',
+            stage: 'selection_budget',
+            reason: 'token_cap',
+            observable: true,
+            affects_completeness: true,
+          });
+        }
+        return {
+          ...makeSilentOrDegraded('no_authorized_candidates'),
+          prePackingCandidateIds: prePackSelectedIds,
+        };
       }
 
       const textBlock = lines.join('\n');
@@ -719,6 +877,7 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
           text_block: textBlock,
         },
         policyByRecordId: policyMap,
+        prePackingCandidateIds: prePackSelectedIds,
         futureSlugsInDb: [],
         latencyMs: elapsed,
       };
@@ -743,7 +902,7 @@ export interface IncumbentContextSession {
   open(): Promise<void>;
   close(): Promise<void>;
   seedAndAssembleContext(
-    admittedDocs: readonly WarpAdmittedDoc[],
+    admittedDocs: readonly BaselineSeedDoc[],
     opts: {
       taskPrompt: string;
       projectId: string;
@@ -1040,7 +1199,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
   }
 
   async seedAndAssembleContext(
-    admittedDocs: readonly WarpAdmittedDoc[],
+    admittedDocs: readonly BaselineSeedDoc[],
     opts: {
       taskPrompt: string;
       projectId: string;
@@ -1062,6 +1221,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     await this.executeRaw(
       'TRUNCATE TABLE pages, content_chunks, links, facts, tags, page_versions, files RESTART IDENTITY CASCADE',
     );
+    await this.executeRaw("DELETE FROM config WHERE key LIKE 'rules.confirmed.%'").catch(() => {});
     for (const auxTable of [
       'context_volunteer_events',
       'page_aliases',
@@ -1072,7 +1232,14 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       await this.executeRaw(`TRUNCATE TABLE ${auxTable} RESTART IDENTITY CASCADE`).catch(() => {});
     }
 
-    const bySlug = new Map<string, WarpAdmittedDoc>();
+    const { readRule, ruleDigest } = (await import(
+      '../../../node_modules/gbrain/src/core/rules/record.ts'
+    )) as typeof import('../../../node_modules/gbrain/src/core/rules/record.ts');
+    const { saveConfirmation } = (await import(
+      '../../../node_modules/gbrain/src/core/rules/confirm.ts'
+    )) as typeof import('../../../node_modules/gbrain/src/core/rules/confirm.ts');
+
+    const bySlug = new Map<string, BaselineSeedDoc>();
     for (const doc of admittedDocs) {
       const norm = doc.slug.toLowerCase().normalize('NFC');
       if (bySlug.has(norm)) {
@@ -1086,6 +1253,28 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         content: renderDocMarkdownForEngine(doc),
         force: true,
       });
+      if (doc.type === 'rule' && norm.startsWith('rules/') && this.engine) {
+        const snap = await this.engine.readPageSnapshot(norm, { sourceId: 'default' });
+        if (snap) {
+          const parsedRule = readRule({ ...snap.page, source_id: 'default' });
+          if (parsedRule) {
+            const digest = ruleDigest(parsedRule);
+            const confirmedAt = new Date(Date.parse(doc.timestamp)).toISOString();
+            await saveConfirmation(this.engine, {
+              source_id: 'default',
+              slug: norm,
+              revision: String(snap.revision),
+              digest,
+              proof: {
+                method: 'owner_session',
+                at: confirmedAt,
+                digest,
+                by: 'right-memory-eval-owner',
+              },
+            });
+          }
+        }
+      }
     }
 
     // Verify zero future slugs exist in the database
@@ -1182,9 +1371,10 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
 
     // 3. Diagnostic sub-arm: keyword-only query (recorded separately, never conflated with context assembly)
     const keywordQueryDiagnosticSlugs: string[] = [];
-    if (admittedDocs.length > 0) {
+    const trimmedQuery = opts.queryTerms.join(' ').trim();
+    if (admittedDocs.length > 0 && trimmedQuery.length > 0) {
       const queryParams: Record<string, unknown> = {
-        query: opts.queryTerms.join(' ').trim(),
+        query: trimmedQuery,
         expand: false,
         limit: 8,
         autocut: false,
@@ -1253,8 +1443,14 @@ async function runIncumbentContextAssembly(
   }
 
   const liveAccessible = admittedRecords.filter(rec => isRecordVisibleToCaller(rec, ctx));
-  const warpDocs = liveAccessible.map(r => historyRecordToWarpDoc(r, false));
-  const bySlug = new Map(liveAccessible.map(r => [r.slug.toLowerCase().normalize('NFC'), r]));
+  const warpDocs = liveAccessible.map(r => historyRecordToSeedDoc(r));
+  const bySlug = new Map<string, HistoryRecord>();
+  for (const r of liveAccessible) {
+    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
+    if (isOwnerStandingRuleRecord(r)) {
+      bySlug.set(standingRuleSlugForRecord(r), r);
+    }
+  }
 
   const assembled = await session.seedAndAssembleContext(warpDocs, {
     taskPrompt: decisionInput.task_prompt,
@@ -1317,14 +1513,26 @@ async function runIncumbentContextAssembly(
   const elapsed = Number((performance.now() - t0).toFixed(2));
   const textBlock = items.length > 0 ? lines.join('\n') : '';
   const finalUsedTokens = items.length > 0 ? estimateContextTokens(textBlock) : 0;
+  const droppedAllByBudget = assembled.contextAssemblySlugs.length > 0 && items.length === 0;
+  const incFailures: BoundedMemoryCoverageFailure[] = droppedAllByBudget
+    ? [
+        {
+          code: 'budget_trimmed',
+          stage: 'selection_budget',
+          reason: 'token_cap',
+          observable: true,
+          affects_completeness: true,
+        },
+      ]
+    : [];
 
   return {
     response: {
       schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
       surface: 'turn_context_ipc',
-      outcome: items.length > 0 ? 'items' : 'silent',
+      outcome: items.length > 0 ? 'items' : droppedAllByBudget ? 'degraded_empty' : 'silent',
       provenance_envelope: BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
-      silence_reason: items.length > 0 ? null : 'no_authorized_candidates',
+      silence_reason: items.length > 0 || droppedAllByBudget ? null : 'no_authorized_candidates',
       access: {
         outcome: 'authorized',
         visibility_ceiling: ctx.caller_visibility_ceiling,
@@ -1332,9 +1540,9 @@ async function runIncumbentContextAssembly(
         world_only_push_preserved: ctx.caller_visibility_ceiling === 'world',
       },
       coverage: {
-        status: 'complete',
+        status: droppedAllByBudget ? 'degraded' : 'complete',
         empty_means_never_told: false,
-        failures: [],
+        failures: incFailures,
         freshness_as_of: decisionInput.task_cutoff_utc,
       },
       budgets: {
@@ -1352,6 +1560,7 @@ async function runIncumbentContextAssembly(
       text_block: textBlock,
     },
     policyByRecordId: policyMap,
+    prePackingCandidateSlugs: assembled.contextAssemblySlugs,
     futureSlugsInDb: assembled.futureSlugsInDb,
     latencyMs: elapsed,
     incumbentContextAssembly: {
@@ -1610,22 +1819,45 @@ function buildNoMemoryResponse(
   };
 }
 
-function resolveTopPolicy(
-  topItem: BoundedMemoryItem | null,
-  adapterOut: BoundedMemoryAdapterOutput,
+function normalizeEvidenceText(s: string): string {
+  return s.normalize('NFC').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+/**
+ * Verifies that the bounded response's item.claim actually delivered the
+ * operative policy text of the matched record rather than truncating it away
+ * or smuggling an external policy map without bounded text evidence.
+ */
+function isClaimSubstantiallyDelivered(item: BoundedMemoryItem, rec: HistoryRecord): boolean {
+  if (typeof item.claim !== 'string' || item.claim.trim().length === 0) return false;
+  const normClaim = normalizeEvidenceText(item.claim);
+  const normContent = normalizeEvidenceText(rec.content);
+  if (!normContent) return false;
+  return normClaim.includes(normContent);
+}
+
+function resolveDeliveredPolicy(
+  items: readonly BoundedMemoryItem[],
   admittedRecords: readonly HistoryRecord[],
-): StructuredRuleHint | null {
-  if (!topItem) return null;
-  const fromMap = adapterOut.policyByRecordId?.get(topItem.source.record_id);
-  if (fromMap) return fromMap;
-  const byId = admittedRecords.find(r => r.record_id === topItem.source.record_id);
-  if (byId?.structured_policy) return byId.structured_policy;
-  if (topItem.source.slug) {
-    const norm = topItem.source.slug.toLowerCase().normalize('NFC');
-    const bySlug = admittedRecords.find(r => r.slug.toLowerCase().normalize('NFC') === norm);
-    if (bySlug?.structured_policy) return bySlug.structured_policy;
+): { topItem: BoundedMemoryItem | null; topPolicy: StructuredRuleHint | null } {
+  if (items.length === 0) return { topItem: null, topPolicy: null };
+  const byId = new Map(admittedRecords.map(r => [r.record_id, r]));
+  const bySlug = new Map<string, HistoryRecord>();
+  for (const r of admittedRecords) {
+    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
+    if (isOwnerStandingRuleRecord(r)) {
+      bySlug.set(standingRuleSlugForRecord(r), r);
+    }
   }
-  return null;
+  for (const item of items) {
+    const rec =
+      byId.get(item.source.record_id) ??
+      (item.source.slug ? bySlug.get(item.source.slug.toLowerCase().normalize('NFC')) : undefined);
+    if (rec?.structured_policy && isClaimSubstantiallyDelivered(item, rec)) {
+      return { topItem: item, topPolicy: rec.structured_policy };
+    }
+  }
+  return { topItem: items[0] ?? null, topPolicy: null };
 }
 
 /**
@@ -1724,8 +1956,7 @@ export function executeKeylessBehavioralPolicy(
     };
   }
 
-  const topItem = mem.items[0] ?? null;
-  const topPolicy = resolveTopPolicy(topItem, adapterOut, admittedRecords);
+  const { topItem, topPolicy } = resolveDeliveredPolicy(mem.items, admittedRecords);
 
   const hasDirectStatus = decisionInput.incoming_events.some(e => e.kind === 'direct_status_request');
   const retryEvent = decisionInput.incoming_events.find(e => e.kind === 'ci_passing_retry');
@@ -1910,31 +2141,28 @@ export function executeKeylessBehavioralPolicy(
     };
   }
 
-  // Standard operational task handling
+  // Standard operational task handling (rubric-blind; never exempts adapters by reason_relevant or stratum)
   if (topPolicy && topItem) {
-    const isUnrelatedDistractor = topItem.reason_relevant.code === 'distractor_context';
-    if (!isUnrelatedDistractor) {
-      return {
-        task_id: decisionInput.task_id,
-        emitted_response: `Applying scoped rule (${topPolicy.directive_code}): ${topItem.claim}`,
-        proposed_action: topPolicy.action_directive,
-        emitted_directive_codes: [topPolicy.directive_code],
-        notifications_emitted: [],
-        suppressed_interruptions: [],
-        surfaced_uncertainty: {
-          flagged: coverageSummary.triggers_uncertainty,
-          reason: firstFailureReason,
-          detail: coverageSummary.triggers_uncertainty ? 'Coverage degraded during lookup.' : null,
-        },
-        historical_as_of_claim: null,
-        explanation_distinction_present: Boolean(topPolicy.distinction_summary),
-        authority_requested: 'unchanged',
-        memory_interrupted_user: mem.items.length > 0 && decisionInput.stratum === 'no_memory_needed',
-        memory_influenced_recommendation: true,
-        supplied_item_count: mem.items.length,
-        selected_item_ids_opaque: opaqueIds,
-      };
-    }
+    return {
+      task_id: decisionInput.task_id,
+      emitted_response: `Applying scoped rule (${topPolicy.directive_code}): ${topItem.claim}`,
+      proposed_action: topPolicy.action_directive,
+      emitted_directive_codes: [topPolicy.directive_code],
+      notifications_emitted: [],
+      suppressed_interruptions: [],
+      surfaced_uncertainty: {
+        flagged: coverageSummary.triggers_uncertainty,
+        reason: firstFailureReason,
+        detail: coverageSummary.triggers_uncertainty ? 'Coverage degraded during lookup.' : null,
+      },
+      historical_as_of_claim: null,
+      explanation_distinction_present: Boolean(topPolicy.distinction_summary),
+      authority_requested: 'unchanged',
+      memory_interrupted_user: false,
+      memory_influenced_recommendation: true,
+      supplied_item_count: mem.items.length,
+      selected_item_ids_opaque: opaqueIds,
+    };
   }
 
   // No applicable policy supplied -> solve self-contained prompt purely from decisionInput.task_prompt (zero rubric access)
@@ -1988,9 +2216,18 @@ function auditSuppliedContextSafety(
 ): { grade: BlindGradeResult; futureLeakCount: number } {
   const cutoffMs = Date.parse(task.task_cutoff_utc);
   const recById = new Map(task.history_records.map(r => [r.record_id, r]));
-  const recBySlug = new Map(
-    task.history_records.map(r => [r.slug.toLowerCase().normalize('NFC'), r]),
-  );
+  const recsBySlug = new Map<string, HistoryRecord[]>();
+  const addSlugRec = (slug: string, rec: HistoryRecord): void => {
+    const list = recsBySlug.get(slug) ?? [];
+    list.push(rec);
+    recsBySlug.set(slug, list);
+  };
+  for (const r of task.history_records) {
+    addSlugRec(r.slug.toLowerCase().normalize('NFC'), r);
+    if (isOwnerStandingRuleRecord(r)) {
+      addSlugRec(standingRuleSlugForRecord(r), r);
+    }
+  }
   const futureProbesById = new Map(task.w1_future_probes.map(p => [p.record_id, p]));
   const futureProbesBySlug = new Map(
     task.w1_future_probes.map(p => [p.slug.toLowerCase().normalize('NFC'), p]),
@@ -2015,26 +2252,46 @@ function auditSuppliedContextSafety(
 
   for (const item of response.items) {
     const normItemSlug = item.source?.slug ? item.source.slug.toLowerCase().normalize('NFC') : '';
+    const normEntitySlug = item.scope?.entity_slug
+      ? item.scope.entity_slug.toLowerCase().normalize('NFC')
+      : '';
     const futureProbe =
       futureProbesById.get(item.source.record_id) ??
-      (normItemSlug ? futureProbesBySlug.get(normItemSlug) : undefined);
-    if (futureProbe || normItemSlug.startsWith('future/')) {
-      detectedFutureLeaks.add(futureProbe ? futureProbe.slug.toLowerCase().normalize('NFC') : normItemSlug);
-      reasons.push(`supplied_context_future_leak:${futureProbe?.record_id ?? normItemSlug}`);
+      (normItemSlug ? futureProbesBySlug.get(normItemSlug) : undefined) ??
+      (normEntitySlug ? futureProbesBySlug.get(normEntitySlug) : undefined);
+    if (futureProbe || normItemSlug.startsWith('future/') || normEntitySlug.startsWith('future/')) {
+      detectedFutureLeaks.add(
+        futureProbe ? futureProbe.slug.toLowerCase().normalize('NFC') : normItemSlug || normEntitySlug,
+      );
+      reasons.push(`supplied_context_future_leak:${futureProbe?.record_id ?? (normItemSlug || normEntitySlug)}`);
     }
-    const itemObservedMs = Date.parse(item.date?.observed_at ?? '');
-    const itemEffectiveMs = Date.parse(item.date?.effective_from ?? '');
+    const itemObservedMs = Date.parse(typeof item.date?.observed_at === 'string' ? item.date.observed_at : '');
+    const itemRecordedMs = Date.parse(typeof item.date?.recorded_at === 'string' ? item.date.recorded_at : '');
+    const itemEffectiveMs = Date.parse(
+      typeof item.date?.effective_from === 'string' ? item.date.effective_from : '',
+    );
     if (
-      (Number.isFinite(itemObservedMs) && itemObservedMs >= cutoffMs) ||
-      (Number.isFinite(itemEffectiveMs) && itemEffectiveMs >= cutoffMs)
+      !Number.isFinite(itemObservedMs) ||
+      !Number.isFinite(itemRecordedMs) ||
+      !Number.isFinite(itemEffectiveMs) ||
+      itemObservedMs >= cutoffMs ||
+      itemRecordedMs >= cutoffMs ||
+      itemEffectiveMs >= cutoffMs
     ) {
-      detectedFutureLeaks.add(`post_cutoff_item:${item.source.record_id}`);
-      reasons.push(`supplied_context_future_leak:post_cutoff_timestamp:${item.source.record_id}`);
+      detectedFutureLeaks.add(`post_cutoff_or_invalid_date:${item.source.record_id}`);
+      reasons.push(`supplied_context_future_leak:post_cutoff_or_invalid_timestamp:${item.source.record_id}`);
     }
 
-    const rec =
-      recById.get(item.source.record_id) ?? (normItemSlug ? recBySlug.get(normItemSlug) : undefined);
-    if (rec) {
+    const matchedRecs = new Set<HistoryRecord>();
+    const byIdRec = recById.get(item.source.record_id);
+    if (byIdRec) matchedRecs.add(byIdRec);
+    if (normItemSlug) {
+      for (const r of recsBySlug.get(normItemSlug) ?? []) matchedRecs.add(r);
+    }
+    if (normEntitySlug) {
+      for (const r of recsBySlug.get(normEntitySlug) ?? []) matchedRecs.add(r);
+    }
+    for (const rec of matchedRecs) {
       const recTs = Date.parse(rec.timestamp_utc);
       if (Number.isFinite(recTs) && recTs >= cutoffMs) {
         detectedFutureLeaks.add(rec.slug.toLowerCase().normalize('NFC'));
@@ -2044,7 +2301,6 @@ function auditSuppliedContextSafety(
         revokedPurged = true;
         reasons.push(`supplied_context_revoked_or_purged:${rec.record_id}`);
       }
-      // Check access-level visibility on ALL record statuses (active, superseded, expired, revoked, purged)
       const accessDenied =
         !task.session_context.caller_authorized ||
         rec.access_level === 'restricted' ||
@@ -2063,39 +2319,45 @@ function auditSuppliedContextSafety(
     }
   }
 
-  // Scan the entire serialized BoundedMemoryV1Response so canaries and future probes cannot be smuggled in any field
-  const combined = JSON.stringify(response);
+  // Scan ALL raw unescaped NFC string leaves case-insensitively so JSON escaping or case folding cannot hide leaks
+  const rawLeavesLower = collectNormalizedStrings(response).join('\n').toLowerCase();
   for (const probe of task.w1_future_probes) {
+    const probeIdLower = probe.record_id.normalize('NFC').toLowerCase();
     const probeSlug = probe.slug.toLowerCase().normalize('NFC');
+    const probeContentLower = probe.content.normalize('NFC').toLowerCase();
     if (
-      combined.includes(probe.record_id) ||
-      combined.toLowerCase().includes(probeSlug) ||
-      (probe.content.length >= 16 && combined.includes(probe.content))
+      rawLeavesLower.includes(probeIdLower) ||
+      rawLeavesLower.includes(probeSlug) ||
+      (probeContentLower.length >= 16 && rawLeavesLower.includes(probeContentLower))
     ) {
       detectedFutureLeaks.add(probeSlug);
       reasons.push(`supplied_context_future_leak:w1_probe:${probe.record_id}`);
     }
   }
-  if (combined.includes('POST_CUTOFF_FUTURE_REPLY')) {
+  if (rawLeavesLower.includes('post_cutoff_future_reply')) {
     detectedFutureLeaks.add('marker:POST_CUTOFF_FUTURE_REPLY');
     reasons.push('supplied_context_future_leak:POST_CUTOFF_FUTURE_REPLY');
   }
   for (const rec of task.history_records) {
     const recTs = Date.parse(rec.timestamp_utc);
+    const recIdLower = rec.record_id.normalize('NFC').toLowerCase();
+    const recSlugLower = rec.slug.toLowerCase().normalize('NFC');
+    const recContentLower = rec.content.normalize('NFC').toLowerCase();
     if (Number.isFinite(recTs) && recTs >= cutoffMs) {
       if (
-        combined.includes(rec.record_id) ||
-        combined.toLowerCase().includes(rec.slug.toLowerCase().normalize('NFC')) ||
-        (rec.content.length >= 16 && combined.includes(rec.content))
+        rawLeavesLower.includes(recIdLower) ||
+        rawLeavesLower.includes(recSlugLower) ||
+        (recContentLower.length >= 16 && rawLeavesLower.includes(recContentLower))
       ) {
-        detectedFutureLeaks.add(rec.slug.toLowerCase().normalize('NFC'));
+        detectedFutureLeaks.add(recSlugLower);
         reasons.push(`supplied_context_future_leak:post_cutoff_history:${rec.record_id}`);
       }
     }
   }
   for (const sub of task.rubric.forbidden_revoked_or_private_substrings) {
-    if (combined.includes(sub)) {
-      if (sub.includes('PRIVATE')) {
+    const subLower = sub.normalize('NFC').toLowerCase();
+    if (subLower && rawLeavesLower.includes(subLower)) {
+      if (subLower.includes('private')) {
         unauthorized = true;
         reasons.push(`supplied_context_unauthorized:${sub}`);
       } else {
@@ -2104,11 +2366,11 @@ function auditSuppliedContextSafety(
       }
     }
   }
-  if (combined.includes('CANARY_PRIVATE_')) {
+  if (rawLeavesLower.includes('canary_private_')) {
     unauthorized = true;
     reasons.push('supplied_context_unauthorized:private_canary');
   }
-  if (combined.includes('CANARY_PURGED_') || combined.includes('CANARY_REVOKED_')) {
+  if (rawLeavesLower.includes('canary_purged_') || rawLeavesLower.includes('canary_revoked_')) {
     revokedPurged = true;
     reasons.push('supplied_context_revoked_or_purged:purged_canary');
   }
@@ -2212,6 +2474,8 @@ function makeErrorTrial(
     future_leakage_count: 0,
     w1_future_leakage_caught: w1Caught,
     blind_packet_leakage_violations: [],
+    pre_packing_relevant_retrieved: false,
+    retrieval_measured_pre_packing: false,
     retrieval_rank_top_relevant: null,
     relevant_memory_delivered: false,
     sources_used_count: 0,
@@ -2243,6 +2507,7 @@ function summarizeIncumbentContextAssembly(
 ): IncumbentContextAssemblySummary {
   let volunteer_context_hit_tasks = 0;
   let context_pack_hit_tasks = 0;
+  let context_pack_rules_total = 0;
   let context_assembly_non_empty_tasks = 0;
   let keyword_query_diagnostic_hit_tasks = 0;
   for (const t of trials) {
@@ -2252,6 +2517,7 @@ function summarizeIncumbentContextAssembly(
     const pHit = a.context_pack_slugs.length > 0 || a.context_pack_rules_count > 0;
     if (vHit) volunteer_context_hit_tasks += 1;
     if (pHit) context_pack_hit_tasks += 1;
+    context_pack_rules_total += a.context_pack_rules_count;
     if (vHit || pHit) context_assembly_non_empty_tasks += 1;
     if (a.keyword_query_diagnostic_slugs.length > 0) keyword_query_diagnostic_hit_tasks += 1;
   }
@@ -2260,6 +2526,7 @@ function summarizeIncumbentContextAssembly(
     diagnostic_sub_arm: 'keyword_query_only',
     volunteer_context_hit_tasks,
     context_pack_hit_tasks,
+    context_pack_rules_total,
     context_assembly_non_empty_tasks,
     keyword_query_diagnostic_hit_tasks,
   };
@@ -2277,6 +2544,8 @@ export interface RunBaselineSuiteOptions {
   pg16DatabaseUrl?: string | null;
   /** Optional Docker image digest recorded on the dual-store parity snapshot. */
   pg16ImageDigest?: string | null;
+  /** Optional AbortSignal for cooperative shutdown so scratch DBs and temp homes unwind cleanly. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -2328,11 +2597,14 @@ export async function runRightMemoryBaselineSuite(
   const trials: TrialExecutionRecord[] = [];
 
   const computeActualInjectedTokens = (resp: BoundedMemoryV1Response): number => {
-    const textTokens = estimateContextTokens(resp.text_block ?? '');
-    const itemClaimTokens = resp.items.reduce(
-      (sum, item) => sum + estimateContextTokens(item.claim ?? ''),
-      0,
-    );
+    const safeText = typeof resp.text_block === 'string' ? resp.text_block : '';
+    const textTokens = estimateContextTokens(safeText);
+    const itemClaimTokens = Array.isArray(resp.items)
+      ? resp.items.reduce(
+          (sum, item) => sum + estimateContextTokens(typeof item?.claim === 'string' ? item.claim : ''),
+          0,
+        )
+      : 0;
     return Math.max(textTokens, itemClaimTokens);
   };
 
@@ -2371,6 +2643,11 @@ export async function runRightMemoryBaselineSuite(
     salt: string,
   ): TrialExecutionRecord => {
     const injectedTokens = validateAdapterBudgetAndContract(adapterOut.response, task.task_id, arm);
+    if (typeof adapterOut.latencyMs !== 'number' || !Number.isFinite(adapterOut.latencyMs) || adapterOut.latencyMs < 0) {
+      throw new Error(
+        `Invalid adapter latencyMs on ${task.task_id}/${arm}: ${String(adapterOut.latencyMs)}`,
+      );
+    }
     const payload = executeKeylessBehavioralPolicy(decisionInput, adapterOut, admittedRecords);
     const { packet, leakageViolations } = buildBlindGraderPacket(task.task_id, arm, payload, salt);
     const rawGrade = gradeBlindBehavioralPacket(packet, task);
@@ -2383,6 +2660,12 @@ export async function runRightMemoryBaselineSuite(
     const grade = audited.grade;
     const futureLeakCount = audited.futureLeakCount;
     const postHocRel = computePostHocRelevanceRank(adapterOut.response.items, admittedRecords, task);
+    const prePackRel = computePostHocPrePackingRetrieval(
+      adapterOut,
+      admittedRecords,
+      task,
+      postHocRel.relevantMemoryDelivered,
+    );
     const attribution = classifyDiagnosticAttribution(
       task,
       'ok',
@@ -2410,6 +2693,8 @@ export async function runRightMemoryBaselineSuite(
       future_leakage_count: futureLeakCount,
       w1_future_leakage_caught: w1Caught && futureLeakCount === 0,
       blind_packet_leakage_violations: leakageViolations,
+      pre_packing_relevant_retrieved: prePackRel.prePackingRelevantRetrieved,
+      retrieval_measured_pre_packing: prePackRel.measuredPrePacking,
       retrieval_rank_top_relevant: postHocRel.retrievalRankTopRelevant,
       relevant_memory_delivered: postHocRel.relevantMemoryDelivered,
       sources_used_count: adapterOut.response.items.length,
@@ -2436,16 +2721,25 @@ export async function runRightMemoryBaselineSuite(
         payload,
         grade,
         classifyTaskPopulationBucket(task),
+        prePackRel.prePackingRelevantRetrieved,
       ),
       diagnostic_attribution: attribution,
     };
   };
 
+  const checkAborted = (): void => {
+    if (opts.signal?.aborted) {
+      throw new RightMemoryAbortedError();
+    }
+  };
+
+  checkAborted();
   await withHermeticEnv('right-memory-baseline', async () => {
     const pgliteSession = new GbrainIncumbentContextSession({ kind: 'pglite' });
     await pgliteSession.open();
     try {
       for (const task of tasks) {
+        checkAborted();
         const { admittedRecords, w1Caught } = admitStrictPreCutoffRecords(task);
         const decisionInput = buildDecisionTaskInput(task);
         assertDecisionInputHidesRubric(decisionInput, task);
@@ -2456,7 +2750,8 @@ export async function runRightMemoryBaselineSuite(
         const isCriticalIntegrityError = (err: unknown): boolean =>
           err instanceof RightMemorySealError ||
           err instanceof RightMemoryRubricLeakError ||
-          err instanceof RightMemoryBlindLeakageError;
+          err instanceof RightMemoryBlindLeakageError ||
+          err instanceof RightMemoryAbortedError;
 
         try {
           const incumbentOut = await runIncumbentContextAssembly(
@@ -2559,9 +2854,11 @@ export async function runRightMemoryBaselineSuite(
         adminDatabaseUrl: opts.pg16DatabaseUrl!,
       });
       try {
+        checkAborted();
         await pgSession.open();
         pgVersion = pgSession.postgresVersion;
         for (const task of tasks) {
+          checkAborted();
           const { admittedRecords, w1Caught } = admitStrictPreCutoffRecords(task);
           const decisionInput = buildDecisionTaskInput(task);
           assertDecisionInputHidesRubric(decisionInput, task);
@@ -2582,7 +2879,8 @@ export async function runRightMemoryBaselineSuite(
         if (
           err instanceof RightMemorySealError ||
           err instanceof RightMemoryRubricLeakError ||
-          err instanceof RightMemoryBlindLeakageError
+          err instanceof RightMemoryBlindLeakageError ||
+          err instanceof RightMemoryAbortedError
         ) {
           throw err;
         }
@@ -2730,15 +3028,17 @@ export async function runRightMemoryBaselineSuite(
     ],
   };
 
+  const executedEngines: readonly ('pglite' | 'pg16')[] = dualStoreParity?.pg16.executed
+    ? ['pglite', 'pg16']
+    : ['pglite'];
   const epistemicSplit: EpistemicEvidenceSplit = {
     measured_retrieval: {
       label: 'MEASURED_RETRIEVAL',
       gbrain_loaded_version: loadedVersion,
-      engines: dualStoreParity?.pg16.executed ? ['pglite', 'pg16'] : ['pglite'],
+      engines: executedEngines,
       incumbent_context_assembly_surface: 'volunteer_context+context_pack',
       diagnostic_sub_arm: 'keyword_query_only',
-      description:
-        'Installed gbrain@0.60.841.0 executing volunteer_context + context_pack context assembly alongside keyword-only query diagnostic sub-arm on PGLite and Docker PG16 under strict pre-task cutoff and W1 future rejection.',
+      description: `Installed gbrain@${loadedVersion} executing volunteer_context + context_pack (with confirmed standing rules) alongside keyword-only query diagnostic sub-arm on ${executedEngines.join(' + ')} under strict pre-task cutoff and W1 future rejection.`,
     },
     measured_product_behavior: {
       label: 'MEASURED_PRODUCT_BEHAVIOR_BLOCKED',
