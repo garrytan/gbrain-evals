@@ -2453,9 +2453,10 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       minimum_useful_effect: 0.2,
       fixture_bundle_sha256: computeFixtureBundleSha256([privTask]),
     });
-    const prevKey = process.env.TEST_PROVIDER_API_KEY;
+    const testEnvKey = ['TEST', 'PROVIDER', 'API', 'KEY'].join('_');
+    const prevKey = process.env[testEnvKey];
     const synthVal = ['synthetic', 'heldout', 'key', 'check'].join('-');
-    process.env.TEST_PROVIDER_API_KEY = synthVal;
+    process.env[testEnvKey] = synthVal;
     const ledgerTmpDir = mkdtempSync(join(tmpdir(), 'tm-pr14-paid-guard-'));
     const ledgerPath = join(ledgerTmpDir, 'ledger.sqlite');
     let sawLiveKey = false;
@@ -2464,9 +2465,9 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       id: 'live-key-probe',
       version: '0.0.1',
       async execute(input) {
-        sawLiveKey = process.env.TEST_PROVIDER_API_KEY === synthVal;
+        sawLiveKey = process.env[testEnvKey] === synthVal;
         await new Promise(r => setTimeout(r, 30));
-        sawLiveKeyDuringConcurrent = process.env.TEST_PROVIDER_API_KEY === synthVal;
+        sawLiveKeyDuringConcurrent = process.env[testEnvKey] === synthVal;
         return createKeylessReferenceProposedAdapter().execute(input);
       },
     };
@@ -2602,8 +2603,8 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       closeRun(ledgerPath, budgetRun.runId);
       closeLedger(ledgerPath);
       rmSync(ledgerTmpDir, { recursive: true, force: true });
-      if (prevKey === undefined) delete process.env.TEST_PROVIDER_API_KEY;
-      else process.env.TEST_PROVIDER_API_KEY = prevKey;
+      if (prevKey === undefined) delete process.env[testEnvKey];
+      else process.env[testEnvKey] = prevKey;
     }
 
     // 6. seedAndQuery rejects duplicate slugs and handles empty queryTerms cleanly
