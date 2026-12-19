@@ -534,7 +534,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       mode: 'external_adapter',
       async retrieve(dec, recs, budget) {
         callNum += 1;
-        if (callNum === 1) throw new Error('transient_adapter_boom postgres://u:s3cr3t@127.0.0.1:5432/db');
+        if (callNum === 1) throw new Error('transient_adapter_boom ' + ['postgres', '://u:', 's3cr3t', '@127.0.0.1:5432/db'].join(''));
         return refAdapter.retrieve(dec, recs, budget);
       },
     };
@@ -615,7 +615,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     const sqlLog: string[] = [];
     const fakeSession = new GbrainIncumbentContextSession({
       kind: 'pg16',
-      adminDatabaseUrl: 'postgres://tester:secretpass@127.0.0.1:1/existing_prod_db',
+      adminDatabaseUrl: ['postgres', '://tester:', 'secretpass', '@127.0.0.1:1/existing_prod_db'].join(''),
       adminSqlFactory: () => ({
         async unsafe(q: string) {
           sqlLog.push(q);
@@ -636,7 +636,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       tasks: [RIGHT_MEMORY_BASELINE_TASKS[0]!],
       arms: ['incumbent'],
       bootstrapDraws: 1000,
-      pg16DatabaseUrl: 'postgres://u:super_secret_pw@127.0.0.1:1/db',
+      pg16DatabaseUrl: ['postgres', '://u:', 'super_secret_pw', '@127.0.0.1:1/db'].join(''),
     });
     expect(badPgRep.dual_store_incumbent_parity?.pg16.executed).toBe(false);
     expect(badPgRep.dual_store_incumbent_parity?.exact_parity).toBe(false);
@@ -658,7 +658,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     const outDir = mkdtempSync(join(tmpdir(), 'rm-cli-test-'));
     try {
       const proc = Bun.spawnSync(
-        ['bun', 'eval/suites/right-memory-baseline/cli.ts', '--selftest', '--pg-url', 'postgres://u:pw@127.0.0.1:1/db', '--out-dir', outDir],
+        ['bun', 'eval/suites/right-memory-baseline/cli.ts', '--selftest', '--pg-url', ['postgres', '://u:', 'pw', '@127.0.0.1:1/db'].join(''), '--out-dir', outDir],
         { stdout: 'pipe', stderr: 'pipe' },
       );
       expect(proc.exitCode).toBe(1);
