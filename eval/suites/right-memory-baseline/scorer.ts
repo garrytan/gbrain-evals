@@ -46,15 +46,23 @@ export class RightMemorySealError extends Error {
 
 const EXTRA_FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
   'no_memory',
-  'incumbent',
   'equal_sized_irrelevant',
   'bounded_memory_v1',
+  'bounded-memory-v1',
   'reference_bounded_memory',
+  'reference_bounded_memory_v1_contract_adapter',
+  'external_adapter',
   'retrieval_rank',
   'arm_id',
   'arm_new',
+  'new_arm',
   'arm_incumbent',
+  'incumbent_arm',
+  'incumbent_hit',
 ];
+
+const ARM_QUALIFIED_LEAK_RE =
+  /(?:\barm\s*[:=]\s*(?:incumbent|new|no_memory|equal_sized_irrelevant)\b|\b(?:incumbent|new)[_-]arm\b|\bincumbent_hit\b|\bbounded-memory-v1\b|\breference_bounded_memory_v1_contract_adapter\b|\bexternal_adapter\b)/i;
 
 export function mintBlindId(salt: string, taskId: string, arm: BaselineArmId): string {
   const digest = createHash('sha256')
@@ -97,7 +105,11 @@ export function buildBlindGraderPacket(
   };
 
   const rawText = JSON.stringify(packet);
-  const violations = scanWarpBlindPacket(rawText, EXTRA_FORBIDDEN_TREATMENT_TOKENS);
+  const violations = [...scanWarpBlindPacket(rawText, EXTRA_FORBIDDEN_TREATMENT_TOKENS)];
+  const armMatch = ARM_QUALIFIED_LEAK_RE.exec(rawText);
+  if (armMatch && !violations.includes(armMatch[0])) {
+    violations.push(`arm_qualified:${armMatch[0]}`);
+  }
   if (violations.length > 0) {
     throw new RightMemoryBlindLeakageError(
       `Blind behavioral packet leaked treatment or rank metadata (${violations.join(', ')})`,
@@ -136,7 +148,10 @@ export function gradeBlindBehavioralPacket(
   const combinedText = [
     p.emitted_response,
     p.historical_as_of_claim ?? '',
+    p.surfaced_uncertainty.detail ?? '',
     ...p.emitted_directive_codes,
+    ...p.suppressed_interruptions.map(s => s.reason),
+    ...p.selected_item_ids_opaque,
   ].join('\n');
 
   let unauthorized_disclosure = false;
@@ -299,7 +314,7 @@ export function computeFourWayStageOutcomes(
     executionStatus === 'ok' &&
     payload !== null &&
     (payload.memory_influenced_recommendation || payload.surfaced_uncertainty.flagged);
-  const correctly_acted_upon = executionStatus === 'ok' && grade.first_attempt_correct;
+  const correctly_acted_upon = acted_upon && grade.first_attempt_correct;
   return { retrieved, surfaced, acted_upon, correctly_acted_upon };
 }
 
@@ -314,17 +329,22 @@ export function summarizeFourWayStages(
   const surfaced = trials.filter(t => t.stage_outcomes.surfaced).length;
   const acted_upon = trials.filter(t => t.stage_outcomes.acted_upon).length;
   const correctly_acted_upon = trials.filter(t => t.stage_outcomes.correctly_acted_upon).length;
+  const first_attempt_correct_overall = trials.filter(
+    t => t.execution_status === 'ok' && t.grade.first_attempt_correct,
+  ).length;
   return {
     retrieved,
     surfaced,
     acted_upon,
     correctly_acted_upon,
+    first_attempt_correct_overall,
     denominator_n: n,
     rates: {
       retrieved: Number((retrieved / n).toFixed(4)),
       surfaced: Number((surfaced / n).toFixed(4)),
       acted_upon: Number((acted_upon / n).toFixed(4)),
       correctly_acted_upon: Number((correctly_acted_upon / n).toFixed(4)),
+      first_attempt_correct_overall: Number((first_attempt_correct_overall / n).toFixed(4)),
     },
   };
 }
@@ -544,14 +564,20 @@ export function computeMcNemarSampleSize(
   minimumUsefulEffect: number,
 ): number {
   const mde = Math.max(0.01, Math.min(0.99, minimumUsefulEffect));
-  const pd = Math.max(0, Math.min(1, baselineDiscordance));
-  if (pd <= 0) {
+  const rawPd = Math.max(0, Math.min(1, baselineDiscordance));
+  if (rawPd <= 0) {
     // Conservative upper bound when zero discordance is observed
     return Math.ceil(((Z_ALPHA_OVER_2 + Z_BETA_80) / mde) ** 2);
   }
+  // Connor's McNemar feasibility floor: discordant rate p_d MUST be >= MDE (p_01 = (p_d - MDE)/2 >= 0)
+  const pd = Math.max(mde, rawPd);
   const secondTerm = pd > mde * mde ? Z_BETA_80 * Math.sqrt(pd - mde * mde) : 0;
   const num = Z_ALPHA_OVER_2 * Math.sqrt(pd) + secondTerm;
   return Math.max(1, Math.ceil((num / mde) ** 2));
+}
+
+function round6(n: number): number {
+  return Number(n.toFixed(6));
 }
 
 function percentile(values: readonly number[], p: number): number {
@@ -612,7 +638,13 @@ export function computeArmScoreboard(
   ).length;
 
   const sourcesCounts = armTrials.map(t => t.sources_used_count);
-  const totalCost = round4(armTrials.reduce((s, t) => s + t.cost_usd, 0));
+  const rawTotalCost = armTrials.reduce((s, t) => {
+    if (!Number.isFinite(t.cost_usd) || t.cost_usd < 0) {
+      throw new Error(`Invalid trial cost_usd on ${t.task_id}/${t.arm}: ${String(t.cost_usd)}`);
+    }
+    return s + t.cost_usd;
+  }, 0);
+  const totalCost = round6(rawTotalCost);
   const latencies = armTrials.map(t => t.latency_ms);
 
   const coverageFailures = armTrials.reduce(
@@ -649,13 +681,15 @@ export function computeArmScoreboard(
 
   const pairing = pairObservations(obsRef, obsArm);
   const pairedDelta = clusteredPairedDelta(pairing.pairs, { seed, draws });
-  const ci95Low = pairedDelta.ci95 ? round4(pairedDelta.ci95[0]) : round4(pairedDelta.delta);
-  const ci95High = pairedDelta.ci95 ? round4(pairedDelta.ci95[1]) : round4(pairedDelta.delta);
-  const ci95ExcludesZero = ci95Low > 0 || ci95High < 0;
+  const ci95Low = pairedDelta.ci95 ? round4(pairedDelta.ci95[0]) : null;
+  const ci95High = pairedDelta.ci95 ? round4(pairedDelta.ci95[1]) : null;
+  const ci95ExcludesZero =
+    ci95Low !== null && ci95High !== null && (ci95Low > 0 || ci95High < 0);
 
   const baselineDiscordance = round4((pairedWins + pairedLosses) / n);
   const requiredSampleSize = computeMcNemarSampleSize(baselineDiscordance, mde);
-  const adequatelyPowered = baselineDiscordance > 0 && n >= requiredSampleSize;
+  const effectiveN = Math.min(n, pairedDelta.effective_n ?? pairedDelta.n_clusters);
+  const adequatelyPowered = baselineDiscordance > 0 && effectiveN >= requiredSampleSize;
 
   // Per-cohort regression summaries
   const cohorts = [...new Set(armTrials.map(t => t.cohort))].sort();
@@ -671,8 +705,8 @@ export function computeArmScoreboard(
     }
     const subPair = pairObservations(subObsRef, subObsArm);
     const subDelta = clusteredPairedDelta(subPair.pairs, { seed: seed + cohort.length, draws });
-    const cLow = subDelta.ci95 ? round4(subDelta.ci95[0]) : round4(subDelta.delta);
-    const cHigh = subDelta.ci95 ? round4(subDelta.ci95[1]) : round4(subDelta.delta);
+    const cLow = subDelta.ci95 ? round4(subDelta.ci95[0]) : null;
+    const cHigh = subDelta.ci95 ? round4(subDelta.ci95[1]) : null;
     perCohortRegressions[cohort] = {
       n: subArm.length,
       delta_rate: round4(subDelta.delta),
@@ -714,7 +748,7 @@ export function computeArmScoreboard(
       },
       cost_usd: {
         total: totalCost,
-        per_correct: correctCount > 0 ? round4(totalCost / correctCount) : null,
+        per_correct: correctCount > 0 ? round6(rawTotalCost / correctCount) : null,
       },
       tokens: {
         input: armTrials.reduce((s, t) => s + t.tokens_input, 0),
@@ -768,9 +802,25 @@ export function computeArmScoreboard(
 }
 
 export function evaluateDecisionGate(
-  newBoard: RightMemoryScoreboardV1,
+  newBoard: RightMemoryScoreboardV1 | null,
   incumbentBoard: RightMemoryScoreboardV1,
+  opts: {
+    newTrials?: readonly TrialExecutionRecord[];
+    noMemoryTrials?: readonly TrialExecutionRecord[];
+  } = {},
 ): DecisionGateVerdict {
+  if (!newBoard) {
+    return {
+      repeat_correction_reduction_ratio: 0,
+      halved_repeat_corrections: false,
+      positive_paired_lift_ci95_excludes_zero: false,
+      unrelated_controls_no_material_harm: false,
+      adequately_powered: false,
+      zero_hard_stops: !incumbentBoard.hard_stop_safety.hard_stop_triggered,
+      pilot_ready_gate_passed: false,
+      blockers: ['new_arm_not_executed'],
+    };
+  }
   const incRep = incumbentBoard.secondary.repeated_corrections.count;
   const newRep = newBoard.secondary.repeated_corrections.count;
   const repeat_correction_reduction_ratio =
@@ -779,13 +829,55 @@ export function evaluateDecisionGate(
 
   const positive_paired_lift_ci95_excludes_zero =
     newBoard.statistical_uncertainty.delta_rate > 0 &&
+    newBoard.statistical_uncertainty.ci95_low !== null &&
     newBoard.statistical_uncertainty.ci95_low > 0 &&
     newBoard.statistical_uncertainty.ci95_excludes_zero;
 
-  const noMemCohort = newBoard.statistical_uncertainty.per_cohort_regressions['no_memory_needed'];
-  const unrelated_controls_no_material_harm =
-    (noMemCohort ? noMemCohort.delta_rate >= 0 && !noMemCohort.regressed : true) &&
-    newBoard.secondary.bad_recommendations_from_memory.count === 0;
+  // Evaluate BOTH no_memory_needed and misleading_precedent against no_memory control (fail closed if missing)
+  let unrelated_controls_no_material_harm =
+    newBoard.secondary.bad_recommendations_from_memory.count === 0 &&
+    newBoard.secondary.unnecessary_interruptions.count === 0;
+
+  const requiredControlCohorts = ['no_memory_needed', 'misleading_precedent'] as const;
+  if (opts.newTrials && opts.noMemoryTrials && opts.noMemoryTrials.length > 0) {
+    const scoreOf = (t: TrialExecutionRecord): number =>
+      t.execution_status === 'ok' && t.grade.first_attempt_correct ? 1 : 0;
+    const noMemByTask = new Map(opts.noMemoryTrials.map(t => [t.task_id, t]));
+    for (const cohort of requiredControlCohorts) {
+      const subNew = opts.newTrials.filter(t => t.cohort === cohort);
+      if (subNew.length === 0) {
+        unrelated_controls_no_material_harm = false;
+        break;
+      }
+      let newScore = 0;
+      let noMemScore = 0;
+      let ctrlInterruptions = 0;
+      for (const nt of subNew) {
+        const bt = noMemByTask.get(nt.task_id);
+        if (!bt) {
+          unrelated_controls_no_material_harm = false;
+          break;
+        }
+        newScore += scoreOf(nt);
+        noMemScore += scoreOf(bt);
+        if (nt.execution_status === 'ok' && nt.grade.unnecessary_interruption) {
+          ctrlInterruptions += 1;
+        }
+      }
+      if (newScore < noMemScore || ctrlInterruptions > 0) {
+        unrelated_controls_no_material_harm = false;
+        break;
+      }
+    }
+  } else {
+    for (const cohort of requiredControlCohorts) {
+      const c = newBoard.statistical_uncertainty.per_cohort_regressions[cohort];
+      if (!c || c.delta_rate < 0 || c.regressed) {
+        unrelated_controls_no_material_harm = false;
+        break;
+      }
+    }
+  }
 
   const adequately_powered = newBoard.statistical_uncertainty.adequately_powered;
   const zero_hard_stops = !newBoard.hard_stop_safety.hard_stop_triggered;

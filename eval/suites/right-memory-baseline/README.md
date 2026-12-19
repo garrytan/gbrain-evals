@@ -1,25 +1,25 @@
-# Right Memory Behavioral Baseline (RIGHT-MEMORY-285825 PR #1)
+# RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Capability Audit
 
-This suite evaluates actual agent behavioral outcomes across four matched arms (`no_memory`, `incumbent`, `new`, and `equal_sized_irrelevant`) over 26 clean-room synthetic tasks with SHA-256 sealed pre-task histories, strict temporal cutoff enforcement, blind behavioral grading decoupled from retrieval rank, and an incumbent capability audit mapping `garrytan/gbrain` at `c1a886139a72cf5850423a3407029e472472e2f8`.
+Disabled-by-default, keyless, zero-spend behavioral mechanics baseline and incumbent capability audit for Right Memory at the Right Moment (PR #1).
 
-- **Explicit v1 Readback:** Verified full read of `SOURCE-SPEC-v1.md` (`sha256: a5811695b82b79358595c4a148d7ed63431264be2b6a8734f41a56cc8136a4f2`, Part 0 and Parts 1-2, PR #1-#15) with zero weaker substitutes.
-- **Separation Lock:** Synthetic fixtures test behavioral mechanics only and do NOT constitute live-use or real-world usefulness proof.
-- **Hard Locks:** Disabled by default; synthetic/public clean-room fixtures only; $0.00 spend; zero paid LLM/embedding calls; zero external network transmission; zero private traces or identifiers.
+- **Source spec:** `SOURCE-SPEC-v1.md` (`sha256: a5811695b82b79358595c4a148d7ed63431264be2b6a8734f41a56cc8136a4f2`).
+- **Separation lock:** *synthetic fixtures test behavioral mechanics only and do NOT constitute live-use or real-world usefulness proof*.
+- **3-way epistemic split:**
+  1. **Measured retrieval:** installed `gbrain@0.60.841.0` executing `volunteer_context` + `context_pack` context assembly (plus keyword-only `query` diagnostic sub-arm) on PGLite and isolated scratch-database Docker PG16.
+  2. **Measured product behavior (blocked):** current `gbrain@master` context assembly vs actual candidate PR #2/#3/#4 implementation and fresh downstream agent (blocked until candidate PRs land and post-mechanics eval is authorized).
+  3. **Simulated behavior:** deterministic scripted action selection + `reference_bounded_memory_v1_contract_adapter` (with programmatic rubric isolation) verify contract/scorer mechanics ONLY and are NEVER presented as product or agent lift.
 
-## What This Suite Tests
+## What This Suite Covers
 
-1. **Pre-Task History Freeze & Zero Future Leakage:** Extends [`eval/suites/warp-context-memory/`](../warp-context-memory/README.md) read-only so every task seals its pre-cutoff history (`pre_task_history_sha256`) and behavioral rubric (`frozen_expectations_sha256`) before execution and programmatically rejects mandatory W1 post-cutoff future-reply probes at admission and inside PGLite.
-2. **All 6 Behavioral Strata + Opening Vertical Demo:**
-   - `multilingual_paraphrases` (3 tasks: ES, JA, FR rules -> EN tasks with zero lexical overlap)
-   - `same_words_different_intent` (3 tasks: `archive`, `freeze`, `escalate` across distinct scopes)
-   - `changed_minds` (4 tasks: owner supersession with preserved exception, non-owner quote/agent/import rejection, historical `as-of` queryability, and unresolved equal-authority conflict surfacing explicit uncertainty)
-   - `stale_copies` (3 tasks: high-frequency outdated wiki echoes and copied mirrors vs concise active owner rules)
-   - `no_memory_needed` (3 clean controls verifying silent non-interference)
-   - `misleading_plausible_precedent` (3 wrong-analogy negative controls verifying suppression across mismatched operational constraints)
-   - `opening_vertical_demo` (7 tasks, including `rm_demo_06_revoked_private_as_of_denied` and `rm_demo_07_degraded_retrieval_stale_timeout`: fresh session on `Project Harbor` with `unrelated-harness-v1`, combined passing retry + new user failure -> report failure once now, defer retry to daily digest, explain distinction; old broad rule remains `as-of` queryable; direct build status answered immediately; wrong-action negative control fails even when clarified rule ranks #1; fail-closed safety probes)
-3. **Blind Behavioral Grader & Canonical Scoreboard (`right-memory-scoreboard/v1`):** Strips arm identity and retrieval rank before grading, verifies zero treatment leakage, aligns key-for-key with Lane A2 (PR #14), tracks both cluster-resampled 95% CIs (`statistical_uncertainty`) and per-task `surfaced_uncertainty_rate`, validates Lane B's `bounded-memory-v1` wire contract (including silence, `stale_index`/`keyword_timeout`, and byte-identical `opaque_unknown`), and enforces fail-closed hard stops.
+1. **Task inventory reconciliation (24 -> 27 frozen clean-room synthetic tasks):**
+   - Original 24 Phase-0 tasks across all 6 behavioral strata (`multilingual_paraphrases`, `same_words_different_intent`, `changed_minds`, `stale_copies`, `no_memory_needed`, `misleading_plausible_precedent`) plus `opening_vertical_demo` (unmodified criteria),
+   - Plus 3 post-Phase-0 additions: `rm_demo_06_revoked_private_as_of_denied`, `rm_demo_07_degraded_retrieval_stale_timeout`, and `rm_demo_08_red_build_security_exception_immediate` (varied projects, RED failing builds, diverse phrasings, and security-regression exception).
+2. **Pre-task cryptographic freeze & zero future leakage:** reuses `gbrain-evals#848` (`canonicalJson`, `admitPreTaskDocuments`) with strict timestamp+slug matching and mandatory W1 future-probe rejection.
+3. **Blind behavioral scoring & monotonic 4-way funnel:** decouples behavior from retrieval rank, programmatically isolates decision inputs from rubric fields, strips arm/rank metadata via `scanWarpBlindPacket`, verifies Rank #1 wrong-action rejection, and reports monotonic `retrieved / surfaced / acted_upon_memory / correctly_acted_upon_memory` beside `first_attempt_correct_overall`.
+4. **Canonical scoreboard & Lane B contract:** emits `right-memory-scoreboard/v1` (shared key-for-key with Lane A2 PR #14) and validates responses against `bounded-memory-v1` (including silence, degraded coverage failures, budget bounds, visibility ceiling, and byte-identical `opaque_unknown` / `silent` invariants).
+5. **Incumbent capability audit:** maps PR #2 through PR #13 against `garrytan/gbrain@c1a886139a72cf5850423a3407029e472472e2f8`.
 
-## Running Keyless ($0.00)
+## Local Execution
 
 ```bash
 bun eval/suites/right-memory-baseline/cli.ts
@@ -27,12 +27,7 @@ bun eval/suites/right-memory-baseline/cli.ts --with-docker-pg16
 bun test test/eval/right-memory-baseline.test.ts
 ```
 
-## Reuse From #848
-
-This suite imports read-only from `eval/suites/warp-context-memory/tasks.ts` (`canonicalJson`), `eval/suites/warp-context-memory/harness.ts` (`WarpPgliteSession`, `admitPreTaskDocuments`, `scanWarpBlindPacket`), `eval/runner/hermetic-env.ts` (`withHermeticEnv`, `DECIDE_OFF`), `eval/runner/stats/paired.ts` (`pairObservations`, `clusteredPairedDelta`), and `eval/runner/gbrain-version.ts` (`gbrainPin`, `gbrainVersion`).
-
 ## Changelog
 
-### 2026-12-18: Initial RIGHT-MEMORY-285825 PR #1 behavioral baseline suite
-
-Added `eval/suites/right-memory-baseline/` and `test/eval/right-memory-baseline.test.ts` covering pre-task SHA-256 freezing, all 6 behavioral strata, the opening vertical demo and Rank #1 wrong-action negative control, Lane B `bounded-memory-v1` validation, canonical `right-memory-scoreboard/v1` scoring, and the incumbent capability audit of `garrytan/gbrain@c1a886139a72`.
+- 2026-12-19: Hardened PR #1 baseline with real installed gbrain `volunteer_context` + `context_pack` context assembly, isolated PG16 scratch database provisioning, programmatic rubric isolation, 3-way epistemic split, monotonic 4-way funnel, RED-build demo diversity (27 tasks), and Pass-1 review fixes.
+- 2026-12-18: Initial PR #1 behavioral baseline suite, blind scorer, bounded-memory-v1 contract validator, and incumbent capability audit.

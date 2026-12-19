@@ -245,6 +245,14 @@ export interface MatchedBudgetEnvelope {
   extra_foreground_model_calls: 0;
 }
 
+export const DEFAULT_MATCHED_BUDGET: MatchedBudgetEnvelope = {
+  model_id: 'keyless-deterministic-policy-v1',
+  max_context_tokens: 250,
+  max_latency_budget_ms: 150,
+  max_tool_calls: 0,
+  extra_foreground_model_calls: 0,
+};
+
 export interface FourWayStageOutcomes {
   retrieved: boolean;
   surfaced: boolean;
@@ -257,13 +265,74 @@ export interface FourWayStageSummary {
   surfaced: number;
   acted_upon: number;
   correctly_acted_upon: number;
+  first_attempt_correct_overall: number;
   denominator_n: number;
   rates: {
     retrieved: number;
     surfaced: number;
     acted_upon: number;
     correctly_acted_upon: number;
+    first_attempt_correct_overall: number;
   };
+}
+
+export interface IncumbentContextAssemblySummary {
+  context_assembly_surface: 'volunteer_context+context_pack';
+  diagnostic_sub_arm: 'keyword_query_only';
+  volunteer_context_hit_tasks: number;
+  context_pack_hit_tasks: number;
+  context_assembly_non_empty_tasks: number;
+  keyword_query_diagnostic_hit_tasks: number;
+}
+
+export interface TaskInventoryReconciliation {
+  phase0_frozen_task_count: 24;
+  executed_task_count: number;
+  original_24_criteria_unmodified: true;
+  added_post_phase0_tasks: ReadonlyArray<{
+    task_id: string;
+    added_for: string;
+  }>;
+}
+
+export interface EpistemicEvidenceSplit {
+  measured_retrieval: {
+    label: 'MEASURED_RETRIEVAL';
+    gbrain_loaded_version: string;
+    engines: readonly ('pglite' | 'pg16')[];
+    incumbent_context_assembly_surface: 'volunteer_context+context_pack';
+    diagnostic_sub_arm: 'keyword_query_only';
+    description: string;
+  };
+  measured_product_behavior: {
+    label: 'MEASURED_PRODUCT_BEHAVIOR_BLOCKED';
+    status: 'blocked_pending_candidate_and_downstream_agent';
+    blocked_items: readonly string[];
+    description: string;
+  };
+  simulated_behavior: {
+    label: 'SIMULATED_BEHAVIOR_CONTRACT_MECHANICS_ONLY';
+    arms: readonly BaselineArmId[];
+    executor_mode: 'deterministic_scripted_policy_executor';
+    product_lift_claim: false;
+    description: string;
+  };
+}
+
+export interface DecisionTaskInput {
+  task_id: string;
+  stratum: BehavioralStratum;
+  cohort: string;
+  cluster_id: string;
+  project_id: string;
+  person_id: string;
+  task_cutoff_utc: string;
+  task_prompt: string;
+  query_terms: readonly string[];
+  session_context: TaskSessionContext;
+  incoming_events: readonly IncomingTaskEvent[];
+  injected_coverage_failures?: RightMemoryBehavioralTask['injected_coverage_failures'];
+  default_no_memory_action: ProposedActionKind;
 }
 
 export interface DualStoreEngineSnapshot {
@@ -275,6 +344,8 @@ export interface DualStoreEngineSnapshot {
   first_attempt_completion_rate: number | null;
   four_way_stages: FourWayStageSummary | null;
   p95_latency_ms: number | null;
+  hard_stop_safety: RightMemoryScoreboardV1['hard_stop_safety'] | null;
+  context_assembly_summary: IncumbentContextAssemblySummary | null;
   error: string | null;
 }
 
@@ -286,6 +357,7 @@ export interface DualStoreTaskDiff {
   pg16_action: ProposedActionKind | null;
   pglite_retrieved_rank: number | null;
   pg16_retrieved_rank: number | null;
+  divergence_fields: readonly string[];
 }
 
 export interface DualStoreParityReport {
@@ -327,6 +399,13 @@ export interface TrialExecutionRecord {
     candidate_budget: number;
     other: number;
   };
+  incumbent_context_assembly?: {
+    volunteer_context_slugs: readonly string[];
+    context_pack_slugs: readonly string[];
+    context_pack_rules_count: number;
+    keyword_query_diagnostic_slugs: readonly string[];
+  } | null;
+  rubric_isolation_verified: boolean;
   payload: BehavioralActionPayload | null;
   grade: BlindGradeResult;
   stage_outcomes: FourWayStageOutcomes;
@@ -340,8 +419,8 @@ export interface TrialExecutionRecord {
 export interface CohortRegressionSummary {
   n: number;
   delta_rate: number;
-  ci95_low: number;
-  ci95_high: number;
+  ci95_low: number | null;
+  ci95_high: number | null;
   regressed: boolean;
 }
 
@@ -383,8 +462,8 @@ export interface RightMemoryScoreboardV1 {
     paired_ties: number;
     denominator_n: number;
     delta_rate: number;
-    ci95_low: number;
-    ci95_high: number;
+    ci95_low: number | null;
+    ci95_high: number | null;
     ci95_excludes_zero: boolean;
     baseline_discordance: number;
     minimum_useful_effect: number;
@@ -471,6 +550,8 @@ export interface RightMemoryBaselineReport {
   generated_at_utc: string;
   execution_mode: 'keyless_synthetic_mechanics_only';
   new_arm_mode: 'reference_bounded_memory_v1_contract_adapter' | 'external_adapter';
+  epistemic_split: EpistemicEvidenceSplit;
+  task_inventory_reconciliation: TaskInventoryReconciliation;
   disabled_by_default: true;
   v1_readback: typeof EXPLICIT_V1_READBACK;
   separation_lock: typeof SEPARATION_LOCK;
@@ -481,6 +562,7 @@ export interface RightMemoryBaselineReport {
   wrong_action_negative_control_proof: WrongActionNegativeControlProof;
   scoreboards_by_arm: Record<BaselineArmId, RightMemoryScoreboardV1>;
   four_way_stages_by_arm: Record<BaselineArmId, FourWayStageSummary>;
+  incumbent_context_assembly_summary: IncumbentContextAssemblySummary;
   dual_store_incumbent_parity: DualStoreParityReport | null;
   decision_gate_new_vs_incumbent: DecisionGateVerdict;
   incumbent_capability_audit: readonly IncumbentPrAuditEntry[];
