@@ -476,12 +476,18 @@ export function summarizeFourWayStages(
       t.stage_outcomes.coverage_signal_acted,
   ).length;
   const goldDenom = population_denominators.gold_rule_eligible;
+  const goldTrials = trials.filter(t => t.stage_outcomes.population_bucket === 'gold_rule_eligible');
+  const pre_packing_retrieval_measured =
+    goldTrials.length > 0
+      ? goldTrials.every(t => t.retrieval_measured_pre_packing)
+      : trials.every(t => t.retrieval_measured_pre_packing);
   return {
     retrieved,
     surfaced,
     acted_upon,
     correctly_acted_upon,
     strictly_nested_verified: true,
+    pre_packing_retrieval_measured,
     first_attempt_correct_overall,
     denominator_n: n,
     population_denominators,

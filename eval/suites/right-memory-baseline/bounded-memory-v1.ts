@@ -35,22 +35,26 @@ export type BoundedMemorySilenceReason =
   | 'pull_only_client'
   | 'rule_removed_or_revoked';
 
+export const BOUNDED_MEMORY_COVERAGE_FAILURE_CODES = [
+  'stale_index',
+  'keyword_timeout',
+  'embed_unavailable',
+  'embed_timeout',
+  'projection_pending',
+  'safe_index_pending',
+  'held_files',
+  'embedding_held',
+  'deadline_exceeded',
+  'optional_work_timeout',
+  'budget_trimmed',
+  'supersede_check_failed',
+  'supersede_chain_truncated',
+  'conflict_unresolved',
+  'store_unavailable',
+] as const;
+
 export type BoundedMemoryCoverageFailureCode =
-  | 'stale_index'
-  | 'keyword_timeout'
-  | 'embed_unavailable'
-  | 'embed_timeout'
-  | 'projection_pending'
-  | 'safe_index_pending'
-  | 'held_files'
-  | 'embedding_held'
-  | 'deadline_exceeded'
-  | 'optional_work_timeout'
-  | 'budget_trimmed'
-  | 'supersede_check_failed'
-  | 'supersede_chain_truncated'
-  | 'conflict_unresolved'
-  | 'store_unavailable';
+  (typeof BOUNDED_MEMORY_COVERAGE_FAILURE_CODES)[number];
 
 export interface BoundedMemoryCoverageFailure {
   code: BoundedMemoryCoverageFailureCode;
@@ -305,18 +309,7 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     }
   }
 
-  const VALID_COVERAGE_FAILURE_CODES = new Set<string>([
-    'stale_index',
-    'keyword_timeout',
-    'vector_timeout',
-    'candidate_budget',
-    'projection_pending',
-    'store_unavailable',
-    'supersede_check_failed',
-    'conflict_unresolved',
-    'budget_trimmed',
-    'other',
-  ]);
+  const VALID_COVERAGE_FAILURE_CODES = new Set<string>(BOUNDED_MEMORY_COVERAGE_FAILURE_CODES);
   for (const f of resp.coverage.failures) {
     if (
       !f ||
@@ -399,10 +392,11 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
 
   if (resp.outcome === 'opaque_unknown') {
     if (resp.items.length !== 0) errors.push('opaque_unknown MUST return items=[]');
-    if (safeTextBlock !== '') errors.push('opaque_unknown MUST return empty text_block');
+    if (resp.text_block !== '') errors.push('opaque_unknown MUST return empty string text_block');
     if (resp.silence_reason !== null) errors.push('opaque_unknown MUST set silence_reason=null');
     if (resp.access.outcome !== 'opaque_unknown') errors.push('opaque_unknown MUST set access.outcome=opaque_unknown');
     if (resp.access.visibility_ceiling !== 'world') errors.push('opaque_unknown MUST set access.visibility_ceiling=world');
+    if (resp.access.world_only_push_preserved !== true) errors.push('opaque_unknown MUST set access.world_only_push_preserved=true');
     if (resp.coverage.status !== 'opaque_unknown') errors.push('opaque_unknown MUST set coverage.status=opaque_unknown');
     if (resp.coverage.failures.length !== 0) errors.push('opaque_unknown MUST hide coverage.failures');
     if (resp.budgets.used_added_tokens !== 0) errors.push('opaque_unknown MUST set budgets.used_added_tokens=0');
@@ -411,6 +405,25 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.budgets.timed_out_optional_work !== undefined) errors.push('opaque_unknown MUST omit budgets.timed_out_optional_work (refreshed 142e5be7829f)');
     if (resp.receipt_hook !== undefined) errors.push('opaque_unknown MUST omit receipt_hook');
     if (resp.coverage.freshness_as_of !== undefined) errors.push('opaque_unknown MUST omit coverage.freshness_as_of (refreshed 142e5be7829f)');
+    const checkCanonicalKeys = (obj: object, allowed: readonly string[], label: string): void => {
+      const allowedSet = new Set(allowed);
+      const extra = Object.keys(obj).filter(k => !allowedSet.has(k));
+      if (extra.length > 0) {
+        errors.push(`opaque_unknown ${label} contains non-canonical keys: ${extra.join(', ')}`);
+      }
+    };
+    checkCanonicalKeys(
+      resp,
+      ['schema_version', 'surface', 'outcome', 'provenance_envelope', 'silence_reason', 'access', 'coverage', 'budgets', 'items', 'text_block'],
+      'response',
+    );
+    checkCanonicalKeys(resp.access, ['outcome', 'visibility_ceiling', 'fail_closed', 'world_only_push_preserved'], 'access');
+    checkCanonicalKeys(resp.coverage, ['status', 'empty_means_never_told', 'failures'], 'coverage');
+    checkCanonicalKeys(
+      resp.budgets,
+      ['max_items', 'max_optional_associations', 'max_added_tokens', 'incremental_p95_latency_budget_ms', 'extra_foreground_model_calls', 'used_added_tokens', 'used_optional_associations'],
+      'budgets',
+    );
   } else if (resp.outcome === 'silent') {
     if (resp.access.outcome !== 'authorized') errors.push('silent MUST set access.outcome=authorized');
     if (resp.items.length !== 0) errors.push('silent MUST return items=[]');
@@ -427,8 +440,12 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.budgets.used_added_tokens !== 0) errors.push('silent MUST set budgets.used_added_tokens=0');
     if (resp.budgets.used_optional_associations !== 0) errors.push('silent MUST set budgets.used_optional_associations=0');
     if (resp.budgets.elapsed_ms !== undefined) errors.push('silent MUST omit budgets.elapsed_ms (timing oracle)');
-    if (resp.coverage.freshness_as_of !== undefined && !isValidIsoTimestamp(resp.coverage.freshness_as_of)) {
-      errors.push('silent coverage.freshness_as_of must be a valid ISO-8601 timestamp with timezone when provided');
+    if (
+      resp.coverage.freshness_as_of !== undefined &&
+      resp.coverage.freshness_as_of !== null &&
+      !isValidIsoTimestamp(resp.coverage.freshness_as_of)
+    ) {
+      errors.push('silent coverage.freshness_as_of must be null/undefined or a valid ISO-8601 timestamp with timezone');
     }
   } else if (resp.outcome === 'degraded_empty') {
     if (resp.access.outcome !== 'authorized') errors.push('degraded_empty MUST set access.outcome=authorized');
@@ -446,8 +463,12 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.budgets.used_optional_associations !== 0) {
       errors.push('degraded_empty MUST set budgets.used_optional_associations=0');
     }
-    if (resp.coverage.freshness_as_of !== undefined && !isValidIsoTimestamp(resp.coverage.freshness_as_of)) {
-      errors.push('degraded_empty coverage.freshness_as_of must be a valid ISO-8601 timestamp with timezone when provided');
+    if (
+      resp.coverage.freshness_as_of !== undefined &&
+      resp.coverage.freshness_as_of !== null &&
+      !isValidIsoTimestamp(resp.coverage.freshness_as_of)
+    ) {
+      errors.push('degraded_empty coverage.freshness_as_of must be null/undefined or a valid ISO-8601 timestamp with timezone');
     }
   } else if (resp.outcome === 'items') {
     if (resp.items.length === 0) errors.push('items outcome MUST contain >= 1 typed item');
@@ -468,8 +489,12 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
         errors.push(`items outcome with coverage.status=${resp.coverage.status} MUST report >= 1 observable coverage failure`);
       }
     }
-    if (resp.coverage.freshness_as_of !== undefined && !isValidIsoTimestamp(resp.coverage.freshness_as_of)) {
-      errors.push('items coverage.freshness_as_of must be a valid ISO-8601 timestamp with timezone when provided');
+    if (
+      resp.coverage.freshness_as_of !== undefined &&
+      resp.coverage.freshness_as_of !== null &&
+      !isValidIsoTimestamp(resp.coverage.freshness_as_of)
+    ) {
+      errors.push('items coverage.freshness_as_of must be null/undefined or a valid ISO-8601 timestamp with timezone');
     }
   }
 

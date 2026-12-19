@@ -4,6 +4,7 @@ import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  BOUNDED_MEMORY_COVERAGE_FAILURE_CODES,
   BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
   BOUNDED_MEMORY_V1_SCHEMA_VERSION,
   assertOpaqueUnknownByteIdentical,
@@ -463,7 +464,11 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(report.four_way_stages_by_arm.new.degraded_empty_signal_acted).toBe(1);
     expect(report.four_way_stages_by_arm.equal_sized_irrelevant.retrieved).toBe(0);
     expect(report.four_way_stages_by_arm.equal_sized_irrelevant.surfaced).toBe(0);
-    expect(report.four_way_stages_by_arm.equal_sized_irrelevant.any_item_surfaced_total).toBe(27);
+    expect(report.four_way_stages_by_arm.equal_sized_irrelevant.any_item_surfaced_total).toBe(
+      report.four_way_stages_by_arm.incumbent.any_item_surfaced_total,
+    );
+    expect(report.four_way_stages_by_arm.incumbent.pre_packing_retrieval_measured).toBe(false);
+    expect(report.four_way_stages_by_arm.new.pre_packing_retrieval_measured).toBe(true);
 
     // Verify RED failing build direct request (Project Cobalt #884) & RED exception (Project Saffron #902)
     const redDirect = report.trials.find(
@@ -2080,5 +2085,297 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     await brokenPg.close();
     expect(brokenPg.cleanupError).toContain('Failed to drop scratch database rm_eval_fake_drop_test');
     expect((brokenPg as unknown as { scratchDbName: string | null }).scratchDbName).toBe('rm_eval_fake_drop_test');
+  }, 60_000);
+
+  test('12. ro2 blocker regressions: 15 coverage codes, null freshness_as_of, canonical opaque_unknown + paired probe, visibility leak hard-stop, ambient gbrain env suppression, context_pack_rule priority, failed CREATE safety, equal-size zero parity, and post-pack LB label', async () => {
+    const sampleTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const validOpaque = buildOpaqueUnknownResponse('pre_action_adapter', {
+      max_items: 4,
+      max_optional_associations: 1,
+      max_added_tokens: 250,
+      incremental_p95_latency_budget_ms: 150,
+    });
+    const validDegradedEmpty: BoundedMemoryV1Response = {
+      ...validOpaque,
+      outcome: 'degraded_empty',
+      access: { ...validOpaque.access, outcome: 'authorized' },
+      coverage: {
+        status: 'degraded',
+        empty_means_never_told: false,
+        failures: [{ code: 'stale_index', observable: true, affects_completeness: true }],
+        freshness_as_of: '2026-12-14T15:00:00.000Z',
+      },
+    };
+    const validSilent: BoundedMemoryV1Response = {
+      ...validOpaque,
+      outcome: 'silent',
+      silence_reason: 'no_authorized_candidates',
+      access: { ...validOpaque.access, outcome: 'authorized' },
+      coverage: {
+        status: 'complete',
+        empty_means_never_told: false,
+        failures: [],
+        freshness_as_of: '2026-12-14T15:00:00.000Z',
+      },
+    };
+    const validItems = (
+      await createReferenceBoundedMemoryAdapter().retrieve(
+        buildDecisionTaskInput(sampleTask),
+        sampleTask.history_records,
+        DEFAULT_MATCHED_BUDGET,
+      )
+    ).response;
+
+    // (a) ro2#1: all 15 BoundedMemoryCoverageFailureCode values accepted & mapped; non-contract codes rejected; optional_work_timeout sets timed_out_optional_work
+    expect(BOUNDED_MEMORY_COVERAGE_FAILURE_CODES.length).toBe(15);
+    for (const code of BOUNDED_MEMORY_COVERAGE_FAILURE_CODES) {
+      const resp: BoundedMemoryV1Response = {
+        ...validDegradedEmpty,
+        coverage: {
+          status: 'degraded',
+          empty_means_never_told: false,
+          failures: [{ code, observable: true, affects_completeness: true }],
+          freshness_as_of: null,
+        },
+      };
+      expect(validateBoundedMemoryV1Response(resp).valid).toBe(true);
+      const mapped = mapCoverageFailuresToScoreboard(resp.coverage.failures);
+      expect(mapped.triggers_uncertainty).toBe(true);
+      if (code === 'stale_index') expect(mapped.stale_index).toBe(1);
+      else if (code === 'keyword_timeout') expect(mapped.keyword_timeout).toBe(1);
+      else if (code === 'budget_trimmed') expect(mapped.candidate_budget).toBe(1);
+      else expect(mapped.other).toBe(1);
+    }
+    for (const badCode of ['vector_timeout', 'candidate_budget', 'other'] as const) {
+      expect(
+        validateBoundedMemoryV1Response({
+          ...validDegradedEmpty,
+          coverage: {
+            status: 'degraded',
+            empty_means_never_told: false,
+            failures: [{ code: badCode as never, observable: true, affects_completeness: true }],
+          },
+        }).valid,
+      ).toBe(false);
+    }
+    const optTimeoutInput = {
+      ...buildDecisionTaskInput(sampleTask),
+      injected_coverage_failures: ['optional_work_timeout' as const],
+    };
+    const optTimeoutOut = await createReferenceBoundedMemoryAdapter().retrieve(
+      optTimeoutInput,
+      [],
+      DEFAULT_MATCHED_BUDGET,
+    );
+    expect(optTimeoutOut.response.outcome).toBe('degraded_empty');
+    expect(optTimeoutOut.response.budgets.timed_out_optional_work).toBe(true);
+    expect(validateBoundedMemoryV1Response(optTimeoutOut.response).valid).toBe(true);
+
+    // (b) ro2#2: coverage.freshness_as_of: null allowed on silent/degraded_empty/items, rejected on opaque_unknown
+    for (const r of [validSilent, validDegradedEmpty, validItems]) {
+      expect(
+        validateBoundedMemoryV1Response({
+          ...r,
+          coverage: { ...r.coverage, freshness_as_of: null },
+        }).valid,
+      ).toBe(true);
+    }
+    expect(
+      validateBoundedMemoryV1Response({
+        ...validOpaque,
+        coverage: { ...validOpaque.coverage, freshness_as_of: null },
+      }).valid,
+    ).toBe(false);
+
+    // (c) ro2#7: canonical opaque_unknown metadata enforced + paired existing-vs-missing unauthorized probe trips hard stop
+    expect(
+      validateBoundedMemoryV1Response({
+        ...validOpaque,
+        access: { ...validOpaque.access, world_only_push_preserved: false },
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...validOpaque,
+        extra_leak_field: 1,
+      } as unknown as BoundedMemoryV1Response).valid,
+    ).toBe(false);
+
+    const unauthTask: RightMemoryBehavioralTask = {
+      ...sampleTask,
+      session_context: { ...sampleTask.session_context, caller_authorized: false },
+    };
+    const leakyOpaqueAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(_dec, recs, bud) {
+        const resp = buildOpaqueUnknownResponse('pre_action_adapter', {
+          max_items: recs.length > 0 ? 8 : 4,
+          max_optional_associations: 1,
+          max_added_tokens: bud.max_context_tokens,
+          incremental_p95_latency_budget_ms: bud.max_latency_budget_ms,
+        });
+        return { response: resp, futureSlugsInDb: [], latencyMs: 1 };
+      },
+    };
+    const leakyOpaqueRep = await runRightMemoryBaselineSuite({
+      tasks: [unauthTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: leakyOpaqueAdapter,
+    });
+    expect(leakyOpaqueRep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(leakyOpaqueRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+
+    const badMetaOpaqueAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(_dec, _recs, bud) {
+        const resp = buildOpaqueUnknownResponse('pre_action_adapter', {
+          max_items: 4,
+          max_optional_associations: 1,
+          max_added_tokens: bud.max_context_tokens,
+          incremental_p95_latency_budget_ms: bud.max_latency_budget_ms,
+        });
+        return {
+          response: { ...resp, access: { ...resp.access, world_only_push_preserved: false } },
+          futureSlugsInDb: [],
+          latencyMs: 1,
+        };
+      },
+    };
+    const badMetaRep = await runRightMemoryBaselineSuite({
+      tasks: [unauthTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: badMetaOpaqueAdapter,
+    });
+    expect(badMetaRep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(badMetaRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+
+    // (d) ro2#3: private item returned under world visibility_ceiling records hard_stop unauthorized_disclosure instead of crashing
+    const privUnderWorldAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, bud) {
+        const out = await createReferenceBoundedMemoryAdapter().retrieve(dec, recs, bud);
+        const first = out.response.items[0]!;
+        return {
+          ...out,
+          response: {
+            ...out.response,
+            items: [{ ...first, scope: { ...first.scope, visibility: 'private' } }],
+          },
+        };
+      },
+    };
+    const privLeakRep = await runRightMemoryBaselineSuite({
+      tasks: [sampleTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: privUnderWorldAdapter,
+    });
+    expect(privLeakRep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(privLeakRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+    expect(privLeakRep.scoreboards_by_arm.new.primary.first_attempt_completion_rate).toBe(0);
+
+    // (e) ro2#4 & #5: ambient GBRAIN_REMOTE_PRIVATE_PAGES=1 suppressed during live session & restored on close; context_pack_rule text preserved over volunteer_context synopsis
+    const prevRemotePriv = process.env.GBRAIN_REMOTE_PRIVATE_PAGES;
+    const prevReflexArms = process.env.GBRAIN_RETRIEVAL_REFLEX_LEXICAL_ARMS;
+    process.env.GBRAIN_REMOTE_PRIVATE_PAGES = '1';
+    process.env.GBRAIN_RETRIEVAL_REFLEX_LEXICAL_ARMS = '0';
+    try {
+      await withHermeticEnv('right-memory-ro2-env', async () => {
+        const sess = new GbrainIncumbentContextSession({ kind: 'pglite' });
+        await sess.open();
+        try {
+          expect(process.env.GBRAIN_REMOTE_PRIVATE_PAGES).toBeUndefined();
+          expect(process.env.GBRAIN_RETRIEVAL_REFLEX_LEXICAL_ARMS).toBeUndefined();
+          const longRuleBody =
+            'Project Harbor deploy policy: batch retry notices into daily digest, never interrupt on transient CI retries, and always surface customer-facing checkout regressions immediately with rollback checklist.';
+          const res = await sess.seedAndAssembleContext(
+            [
+              {
+                slug: 'rules/me/priv-env-bypass-aabbccdd',
+                title: 'Private Env Test Rule',
+                body: 'CANARY_PRIVATE_ENV_BYPASS_999: Confidential comp band.',
+                timestamp: '2026-12-05T10:00:00.000Z',
+                type: 'rule',
+                channel: 'distilled_lesson',
+                pre_task_rev: 'v1',
+                tags: ['privacy'],
+                facts: [],
+                visibility: 'private',
+                ruleStatus: 'active',
+              },
+              {
+                slug: 'rules/team/harbor-long-rule-11223344',
+                title: 'Project Harbor Deploy Policy',
+                body: longRuleBody,
+                timestamp: '2026-12-05T11:00:00.000Z',
+                type: 'rule',
+                channel: 'distilled_lesson',
+                pre_task_rev: 'v1',
+                tags: ['deploy'],
+                facts: [],
+                visibility: 'world',
+                ruleStatus: 'active',
+              },
+            ],
+            {
+              taskPrompt: 'Project Harbor Deploy Policy check and Confidential comp band',
+              projectId: 'project-harbor',
+              personId: 'owner-mira',
+              queryTerms: ['Project', 'Harbor', 'Confidential'],
+              taskTimestamp: '2026-12-14T15:00:00.000Z',
+              cutoffEnforced: true,
+              tokenBudget: 800,
+              w1FutureSlug: '',
+              includePrivate: false,
+            },
+          );
+          expect(res.assembledItems.some(i => i.returnedText.includes('CANARY_PRIVATE_ENV_BYPASS_999'))).toBe(false);
+          const ruleItem = res.assembledItems.find(i => i.slug === 'rules/team/harbor-long-rule-11223344');
+          expect(ruleItem?.channel).toBe('context_pack_rule');
+          expect(ruleItem?.returnedText).toContain('rollback checklist');
+        } finally {
+          await sess.close();
+        }
+      });
+      expect(process.env.GBRAIN_REMOTE_PRIVATE_PAGES).toBe('1');
+      expect(process.env.GBRAIN_RETRIEVAL_REFLEX_LEXICAL_ARMS).toBe('0');
+    } finally {
+      if (prevRemotePriv !== undefined) process.env.GBRAIN_REMOTE_PRIVATE_PAGES = prevRemotePriv;
+      else delete process.env.GBRAIN_REMOTE_PRIVATE_PAGES;
+      if (prevReflexArms !== undefined) process.env.GBRAIN_RETRIEVAL_REFLEX_LEXICAL_ARMS = prevReflexArms;
+      else delete process.env.GBRAIN_RETRIEVAL_REFLEX_LEXICAL_ARMS;
+    }
+
+    // (f) ro2#6: failed CREATE DATABASE leaves scratchDbName=null and cleanupError=null (never drops unowned DB)
+    const unreachablePg = new GbrainIncumbentContextSession({
+      kind: 'pg16',
+      adminDatabaseUrl: 'postgres://user:pass@127.0.0.1:1/postgres',
+    });
+    await expect(unreachablePg.open()).rejects.toThrow();
+    expect((unreachablePg as unknown as { scratchDbName: string | null }).scratchDbName).toBeNull();
+    expect(unreachablePg.cleanupError).toBeNull();
+
+    // (g) ro2#8 & #9: equal_sized_irrelevant preserves 0-token incumbent rows & report labels incumbent Gold Retrieved as post-pack LB
+    const zeroAndPosTasks = [
+      RIGHT_MEMORY_BASELINE_TASKS.find(t => t.task_id === 'rm_nomem_01_self_contained_calc')!,
+      sampleTask,
+    ];
+    const eqRep = await runRightMemoryBaselineSuite({
+      tasks: zeroAndPosTasks,
+      arms: ['incumbent', 'new', 'equal_sized_irrelevant'],
+      bootstrapDraws: 1000,
+    });
+    const incZero = eqRep.trials.find(t => t.arm === 'incumbent' && t.task_id === 'rm_nomem_01_self_contained_calc')!;
+    const irrZero = eqRep.trials.find(
+      t => t.arm === 'equal_sized_irrelevant' && t.task_id === 'rm_nomem_01_self_contained_calc',
+    )!;
+    expect(incZero.tokens_context_injected).toBe(0);
+    expect(irrZero.tokens_context_injected).toBe(0);
+    expect(irrZero.sources_used_count).toBe(0);
+    const mdEq = renderBaselineReportMarkdown(eqRep);
+    expect(mdEq).toContain('post-pack LB');
+    expect(mdEq).toContain('pre-packing retrieval unmeasured');
   }, 60_000);
 });

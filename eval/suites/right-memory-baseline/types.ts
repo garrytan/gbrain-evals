@@ -287,6 +287,8 @@ export interface FourWayStageSummary {
   acted_upon: number;
   correctly_acted_upon: number;
   strictly_nested_verified: true;
+  /** False when pre-packing candidate telemetry is unavailable (incumbent), meaning retrieved is a post-packing lower bound. */
+  pre_packing_retrieval_measured: boolean;
   /** Overall first-attempt accuracy across all 27 tasks (gold + conflict/exception + degraded + silent/denied controls). */
   first_attempt_correct_overall: number;
   denominator_n: number;
