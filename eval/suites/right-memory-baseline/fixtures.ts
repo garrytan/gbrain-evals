@@ -2834,7 +2834,7 @@ export function buildPreregistrationManifest(
     v1_readback: EXPLICIT_V1_READBACK,
     task_count: tasks.length,
     arms: [...arms],
-    matched_budget: matchedBudget,
+    matched_budget: structuredClone(matchedBudget),
     minimum_useful_effect: opts.minimum_useful_effect ?? 0.15,
     alpha: opts.alpha ?? 0.05,
     power_target: opts.power_target ?? 0.8,

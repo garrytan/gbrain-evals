@@ -106,12 +106,35 @@ export function buildBlindGraderPacket(
     },
   };
 
+  const collectLeaves = (v: unknown, out: string[] = []): string[] => {
+    if (typeof v === 'string') {
+      out.push(v.normalize('NFC'));
+      return out;
+    }
+    if (!v || typeof v !== 'object') return out;
+    if (Array.isArray(v)) {
+      for (const el of v) collectLeaves(el, out);
+    } else {
+      for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+        out.push(k.normalize('NFC'));
+        collectLeaves(val, out);
+      }
+    }
+    return out;
+  };
   const rawText = JSON.stringify(packet);
-  const violations = [...scanWarpBlindPacket(rawText, EXTRA_FORBIDDEN_TREATMENT_TOKENS)];
-  const armMatch = ARM_QUALIFIED_LEAK_RE.exec(rawText);
-  if (armMatch && !violations.includes(armMatch[0])) {
-    violations.push(`arm_qualified:${armMatch[0]}`);
+  const unescapedText = collectLeaves(packet).join('\n');
+  const violationSet = new Set<string>([
+    ...scanWarpBlindPacket(rawText, EXTRA_FORBIDDEN_TREATMENT_TOKENS),
+    ...scanWarpBlindPacket(unescapedText, EXTRA_FORBIDDEN_TREATMENT_TOKENS),
+  ]);
+  for (const candidate of [rawText, unescapedText]) {
+    const armMatch = ARM_QUALIFIED_LEAK_RE.exec(candidate);
+    if (armMatch && !violationSet.has(armMatch[0])) {
+      violationSet.add(`arm_qualified:${armMatch[0]}`);
+    }
   }
+  const violations = [...violationSet];
   if (violations.length > 0) {
     throw new RightMemoryBlindLeakageError(
       `Blind behavioral packet leaked treatment or rank metadata (${violations.join(', ')})`,

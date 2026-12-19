@@ -332,8 +332,10 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     'pull_only_client',
     'rule_removed_or_revoked',
   ]);
+  const ISO_8601_WITH_TZ_RE =
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
   const isValidIsoTimestamp = (v: unknown): v is string =>
-    typeof v === 'string' && v.trim().length > 0 && Number.isFinite(Date.parse(v));
+    typeof v === 'string' && ISO_8601_WITH_TZ_RE.test(v) && Number.isFinite(Date.parse(v));
 
   if (resp.text_block !== undefined && typeof resp.text_block !== 'string') {
     errors.push('text_block must be a string when provided');
@@ -389,15 +391,26 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.items.length !== 0) errors.push('degraded_empty MUST return items=[]');
     if (safeTextBlock !== '') errors.push('degraded_empty MUST return empty text_block');
     if (resp.coverage.failures.length === 0) errors.push('degraded_empty MUST report >= 1 observable coverage failure');
+    if (!resp.coverage.failures.some(f => f && f.affects_completeness === true)) {
+      errors.push('degraded_empty MUST report >= 1 completeness-affecting coverage failure');
+    }
     if (resp.coverage.status !== 'degraded' && resp.coverage.status !== 'partial') {
       errors.push('degraded_empty MUST set coverage.status to degraded or partial');
+    }
+    if (resp.budgets.used_added_tokens !== 0) errors.push('degraded_empty MUST set budgets.used_added_tokens=0');
+    if (resp.budgets.used_optional_associations !== 0) {
+      errors.push('degraded_empty MUST set budgets.used_optional_associations=0');
     }
   } else if (resp.outcome === 'items') {
     if (resp.items.length === 0) errors.push('items outcome MUST contain >= 1 typed item');
     if (resp.access.outcome !== 'authorized') errors.push('items outcome MUST have access.outcome=authorized');
     if (resp.silence_reason !== null) errors.push('items outcome MUST set silence_reason=null');
-    if (resp.coverage.status === 'opaque_unknown') {
-      errors.push('items outcome MUST NOT set coverage.status=opaque_unknown');
+    if (
+      resp.coverage.status !== 'complete' &&
+      resp.coverage.status !== 'partial' &&
+      resp.coverage.status !== 'degraded'
+    ) {
+      errors.push(`items outcome MUST set coverage.status to complete, partial, or degraded, got ${String(resp.coverage.status)}`);
     }
   }
 
@@ -407,6 +420,9 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
       errors.push('item must be an object');
       continue;
     }
+    if (typeof item.id !== 'string' || item.id.trim().length === 0) {
+      errors.push('item must have a non-empty string id');
+    }
     if (
       typeof item.claim !== 'string' ||
       item.claim.trim().length === 0 ||
@@ -415,14 +431,35 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
       typeof item.source?.version !== 'string' ||
       item.source.version.length === 0
     ) {
-      errors.push(`item ${item.id} missing required string claim/source/version`);
+      errors.push(`item ${String(item.id)} missing required string claim/source/version`);
+    }
+    if (
+      item.source?.slug !== undefined &&
+      item.source.slug !== null &&
+      typeof item.source.slug !== 'string'
+    ) {
+      errors.push(`item ${String(item.id)} source.slug must be string, null, or undefined`);
+    }
+    if (
+      item.scope?.entity_slug !== undefined &&
+      item.scope.entity_slug !== null &&
+      typeof item.scope.entity_slug !== 'string'
+    ) {
+      errors.push(`item ${String(item.id)} scope.entity_slug must be string, null, or undefined`);
     }
     if (
       !isValidIsoTimestamp(item.date?.observed_at) ||
       !isValidIsoTimestamp(item.date?.recorded_at) ||
       !isValidIsoTimestamp(item.date?.effective_from)
     ) {
-      errors.push(`item ${item.id} MUST have valid ISO timestamps for date.observed_at, recorded_at, and effective_from`);
+      errors.push(`item ${String(item.id)} MUST have valid ISO-8601 timestamps with explicit timezone for date.observed_at, recorded_at, and effective_from`);
+    }
+    if (
+      item.date?.effective_until !== undefined &&
+      item.date.effective_until !== null &&
+      !isValidIsoTimestamp(item.date.effective_until)
+    ) {
+      errors.push(`item ${String(item.id)} date.effective_until must be null/undefined or a valid ISO-8601 timestamp with timezone`);
     }
     if (
       typeof item.scope?.domain !== 'string' ||

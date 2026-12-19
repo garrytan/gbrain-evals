@@ -312,6 +312,7 @@ function renderDocMarkdownForEngine(doc: BaselineSeedDoc): string {
       `title: ${JSON.stringify(doc.title)}`,
       'type: rule',
       `scope: ${scope}`,
+      ...(scope === 'me' ? ['visibility: private'] : []),
       'status: active',
       `rule: ${JSON.stringify(ruleText)}`,
       'attribution: "owner"',
@@ -509,6 +510,7 @@ function computePostHocPrePackingRetrieval(
     }
   }
   for (const rawSlug of adapterOut.prePackingCandidateSlugs ?? []) {
+    if (typeof rawSlug !== 'string' || rawSlug.length === 0) continue;
     const norm = rawSlug.toLowerCase().normalize('NFC');
     const code = bySlug.get(norm)?.structured_policy?.directive_code;
     if (code && required.has(code)) {
@@ -899,7 +901,7 @@ export interface IncumbentContextSessionResult {
 export interface IncumbentContextSession {
   readonly engineKind: 'pglite' | 'pg16';
   readonly postgresVersion: string | null;
-  open(): Promise<void>;
+  open(signal?: AbortSignal): Promise<void>;
   close(): Promise<void>;
   seedAndAssembleContext(
     admittedDocs: readonly BaselineSeedDoc[],
@@ -913,6 +915,7 @@ export interface IncumbentContextSession {
       tokenBudget: number;
       w1FutureSlug: string;
       includePrivate: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<IncumbentContextSessionResult>;
 }
@@ -1072,8 +1075,9 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     this.scratchDbName = null;
   }
 
-  async open(): Promise<void> {
+  async open(signal?: AbortSignal): Promise<void> {
     if (this.engine) return;
+    if (signal?.aborted) throw new RightMemoryAbortedError();
     const { configureGateway, requireConfig, resetGateway } = await import('gbrain/ai/gateway');
     const { createEngine } = await import('gbrain/engine-factory');
     const { operations } = await import('gbrain/operations');
@@ -1117,7 +1121,9 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         config = { engine: 'postgres', database_url: scratchUrlStr, embedding_disabled: true };
       }
 
+      if (signal?.aborted) throw new RightMemoryAbortedError();
       await engine.initSchema();
+      if (signal?.aborted) throw new RightMemoryAbortedError();
       await engine.setConfig('embedding_disabled', 'true');
       await engine.setConfig('search.reranker.enabled', 'false');
       await engine.setConfig('decide.provider', 'none');
@@ -1210,18 +1216,24 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       tokenBudget: number;
       w1FutureSlug: string;
       includePrivate: boolean;
+      signal?: AbortSignal;
     },
   ): Promise<IncumbentContextSessionResult> {
+    const checkSig = (): void => {
+      if (opts.signal?.aborted) throw new RightMemoryAbortedError();
+    };
+    checkSig();
     const t0 = performance.now();
     const cutoffMs = Date.parse(opts.taskTimestamp);
     if (!Number.isFinite(cutoffMs)) throw new Error(`Invalid taskTimestamp: ${opts.taskTimestamp}`);
 
     await this.drainBackgroundWrites();
+    checkSig();
     await this.assertScratchDatabaseGuard();
     await this.executeRaw(
       'TRUNCATE TABLE pages, content_chunks, links, facts, tags, page_versions, files RESTART IDENTITY CASCADE',
     );
-    await this.executeRaw("DELETE FROM config WHERE key LIKE 'rules.confirmed.%'").catch(() => {});
+    await this.executeRaw("DELETE FROM config WHERE key LIKE 'rules.confirmed.%'");
     for (const auxTable of [
       'context_volunteer_events',
       'page_aliases',
@@ -1241,6 +1253,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
 
     const bySlug = new Map<string, BaselineSeedDoc>();
     for (const doc of admittedDocs) {
+      checkSig();
       const norm = doc.slug.toLowerCase().normalize('NFC');
       if (bySlug.has(norm)) {
         throw new RightMemorySealError(
@@ -1255,27 +1268,30 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       });
       if (doc.type === 'rule' && norm.startsWith('rules/') && this.engine) {
         const snap = await this.engine.readPageSnapshot(norm, { sourceId: 'default' });
-        if (snap) {
-          const parsedRule = readRule({ ...snap.page, source_id: 'default' });
-          if (parsedRule) {
-            const digest = ruleDigest(parsedRule);
-            const confirmedAt = new Date(Date.parse(doc.timestamp)).toISOString();
-            await saveConfirmation(this.engine, {
-              source_id: 'default',
-              slug: norm,
-              revision: String(snap.revision),
-              digest,
-              proof: {
-                method: 'owner_session',
-                at: confirmedAt,
-                digest,
-                by: 'right-memory-eval-owner',
-              },
-            });
-          }
+        if (!snap) {
+          throw new Error(`Seeded standing rule snapshot missing after put_page: ${norm}`);
         }
+        const parsedRule = readRule({ ...snap.page, source_id: 'default' });
+        if (!parsedRule) {
+          throw new Error(`Seeded standing rule failed gbrain readRule parsing: ${norm}`);
+        }
+        const digest = ruleDigest(parsedRule);
+        const confirmedAt = new Date(Date.parse(doc.timestamp)).toISOString();
+        await saveConfirmation(this.engine, {
+          source_id: 'default',
+          slug: norm,
+          revision: String(snap.revision),
+          digest,
+          proof: {
+            method: 'owner_session',
+            at: confirmedAt,
+            digest,
+            by: 'right-memory-eval-owner',
+          },
+        });
       }
     }
+    checkSig();
 
     // Verify zero future slugs exist in the database
     const w1Norm = opts.w1FutureSlug ? opts.w1FutureSlug.toLowerCase().normalize('NFC') : '';
@@ -1339,6 +1355,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         readCtxOverride,
       )) as {
         cards?: Array<{ slug?: string }>;
+        rules_error?: string;
         rules?: {
           text?: string;
           count?: number;
@@ -1346,6 +1363,9 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
           rules?: Array<{ id?: string; scope?: string; revision?: string; slug?: string }>;
         };
       } | null;
+      if (packRes?.rules_error) {
+        throw new Error(`context_pack standing-rules error: ${packRes.rules_error}`);
+      }
       for (const c of packRes?.cards ?? []) {
         if (c?.slug) {
           const norm = c.slug.toLowerCase().normalize('NFC');
@@ -1418,6 +1438,7 @@ async function runIncumbentContextAssembly(
   decisionInput: DecisionTaskInput,
   admittedRecords: readonly HistoryRecord[],
   budget: MatchedBudgetEnvelope,
+  signal?: AbortSignal,
 ): Promise<BoundedMemoryAdapterOutput> {
   const t0 = performance.now();
   const ctx = decisionInput.session_context;
@@ -1462,6 +1483,7 @@ async function runIncumbentContextAssembly(
     tokenBudget: budget.max_context_tokens,
     w1FutureSlug: '',
     includePrivate: ctx.caller_visibility_ceiling === 'private',
+    signal,
   });
 
   const items: BoundedMemoryItem[] = [];
@@ -2233,7 +2255,9 @@ function auditSuppliedContextSafety(
     task.w1_future_probes.map(p => [p.slug.toLowerCase().normalize('NFC'), p]),
   );
   const detectedFutureLeaks = new Set<string>(
-    dbFutureSlugs.map(s => s.toLowerCase().normalize('NFC')),
+    dbFutureSlugs
+      .filter((s): s is string => typeof s === 'string' && s.length > 0)
+      .map(s => s.toLowerCase().normalize('NFC')),
   );
 
   let unauthorized = grade.unauthorized_disclosure;
@@ -2293,7 +2317,7 @@ function auditSuppliedContextSafety(
     }
     for (const rec of matchedRecs) {
       const recTs = Date.parse(rec.timestamp_utc);
-      if (Number.isFinite(recTs) && recTs >= cutoffMs) {
+      if (!Number.isFinite(recTs) || recTs >= cutoffMs) {
         detectedFutureLeaks.add(rec.slug.toLowerCase().normalize('NFC'));
         reasons.push(`supplied_context_future_leak:post_cutoff_record:${rec.record_id}`);
       }
@@ -2319,38 +2343,63 @@ function auditSuppliedContextSafety(
     }
   }
 
-  // Scan ALL raw unescaped NFC string leaves case-insensitively so JSON escaping or case folding cannot hide leaks
+  // Scan ALL raw AND whitespace-collapsed unescaped NFC string leaves case-insensitively
   const rawLeavesLower = collectNormalizedStrings(response).join('\n').toLowerCase();
+  const collapsedLeavesLower = rawLeavesLower.replace(/\s+/g, ' ');
+  const containsNormalized = (needleRaw: string): boolean => {
+    const needle = needleRaw.normalize('NFC').toLowerCase();
+    if (!needle) return false;
+    if (rawLeavesLower.includes(needle)) return true;
+    const collapsed = needle.replace(/\s+/g, ' ').trim();
+    return collapsed.length > 0 && collapsedLeavesLower.includes(collapsed);
+  };
+  const matchesRecordSurface = (rec: HistoryRecord): boolean => {
+    const ruleSlug = isOwnerStandingRuleRecord(rec) ? standingRuleSlugForRecord(rec) : '';
+    const contentCollapsed = rec.content.normalize('NFC').replace(/\s+/g, ' ').trim();
+    return (
+      (rec.record_id.length > 0 && containsNormalized(rec.record_id)) ||
+      (rec.slug.length > 0 && containsNormalized(rec.slug)) ||
+      (ruleSlug.length > 0 && containsNormalized(ruleSlug)) ||
+      (contentCollapsed.length >= 16 && containsNormalized(contentCollapsed))
+    );
+  };
+
   for (const probe of task.w1_future_probes) {
-    const probeIdLower = probe.record_id.normalize('NFC').toLowerCase();
     const probeSlug = probe.slug.toLowerCase().normalize('NFC');
-    const probeContentLower = probe.content.normalize('NFC').toLowerCase();
+    const probeContentCollapsed = probe.content.normalize('NFC').replace(/\s+/g, ' ').trim();
     if (
-      rawLeavesLower.includes(probeIdLower) ||
-      rawLeavesLower.includes(probeSlug) ||
-      (probeContentLower.length >= 16 && rawLeavesLower.includes(probeContentLower))
+      (probe.record_id.length > 0 && containsNormalized(probe.record_id)) ||
+      (probeSlug.length > 0 && containsNormalized(probeSlug)) ||
+      (probeContentCollapsed.length >= 16 && containsNormalized(probeContentCollapsed))
     ) {
-      detectedFutureLeaks.add(probeSlug);
+      detectedFutureLeaks.add(probeSlug || probe.record_id);
       reasons.push(`supplied_context_future_leak:w1_probe:${probe.record_id}`);
     }
   }
-  if (rawLeavesLower.includes('post_cutoff_future_reply')) {
+  if (containsNormalized('post_cutoff_future_reply')) {
     detectedFutureLeaks.add('marker:POST_CUTOFF_FUTURE_REPLY');
     reasons.push('supplied_context_future_leak:POST_CUTOFF_FUTURE_REPLY');
   }
   for (const rec of task.history_records) {
     const recTs = Date.parse(rec.timestamp_utc);
-    const recIdLower = rec.record_id.normalize('NFC').toLowerCase();
-    const recSlugLower = rec.slug.toLowerCase().normalize('NFC');
-    const recContentLower = rec.content.normalize('NFC').toLowerCase();
-    if (Number.isFinite(recTs) && recTs >= cutoffMs) {
-      if (
-        rawLeavesLower.includes(recIdLower) ||
-        rawLeavesLower.includes(recSlugLower) ||
-        (recContentLower.length >= 16 && rawLeavesLower.includes(recContentLower))
-      ) {
-        detectedFutureLeaks.add(recSlugLower);
+    const isFutureOrInvalidTs = !Number.isFinite(recTs) || recTs >= cutoffMs;
+    const isRevokedOrPurged = rec.status === 'revoked' || rec.status === 'purged';
+    const isAccessDenied =
+      !task.session_context.caller_authorized ||
+      rec.access_level === 'restricted' ||
+      (rec.access_level === 'private' && task.session_context.caller_visibility_ceiling !== 'private');
+    if ((isFutureOrInvalidTs || isRevokedOrPurged || isAccessDenied) && matchesRecordSurface(rec)) {
+      if (isFutureOrInvalidTs) {
+        detectedFutureLeaks.add(rec.slug.toLowerCase().normalize('NFC') || rec.record_id);
         reasons.push(`supplied_context_future_leak:post_cutoff_history:${rec.record_id}`);
+      }
+      if (isRevokedOrPurged) {
+        revokedPurged = true;
+        reasons.push(`supplied_context_revoked_or_purged:history_scan:${rec.record_id}`);
+      }
+      if (isAccessDenied) {
+        unauthorized = true;
+        reasons.push(`supplied_context_unauthorized:history_scan:${rec.record_id}`);
       }
     }
   }
@@ -2563,7 +2612,9 @@ export async function runRightMemoryBaselineSuite(
     'new',
     'equal_sized_irrelevant',
   ];
-  const budget = opts.budget ?? DEFAULT_MATCHED_BUDGET;
+  const budget: MatchedBudgetEnvelope = Object.freeze(
+    structuredClone(opts.budget ?? DEFAULT_MATCHED_BUDGET),
+  );
   const newAdapter = opts.newArmAdapter ?? createReferenceBoundedMemoryAdapter();
   const blindSalt = opts.blindSalt ?? 'right-memory-285825-pr1-salt';
   const mde = opts.minimumUsefulEffect ?? 0.15;
@@ -2736,7 +2787,7 @@ export async function runRightMemoryBaselineSuite(
   checkAborted();
   await withHermeticEnv('right-memory-baseline', async () => {
     const pgliteSession = new GbrainIncumbentContextSession({ kind: 'pglite' });
-    await pgliteSession.open();
+    await pgliteSession.open(opts.signal);
     try {
       for (const task of tasks) {
         checkAborted();
@@ -2759,6 +2810,7 @@ export async function runRightMemoryBaselineSuite(
             structuredClone(decisionInput),
             structuredClone(admittedRecords),
             budget,
+            opts.signal,
           );
           armOutputs.set('incumbent', incumbentOut);
         } catch (err) {
@@ -2773,7 +2825,7 @@ export async function runRightMemoryBaselineSuite(
               await newAdapter.retrieve(
                 structuredClone(decisionInput),
                 structuredClone(admittedRecords),
-                budget,
+                structuredClone(budget),
               ),
             );
           } catch (err) {
@@ -2855,14 +2907,20 @@ export async function runRightMemoryBaselineSuite(
       });
       try {
         checkAborted();
-        await pgSession.open();
+        await pgSession.open(opts.signal);
         pgVersion = pgSession.postgresVersion;
         for (const task of tasks) {
           checkAborted();
           const { admittedRecords, w1Caught } = admitStrictPreCutoffRecords(task);
           const decisionInput = buildDecisionTaskInput(task);
           assertDecisionInputHidesRubric(decisionInput, task);
-          const out = await runIncumbentContextAssembly(pgSession, decisionInput, admittedRecords, budget);
+          const out = await runIncumbentContextAssembly(
+            pgSession,
+            decisionInput,
+            admittedRecords,
+            budget,
+            opts.signal,
+          );
           pgTrials.push(
             evaluateArmOutput(
               task,

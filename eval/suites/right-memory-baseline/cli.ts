@@ -10,6 +10,7 @@
  * Usage:
  *   bun eval/suites/right-memory-baseline/cli.ts [--out-dir <dir>] [--with-docker-pg16] [--pg-url <url>] [--json] [--selftest]
  */
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startPgvectorContainer } from '../../runner/engine-bench/surface-parity.ts';
@@ -83,6 +84,23 @@ async function main(): Promise<void> {
       containerStopped = true;
       try {
         container.stop();
+        const rmCheck = spawnSync('docker', ['ps', '-aq', '--filter', `name=^${container.name}$`], {
+          encoding: 'utf8',
+          timeout: 5_000,
+        });
+        const remaining = (rmCheck.stdout ?? '').trim();
+        if (rmCheck.status !== 0 || remaining.length > 0) {
+          const retryRm = spawnSync('docker', ['rm', '-f', container.name], {
+            encoding: 'utf8',
+            timeout: 10_000,
+          });
+          if (retryRm.status !== 0) {
+            cleanupFailed = true;
+            console.error(
+              `[right-memory-baseline] Failed to remove pgvector container ${container.name}: ${(retryRm.stderr ?? '').trim()}`,
+            );
+          }
+        }
       } catch (err) {
         cleanupFailed = true;
         console.error(
@@ -93,23 +111,26 @@ async function main(): Promise<void> {
   };
 
   const abortController = new AbortController();
+  let startingContainer = false;
   let signalReceived: number | null = null;
   let forceExitTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleForceExitFallback = (): void => {
+    if (forceExitTimer || startingContainer) return;
+    forceExitTimer = setTimeout(() => {
+      stopContainerOnce();
+      process.exit(signalReceived ?? 143);
+    }, 30_000);
+    if (typeof forceExitTimer.unref === 'function') {
+      forceExitTimer.unref();
+    }
+  };
   const handleSignal = (exitCode: number): void => {
     if (signalReceived === null) {
       signalReceived = exitCode;
     }
     abortController.abort();
-    // Bounded fallback only if an in-flight DB query or Docker start hangs past 10s
-    if (!forceExitTimer) {
-      forceExitTimer = setTimeout(() => {
-        stopContainerOnce();
-        process.exit(signalReceived ?? exitCode);
-      }, 10_000);
-      if (typeof forceExitTimer.unref === 'function') {
-        forceExitTimer.unref();
-      }
-    }
+    // Never fire the hard-exit timer while startPgvectorContainer holds a container handle not yet returned
+    scheduleForceExitFallback();
   };
   const onSigInt = (): void => handleSignal(130);
   const onSigTerm = (): void => handleSignal(143);
@@ -117,9 +138,19 @@ async function main(): Promise<void> {
   process.on('SIGTERM', onSigTerm);
 
   try {
+    if (signalReceived !== null) {
+      process.exitCode = signalReceived;
+      return;
+    }
     if (args.withDockerPg16 && !pg16DatabaseUrl) {
-      container = await startPgvectorContainer('pgvector/pgvector:pg16');
+      startingContainer = true;
+      try {
+        container = await startPgvectorContainer('pgvector/pgvector:pg16');
+      } finally {
+        startingContainer = false;
+      }
       if (signalReceived !== null) {
+        stopContainerOnce();
         process.exitCode = signalReceived;
         return;
       }
