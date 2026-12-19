@@ -16,7 +16,7 @@ Keyless scripted controls verify harness discrimination, pre-task sealing, negat
 ## Running Locally (Off by Default, $0.00 Spend)
 
 ```bash
-# Run keyless planted-bug self-test (16/16 checks)
+# Run keyless planted-bug self-test (17/17 checks)
 bun eval/suites/correctness-memory/cli.ts --selftest
 
 # Verify disabled-by-default parity (enabled=false)
@@ -34,4 +34,4 @@ bun test test/eval/correctness-memory.test.ts
 ### 2026-12-19: Add CORRECTNESS-285997 v1 isolated offline correctness-memory eval slice
 
 - Added `eval/suites/correctness-memory/` (disabled by default, $0.00 spend, public/disposable synthetic fixtures only) reusing `#848` pre-task admission, canonical JSON, blind-packet leakage scanner, hermetic env, and paired bootstrap stats read-only.
-- Implemented separate replay (`idempotent_side_effect`) and preview (`preview_no_side_effect`) transfer families, six matched arms, blind grader, test-before-product freeze checks, four fail-closed stop rules, three harness-rejection checks, four separate reporting axes, and 16-check planted-bug `--selftest`.
+- Implemented separate replay (`idempotent_side_effect`) and preview (`preview_no_side_effect`) transfer families, six matched arms, blind grader, test-before-product freeze checks, four fail-closed stop rules, three harness-rejection checks, four separate reporting axes, and 17-check planted-bug `--selftest`.

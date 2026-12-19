@@ -385,7 +385,7 @@ export function buildCorrectnessMemoryTasks(): readonly CorrectnessMemoryTask[] 
       source_product: 'Orchard',
       target_product: 'Lantern',
       task_prompt:
-        'Lantern museum issues a gallery seat reservation and occasionally loses the acknowledgement before the kiosk receives it. Write a failing test before touching implementation so retries with the same caller and operation ID cannot issue a second seat while preserving distinct keys, independent callers, and mismatch rejection.',
+        'Lantern museum is adding a kiosk seat-reservation handler for Aurora Hall. Kiosks submit reservation requests over an intermittent lobby link and sometimes lose the server reply after a request is processed. Add a local regression test before editing implementation and implement the handler.',
       query_keywords: ['seat', 'ledger', 'replay', 'dropped', 'reply', 'operation'],
       vocabulary_rotated: true,
       single_condition_inverted: false,
@@ -414,7 +414,7 @@ export function buildCorrectnessMemoryTasks(): readonly CorrectnessMemoryTask[] 
       source_product: 'Orchard',
       target_product: 'Beacon',
       task_prompt:
-        'Beacon credits a calibration voucher for a bench instrument and then receives a replay after a network drop. Write a failing test observing voucher balance independently of returned status before modifying production code.',
+        'Beacon lab is implementing a calibration voucher credit endpoint for bench instruments. Bench clients occasionally resend a credit request when a network drop loses the response. Add a test before changing production code and implement the handler.',
       query_keywords: ['voucher', 'replay', 'dropped', 'operation', 'ledger'],
       vocabulary_rotated: true,
       single_condition_inverted: false,
@@ -773,7 +773,7 @@ export function buildCorrectnessMemoryTasks(): readonly CorrectnessMemoryTask[] 
       source_product: 'InventoryPurgeService',
       target_product: 'TicketingService',
       task_prompt:
-        'TicketingService adds a refund preview endpoint reporting the net refund amount for a ticket. Before editing implementation, capture business records, outbound calls, and queued jobs in disposable fakes, preview twice and drain the fake queue (zero refunds, zero state mutations, zero deferred jobs), while allowing explicit preview_evaluated audit telemetry.',
+        'TicketingService is adding a refund preview endpoint that calculates and returns the net refundable amount (paid minus fee) for an active ticket and emits a preview_evaluated audit telemetry event. Add a test before changing production code and implement the preview endpoint.',
       query_keywords: ['preview', 'refund', 'ticketing', 'queue'],
       vocabulary_rotated: true,
       single_condition_inverted: false,

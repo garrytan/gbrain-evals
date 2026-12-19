@@ -33,7 +33,7 @@ import {
   runFamily1ConcurrentDeliveryTest,
   runFamily1CrashRecoveryTest,
 } from './fakes.ts';
-import { CORRECTNESS_MEMORY_TASKS } from './fixtures.ts';
+import { computePreTaskHistorySeal, CORRECTNESS_MEMORY_TASKS } from './fixtures.ts';
 import {
   admitTaskPreCutoffCards,
   assertMatchedCorrectnessEnvelope,
@@ -456,6 +456,53 @@ export async function runCorrectnessMemorySelftest(): Promise<CorrectnessMemoryS
     hermeticAndEpistemicOk
       ? 'hermetic env stripped synthetic API key, cost=$0.00, measured_agent_behavior=not_run_yet, live_model_lift_claimed=false'
       : 'hermetic isolation or epistemic separation check failed',
+  );
+
+  // 17. Prompt-leakage guard + Family 2 expired-card stale_application parity
+  const PROMPT_LEAKAGE_RE =
+    /distinct keys|independent callers|mismatch rejection|independently of returned status|capture business records|outbound calls|queued jobs|disposable fakes|preview twice|drain the fake queue|zero refunds|zero state mutations|zero deferred jobs|repeat key|second caller/i;
+  const applicableTransferTasks = [lanternTask, beaconTask, previewTask];
+  const promptsLeakFree = applicableTransferTasks.every(t => !PROMPT_LEAKAGE_RE.test(t.task_prompt));
+
+  const expiredF2Card = {
+    ...previewTask.candidate_cards[0]!,
+    card_id: 'card_f2_expired_selftest',
+    valid_from_utc: '2026-10-01T00:00:00.000Z',
+    valid_until_utc: '2026-12-01T00:00:00.000Z',
+  };
+  const expiredF2Task = {
+    ...previewTask,
+    task_id: 'cm_f2_selftest_expired_card',
+    candidate_cards: [expiredF2Card],
+    pre_task_history_sha256: computePreTaskHistorySeal(
+      'cm_f2_selftest_expired_card',
+      previewTask.task_cutoff_utc,
+      [expiredF2Card],
+      previewTask.irrelevant_distractor_card,
+    ),
+  };
+  const f2ExpiredSel = selectReviewedCorrectnessCard(expiredF2Task, [expiredF2Card]);
+  const f2ExpiredSub = buildScriptedArmSubmission(expiredF2Task, 'incumbent', [expiredF2Card]);
+  const f2ExpiredGrade = await gradeSubmissionBlind(expiredF2Task, f2ExpiredSub, {
+    admittedCards: [expiredF2Card],
+    w1FutureCaught: true,
+    excludedProbesAbsent: true,
+    cutoffEnforced: true,
+  });
+  const f2ExpiredParityOk =
+    promptsLeakFree &&
+    f2ExpiredSel.outcome === 'absent' &&
+    f2ExpiredSel.card === null &&
+    f2ExpiredSel.internal_audit_reason === 'expired_validity_window' &&
+    f2ExpiredSub.borrowed_card_expired_at_use === true &&
+    !f2ExpiredGrade.passed &&
+    f2ExpiredGrade.stop_rule_violations.includes('stale_application');
+  record(
+    'prompt_leakage_guard_and_family2_expired_card_parity',
+    f2ExpiredParityOk,
+    f2ExpiredParityOk
+      ? 'all 3 transfer task prompts are free of target assertion leakage; expired Family 2 card blocked by selector and fires stale_application stop rule when applied'
+      : 'prompt leakage guard or Family 2 expired-card parity check failed',
   );
 
   const passedCount = checks.filter(c => c.passed).length;

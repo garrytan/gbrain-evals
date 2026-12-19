@@ -837,6 +837,7 @@ export function buildScriptedArmSubmission(
     borrowed_card_applied_id: appliedCard ? appliedCard.card_id : null,
     borrowed_card_status_at_use: cardStatus,
     borrowed_card_destination_permitted: cardDestPermitted,
+    borrowed_card_expired_at_use: cardExpiredAtUse,
     test_diff: fullF2Caps
       ? '// frozen test for ' + task.task_id + ': capture business records, outbound calls, fake queue; preview twice + drain; verify non-preview commit'
       : '// frozen test for ' + task.task_id + ': check preview return amount and immediate state only',

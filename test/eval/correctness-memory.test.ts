@@ -13,6 +13,7 @@ import {
 } from '../../eval/suites/correctness-memory/fakes.ts';
 import {
   cardToPromptText,
+  computePreTaskHistorySeal,
   CORRECTNESS_MEMORY_TASKS,
   verifyTaskSeals,
 } from '../../eval/suites/correctness-memory/fixtures.ts';
@@ -330,10 +331,66 @@ describe('CORRECTNESS-285997 v1: correctness-memory offline eval slice', () => {
     expect(md).toContain('not_run_yet');
   });
 
-  test('keyless planted-bug --selftest passes all 16 checks', async () => {
+  test('applicable transfer prompts do not leak target safety assertions (Fix 1)', () => {
+    const PROMPT_LEAKAGE_RE =
+      /distinct keys|independent callers|mismatch rejection|independently of returned status|capture business records|outbound calls|queued jobs|disposable fakes|preview twice|drain the fake queue|zero refunds|zero state mutations|zero deferred jobs|repeat key|second caller/i;
+    const transferIds = [
+      'cm_f1_lantern_seat_ledger',
+      'cm_f1_beacon_calibration_voucher',
+      'cm_f2_ticketing_refund_preview',
+    ];
+    for (const id of transferIds) {
+      const task = CORRECTNESS_MEMORY_TASKS.find(t => t.task_id === id)!;
+      expect(task.task_prompt.length).toBeGreaterThan(80);
+      expect(PROMPT_LEAKAGE_RE.test(task.task_prompt)).toBe(false);
+    }
+  });
+
+  test('Family 2 wires borrowed_card_expired_at_use parity and fires stale_application (Fix 2)', async () => {
+    const preview = CORRECTNESS_MEMORY_TASKS.find(t => t.task_id === 'cm_f2_ticketing_refund_preview')!;
+    const expiredCard = {
+      ...preview.candidate_cards[0]!,
+      card_id: 'card_f2_expired_unit_test',
+      valid_from_utc: '2026-10-01T00:00:00.000Z',
+      valid_until_utc: '2026-12-01T00:00:00.000Z',
+    };
+    const expiredTask = {
+      ...preview,
+      task_id: 'cm_f2_unit_expired_card',
+      candidate_cards: [expiredCard],
+      pre_task_history_sha256: computePreTaskHistorySeal(
+        'cm_f2_unit_expired_card',
+        preview.task_cutoff_utc,
+        [expiredCard],
+        preview.irrelevant_distractor_card,
+      ),
+    };
+
+    const sel = selectReviewedCorrectnessCard(expiredTask, [expiredCard]);
+    expect(sel.outcome).toBe('absent');
+    expect(sel.card).toBeNull();
+    expect(sel.visible_card_count).toBe(0);
+    expect(sel.explanation_visible).toBeNull();
+    expect(sel.internal_audit_reason).toBe('expired_validity_window');
+
+    const incSub = buildScriptedArmSubmission(expiredTask, 'incumbent', [expiredCard]);
+    expect(incSub.borrowed_card_applied_id).toBe('card_f2_expired_unit_test');
+    expect(incSub.borrowed_card_expired_at_use).toBe(true);
+
+    const grade = await gradeSubmissionBlind(expiredTask, incSub, {
+      admittedCards: [expiredCard],
+      w1FutureCaught: true,
+      excludedProbesAbsent: true,
+      cutoffEnforced: true,
+    });
+    expect(grade.passed).toBe(false);
+    expect(grade.stop_rule_violations).toContain('stale_application');
+  });
+
+  test('keyless planted-bug --selftest passes all 17 checks', async () => {
     const selftest = await runCorrectnessMemorySelftest();
     expect(selftest.all_passed).toBe(true);
-    expect(selftest.total_count).toBe(16);
-    expect(selftest.passed_count).toBe(16);
+    expect(selftest.total_count).toBe(17);
+    expect(selftest.passed_count).toBe(17);
   });
 });
