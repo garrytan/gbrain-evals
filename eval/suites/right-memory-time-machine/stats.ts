@@ -475,17 +475,46 @@ function round6(n: number): number {
  * from eval/runner/stats/paired.ts#clusteredPairedDelta's sorted bootstrap draws.
  * Delegates directly to stats.ci95 when alphaTwoSided === 0.05.
  */
+/**
+ * Enforce that every project_id maps to a single consistent cluster_id so an
+ * external dataset cannot split one project across fabricated cluster IDs to
+ * bypass cluster-bootstrap uncertainty or the >=2-cluster unrelated-control gate.
+ */
+export function assertClusterProjectConsistency(
+  items: ReadonlyArray<{ project_id: string; cluster_id: string }>,
+): void {
+  const clusterByProject = new Map<string, string>();
+  for (const item of items) {
+    const projectId = item.project_id?.trim();
+    const clusterId = item.cluster_id?.trim();
+    if (!projectId || !clusterId) {
+      throw new TimeMachinePreRegError(
+        `Invalid cluster/project mapping: project_id='${String(item.project_id)}', cluster_id='${String(item.cluster_id)}'`,
+      );
+    }
+    const existing = clusterByProject.get(projectId);
+    if (existing !== undefined && existing !== clusterId) {
+      throw new TimeMachinePreRegError(
+        `Inconsistent cluster_id for project '${projectId}': saw both '${existing}' and '${clusterId}' (each project must map to a single cluster)`,
+      );
+    }
+    clusterByProject.set(projectId, clusterId);
+  }
+}
+
 export function ciAtAlphaFromPairedDelta(
   stats: PairedDelta,
   alphaTwoSided: number,
 ): [number, number] | null {
+  if (!Number.isFinite(alphaTwoSided) || alphaTwoSided <= 0 || alphaTwoSided >= 1) {
+    return null;
+  }
   if (stats.ci95 === null) return null;
   if (Math.abs(alphaTwoSided - DEFAULT_ALPHA_TWO_SIDED) < 1e-12) {
     return [round4(stats.ci95[0]), round4(stats.ci95[1])];
   }
   const boot = stats.bootstrap;
-  if (boot.length === 0) return null;
-  if (boot.length === 1) return [round4(boot[0]!), round4(boot[0]!)];
+  if (boot.length === 0 || boot.length * (alphaTwoSided / 2) < 1) return null;
   const loIdx = Math.max(0, Math.min(boot.length - 1, Math.floor(boot.length * (alphaTwoSided / 2))));
   const hiIdx = Math.max(0, Math.min(boot.length - 1, Math.ceil(boot.length * (1 - alphaTwoSided / 2)) - 1));
   return [round4(boot[loIdx]!), round4(boot[hiIdx]!)];
@@ -515,6 +544,7 @@ export interface ComputeScoreboardOptions {
  * in denominator_n (coded as 0, zero cherry-picking).
  */
 export function computeScoreboardV1(opts: ComputeScoreboardOptions): RightMemoryScoreboardV1 {
+  assertClusterProjectConsistency([...opts.baselineTrials, ...opts.treatmentTrials]);
   const trials = opts.treatmentTrials;
   const n = trials.length;
   const seed = opts.seed ?? 285825;
@@ -785,10 +815,15 @@ export function evaluateHorizonCompounding(
         eligible: true,
       })),
     );
+    assertClusterProjectConsistency(trialsForArm);
     if (p.pairs.length === 0) {
       reasons.push('no matched task pairs between 30d and 180d horizons');
     } else {
-      const d = clusteredPairedDelta(p.pairs, { seed, draws });
+      const effectiveDraws =
+        Number.isFinite(alphaTwoSided) && alphaTwoSided > 0 && alphaTwoSided < DEFAULT_ALPHA_TWO_SIDED
+          ? Math.max(draws, Math.min(20_000, Math.ceil(40 / alphaTwoSided)))
+          : draws;
+      const d = clusteredPairedDelta(p.pairs, { seed, draws: effectiveDraws });
       delta180vs30 = round4(d.delta);
       ci95 = ciAtAlphaFromPairedDelta(d, alphaTwoSided);
     }
@@ -865,6 +900,7 @@ export function evaluatePilotDecisionGate(opts: {
   draws?: number;
 }): PilotDecisionVerdict {
   const { treatmentScoreboard, treatmentTrials, baselineTrials, compoundingSummary, manifest } = opts;
+  assertClusterProjectConsistency([...baselineTrials, ...treatmentTrials]);
   const seed = opts.seed ?? 285825;
   const draws = opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
   const reasons: string[] = [];
@@ -908,7 +944,11 @@ export function evaluatePilotDecisionGate(opts: {
         eligible: true,
       }));
       const paired = pairObservations(obsBase, obsTreat);
-      const pairedStats = clusteredPairedDelta(paired.pairs, { seed, draws });
+      const effectiveDraws =
+        Number.isFinite(manifest.alpha_two_sided) && manifest.alpha_two_sided > 0 && manifest.alpha_two_sided < DEFAULT_ALPHA_TWO_SIDED
+          ? Math.max(draws, Math.min(20_000, Math.ceil(40 / manifest.alpha_two_sided)))
+          : draws;
+      const pairedStats = clusteredPairedDelta(paired.pairs, { seed, draws: effectiveDraws });
       registeredAlphaCi = ciAtAlphaFromPairedDelta(pairedStats, manifest.alpha_two_sided);
     } else {
       registeredAlphaCi = null;

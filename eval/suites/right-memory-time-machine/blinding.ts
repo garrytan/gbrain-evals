@@ -64,7 +64,7 @@ const FORBIDDEN_BLIND_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
   { label: 'leaked_bracketed_marker', re: /\[(?:arm|condition|horizon|split|cohort)=[^\]]*\]/i },
   {
     label: 'leaked_horizon_disclosure',
-    re: /(?:^|[^a-z0-9])(?:(?:30|90|180)(?:d|-day|\s+days?)\s+(?:history|horizon|window|snapshot)|(?:horizon|window|snapshot)\s*[:=\s]+(?:30|90|180)d)(?=$|[^a-z0-9])/i,
+    re: /(?:^|[^a-z0-9])(?:(?:30|90|180)d\s+(?:history|horizon|window|snapshot)|(?:30|90|180)(?:-day|\s+days?)\s+(?:horizon|snapshot|memory\s+(?:history|window))|(?:horizon|snapshot)\s*[:=\s]+(?:30|90|180)d)(?=$|[^a-z0-9])/i,
   },
   {
     label: 'leaked_keyed_metadata',
@@ -87,6 +87,9 @@ export function computeOpaqueBlindId(
   arm: TimeMachineArmId,
   horizonDays: HorizonDays,
 ): string {
+  if (!salt.trim()) {
+    throw new TimeMachineBlindLeakageError('Blind mapping salt must be a non-empty string', ['empty_blind_salt']);
+  }
   const hash = sha256Hex(`${salt}|${taskId}|${arm}|${horizonDays}`);
   return `tm-blind-${hash.slice(0, 16)}`;
 }
@@ -244,6 +247,9 @@ export function sealBlindMapping(
   entries: readonly SealedTimeMachineBlindKeyEntry[],
   salt: string,
 ): SealedTimeMachineBlindMapping {
+  if (!salt.trim()) {
+    throw new TimeMachineBlindLeakageError('Blind mapping salt must be a non-empty string', ['empty_blind_salt']);
+  }
   const sorted = [...entries].sort((a, b) => (a.blind_id < b.blind_id ? -1 : a.blind_id > b.blind_id ? 1 : 0));
   const saltSha = sha256Hex(salt);
   const mappingSha = sha256Hex(canonicalJson({ schema: TIME_MACHINE_BLIND_MAPPING_SCHEMA, salt_sha256: saltSha, entries: sorted }));
@@ -256,6 +262,16 @@ export function sealBlindMapping(
 }
 
 export function verifyBlindMappingSeal(mapping: SealedTimeMachineBlindMapping): boolean {
+  if (mapping.schema !== TIME_MACHINE_BLIND_MAPPING_SCHEMA) return false;
+  if (typeof mapping.salt_sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(mapping.salt_sha256)) return false;
+  if (!Array.isArray(mapping.entries)) return false;
+  const seenBlindIds = new Set<string>();
+  for (const e of mapping.entries) {
+    if (!e || typeof e.blind_id !== 'string' || !e.blind_id.startsWith('tm-blind-') || seenBlindIds.has(e.blind_id)) {
+      return false;
+    }
+    seenBlindIds.add(e.blind_id);
+  }
   const expected = sha256Hex(
     canonicalJson({
       schema: mapping.schema,

@@ -11,7 +11,7 @@
  * Strictly keyless zero-spend synthetic mechanics verification. Out-of-repo write
  * guard reused read-only from eval/suites/warp-context-memory/mine-candidates.ts.
  */
-import { lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { assertOutDirOutsideRepo } from '../warp-context-memory/mine-candidates.ts';
 import {
@@ -149,28 +149,35 @@ async function main(): Promise<void> {
       design_effect: Number(flags['--deff'] ?? '1'),
       fixture_bundle_sha256: computeFixtureBundleSha256(tasks),
     });
-    const writeExclusiveReceiptFile = (dir: string, filename: string, content: string): void => {
+    const prepareExclusiveOutDir = (dir: string, filenames: readonly string[]): string => {
       const safeOut = assertOutDirOutsideRepo(dir, repoRoot);
-      mkdirSync(safeOut, { recursive: true });
-      const targetPath = join(safeOut, filename);
-      assertOutDirOutsideRepo(targetPath, repoRoot);
-      try {
-        const stat = lstatSync(targetPath);
-        if (stat.isSymbolicLink()) {
-          throw new Error(`Refusing to write through symlinked receipt path: ${targetPath}`);
+      for (const filename of filenames) {
+        const targetPath = join(safeOut, filename);
+        assertOutDirOutsideRepo(targetPath, repoRoot);
+        try {
+          const stat = lstatSync(targetPath);
+          if (stat.isSymbolicLink()) {
+            throw new Error(`Refusing to write through symlinked receipt path: ${targetPath}`);
+          }
+          throw new Error(
+            `Refusing to overwrite existing receipt file ${targetPath}; supply a fresh --out-dir to preserve prior evidence`,
+          );
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
         }
-        throw new Error(
-          `Refusing to overwrite existing receipt file ${targetPath}; supply a fresh --out-dir to preserve prior evidence`,
-        );
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
-      writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });
+      return safeOut;
     };
 
     const outDir = flags['--out-dir'];
     if (outDir) {
-      writeExclusiveReceiptFile(outDir, 'preregistration-manifest.json', JSON.stringify(manifest, null, 2) + '\n');
+      const safeOut = prepareExclusiveOutDir(outDir, ['preregistration-manifest.json']);
+      mkdirSync(safeOut, { recursive: true, mode: 0o700 });
+      writeFileSync(join(safeOut, 'preregistration-manifest.json'), JSON.stringify(manifest, null, 2) + '\n', {
+        encoding: 'utf8',
+        flag: 'wx',
+        mode: 0o644,
+      });
     }
     console.log(JSON.stringify(manifest, null, 2));
     return;
@@ -199,20 +206,23 @@ async function main(): Promise<void> {
         'Cannot run holdout_synthetic without an externally sealed --prereg <manifest.json> file',
       );
     }
+    if (splits.includes('holdout_synthetic') && !flags['--expected-manifest-sha256']) {
+      throw new Error(
+        'Cannot run holdout_synthetic without an externally anchored --expected-manifest-sha256 <64-hex> digest',
+      );
+    }
 
-    const report = await runTimeMachineSuite({
-      splits,
-      tasks,
-      preregistrationManifest: manifest,
-      expectedManifestSha256: flags['--expected-manifest-sha256'],
-      blindSalt: flags['--blind-salt'],
-    });
-
+    // Pre-validate --out-dir and target receipt collisions BEFORE running the suite to prevent torn partial evidence
     const outDir = flags['--out-dir'];
+    const plannedReceipts = [
+      'time-machine-report.json',
+      'time-machine-report.md',
+      'blind-mapping.sealed.json',
+    ] as const;
+    let safeOut: string | undefined;
     if (outDir) {
-      const safeOut = assertOutDirOutsideRepo(outDir, repoRoot);
-      mkdirSync(safeOut, { recursive: true });
-      const writeExclusive = (filename: string, content: string) => {
+      safeOut = assertOutDirOutsideRepo(outDir, repoRoot);
+      for (const filename of plannedReceipts) {
         const targetPath = join(safeOut, filename);
         assertOutDirOutsideRepo(targetPath, repoRoot);
         try {
@@ -226,13 +236,57 @@ async function main(): Promise<void> {
         } catch (err) {
           if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
         }
-        writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx' });
+      }
+    }
+
+    const blindSalt = flags['--blind-salt'] ?? process.env.TIME_MACHINE_BLIND_SALT;
+
+    const report = await runTimeMachineSuite({
+      splits,
+      tasks,
+      preregistrationManifest: manifest,
+      expectedManifestSha256: flags['--expected-manifest-sha256'],
+      blindSalt,
+    });
+
+    if (safeOut) {
+      mkdirSync(safeOut, { recursive: true, mode: 0o700 });
+      const writtenPaths: string[] = [];
+      const writeExclusive = (filename: string, content: string, mode: number) => {
+        const targetPath = join(safeOut!, filename);
+        assertOutDirOutsideRepo(targetPath, repoRoot);
+        try {
+          const stat = lstatSync(targetPath);
+          if (stat.isSymbolicLink()) {
+            throw new Error(`Refusing to write through symlinked receipt path: ${targetPath}`);
+          }
+          throw new Error(
+            `Refusing to overwrite existing receipt file ${targetPath}; supply a fresh --out-dir to preserve prior evidence`,
+          );
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+        }
+        writeFileSync(targetPath, content, { encoding: 'utf8', flag: 'wx', mode });
+        writtenPaths.push(targetPath);
       };
-      const { sealed_blind_mapping, ...publicReport } = report;
-      writeExclusive('time-machine-report.json', JSON.stringify(publicReport, null, 2) + '\n');
-      writeExclusive('time-machine-report.md', renderTimeMachineMarkdown(report));
-      if (sealed_blind_mapping) {
-        writeExclusive('blind-mapping.sealed.json', JSON.stringify(sealed_blind_mapping, null, 2) + '\n');
+      try {
+        const { sealed_blind_mapping, ...publicReport } = report;
+        writeExclusive('time-machine-report.json', JSON.stringify(publicReport, null, 2) + '\n', 0o644);
+        writeExclusive('time-machine-report.md', renderTimeMachineMarkdown(report), 0o644);
+        if (sealed_blind_mapping) {
+          writeExclusive(
+            'blind-mapping.sealed.json',
+            JSON.stringify(sealed_blind_mapping, null, 2) + '\n',
+            0o600,
+          );
+        }
+      } catch (err) {
+        for (const p of writtenPaths) {
+          try {
+            unlinkSync(p);
+          } catch {}
+        }
+        throw err;
       }
     }
 

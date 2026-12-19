@@ -362,6 +362,8 @@ export interface TimeMachineAdapterInput {
   abort_signal?: AbortSignal;
   /** Metered tool-call recorder enforcing envelope.matched_tool_budget at the execution boundary. */
   record_tool_call?: () => void;
+  /** Optional hook allowing live adapters to report partial provider spend before a timeout or throw. */
+  report_partial_cost?: (cost: CostBuckets) => void;
   /** Provided only for equal_sized_irrelevant_context after reference arm runs. */
   irrelevant_context_text?: string;
   irrelevant_context_tokens?: number;

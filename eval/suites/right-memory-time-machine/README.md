@@ -26,7 +26,7 @@ bun eval/suites/right-memory-time-machine/cli.ts verify-fixtures
 # Seal pre-registration manifest before opening holdout_synthetic
 bun eval/suites/right-memory-time-machine/cli.ts prereg --split holdout_synthetic --out-dir /tmp/right-memory-prereg
 
-# Run keyless dry run on dev and validation splits (pass --prereg <manifest.json> --expected-manifest-sha256 <hex> for holdout_synthetic; uses exclusive writes in a fresh --out-dir)
+# Run keyless dry run on dev and validation splits (holdout_synthetic requires --prereg <manifest.json> and --expected-manifest-sha256 <64-hex>; TIME_MACHINE_BLIND_SALT env var preferred; atomic exclusive writes in a fresh --out-dir with 0600 sealed blind mapping)
 bun eval/suites/right-memory-time-machine/cli.ts run --splits dev,validation --out-dir /tmp/right-memory-tm
 
 # Run unit and PGLite integration tests

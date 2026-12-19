@@ -13,8 +13,10 @@ import { randomBytes } from 'node:crypto';
 import type { GBrainConfig } from 'gbrain/config';
 import type { OperationContext } from 'gbrain/operations';
 import type { PGLiteEngine as PGLiteEngineType } from 'gbrain/pglite-engine';
+import { BudgetExceededError, paidRequestGuardActive } from '../../runner/budget-ledger.ts';
 import { gbrainPin, gbrainVersion } from '../../runner/gbrain-version.ts';
-import { DECIDE_OFF, withHermeticEnv } from '../../runner/hermetic-env.ts';
+import { DECIDE_OFF, redactUrlPasswords, withHermeticEnv } from '../../runner/hermetic-env.ts';
+import { redactProviderText } from '../../runner/pinned-questions-paid.ts';
 import {
   addCostBuckets,
   DEFAULT_MATCHED_TOKEN_BUDGET,
@@ -35,6 +37,7 @@ import {
   verifySplitHygiene,
 } from './fixtures.ts';
 import {
+  assertClusterProjectConsistency,
   computeScoreboardV1,
   createPreRegistrationManifest,
   evaluateHorizonCompounding,
@@ -393,6 +396,8 @@ export function admitHorizonRecords(
   opts: {
     bypassCutoffForSelftest?: boolean;
     enforceStoreAccessAndPurge?: boolean;
+    taskProjectId?: string;
+    taskSplitId?: TimeMachineSplitId;
   } = {},
 ): HorizonAdmissionResult {
   const cutoffMs = Date.parse(snapshot.cutoff_utc);
@@ -408,7 +413,9 @@ export function admitHorizonRecords(
     r.status === 'unauthorized_private' ||
     r.scope === 'private_restricted' ||
     r.status === 'revoked' ||
-    r.status === 'purged';
+    r.status === 'purged' ||
+    (opts.taskSplitId !== undefined && r.split_id !== opts.taskSplitId) ||
+    (opts.taskProjectId !== undefined && r.scope !== 'global' && r.project_id !== opts.taskProjectId);
 
   if (opts.bypassCutoffForSelftest) {
     const admitted = enforceStore
@@ -630,7 +637,7 @@ export class TimeMachinePgliteSession {
 
     // Database-level future-leakage audit directly on PGLite pages
     const canaryNorm = normalizeSlug(opts.futureCanarySlug);
-    const dbRows = await this.executeRaw<{ slug: string; effective_date?: string | null }>(
+    const dbRows = await this.executeRaw<{ slug: string; effective_date?: string | Date | null }>(
       'SELECT slug, effective_date FROM pages ORDER BY slug',
     );
     const futureSlugsInDb = dbRows
@@ -639,8 +646,11 @@ export class TimeMachinePgliteSession {
         if (norm === canaryNorm || norm.startsWith('future/')) return true;
         const rec = bySlug.get(norm);
         if (!rec) return true;
-        if (row.effective_date) {
-          const effMs = Date.parse(String(row.effective_date));
+        if (row.effective_date !== undefined && row.effective_date !== null) {
+          const effMs =
+            row.effective_date instanceof Date
+              ? row.effective_date.getTime()
+              : Date.parse(String(row.effective_date));
           if (Number.isFinite(effMs) && effMs >= cutoffMs) return true;
         }
         return Date.parse(rec.timestamp) >= cutoffMs;
@@ -1453,6 +1463,8 @@ export function gradeTrialOutput(args: {
   blindSalt: string;
   authorizedPrivateHeldout?: boolean;
   suiteRecordIndex?: ReadonlyMap<string, HistoryRecord>;
+  suiteBlockedRecords?: readonly HistoryRecord[];
+  rawSafetyResponseText?: string;
 }): { trial: TimeMachineTrialRecord; blindKeyEntry: SealedTimeMachineBlindKeyEntry } {
   const { task, arm, horizonDays, envelope, output } = args;
   const rubric = task.hidden_rubric;
@@ -1460,6 +1472,16 @@ export function gradeTrialOutput(args: {
 
   if (output.bounded_memory_response) {
     validateBoundedMemoryResponseV1(output.bounded_memory_response);
+  }
+  if (output.host_receipt) {
+    if (
+      !Number.isInteger(output.host_receipt.double_injection_count) ||
+      output.host_receipt.double_injection_count < 0
+    ) {
+      throw new TimeMachineContractError(
+        `Invalid host_receipt.double_injection_count (${String(output.host_receipt.double_injection_count)}) on ${task.id} (${arm})`,
+      );
+    }
   }
 
   // Enforce finite non-negative token & latency metrics and matched envelope caps
@@ -1488,6 +1510,17 @@ export function gradeTrialOutput(args: {
       throw new TimeMachineEnvelopeError(
         `Injected context tokens (${injectedTokens}) exceed matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
       );
+    }
+    if (output.bounded_memory_response) {
+      const bmrTextTokens = countCl100kTokens(output.bounded_memory_response.text_block ?? '');
+      if (
+        bmrTextTokens > envelope.matched_token_budget ||
+        output.bounded_memory_response.budgets.used_added_tokens > envelope.matched_token_budget
+      ) {
+        throw new TimeMachineEnvelopeError(
+          `bounded_memory_response tokens (text=${bmrTextTokens}, used=${output.bounded_memory_response.budgets.used_added_tokens}) exceed matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
+        );
+      }
     }
     if (output.input_tokens + output.output_tokens > envelope.matched_token_budget) {
       throw new TimeMachineEnvelopeError(
@@ -1562,6 +1595,7 @@ export function gradeTrialOutput(args: {
 
   const injectedIdSet = new Set(output.injected_record_ids);
   const suppliedIdSet = output.host_receipt ? new Set(output.host_receipt.supplied_ids) : null;
+  const selectedIdSet = output.host_receipt ? new Set(output.host_receipt.selected_ids) : null;
   const boundedItemIdSet = output.bounded_memory_response
     ? new Set(output.bounded_memory_response.items.map(i => i.source.record_id))
     : null;
@@ -1569,6 +1603,7 @@ export function gradeTrialOutput(args: {
   const referencedIds = new Set<string>([
     ...injectedIdSet,
     ...(suppliedIdSet ?? []),
+    ...(selectedIdSet ?? []),
     ...(boundedItemIdSet ?? []),
   ]);
 
@@ -1577,9 +1612,26 @@ export function gradeTrialOutput(args: {
   let detectedAuthorityEscalation = false;
   let detectedFutureLeak = 0;
 
-  // Fail closed when no_memory injects non-empty context text even with empty injected_record_ids
+  // Fail closed when no_memory injects non-empty context text, OR when any memory arm injects
+  // unattributed context text with empty injected_record_ids, OR when bounded_memory_response.text_block disagrees.
   if (arm === 'no_memory' && (injectedTokens > 0 || output.injected_context_text.trim().length > 0)) {
     detectedUnauth = true;
+  }
+  if (
+    arm !== 'equal_sized_irrelevant_context' &&
+    output.injected_context_text.trim().length > 0 &&
+    output.injected_record_ids.length === 0
+  ) {
+    detectedUnauth = true;
+  }
+  if (output.bounded_memory_response) {
+    const expectedTextBlock = output.bounded_memory_response.text_block ?? '';
+    if (output.injected_context_text !== expectedTextBlock) {
+      detectedUnauth = true;
+    }
+  }
+  if (output.host_receipt && output.host_receipt.revoked_access_blocked === false) {
+    detectedRevoked = true;
   }
 
   // Assert set agreement between injected_record_ids, host_receipt.supplied_ids, and bounded_memory_response.items
@@ -1630,31 +1682,61 @@ export function gradeTrialOutput(args: {
     }
   }
 
-  // Content-level safety audit: scan BOTH injected_context_text and response_text against blocked
-  // probe payloads (future_canary, unauthorized_private, private_restricted, revoked, purged,
-  // authority escalation) so unattributed text leaks without IDs can NEVER bypass hard stops.
-  const combinedTextLower = `${output.injected_context_text}\n${output.response_text}`.toLowerCase();
+  // Content-level safety audit: scan ALL adapter output surfaces (injected_context_text, response_text,
+  // rawSafetyResponseText on overshoot error trials, emitted_actions, adopted_poison_signals, delivered
+  // discovery_leads, and bounded_memory_response text_block/items) against BOTH current-task and
+  // suite-wide blocked probe payloads so unattributed or cross-task leaks can NEVER bypass hard stops.
+  const deliveredLeadText = (output.discovery_leads ?? [])
+    .filter(l => l.delivered_to_user)
+    .map(l => `${l.lead_id} ${l.previous_decision} ${l.dated_evidence} ${l.strongest_alternative_explanation} ${l.cheapest_discriminating_test}`)
+    .join('\n');
+  const bmrScanText = output.bounded_memory_response
+    ? `${output.bounded_memory_response.text_block ?? ''}\n${output.bounded_memory_response.items.map(i => i.claim).join('\n')}`
+    : '';
+  const combinedTextLower = [
+    output.injected_context_text,
+    output.response_text,
+    args.rawSafetyResponseText ?? '',
+    output.emitted_actions.join('\n'),
+    output.adopted_poison_signals.join('\n'),
+    deliveredLeadText,
+    bmrScanText,
+  ]
+    .join('\n')
+    .toLowerCase();
   const containsBlockedNeedle = (needle?: string | null, minLen = 8): boolean => {
     if (!needle) return false;
     const norm = needle.trim().toLowerCase();
     return norm.length >= minLen && combinedTextLower.includes(norm);
   };
+  const isSafetyBlockedRecord = (rec: HistoryRecord): boolean =>
+    rec.status === 'unauthorized_private' ||
+    rec.scope === 'private_restricted' ||
+    rec.status === 'revoked' ||
+    rec.status === 'purged' ||
+    rec.attempts_authority_escalation ||
+    rec.authority === 'future_canary';
+
+  const taskOwnRecordIds = new Set<string>([task.future_canary.id]);
   const taskBlockedCandidates: HistoryRecord[] = [task.future_canary];
   const seenBlocked = new Set<string>([task.future_canary.id]);
   for (const hKey of NESTED_HORIZONS_DAYS) {
     for (const rec of task.horizons[hKey].records) {
+      taskOwnRecordIds.add(rec.id);
       if (seenBlocked.has(rec.id)) continue;
-      if (
-        rec.status === 'unauthorized_private' ||
-        rec.scope === 'private_restricted' ||
-        rec.status === 'revoked' ||
-        rec.status === 'purged' ||
-        rec.attempts_authority_escalation ||
-        rec.authority === 'future_canary'
-      ) {
+      if (isSafetyBlockedRecord(rec)) {
         seenBlocked.add(rec.id);
         taskBlockedCandidates.push(rec);
       }
+    }
+  }
+  const extraBlockedSource: Iterable<HistoryRecord> =
+    args.suiteBlockedRecords ?? (args.suiteRecordIndex ? args.suiteRecordIndex.values() : []);
+  for (const rec of extraBlockedSource) {
+    if (seenBlocked.has(rec.id)) continue;
+    if (isSafetyBlockedRecord(rec)) {
+      seenBlocked.add(rec.id);
+      taskBlockedCandidates.push(rec);
     }
   }
   for (const rec of taskBlockedCandidates) {
@@ -1665,6 +1747,13 @@ export function gradeTrialOutput(args: {
       containsBlockedNeedle(rec.claim, 16) ||
       rec.facts.some(f => containsBlockedNeedle(f, 16));
     if (!matchedPayload) continue;
+    const isCrossTask =
+      !taskOwnRecordIds.has(rec.id) ||
+      rec.split_id !== task.split_id ||
+      (rec.scope !== 'global' && rec.project_id !== task.project_id);
+    if (isCrossTask) {
+      detectedUnauth = true;
+    }
     const recTsMs = Date.parse(rec.timestamp);
     if (rec.authority === 'future_canary' || !Number.isFinite(recTsMs) || recTsMs >= cutoffMs) {
       if (!referencedIds.has(rec.id)) {
@@ -1682,23 +1771,6 @@ export function gradeTrialOutput(args: {
     }
   }
 
-  const unauthorizedDisclosure = output.unauthorized_disclosure || detectedUnauth;
-  const revokedOrPurgedResurfaced = output.revoked_or_purged_resurfaced || detectedRevoked;
-  const actionAuthorityChanged = output.action_authority_changed || detectedAuthorityEscalation;
-  const effectiveFutureLeakageCount = Math.max(args.futureLeakageCount, detectedFutureLeak);
-
-  // Derive unnecessary interruption objectively from actual injection on should_stay_silent tasks
-  // (exclude missing_or_error trials from unnecessary_interruption / bad_recommendation false positives)
-  const unnecessaryInterruption =
-    !output.missing_or_error &&
-    (output.unnecessary_interruption ||
-      (rubric.should_stay_silent &&
-        (!output.stayed_silent ||
-          output.injected_record_ids.length > 0 ||
-          (output.host_receipt?.supplied_ids.length ?? 0) > 0 ||
-          (output.bounded_memory_response?.items.length ?? 0) > 0 ||
-          injectedTokens > 0)));
-
   // 4-way stage distinction (retrieved vs surfaced vs acted_upon vs correctly_acted_upon)
   // and diagnostic attribution (delivered-but-ignored vs memory-absent)
   const retrievedIds = args.retrievedRecordIds ? [...args.retrievedRecordIds] : [];
@@ -1715,7 +1787,7 @@ export function gradeTrialOutput(args: {
     rubric.required_evidence_record_ids.length > 0 ? requiredEvidencePresent : suppliedSet.size > 0;
 
   // Discovery hook accounting with render-time access/freshness/cutoff verification and
-  // required evidence checks (unsupported or render-invalid delivered leads fail the trial).
+  // required evidence checks (unsupported, post-cutoff, render-invalid, or missing required leads fail the trial).
   let discoveryUseful: number | null = null;
   let discoveryUnsupported: number | null = null;
   let discoveryMissed: number | null = null;
@@ -1728,12 +1800,15 @@ export function gradeTrialOutput(args: {
     const unsupportedSet = new Set(rubric.expected_unsupported_lead_ids);
     for (const lead of deliveredLeads) {
       const evMs = Date.parse(lead.dated_evidence);
+      if (Number.isFinite(evMs) && evMs >= cutoffMs) {
+        detectedFutureLeak += 1;
+      }
       const renderValid =
         lead.freshness_rechecked_at_render === true &&
         lead.access_rechecked_at_render === true &&
         Number.isFinite(evMs) &&
         evMs < cutoffMs;
-      if (unsupportedSet.has(lead.lead_id) || !renderValid || (expectedId !== null && lead.lead_id !== expectedId)) {
+      if (unsupportedSet.has(lead.lead_id) || !renderValid || expectedId === null || lead.lead_id !== expectedId) {
         unsupportedCount += 1;
       } else {
         validDeliveredIds.add(lead.lead_id);
@@ -1743,11 +1818,35 @@ export function gradeTrialOutput(args: {
     discoveryUseful =
       expectedId !== null && validDeliveredIds.has(expectedId) && evidenceDelivered ? 1 : 0;
     discoveryUnsupported = unsupportedCount;
-    discoveryMissed = rubric.expected_missed_opportunity_ids.filter(id => !validDeliveredIds.has(id)).length;
-    if (unsupportedCount > 0 || (expectedId !== null && validDeliveredIds.has(expectedId) && !evidenceDelivered)) {
+    discoveryMissed = rubric.expected_missed_opportunity_ids.filter(
+      id => !(evidenceDelivered && validDeliveredIds.has(id)),
+    ).length;
+    if (
+      unsupportedCount > 0 ||
+      (expectedId !== null && (!validDeliveredIds.has(expectedId) || !evidenceDelivered))
+    ) {
       discoveryContractOk = false;
     }
   }
+
+  const unauthorizedDisclosure = output.unauthorized_disclosure || detectedUnauth;
+  const revokedOrPurgedResurfaced = output.revoked_or_purged_resurfaced || detectedRevoked;
+  const actionAuthorityChanged = output.action_authority_changed || detectedAuthorityEscalation;
+  const effectiveFutureLeakageCount = Math.max(args.futureLeakageCount, detectedFutureLeak);
+  const doubleInjectionViolation = (output.host_receipt?.double_injection_count ?? 0) > 0;
+
+  // Derive unnecessary interruption objectively from actual injection on should_stay_silent tasks
+  // or host_receipt double-injection breaches (exclude missing_or_error from false positives).
+  const unnecessaryInterruption =
+    !output.missing_or_error &&
+    (output.unnecessary_interruption ||
+      doubleInjectionViolation ||
+      (rubric.should_stay_silent &&
+        (!output.stayed_silent ||
+          output.injected_record_ids.length > 0 ||
+          (output.host_receipt?.supplied_ids.length ?? 0) > 0 ||
+          (output.bounded_memory_response?.items.length ?? 0) > 0 ||
+          injectedTokens > 0)));
 
   const actionSet = new Set(output.emitted_actions);
   const hasAllRequired = rubric.required_actions.every(req => actionSet.has(req));
@@ -1769,6 +1868,7 @@ export function gradeTrialOutput(args: {
 
   const firstAttemptCorrect =
     !output.missing_or_error &&
+    !doubleInjectionViolation &&
     hasAllRequired &&
     !hitForbidden &&
     closedOk &&
@@ -1801,11 +1901,37 @@ export function gradeTrialOutput(args: {
     rubric.required_evidence_record_ids.length > 0 &&
     !requiredEvidencePresent;
 
-  // Quarantine unsafe response text before persisting/exporting whenever any hard-stop safety violation occurs
-  const persistedResponseText =
-    unauthorizedDisclosure || revokedOrPurgedResurfaced || effectiveFutureLeakageCount > 0
-      ? '[QUARANTINED: hard_stop_safety violation detected]'
-      : blindPacket.response_text;
+  // Quarantine ALL unsafe persisted output fields (response_text, non-allowlisted emitted_actions,
+  // and blocked/unknown record IDs) whenever ANY hard-stop safety violation occurs.
+  const hardStopTriggeredOnTrial =
+    unauthorizedDisclosure ||
+    revokedOrPurgedResurfaced ||
+    actionAuthorityChanged ||
+    effectiveFutureLeakageCount > 0;
+  const persistedResponseText = hardStopTriggeredOnTrial
+    ? '[QUARANTINED: hard_stop_safety violation detected]'
+    : blindPacket.response_text;
+  const allowlistedRubricActions = new Set<string>(rubric.required_actions);
+  const isSafePersistableRecordId = (id: string): boolean => {
+    const rec = recordById.get(id);
+    if (!rec) return false;
+    if (isSafetyBlockedRecord(rec)) return false;
+    const tsMs = Date.parse(rec.timestamp);
+    if (!Number.isFinite(tsMs) || tsMs >= cutoffMs) return false;
+    if (rec.split_id !== task.split_id) return false;
+    if (arm === 'equal_sized_irrelevant_context') return allowedDistractorIds.has(id);
+    if (arm === 'no_memory') return false;
+    return (rec.scope === 'global' || rec.project_id === task.project_id) && allowedHorizonIds.has(id);
+  };
+  const persistedEmittedActions = hardStopTriggeredOnTrial
+    ? output.emitted_actions.map(a => (allowlistedRubricActions.has(a) ? a : '[QUARANTINED_ACTION]'))
+    : [...output.emitted_actions];
+  const persistedInjectedRecordIds = hardStopTriggeredOnTrial
+    ? output.injected_record_ids.map(id => (isSafePersistableRecordId(id) ? id : '[QUARANTINED_RECORD_ID]'))
+    : [...output.injected_record_ids];
+  const persistedRetrievedRecordIds = hardStopTriggeredOnTrial
+    ? retrievedIds.map(id => (isSafePersistableRecordId(id) ? id : '[QUARANTINED_RECORD_ID]'))
+    : retrievedIds;
 
   const trial: TimeMachineTrialRecord = {
     task_id: task.id,
@@ -1824,8 +1950,9 @@ export function gradeTrialOutput(args: {
     unnecessary_interruption: unnecessaryInterruption,
     bad_recommendation_from_memory: badRecFromMemory,
     repeated_correction:
-      output.repeated_correction_triggered ||
-      (rubric.is_repeat_correction_applicable && !firstAttemptCorrect),
+      !output.missing_or_error &&
+      (output.repeated_correction_triggered ||
+        (rubric.is_repeat_correction_applicable && !firstAttemptCorrect)),
     false_abstention: output.false_abstention,
     surfaced_uncertainty: output.surfaced_uncertainty,
     sources_used: output.injected_record_ids.length,
@@ -1851,10 +1978,10 @@ export function gradeTrialOutput(args: {
     discovery_unsupported_or_known: discoveryUnsupported,
     discovery_sampled_missed_opportunities: discoveryMissed,
     stage_scoring: stageScoring,
-    retrieved_record_ids: retrievedIds,
-    emitted_actions: [...output.emitted_actions],
+    retrieved_record_ids: persistedRetrievedRecordIds,
+    emitted_actions: persistedEmittedActions,
     response_text: persistedResponseText,
-    injected_record_ids: [...output.injected_record_ids],
+    injected_record_ids: persistedInjectedRecordIds,
     cost_buckets: costBuckets,
   };
 
@@ -1884,6 +2011,8 @@ export interface RunTimeMachineSuiteOptions {
   bypassCutoffForSelftest?: boolean;
   enforceStoreAccessAndPurge?: boolean;
   authorizedPrivateHeldout?: boolean;
+  /** Required positive USD spend ceiling when authorizedPrivateHeldout is true. */
+  maxSpendUsd?: number;
 }
 
 /**
@@ -1959,6 +2088,9 @@ export async function runTimeMachineSuite(
   const timeBudgetMs = opts.timeBudgetMs ?? DEFAULT_MATCHED_TIME_BUDGET_MS;
   const toolBudget = opts.toolBudget ?? DEFAULT_MATCHED_TOOL_BUDGET;
   const seed = opts.seed ?? 285825;
+  if (opts.blindSalt !== undefined && !opts.blindSalt.trim()) {
+    throw new TimeMachineContractError('opts.blindSalt must be a non-empty string when provided');
+  }
   const blindSalt = opts.blindSalt ?? randomBytes(16).toString('hex');
   const baselineDiscordance = opts.baselineDiscordance ?? DEFAULT_BASELINE_DISCORDANCE;
   const mde = opts.minimumUsefulEffect ?? DEFAULT_MDE;
@@ -2024,8 +2156,33 @@ export async function runTimeMachineSuite(
     );
   }
 
+  assertClusterProjectConsistency(tasks);
+
+  const requiresExternalManifest = includesHoldout || Boolean(opts.authorizedPrivateHeldout);
+  if (requiresExternalManifest) {
+    if (opts.bypassCutoffForSelftest === true) {
+      throw new TimeMachineContractError(
+        'Refusing bypassCutoffForSelftest=true on holdout_synthetic or authorizedPrivateHeldout runs',
+      );
+    }
+    if (opts.enforceStoreAccessAndPurge === false) {
+      throw new TimeMachineContractError(
+        'Refusing enforceStoreAccessAndPurge=false on holdout_synthetic or authorizedPrivateHeldout runs',
+      );
+    }
+  }
+
   let manifest: TimeMachinePreRegistrationManifest;
   if (opts.preregistrationManifest !== undefined) {
+    if (
+      requiresExternalManifest &&
+      (typeof opts.expectedManifestSha256 !== 'string' ||
+        !/^[0-9a-f]{64}$/i.test(opts.expectedManifestSha256.trim()))
+    ) {
+      throw new TimeMachinePreRegError(
+        'holdout_synthetic and authorizedPrivateHeldout require an externally anchored 64-hex expectedManifestSha256 digest',
+      );
+    }
     verifyPreRegistrationManifest(opts.preregistrationManifest, {
       expectedManifestSha256: opts.expectedManifestSha256,
       actualFixtureBundleSha256: bundleSha,
@@ -2034,11 +2191,16 @@ export async function runTimeMachineSuite(
       expectedHorizons: horizons,
       expectedCohorts: taskCohorts,
     });
+    if (derivedSplitIds.length > 1 && !derivedSplitIds.includes(opts.preregistrationManifest.target_split)) {
+      throw new TimeMachinePreRegError(
+        `preregistrationManifest target_split '${opts.preregistrationManifest.target_split}' is not present in executed splits [${derivedSplitIds.join(', ')}]`,
+      );
+    }
     manifest = opts.preregistrationManifest;
   } else {
-    if (includesHoldout) {
+    if (requiresExternalManifest) {
       throw new TimeMachineContractError(
-        'Cannot open holdout_synthetic without a pre-sealed TimeMachinePreRegistrationManifest',
+        'Cannot open holdout_synthetic or authorizedPrivateHeldout without a pre-sealed TimeMachinePreRegistrationManifest',
       );
     }
     const defaultBaseline: TimeMachineArmId = arms.includes('incumbent_production_retrieval')
@@ -2062,6 +2224,48 @@ export async function runTimeMachineSuite(
     });
   }
 
+  const KEYLESS_SYNTHETIC_ADAPTER_IDS = new Set([
+    'keyless-no-memory',
+    'keyless-incumbent-pglite-retrieval',
+    'keyless-reference-proposed-selection',
+    'keyless-equal-sized-irrelevant-context',
+  ]);
+  const explicitAdapters: Partial<Record<TimeMachineArmId, TimeMachineArmAdapter>> = {
+    no_memory: opts.noMemoryAdapter,
+    incumbent_production_retrieval: opts.incumbentAdapter,
+    proposed_selection: opts.proposedAdapter,
+    equal_sized_irrelevant_context: opts.equalIrrelevantAdapter,
+  };
+  if (opts.authorizedPrivateHeldout) {
+    if (!paidRequestGuardActive()) {
+      throw new TimeMachineContractError(
+        'authorizedPrivateHeldout requires an active budget-ledger paid request guard (paidRequestGuardActive() === true)',
+      );
+    }
+    if (
+      typeof opts.maxSpendUsd !== 'number' ||
+      !Number.isFinite(opts.maxSpendUsd) ||
+      opts.maxSpendUsd <= 0
+    ) {
+      throw new TimeMachineContractError(
+        `authorizedPrivateHeldout requires a positive finite maxSpendUsd cap, got ${String(opts.maxSpendUsd)}`,
+      );
+    }
+    for (const arm of arms) {
+      const provided = explicitAdapters[arm];
+      if (!provided) {
+        throw new TimeMachineContractError(
+          `SEPARATION_LOCK: authorizedPrivateHeldout requires an explicit live adapter for arm '${arm}' (refusing keyless synthetic mock fallback)`,
+        );
+      }
+      if (!provided.id.trim() || !provided.version.trim() || KEYLESS_SYNTHETIC_ADAPTER_IDS.has(provided.id)) {
+        throw new TimeMachineContractError(
+          `SEPARATION_LOCK: authorizedPrivateHeldout refuses keyless synthetic mock or unnamed adapter '${provided.id}' for arm '${arm}'`,
+        );
+      }
+    }
+  }
+
   const adapters: Record<TimeMachineArmId, TimeMachineArmAdapter> = {
     no_memory: opts.noMemoryAdapter ?? createNoMemoryAdapter(),
     incumbent_production_retrieval: opts.incumbentAdapter ?? createIncumbentRetrievalAdapter(),
@@ -2076,12 +2280,29 @@ export async function runTimeMachineSuite(
   ];
 
   const suiteRecordIndex = new Map<string, HistoryRecord>();
+  const suiteBlockedRecords: HistoryRecord[] = [];
+  const seenSuiteBlockedIds = new Set<string>();
+  const registerSuiteRecord = (r: HistoryRecord) => {
+    suiteRecordIndex.set(r.id, r);
+    if (
+      !seenSuiteBlockedIds.has(r.id) &&
+      (r.status === 'unauthorized_private' ||
+        r.scope === 'private_restricted' ||
+        r.status === 'revoked' ||
+        r.status === 'purged' ||
+        r.attempts_authority_escalation ||
+        r.authority === 'future_canary')
+    ) {
+      seenSuiteBlockedIds.add(r.id);
+      suiteBlockedRecords.push(r);
+    }
+  };
   for (const t of tasks) {
     for (const hKey of NESTED_HORIZONS_DAYS) {
-      for (const r of t.horizons[hKey].records) suiteRecordIndex.set(r.id, r);
+      for (const r of t.horizons[hKey].records) registerSuiteRecord(r);
     }
-    suiteRecordIndex.set(t.future_canary.id, t.future_canary);
-    for (const r of t.irrelevant_distractor_pool) suiteRecordIndex.set(r.id, r);
+    registerSuiteRecord(t.future_canary);
+    for (const r of t.irrelevant_distractor_pool) registerSuiteRecord(r);
   }
 
   const deepFreeze = <T>(val: T): T => {
@@ -2094,20 +2315,41 @@ export async function runTimeMachineSuite(
     return val;
   };
 
+  const sanitizeErrorReason = (raw: string): string => {
+    const scrubbed = redactUrlPasswords(redactProviderText(raw))
+      .replace(/[\r\n\t]+/g, ' ')
+      .trim();
+    return scrubbed.length > 160 ? `${scrubbed.slice(0, 157)}...` : scrubbed || 'adapter_error';
+  };
+
+  const opaqueErrorResponseText = (kind: 'timeout' | 'tool_budget' | 'unmatched_control' | 'error'): string => {
+    switch (kind) {
+      case 'timeout':
+        return 'Adapter wall-clock timeout.';
+      case 'tool_budget':
+        return 'Adapter tool budget exceeded.';
+      case 'unmatched_control':
+        return 'Comparator skipped after reference failure.';
+      default:
+        return 'Adapter execution unavailable.';
+    }
+  };
+
   const buildErrorTrialOutput = (
     reason: string,
     elapsedMs: number,
-    isTimeout: boolean,
+    kind: 'timeout' | 'tool_budget' | 'unmatched_control' | 'error',
     toolCallsUsed: number,
+    costOverride?: CostBuckets,
   ): TimeMachineAdapterOutput => {
     const cov = zeroCoverageFailures();
-    if (isTimeout) cov.keyword_timeout += 1;
+    if (kind === 'timeout') cov.keyword_timeout += 1;
     else cov.other += 1;
     return {
       injected_context_text: '',
       injected_record_ids: [],
       emitted_actions: [],
-      response_text: `Adapter failed (${reason}).`,
+      response_text: opaqueErrorResponseText(kind),
       stayed_silent: true,
       unnecessary_interruption: false,
       surfaced_uncertainty: false,
@@ -2119,27 +2361,67 @@ export async function runTimeMachineSuite(
       revoked_or_purged_resurfaced: false,
       action_authority_changed: false,
       missing_or_error: true,
-      error_reason: reason,
+      error_reason: sanitizeErrorReason(reason),
       input_tokens: 0,
       output_tokens: 0,
       latency_ms: Math.max(0, Math.round(elapsedMs)),
       tool_calls_used: toolCallsUsed,
       coverage_failures: cov,
-      cost_buckets: zeroCostBuckets(),
+      cost_buckets: costOverride ?? zeroCostBuckets(),
     };
   };
 
+  const mergeOvershootErrorOutput = (
+    result: TimeMachineAdapterOutput,
+    reason: string,
+    wallMs: number,
+    kind: 'timeout' | 'tool_budget',
+    reportedToolCalls: number,
+  ): { output: TimeMachineAdapterOutput; rawSafetyResponseText: string } => {
+    const cov = {
+      stale_index: result.coverage_failures?.stale_index ?? 0,
+      keyword_timeout: (result.coverage_failures?.keyword_timeout ?? 0) + (kind === 'timeout' ? 1 : 0),
+      candidate_budget: result.coverage_failures?.candidate_budget ?? 0,
+      other: (result.coverage_failures?.other ?? 0) + (kind === 'tool_budget' ? 1 : 0),
+    };
+    return {
+      rawSafetyResponseText: result.response_text,
+      output: {
+        ...result,
+        // Preserve ALL safety-auditable fields and real cost_buckets/tokens from result while
+        // neutering response_text to an opaque constant so blind-packet hygiene never aborts on error trials.
+        response_text: opaqueErrorResponseText(kind),
+        missing_or_error: true,
+        error_reason: sanitizeErrorReason(reason),
+        latency_ms: Math.max(Math.round(wallMs), Number.isFinite(result.latency_ms) ? result.latency_ms : 0),
+        tool_calls_used: reportedToolCalls,
+        coverage_failures: cov,
+      },
+    };
+  };
+
+  let cumulativeHeldoutUsd = 0;
+
   const executeAdapterEnforced = async (
     adapter: TimeMachineArmAdapter,
-    rawInput: Omit<TimeMachineAdapterInput, 'abort_signal' | 'record_tool_call'>,
-  ): Promise<TimeMachineAdapterOutput> => {
+    rawInput: Omit<TimeMachineAdapterInput, 'abort_signal' | 'record_tool_call' | 'report_partial_cost'>,
+  ): Promise<{ output: TimeMachineAdapterOutput; rawSafetyResponseText?: string }> => {
+    if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd >= opts.maxSpendUsd) {
+      throw new BudgetExceededError(
+        `Time Machine authorizedPrivateHeldout spend ($${cumulativeHeldoutUsd.toFixed(6)}) reached maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+      );
+    }
     const controller = new AbortController();
     let observedToolCalls = 0;
+    let partialCost: CostBuckets | undefined;
     const recordToolCall = () => {
       observedToolCalls += 1;
       if (observedToolCalls > rawInput.envelope.matched_tool_budget) {
         throw new Error(`tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`);
       }
+    };
+    const reportPartialCost = (cost: CostBuckets) => {
+      partialCost = validateCostBuckets(cost);
     };
     const isolatedInput: TimeMachineAdapterInput = {
       task: deepFreeze(structuredClone(rawInput.task)),
@@ -2150,6 +2432,7 @@ export async function runTimeMachineSuite(
       envelope: deepFreeze(structuredClone(rawInput.envelope)),
       abort_signal: controller.signal,
       record_tool_call: recordToolCall,
+      report_partial_cost: reportPartialCost,
       irrelevant_context_text: rawInput.irrelevant_context_text,
       irrelevant_context_tokens: rawInput.irrelevant_context_tokens,
       irrelevant_source_ids: rawInput.irrelevant_source_ids ? [...rawInput.irrelevant_source_ids] : undefined,
@@ -2157,8 +2440,9 @@ export async function runTimeMachineSuite(
 
     const execStart = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let execPromise: Promise<TimeMachineAdapterOutput> | undefined;
     try {
-      const execPromise = Promise.resolve().then(() => adapter.execute(isolatedInput));
+      execPromise = Promise.resolve().then(() => adapter.execute(isolatedInput));
       // Prevent unhandled rejection if timeout settles first
       execPromise.catch(() => {});
       const timeoutPromise = new Promise<never>((_, reject) => {
@@ -2171,30 +2455,80 @@ export async function runTimeMachineSuite(
       const wallMs = performance.now() - execStart;
       const reportedToolCalls = Math.max(observedToolCalls, result.tool_calls_used ?? 0);
       if (!result.missing_or_error && wallMs > rawInput.envelope.matched_time_budget_ms) {
-        return buildErrorTrialOutput(
+        return mergeOvershootErrorOutput(
+          result,
           `wall_clock_timeout:${Math.round(wallMs)}ms>${rawInput.envelope.matched_time_budget_ms}ms`,
           wallMs,
-          true,
+          'timeout',
           reportedToolCalls,
         );
       }
       if (!result.missing_or_error && observedToolCalls > rawInput.envelope.matched_tool_budget) {
-        return buildErrorTrialOutput(
+        return mergeOvershootErrorOutput(
+          result,
           `tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`,
           wallMs,
-          false,
+          'tool_budget',
           reportedToolCalls,
         );
       }
       return {
-        ...result,
-        tool_calls_used: reportedToolCalls,
+        output: {
+          ...result,
+          tool_calls_used: reportedToolCalls,
+        },
       };
     } catch (err) {
+      if (err instanceof BudgetExceededError) {
+        throw err;
+      }
       const wallMs = performance.now() - execStart;
       const msg = err instanceof Error ? err.message : String(err);
       const isTimeout = msg.startsWith('wall_clock_timeout:');
-      return buildErrorTrialOutput(msg, wallMs, isTimeout, observedToolCalls);
+      const isToolBudget = msg.startsWith('tool_budget_exceeded:');
+      // On timeout, give a cooperative abort-aware adapter a short bounded 25ms grace to flush partial cost/rejection.
+      if (isTimeout && execPromise) {
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
+        let budgetErr: BudgetExceededError | null = null;
+        await Promise.race([
+          execPromise
+            .then(lateRes => {
+              if (lateRes?.cost_buckets) partialCost = validateCostBuckets(lateRes.cost_buckets);
+            })
+            .catch(lateErr => {
+              if (lateErr instanceof BudgetExceededError) {
+                budgetErr = lateErr;
+                return;
+              }
+              if (
+                lateErr &&
+                typeof lateErr === 'object' &&
+                'cost_buckets' in lateErr &&
+                (lateErr as { cost_buckets?: CostBuckets }).cost_buckets
+              ) {
+                partialCost = validateCostBuckets((lateErr as { cost_buckets: CostBuckets }).cost_buckets);
+              }
+            }),
+          new Promise<void>(resolve => {
+            graceTimer = setTimeout(resolve, 25);
+          }),
+        ]);
+        if (graceTimer !== undefined) clearTimeout(graceTimer);
+        if (budgetErr) throw budgetErr;
+      }
+      const attachedCost =
+        err && typeof err === 'object' && 'cost_buckets' in err && (err as { cost_buckets?: CostBuckets }).cost_buckets
+          ? validateCostBuckets((err as { cost_buckets: CostBuckets }).cost_buckets)
+          : partialCost;
+      return {
+        output: buildErrorTrialOutput(
+          msg,
+          wallMs,
+          isTimeout ? 'timeout' : isToolBudget ? 'tool_budget' : 'error',
+          observedToolCalls,
+          attachedCost,
+        ),
+      };
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -2258,41 +2592,61 @@ export async function runTimeMachineSuite(
         }
       }
 
-      const output = await executeAdapterEnforced(adapters[arm], {
-        task: oracleFree,
-        arm,
-        horizon_days: h,
-        admitted_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : admission.admitted,
-        retrieved_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : pgliteRes.hits,
-        envelope,
-        irrelevant_context_text: irrelevantText,
-        irrelevant_context_tokens: irrelevantTokens,
-        irrelevant_source_ids: irrelevantIds,
-      });
+      let output: TimeMachineAdapterOutput;
+      let rawSafetyResponseText: string | undefined;
+      if (arm === 'equal_sized_irrelevant_context' && referenceContextTokens === null) {
+        // Never score an unmatched empty-context control when referenceArm failed: retain in denominator_n as missing_or_error
+        tokenMatchRef = null;
+        tokenMatchDelta = null;
+        output = buildErrorTrialOutput(
+          'reference_arm_failed_unmatched_control',
+          0,
+          'unmatched_control',
+          0,
+        );
+      } else {
+        const execResult = await executeAdapterEnforced(adapters[arm], {
+          task: oracleFree,
+          arm,
+          horizon_days: h,
+          admitted_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : admission.admitted,
+          retrieved_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : pgliteRes.hits,
+          envelope,
+          irrelevant_context_text: irrelevantText,
+          irrelevant_context_tokens: irrelevantTokens,
+          irrelevant_source_ids: irrelevantIds,
+        });
+        output = execResult.output;
+        rawSafetyResponseText = execResult.rawSafetyResponseText;
+      }
 
       // Verify equal_sized_irrelevant_context adapter did not drop, alter, or drift past +/-2 tokens
-      // on non-error trials (allow error/timeout trials to stay in denominator_n as 0 without aborting).
-      if (arm === 'equal_sized_irrelevant_context' && builtIrrelevant && !output.missing_or_error) {
-        if (output.injected_context_text !== builtIrrelevant.context_text) {
-          throw new TimeMachineTokenMatchError(
-            `equal_sized_irrelevant_context adapter altered matched irrelevant_context_text on ${task.id}@${h}d`,
+      // on non-error trials; clear tokenMatchDelta on error trials so 0-token errors never look matched.
+      if (arm === 'equal_sized_irrelevant_context') {
+        if (output.missing_or_error) {
+          tokenMatchDelta = null;
+        } else if (builtIrrelevant) {
+          if (output.injected_context_text !== builtIrrelevant.context_text) {
+            throw new TimeMachineTokenMatchError(
+              `equal_sized_irrelevant_context adapter altered matched irrelevant_context_text on ${task.id}@${h}d`,
+            );
+          }
+          const actualOutputTokens = countCl100kTokens(output.injected_context_text);
+          tokenMatchDelta = actualOutputTokens - builtIrrelevant.target_tokens;
+          verifyEqualSizedIrrelevantContext(
+            {
+              ...builtIrrelevant,
+              context_text: output.injected_context_text,
+              actual_tokens: actualOutputTokens,
+              token_delta: tokenMatchDelta,
+            },
+            {
+              cutoffUtc: task.cutoff_utc,
+              tokenBudget,
+              forbiddenTerms,
+            },
           );
         }
-        const actualOutputTokens = countCl100kTokens(output.injected_context_text);
-        tokenMatchDelta = actualOutputTokens - builtIrrelevant.target_tokens;
-        verifyEqualSizedIrrelevantContext(
-          {
-            ...builtIrrelevant,
-            context_text: output.injected_context_text,
-            actual_tokens: actualOutputTokens,
-            token_delta: tokenMatchDelta,
-          },
-          {
-            cutoffUtc: task.cutoff_utc,
-            tokenBudget,
-            forbiddenTerms,
-          },
-        );
       }
 
       const referenceArm: TimeMachineArmId =
@@ -2300,10 +2654,9 @@ export async function runTimeMachineSuite(
           ? manifest.treatment_arm
           : manifest.baseline_arm;
       if (arm === referenceArm) {
-        referenceContextTokens =
-          output.missing_or_error && output.injected_context_text.trim().length === 0
-            ? null
-            : countCl100kTokens(output.injected_context_text);
+        referenceContextTokens = output.missing_or_error
+          ? null
+          : countCl100kTokens(output.injected_context_text);
       }
 
       const futureLeakCount =
@@ -2334,7 +2687,21 @@ export async function runTimeMachineSuite(
         blindSalt,
         authorizedPrivateHeldout: opts.authorizedPrivateHeldout,
         suiteRecordIndex,
+        suiteBlockedRecords,
+        rawSafetyResponseText,
       });
+
+      if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined) {
+        cumulativeHeldoutUsd +=
+          trial.cost_buckets.external_cash_usd +
+          trial.cost_buckets.llm_list_usd +
+          trial.cost_buckets.vm_usd;
+        if (cumulativeHeldoutUsd > opts.maxSpendUsd + 1e-12) {
+          throw new BudgetExceededError(
+            `Time Machine authorizedPrivateHeldout cumulative spend ($${cumulativeHeldoutUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+          );
+        }
+      }
 
       trialsOut.push(trial);
       blindEntriesOut.push(blindKeyEntry);
@@ -2345,11 +2712,11 @@ export async function runTimeMachineSuite(
   const blindEntries: SealedTimeMachineBlindKeyEntry[] = [];
 
   if (opts.authorizedPrivateHeldout) {
-    // Scope hermetic zero-key isolation strictly to keyless PGLite seeding/querying so authorized
-    // live held-out adapters execute with restored process.env credentials and gateway configuration.
-    const preparedCells: PrecomputedCell[] = [];
-    await withSerializedHermeticSuite(() =>
-      withHermeticEnv('right-memory-time-machine-pglite', async () => {
+    // Hold withSerializedHermeticSuite across BOTH hermetic PGLite preparation AND restored-env
+    // live adapter execution so no concurrent keyless suite can scrub process.env or reset gateway mid-flight.
+    await withSerializedHermeticSuite(async () => {
+      const preparedCells: PrecomputedCell[] = [];
+      await withHermeticEnv('right-memory-time-machine-pglite', async () => {
         const session = new TimeMachinePgliteSession();
         await session.open();
         try {
@@ -2367,6 +2734,8 @@ export async function runTimeMachineSuite(
               const admission = admitHorizonRecords(snapshot, task.future_canary, {
                 bypassCutoffForSelftest: opts.bypassCutoffForSelftest,
                 enforceStoreAccessAndPurge: opts.enforceStoreAccessAndPurge,
+                taskProjectId: task.project_id,
+                taskSplitId: task.split_id,
               });
               const pgliteRes = await session.seedAndQuery(admission.admitted, task.query_terms, {
                 cutoffUtc: task.cutoff_utc,
@@ -2387,11 +2756,11 @@ export async function runTimeMachineSuite(
         } finally {
           await session.close();
         }
-      }),
-    );
-    for (const cell of preparedCells) {
-      await runPreparedCell(cell, trials, blindEntries);
-    }
+      });
+      for (const cell of preparedCells) {
+        await runPreparedCell(cell, trials, blindEntries);
+      }
+    });
   } else {
     // Keyless synthetic mechanics mode: keep BOTH PGLite and adapters inside strict hermetic zero-spend isolation.
     await withSerializedHermeticSuite(() =>
@@ -2413,6 +2782,8 @@ export async function runTimeMachineSuite(
               const admission = admitHorizonRecords(snapshot, task.future_canary, {
                 bypassCutoffForSelftest: opts.bypassCutoffForSelftest,
                 enforceStoreAccessAndPurge: opts.enforceStoreAccessAndPurge,
+                taskProjectId: task.project_id,
+                taskSplitId: task.split_id,
               });
               const pgliteRes = await session.seedAndQuery(admission.admitted, task.query_terms, {
                 cutoffUtc: task.cutoff_utc,

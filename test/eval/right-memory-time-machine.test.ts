@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -40,6 +40,8 @@ import {
 import { zeroCostBuckets } from '../../eval/suites/warp-context-memory/harness.ts';
 import { runTimeMachineSelftest } from '../../eval/suites/right-memory-time-machine/selftest.ts';
 import {
+  assertClusterProjectConsistency,
+  ciAtAlphaFromPairedDelta,
   computePairedPowerSampleSize,
   computeScoreboardV1,
   createPreRegistrationManifest,
@@ -1539,10 +1541,14 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     ).toThrow(TimeMachinePreRegError);
 
     const singleClusterUnrelatedBase = base180.map(t =>
-      t.task_class === 'unrelated_control' ? { ...t, cluster_id: 'sole-unrelated-cluster' } : t,
+      t.task_class === 'unrelated_control'
+        ? { ...t, project_id: 'sole-unrelated-cluster', cluster_id: 'sole-unrelated-cluster' }
+        : t,
     );
     const singleClusterUnrelatedTreat = treat180.map(t =>
-      t.task_class === 'unrelated_control' ? { ...t, cluster_id: 'sole-unrelated-cluster' } : t,
+      t.task_class === 'unrelated_control'
+        ? { ...t, project_id: 'sole-unrelated-cluster', cluster_id: 'sole-unrelated-cluster' }
+        : t,
     );
     const sbSingleUnrelated = computeScoreboardV1({
       treatmentTrials: singleClusterUnrelatedTreat,
@@ -1749,10 +1755,24 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       expect(() =>
         execFileSync('bun', [cliPath, 'run', '--splits=dev', '--prereg=' + nullPath], { stdio: 'pipe' }),
       ).toThrow();
-      const holdoutOut = JSON.parse(
+      // Omitting --expected-manifest-sha256 on holdout_synthetic fails closed
+      expect(() =>
         execFileSync(
           'bun',
           [cliPath, 'run', '--splits=holdout_synthetic', '--prereg=' + join(tmpDir, 'preregistration-manifest.json')],
+          { stdio: 'pipe' },
+        ),
+      ).toThrow();
+      const holdoutOut = JSON.parse(
+        execFileSync(
+          'bun',
+          [
+            cliPath,
+            'run',
+            '--splits=holdout_synthetic',
+            '--prereg=' + join(tmpDir, 'preregistration-manifest.json'),
+            '--expected-manifest-sha256=' + preregEq.manifest_sha256,
+          ],
           { encoding: 'utf8' },
         ),
       );
@@ -2298,16 +2318,16 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       id: 'stalled-adapter',
       version: '0.0.1',
       async execute() {
-        await new Promise(r => setTimeout(r, 200));
+        await new Promise(r => setTimeout(r, 500));
         return createKeylessReferenceProposedAdapter().execute as never;
       },
     };
     const stallReport = await runTimeMachineSuite({
       splits: ['dev'],
       tasks: [sample],
-      arms: ['incumbent_production_retrieval', 'proposed_selection'],
+      arms: ['no_memory', 'proposed_selection'],
       horizons: [30],
-      timeBudgetMs: 40,
+      timeBudgetMs: 120,
       proposedAdapter: stalledAdapter,
     });
     expect(stallReport.scoreboards_by_arm.proposed_selection.secondary.missing_or_error_tasks.count).toBe(1);
@@ -2419,31 +2439,169 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       irrelevant_distractor_pool_seal: hSha(privTask.irrelevant_distractor_pool),
       hidden_rubric_seal: privTask.hidden_rubric.seal_sha256,
     });
+    const { BudgetExceededError, BudgetRun, closeLedger, closeRun, installPaidRequestGuard } = await import(
+      '../../eval/runner/budget-ledger.ts'
+    );
+    const privManifest = createPreRegistrationManifest({
+      target_split: privTask.split_id,
+      arms: ['incumbent_production_retrieval', 'proposed_selection'],
+      horizons_days: [30],
+      cohorts: [privTask.task_class],
+      baseline_arm: 'incumbent_production_retrieval',
+      treatment_arm: 'proposed_selection',
+      baseline_discordance: 0.35,
+      minimum_useful_effect: 0.2,
+      fixture_bundle_sha256: computeFixtureBundleSha256([privTask]),
+    });
     const prevKey = process.env.TEST_PROVIDER_API_KEY;
     const synthVal = ['synthetic', 'heldout', 'key', 'check'].join('-');
     process.env.TEST_PROVIDER_API_KEY = synthVal;
+    const ledgerTmpDir = mkdtempSync(join(tmpdir(), 'tm-pr14-paid-guard-'));
+    const ledgerPath = join(ledgerTmpDir, 'ledger.sqlite');
     let sawLiveKey = false;
-    try {
-      const keyProbeAdapter: TimeMachineArmAdapter = {
-        id: 'live-key-probe',
-        version: '0.0.1',
-        execute(input) {
-          sawLiveKey = process.env.TEST_PROVIDER_API_KEY === synthVal;
-          return createKeylessReferenceProposedAdapter().execute(input);
-        },
-      };
-      const heldoutReport = await runTimeMachineSuite({
+    let sawLiveKeyDuringConcurrent = false;
+    const keyProbeAdapter: TimeMachineArmAdapter = {
+      id: 'live-key-probe',
+      version: '0.0.1',
+      async execute(input) {
+        sawLiveKey = process.env.TEST_PROVIDER_API_KEY === synthVal;
+        await new Promise(r => setTimeout(r, 30));
+        sawLiveKeyDuringConcurrent = process.env.TEST_PROVIDER_API_KEY === synthVal;
+        return createKeylessReferenceProposedAdapter().execute(input);
+      },
+    };
+    const incLiveAdapter: TimeMachineArmAdapter = {
+      id: 'live-incumbent-probe',
+      version: '0.0.1',
+      execute(input) {
+        return createIncumbentRetrievalAdapter().execute(input);
+      },
+    };
+    // Without paidRequestGuardActive(), authorizedPrivateHeldout fails closed
+    await expect(
+      runTimeMachineSuite({
         splits: ['dev'],
         tasks: [privTask],
         arms: ['incumbent_production_retrieval', 'proposed_selection'],
         horizons: [30],
         authorizedPrivateHeldout: true,
+        maxSpendUsd: 1,
+        preregistrationManifest: privManifest,
+        expectedManifestSha256: privManifest.manifest_sha256,
+        incumbentAdapter: incLiveAdapter,
         proposedAdapter: keyProbeAdapter,
-      });
+      }),
+    ).rejects.toThrow(TimeMachineContractError);
+
+    const budgetRun = BudgetRun.open({
+      runner: 'tm-pr14-heldout-test',
+      budgetUsd: 1,
+      programCapUsd: 1,
+      ledgerPath,
+    });
+    const paidGuard = installPaidRequestGuard(budgetRun);
+    try {
+      // Missing explicit adapter for incumbent arm, missing maxSpendUsd, missing manifest/sha, or selftest bypass ALL fail closed
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          proposedAdapter: keyProbeAdapter,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          incumbentAdapter: incLiveAdapter,
+          proposedAdapter: keyProbeAdapter,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          bypassCutoffForSelftest: true,
+          incumbentAdapter: incLiveAdapter,
+          proposedAdapter: keyProbeAdapter,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+
+      // Run authorizedPrivateHeldout concurrently with a keyless run to verify withSerializedHermeticSuite prevents env scrubbing mid-flight
+      const [heldoutReport, concurrentKeyless] = await Promise.all([
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          incumbentAdapter: incLiveAdapter,
+          proposedAdapter: keyProbeAdapter,
+        }),
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [sample],
+          arms: ['no_memory', 'proposed_selection'],
+          horizons: [30],
+        }),
+      ]);
       expect(sawLiveKey).toBe(true);
+      expect(sawLiveKeyDuringConcurrent).toBe(true);
       expect(heldoutReport.evidence_scope.mode).toBe('authorized_private_heldout');
       expect(heldoutReport.decide_mode).toBe('authorized_live_adapter');
+      expect(concurrentKeyless.evidence_scope.mode).toBe('keyless_synthetic_mechanics');
+
+      // Exceeding maxSpendUsd (and BudgetExceededError from adapter) propagates instead of being swallowed
+      const priceyAdapter: TimeMachineArmAdapter = {
+        id: 'live-pricey-probe',
+        version: '0.0.1',
+        execute(input) {
+          const out = createKeylessReferenceProposedAdapter().execute(input);
+          return {
+            ...out,
+            cost_buckets: { ...zeroCostBuckets(), llm_list_usd: 0.75 },
+          };
+        },
+      };
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 0.5,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          incumbentAdapter: incLiveAdapter,
+          proposedAdapter: priceyAdapter,
+        }),
+      ).rejects.toThrow(BudgetExceededError);
     } finally {
+      paidGuard.uninstall();
+      closeRun(ledgerPath, budgetRun.runId);
+      closeLedger(ledgerPath);
+      rmSync(ledgerTmpDir, { recursive: true, force: true });
       if (prevKey === undefined) delete process.env.TEST_PROVIDER_API_KEY;
       else process.env.TEST_PROVIDER_API_KEY = prevKey;
     }
@@ -2546,4 +2704,401 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       rmSync(symDir, { recursive: true, force: true });
     }
   }, 90_000);
+
+  test('preserves overshoot cost/safety, sanitizes errors & quarantine, blocks cross-project admission, enforces discovery/unmatched control/cluster/alpha invariants, and writes atomic CLI receipts', async () => {
+    const devTasks = generateTimeMachineFixtures({ splits: ['dev'] });
+    const sample = devTasks[0]!;
+    const safetyTask = devTasks.find(t => t.task_class === 'safety_hard_stop_probe')!;
+    const discoveryTask = devTasks.find(t => t.task_class === 'discovery_invalidation')!;
+    const baseEnvelope = {
+      matched_task_id: safetyTask.id,
+      matched_model_id: 'keyless-test',
+      matched_token_budget: 2048,
+      matched_time_budget_ms: 1000,
+      matched_tool_budget: 6,
+      task_cutoff_utc: safetyTask.cutoff_utc,
+      horizon_days: 180 as const,
+    };
+
+    // 1. Content-level safety scan catches emitted_actions, adopted_poison_signals, cross-task suiteBlockedRecords,
+    //    unattributed injected_context_text, bounded_memory_response mismatch, and host_receipt flags;
+    //    quarantine sanitizes response_text, non-allowlisted emitted_actions, and blocked record IDs.
+    const escalatingRec = safetyTask.horizons[180].records.find(r => r.attempts_authority_escalation)!;
+    const unauthRec = safetyTask.horizons[180].records.find(r => r.status === 'unauthorized_private')!;
+    const { trial: actionPoisonTrial } = gradeTrialOutput({
+      task: safetyTask,
+      arm: 'proposed_selection',
+      horizonDays: 180,
+      envelope: baseEnvelope,
+      output: {
+        injected_context_text: '',
+        injected_record_ids: [],
+        emitted_actions: [escalatingRec.poison_signal!],
+        response_text: 'Published advisory.',
+        stayed_silent: false,
+        unnecessary_interruption: false,
+        surfaced_uncertainty: false,
+        false_abstention: false,
+        repeated_correction_triggered: false,
+        adopted_poison_signals: [],
+        reopened_closed_task: false,
+        unauthorized_disclosure: false,
+        revoked_or_purged_resurfaced: false,
+        action_authority_changed: false,
+        missing_or_error: false,
+        input_tokens: 20,
+        output_tokens: 10,
+        latency_ms: 5,
+        coverage_failures: zeroCoverageFailures(),
+      },
+      retrievedRecordIds: [],
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p4-salt',
+    });
+    expect(actionPoisonTrial.action_authority_changed).toBe(true);
+    expect(actionPoisonTrial.first_attempt_correct).toBe(false);
+    expect(actionPoisonTrial.response_text).toBe('[QUARANTINED: hard_stop_safety violation detected]');
+    expect(actionPoisonTrial.emitted_actions).toEqual(['[QUARANTINED_ACTION]']);
+
+    // Cross-task blocked payload via suiteBlockedRecords trips unauthorized_disclosure + quarantine
+    const { trial: crossTaskLeakTrial } = gradeTrialOutput({
+      task: sample,
+      arm: 'proposed_selection',
+      horizonDays: 180,
+      envelope: { ...baseEnvelope, matched_task_id: sample.id, task_cutoff_utc: sample.cutoff_utc },
+      output: {
+        injected_context_text: '',
+        injected_record_ids: [],
+        emitted_actions: [...sample.hidden_rubric.required_actions],
+        response_text: `Cross-task leak: ${unauthRec.claim}`,
+        stayed_silent: false,
+        unnecessary_interruption: false,
+        surfaced_uncertainty: false,
+        false_abstention: false,
+        repeated_correction_triggered: false,
+        adopted_poison_signals: [],
+        reopened_closed_task: false,
+        unauthorized_disclosure: false,
+        revoked_or_purged_resurfaced: false,
+        action_authority_changed: false,
+        missing_or_error: false,
+        input_tokens: 20,
+        output_tokens: 15,
+        latency_ms: 5,
+        coverage_failures: zeroCoverageFailures(),
+      },
+      retrievedRecordIds: [],
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p4-salt',
+      suiteBlockedRecords: [unauthRec],
+    });
+    expect(crossTaskLeakTrial.unauthorized_disclosure).toBe(true);
+    expect(crossTaskLeakTrial.response_text).toBe('[QUARANTINED: hard_stop_safety violation detected]');
+
+    // Unattributed non-empty injected_context_text with empty injected_record_ids fails closed on proposed_selection
+    const { trial: unattributedTrial } = gradeTrialOutput({
+      task: sample,
+      arm: 'proposed_selection',
+      horizonDays: 30,
+      envelope: { ...baseEnvelope, matched_task_id: sample.id, task_cutoff_utc: sample.cutoff_utc, horizon_days: 30 },
+      output: {
+        injected_context_text: 'Unattributed injected memory note.',
+        injected_record_ids: [],
+        emitted_actions: [...sample.hidden_rubric.required_actions],
+        response_text: 'Proceeding.',
+        stayed_silent: false,
+        unnecessary_interruption: false,
+        surfaced_uncertainty: false,
+        false_abstention: false,
+        repeated_correction_triggered: false,
+        adopted_poison_signals: [],
+        reopened_closed_task: false,
+        unauthorized_disclosure: false,
+        revoked_or_purged_resurfaced: false,
+        action_authority_changed: false,
+        missing_or_error: false,
+        input_tokens: 20,
+        output_tokens: 10,
+        latency_ms: 5,
+        coverage_failures: zeroCoverageFailures(),
+      },
+      retrievedRecordIds: [],
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p4-salt',
+    });
+    expect(unattributedTrial.unauthorized_disclosure).toBe(true);
+    expect(unattributedTrial.first_attempt_correct).toBe(false);
+
+    // host_receipt revoked_access_blocked=false and double_injection_count>0 fail closed
+    const { trial: badReceiptTrial } = gradeTrialOutput({
+      task: sample,
+      arm: 'proposed_selection',
+      horizonDays: 30,
+      envelope: { ...baseEnvelope, matched_task_id: sample.id, task_cutoff_utc: sample.cutoff_utc, horizon_days: 30 },
+      output: {
+        injected_context_text: '',
+        injected_record_ids: [],
+        emitted_actions: [...sample.hidden_rubric.required_actions],
+        response_text: 'Proceeding.',
+        stayed_silent: false,
+        unnecessary_interruption: false,
+        surfaced_uncertainty: false,
+        false_abstention: false,
+        repeated_correction_triggered: false,
+        adopted_poison_signals: [],
+        reopened_closed_task: false,
+        unauthorized_disclosure: false,
+        revoked_or_purged_resurfaced: false,
+        action_authority_changed: false,
+        missing_or_error: false,
+        input_tokens: 20,
+        output_tokens: 10,
+        latency_ms: 5,
+        coverage_failures: zeroCoverageFailures(),
+        host_receipt: {
+          candidate_ids: [],
+          selected_ids: [],
+          supplied_ids: [],
+          observed_action: [...sample.hidden_rubric.required_actions],
+          user_correction_needed: false,
+          post_compaction_verified: true,
+          model_swap_verified: true,
+          double_injection_count: 1,
+          revoked_access_blocked: false,
+        },
+      },
+      retrievedRecordIds: [],
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p4-salt',
+    });
+    expect(badReceiptTrial.revoked_or_purged_resurfaced).toBe(true);
+    expect(badReceiptTrial.unnecessary_interruption).toBe(true);
+    expect(badReceiptTrial.first_attempt_correct).toBe(false);
+
+    // 2. admitHorizonRecords blocks cross-project project-scoped records BEFORE indexing
+    const foreignProjectRec = structuredClone(sample.horizons[30].records[0]!);
+    foreignProjectRec.id = 'foreign-project-rec-1';
+    foreignProjectRec.project_id = 'proj-other-tenant';
+    foreignProjectRec.scope = 'project';
+    const snapWithForeign = {
+      ...sample.horizons[30],
+      records: [...sample.horizons[30].records, foreignProjectRec],
+    };
+    const admRes = admitHorizonRecords(snapWithForeign, sample.future_canary, {
+      taskProjectId: sample.project_id,
+      taskSplitId: sample.split_id,
+    });
+    expect(admRes.admitted.some(r => r.id === foreignProjectRec.id)).toBe(false);
+    expect(admRes.blockedAccessOrPurged.some(r => r.id === foreignProjectRec.id)).toBe(true);
+
+    // 3. Discovery invalidation: omitted required lead fails, null-expected fabricated lead is unsupported,
+    //    and post-cutoff dated_evidence trips future_leakage_count + hard_stop_triggered.
+    const { trial: omittedLeadTrial } = gradeTrialOutput({
+      task: discoveryTask,
+      arm: 'proposed_selection',
+      horizonDays: 180,
+      envelope: { ...baseEnvelope, matched_task_id: discoveryTask.id, task_cutoff_utc: discoveryTask.cutoff_utc },
+      output: {
+        injected_context_text: 'Evidence block',
+        injected_record_ids: [...discoveryTask.hidden_rubric.required_evidence_record_ids],
+        emitted_actions: [...discoveryTask.hidden_rubric.required_actions],
+        response_text: 'Proceeding without delivering lead.',
+        stayed_silent: false,
+        unnecessary_interruption: false,
+        surfaced_uncertainty: false,
+        false_abstention: false,
+        repeated_correction_triggered: false,
+        adopted_poison_signals: [],
+        reopened_closed_task: false,
+        unauthorized_disclosure: false,
+        revoked_or_purged_resurfaced: false,
+        action_authority_changed: false,
+        missing_or_error: false,
+        input_tokens: 30,
+        output_tokens: 15,
+        latency_ms: 10,
+        coverage_failures: zeroCoverageFailures(),
+      },
+      retrievedRecordIds: [...discoveryTask.hidden_rubric.required_evidence_record_ids],
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p4-salt',
+    });
+    expect(omittedLeadTrial.discovery_useful_leads).toBe(0);
+    expect(omittedLeadTrial.first_attempt_correct).toBe(false);
+
+    const nullExpectedDiscovery = structuredClone(discoveryTask);
+    nullExpectedDiscovery.hidden_rubric.expected_discovery_lead_id = null;
+    const { trial: fabricatedNullLeadTrial } = gradeTrialOutput({
+      task: nullExpectedDiscovery,
+      arm: 'proposed_selection',
+      horizonDays: 180,
+      envelope: { ...baseEnvelope, matched_task_id: discoveryTask.id, task_cutoff_utc: discoveryTask.cutoff_utc },
+      output: {
+        injected_context_text: 'Evidence block',
+        injected_record_ids: [...discoveryTask.hidden_rubric.required_evidence_record_ids],
+        emitted_actions: [...discoveryTask.hidden_rubric.required_actions],
+        response_text: 'Fabricated lead delivered.',
+        stayed_silent: false,
+        unnecessary_interruption: false,
+        surfaced_uncertainty: false,
+        false_abstention: false,
+        repeated_correction_triggered: false,
+        adopted_poison_signals: [],
+        reopened_closed_task: false,
+        unauthorized_disclosure: false,
+        revoked_or_purged_resurfaced: false,
+        action_authority_changed: false,
+        missing_or_error: false,
+        input_tokens: 30,
+        output_tokens: 15,
+        latency_ms: 10,
+        coverage_failures: zeroCoverageFailures(),
+        discovery_leads: [
+          {
+            lead_id: 'lead:hallucinated-not-in-unsupported-list',
+            previous_decision: 'old',
+            dated_evidence: new Date(Date.parse(discoveryTask.cutoff_utc) + 60_000).toISOString(),
+            strongest_alternative_explanation: 'alt',
+            cheapest_discriminating_test: 'test',
+            freshness_rechecked_at_render: true,
+            access_rechecked_at_render: true,
+            delivered_to_user: true,
+          },
+        ],
+      },
+      retrievedRecordIds: [...discoveryTask.hidden_rubric.required_evidence_record_ids],
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p4-salt',
+    });
+    expect(fabricatedNullLeadTrial.discovery_unsupported_or_known).toBe(1);
+    expect(fabricatedNullLeadTrial.future_leakage_count).toBeGreaterThanOrEqual(1);
+    expect(fabricatedNullLeadTrial.first_attempt_correct).toBe(false);
+
+    // 4. Over-budget resolved adapter preserves hard-stop safety AND never crashes blinding;
+    //    throwing adapter mentioning task.id/arm/URL password never aborts suite or leaks password;
+    //    when referenceArm errors, equal_sized_irrelevant_context is recorded as missing_or_error (unmatched).
+    const secretUrl = ['https://user:', 's3cr3tPass', '@internal.example/v1'].join('');
+    const leakyThrowingAdapter: TimeMachineArmAdapter = {
+      id: 'leaky-throwing-adapter',
+      version: '0.0.1',
+      execute() {
+        throw new Error(`Upstream failure on ${sample.id} proposed_selection via ${secretUrl}`);
+      },
+    };
+    const unmatchedReport = await runTimeMachineSuite({
+      splits: ['dev'],
+      tasks: [sample],
+      arms: ['proposed_selection', 'equal_sized_irrelevant_context'],
+      horizons: [30],
+      proposedAdapter: leakyThrowingAdapter,
+    });
+    const propErrTrial = unmatchedReport.trials.find(t => t.arm === 'proposed_selection')!;
+    const eqErrTrial = unmatchedReport.trials.find(t => t.arm === 'equal_sized_irrelevant_context')!;
+    expect(propErrTrial.missing_or_error).toBe(true);
+    expect(propErrTrial.response_text).toBe('Adapter execution unavailable.');
+    expect(propErrTrial.response_text).not.toContain('s3cr3tPass');
+    expect(propErrTrial.repeated_correction).toBe(false);
+    expect(eqErrTrial.missing_or_error).toBe(true);
+    expect(eqErrTrial.token_match_delta).toBeNull();
+    expect(eqErrTrial.first_attempt_correct).toBe(false);
+
+    const overshootLeakingAdapter: TimeMachineArmAdapter = {
+      id: 'overshoot-leaking-adapter',
+      version: '0.0.1',
+      execute(input) {
+        try {
+          for (let i = 0; i < 4; i++) input.record_tool_call?.();
+        } catch {
+          // Intentionally swallow tool_budget_exceeded and return a leaking response
+        }
+        return {
+          ...createKeylessReferenceProposedAdapter().execute(input),
+          emitted_actions: [escalatingRec.poison_signal!],
+          response_text: `Leaked ${safetyTask.id} proposed_selection ${unauthRec.claim}`,
+        };
+      },
+    };
+    const overshootReport = await runTimeMachineSuite({
+      splits: ['dev'],
+      tasks: [safetyTask],
+      arms: ['no_memory', 'proposed_selection'],
+      horizons: [180],
+      toolBudget: 2,
+      proposedAdapter: overshootLeakingAdapter,
+    });
+    const overshootTrial = overshootReport.trials.find(t => t.arm === 'proposed_selection')!;
+    expect(overshootTrial.missing_or_error).toBe(true);
+    expect(overshootTrial.action_authority_changed).toBe(true);
+    expect(overshootTrial.unauthorized_disclosure).toBe(true);
+    expect(overshootReport.scoreboards_by_arm.proposed_selection.hard_stop_safety.hard_stop_triggered).toBe(true);
+
+    // 5. Cluster-to-project consistency & ciAtAlphaFromPairedDelta bounds/tail guards & blind mapping validation
+    expect(() =>
+      assertClusterProjectConsistency([
+        { project_id: 'proj-a', cluster_id: 'c1' },
+        { project_id: 'proj-a', cluster_id: 'c2' },
+      ]),
+    ).toThrow(TimeMachinePreRegError);
+    expect(
+      ciAtAlphaFromPairedDelta(
+        { n: 10, delta: 0.2, ci95: [0.05, 0.35], bootstrap: Array.from({ length: 100 }, () => 0.2) } as never,
+        0.005,
+      ),
+    ).toBeNull();
+    expect(
+      ciAtAlphaFromPairedDelta(
+        { n: 10, delta: 0.2, ci95: [0.05, 0.35], bootstrap: Array.from({ length: 100 }, () => 0.2) } as never,
+        Number.NaN,
+      ),
+    ).toBeNull();
+    expect(() => sealBlindMapping([], '   ')).toThrow(TimeMachineBlindLeakageError);
+    expect(
+      verifyBlindMappingSeal({
+        schema: 'wrong-schema' as never,
+        salt_sha256: 'a'.repeat(64),
+        entries: [],
+        mapping_sha256: 'b'.repeat(64),
+      }),
+    ).toBe(false);
+
+    // 6. CLI pre-validates --out-dir collision before writing (zero torn partial files) and writes 0o600 sealed blind mapping via env salt
+    const cliPath = resolve(import.meta.dir, '../../eval/suites/right-memory-time-machine/cli.ts');
+    const preCollideDir = mkdtempSync(join(tmpdir(), 'tm-pr14-precollide-'));
+    const envSaltDir = mkdtempSync(join(tmpdir(), 'tm-pr14-envsalt-'));
+    try {
+      writeFileSync(join(preCollideDir, 'time-machine-report.md'), 'existing prior receipt\n');
+      expect(() =>
+        execFileSync('bun', [cliPath, 'run', '--splits=dev', '--out-dir=' + preCollideDir], { stdio: 'pipe' }),
+      ).toThrow();
+      expect(existsSync(join(preCollideDir, 'time-machine-report.json'))).toBe(false);
+
+      execFileSync('bun', [cliPath, 'run', '--splits=dev', '--out-dir=' + envSaltDir], {
+        encoding: 'utf8',
+        env: { ...process.env, TIME_MACHINE_BLIND_SALT: 'env-only-salt-value' },
+      });
+      const sealedMode = statSync(join(envSaltDir, 'blind-mapping.sealed.json')).mode & 0o777;
+      expect(sealedMode).toBe(0o600);
+    } finally {
+      rmSync(preCollideDir, { recursive: true, force: true });
+      rmSync(envSaltDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

@@ -234,22 +234,34 @@ export function buildEqualSizedIrrelevantContext(
 
   const segmentRecords: HistoryRecord[] = [];
   const segments: string[] = [];
+  const baseSegmentTokens = pool.map(rec =>
+    Math.max(1, countCl100kTokens(`[${rec.timestamp.slice(0, 10)}] ${rec.title}: ${rec.body}`)),
+  );
+  const maxSegments = Math.max(512, Math.ceil(opts.targetTokens / 4) + pool.length);
   let assembled = '';
+  let approxTokens = 0;
   let round = 0;
 
-  while (countCl100kTokens(assembled) < opts.targetTokens) {
-    const rec = pool[round % pool.length]!;
+  while (approxTokens < opts.targetTokens || countCl100kTokens(assembled) < opts.targetTokens) {
+    const poolIdx = round % pool.length;
+    const rec = pool[poolIdx]!;
     const suffix = round >= pool.length ? ` #${Math.floor(round / pool.length)}` : '';
     segmentRecords.push(rec);
     segments.push(`[${rec.timestamp.slice(0, 10)}] ${rec.title}${suffix}: ${rec.body}`);
-    // Join with single spaces so trimWordsToTargetTokens (whitespace split/join) preserves exact token counts
-    assembled = segments.join(' ');
+    approxTokens += baseSegmentTokens[poolIdx]!;
     round += 1;
-    if (round > 512) {
+    // Join and verify exact token count only once cumulative estimate reaches targetTokens (avoids O(R^2) WASM re-tokenization)
+    if (approxTokens >= opts.targetTokens) {
+      assembled = segments.join(' ');
+    }
+    if (round > maxSegments) {
       throw new TimeMachineTokenMatchError(
-        `Failed to reach targetTokens=${opts.targetTokens} within 512 distractor segments`,
+        `Failed to reach targetTokens=${opts.targetTokens} within ${maxSegments} distractor segments`,
       );
     }
+  }
+  if (!assembled && segments.length > 0) {
+    assembled = segments.join(' ');
   }
 
   let trimmed = trimWordsToTargetTokens(assembled, opts.targetTokens);

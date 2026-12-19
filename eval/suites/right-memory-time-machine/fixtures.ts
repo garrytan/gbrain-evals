@@ -1667,6 +1667,7 @@ export function verifySplitHygiene(tasks: readonly TimeMachineTask[]): void {
   const projectsBySplit = new Map<TimeMachineSplitId, Set<string>>();
   const personsBySplit = new Map<TimeMachineSplitId, Set<string>>();
   const timeRangeBySplit = new Map<TimeMachineSplitId, { minMs: number; maxMs: number }>();
+  const clusterByProject = new Map<string, string>();
 
   const trackTime = (split: TimeMachineSplitId, ms: number) => {
     const cur = timeRangeBySplit.get(split);
@@ -1688,6 +1689,14 @@ export function verifySplitHygiene(tasks: readonly TimeMachineTask[]): void {
     if (!personsBySplit.has(split)) personsBySplit.set(split, new Set());
     projectsBySplit.get(split)!.add(task.project_id);
     personsBySplit.get(split)!.add(task.person_id);
+    const existingCluster = clusterByProject.get(task.project_id);
+    if (!task.cluster_id.trim()) {
+      violations.push(`${task.id}: empty cluster_id for project ${task.project_id}`);
+    } else if (existingCluster !== undefined && existingCluster !== task.cluster_id) {
+      violations.push(`${task.id}: inconsistent cluster_id '${task.cluster_id}' for project ${task.project_id} (expected '${existingCluster}')`);
+    } else {
+      clusterByProject.set(task.project_id, task.cluster_id);
+    }
 
     const cutMs = Date.parse(task.cutoff_utc);
     if (cutMs < winStart || cutMs > winEnd) {
