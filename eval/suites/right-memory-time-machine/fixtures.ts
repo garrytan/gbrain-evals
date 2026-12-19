@@ -1788,13 +1788,15 @@ export function verifySplitHygiene(
         }
       }
 
-      const rangeA = timeRangeBySplit.get(a)!;
-      const rangeB = timeRangeBySplit.get(b)!;
-      const overlaps = !(rangeA.maxMs < rangeB.minMs || rangeB.maxMs < rangeA.minMs);
-      if (overlaps) {
-        violations.push(
-          `cross-split chronological overlap between ${a} [${new Date(rangeA.minMs).toISOString()}..${new Date(rangeA.maxMs).toISOString()}] and ${b} [${new Date(rangeB.minMs).toISOString()}..${new Date(rangeB.maxMs).toISOString()}]`,
-        );
+      const rangeA = timeRangeBySplit.get(a);
+      const rangeB = timeRangeBySplit.get(b);
+      if (rangeA && rangeB) {
+        const overlaps = !(rangeA.maxMs < rangeB.minMs || rangeB.maxMs < rangeA.minMs);
+        if (overlaps) {
+          violations.push(
+            `cross-split chronological overlap between ${a} [${new Date(rangeA.minMs).toISOString()}..${new Date(rangeA.maxMs).toISOString()}] and ${b} [${new Date(rangeB.minMs).toISOString()}..${new Date(rangeB.maxMs).toISOString()}]`,
+          );
+        }
       }
     }
   }

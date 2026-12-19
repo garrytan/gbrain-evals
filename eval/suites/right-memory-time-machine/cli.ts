@@ -93,20 +93,40 @@ interface AtomicReceiptFile {
 }
 
 function assertNoSymlinkOutDirComponent(rawOutDir: string): void {
-  const rawResolved = resolve(rawOutDir);
   const tmpRaw = resolve(tmpdir());
-  let cursor = rawResolved;
-  while (cursor !== dirname(cursor) && cursor !== tmpRaw && cursor !== '/tmp' && cursor !== '/var') {
+  const allowedOsAliases = new Set<string>(['/tmp', '/var', '/private', '/private/tmp', '/private/var', tmpRaw]);
+  const checkPrefix = (prefix: string): void => {
+    if (allowedOsAliases.has(prefix)) return;
     try {
-      const st = lstatSync(cursor);
+      const st = lstatSync(prefix);
       if (st.isSymbolicLink()) {
-        throw new Error(`Refusing to write through symlinked --out-dir path: ${cursor}`);
+        throw new Error(`Refusing to write through symlinked --out-dir path: ${prefix}`);
       }
-      break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
-    cursor = dirname(cursor);
+  };
+
+  // Walk raw path segments left-to-right BEFORE collapsing '..' so both
+  // '<symlink>/existing/fresh' and '<symlink>/../fresh' fail closed.
+  const isAbs = rawOutDir.startsWith('/');
+  const baseSegments = isAbs ? [] : process.cwd().split('/').filter(Boolean);
+  const rawSegments = rawOutDir.split('/').filter(s => s.length > 0 && s !== '.');
+  const stack: string[] = [];
+
+  for (const seg of baseSegments) {
+    stack.push(seg);
+    checkPrefix('/' + stack.join('/'));
+  }
+
+  for (const seg of rawSegments) {
+    if (seg === '..') {
+      if (stack.length > 0) stack.pop();
+      if (stack.length > 0) checkPrefix('/' + stack.join('/'));
+      continue;
+    }
+    stack.push(seg);
+    checkPrefix('/' + stack.join('/'));
   }
 }
 
@@ -147,8 +167,7 @@ function precheckExclusiveReceiptDir(
         if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
     }
-    const existingEntries = readdirSync(safeOut);
-    if (existingEntries.length > 0) {
+    if (readdirSync(safeOut).length > 0) {
       throw new Error(
         `Refusing to write receipts into non-empty --out-dir ${safeOut}; supply a fresh or empty --out-dir for atomic multi-file publishing`,
       );

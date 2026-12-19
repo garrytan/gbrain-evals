@@ -2512,7 +2512,6 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       programCapUsd: 1,
       ledgerPath,
     });
-    const paidGuard = installPaidRequestGuard(budgetRun);
     try {
       // Missing explicit adapter for incumbent arm, missing maxSpendUsd, missing manifest/sha, or selftest bypass ALL fail closed
       await expect(
@@ -2697,7 +2696,6 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
         }),
       ).rejects.toThrow(BudgetExceededError);
     } finally {
-      paidGuard.uninstall();
       closeRun(ledgerPath, budgetRun.runId);
       closeLedger(ledgerPath);
       rmSync(ledgerTmpDir, { recursive: true, force: true });
@@ -3396,7 +3394,6 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     const ledgerTmpDir = mkdtempSync(join(tmpdir(), 'tm-pr14-p5-paid-'));
     const ledgerPath = join(ledgerTmpDir, 'ledger.sqlite');
     const budgetRun = BudgetRun.open({ runner: 'tm-pr14-p5-test', budgetUsd: 1, programCapUsd: 1, ledgerPath });
-    const paidGuard = installPaidRequestGuard(budgetRun);
     try {
       const throwNoCost: TimeMachineArmAdapter = {
         id: 'live-throw-nocost',
@@ -3473,7 +3470,6 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
         }),
       ).rejects.toThrow(TimeMachineContractError);
     } finally {
-      paidGuard.uninstall();
       closeRun(ledgerPath, budgetRun.runId);
       closeLedger(ledgerPath);
       rmSync(ledgerTmpDir, { recursive: true, force: true });
@@ -4044,7 +4040,6 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     const ledgerTmpDir = mkdtempSync(join(tmpdir(), 'tm-pr14-p6-paid-'));
     const ledgerPath = join(ledgerTmpDir, 'ledger.sqlite');
     const budgetRun = BudgetRun.open({ runner: 'tm-pr14-p6', budgetUsd: 1, programCapUsd: 1, ledgerPath });
-    const paidGuard = installPaidRequestGuard(budgetRun);
     try {
       // Mismatched seed against preregistration manifest fails closed
       await expect(
@@ -4093,7 +4088,6 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       expect(customBaseReport.baseline_arm).toBe('no_memory');
       expect(renderTimeMachineMarkdown(customBaseReport)).toContain('Delta vs no_memory');
     } finally {
-      paidGuard.uninstall();
       closeRun(ledgerPath, budgetRun.runId);
       closeLedger(ledgerPath);
       rmSync(ledgerTmpDir, { recursive: true, force: true });
@@ -4489,5 +4483,401 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     } finally {
       rmSync(symTmp, { recursive: true, force: true });
     }
+  }, 60_000);
+
+  test('enforces pass-p7 live ledger reconciliation, guard binding, post-grace catch/drain, symlink ancestor walk, multi-split NaN guard, and private_time_window_utc', async () => {
+    const sample = devTasks[0]!;
+    const { createHash } = await import('node:crypto');
+    const { canonicalJson } = await import('../../eval/suites/warp-context-memory/tasks.ts');
+    const { BudgetExceededError, BudgetRun, closeLedger, closeRun, installPaidRequestGuard, setRunBudget } = await import(
+      '../../eval/runner/budget-ledger.ts'
+    );
+    const hSha = (v: unknown) => createHash('sha256').update(canonicalJson(v)).digest('hex');
+    const cliPath = resolve(import.meta.dir, '../../eval/suites/right-memory-time-machine/cli.ts');
+
+    // 1. CLI rejects symlinked ancestor directories (<sym>/sub-empty, <sym>/existing/fresh) AND <sym>/../fresh
+    const symRoot = mkdtempSync(join(tmpdir(), 'tm-pr14-p7-sym-'));
+    try {
+      const targetRoot = join(symRoot, 'target-root');
+      mkdirSync(join(targetRoot, 'sub-empty'), { recursive: true });
+      mkdirSync(join(targetRoot, 'existing-parent'), { recursive: true });
+      const symParent = join(symRoot, 'sym-parent');
+      symlinkSync(targetRoot, symParent);
+      expect(() =>
+        execFileSync('bun', [cliPath, 'prereg', '--split', 'dev', '--out-dir', join(symParent, 'sub-empty')], { stdio: 'pipe' }),
+      ).toThrow();
+      expect(() =>
+        execFileSync('bun', [cliPath, 'prereg', '--split', 'dev', '--out-dir', join(symParent, 'existing-parent', 'fresh')], { stdio: 'pipe' }),
+      ).toThrow();
+      expect(() =>
+        execFileSync('bun', [cliPath, 'prereg', '--split', 'dev', '--out-dir', symParent + '/sub-empty/../escaped'], { stdio: 'pipe' }),
+      ).toThrow();
+    } finally {
+      rmSync(symRoot, { recursive: true, force: true });
+    }
+
+    // 2. Post-grace rejecting adapter with swallowed report_partial_cost forbidden spend fails closed;
+    //    post-grace non-empty response_text fails closed; timed-out adapter with swallowed partialFatalError
+    //    drains BEFORE withHermeticEnv restores synthetic provider keys.
+    const postGraceCatchAdapter: TimeMachineArmAdapter = {
+      id: 'post-grace-catch',
+      version: '0.0.1',
+      async execute(input) {
+        await new Promise<void>(resolve => {
+          input.abort_signal?.addEventListener('abort', () => setTimeout(resolve, 80));
+        });
+        try {
+          input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.5 });
+        } catch {}
+        throw new Error('aborted_after_partial');
+      },
+    };
+    await expect(
+      runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [sample],
+        arms: ['no_memory', 'proposed_selection'],
+        horizons: [30],
+        timeBudgetMs: 30,
+        proposedAdapter: postGraceCatchAdapter,
+      }),
+    ).rejects.toThrow(TimeMachineContractError);
+
+    const postGraceTextOnlyAdapter: TimeMachineArmAdapter = {
+      id: 'post-grace-text-only',
+      version: '0.0.1',
+      async execute(input) {
+        await new Promise<void>(resolve => {
+          input.abort_signal?.addEventListener('abort', () => setTimeout(resolve, 80));
+        });
+        return {
+          ...(await createKeylessReferenceProposedAdapter().execute(input)),
+          injected_context_text: '',
+          injected_record_ids: [],
+          emitted_actions: [],
+          response_text: 'Late unaudited response text',
+        };
+      },
+    };
+    await expect(
+      runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [sample],
+        arms: ['no_memory', 'proposed_selection'],
+        horizons: [30],
+        timeBudgetMs: 30,
+        proposedAdapter: postGraceTextOnlyAdapter,
+      }),
+    ).rejects.toThrow(TimeMachineContractError);
+
+    const testEnvKey = ['P7', 'HERMETIC', 'API', 'KEY'].join('_');
+    const prevEnv = process.env[testEnvKey];
+    const synthSecret = ['p7', 'drain', 'sentinel', 'val'].join('-');
+    process.env[testEnvKey] = synthSecret;
+    let sawRestoredKeyAfterExit = false;
+    try {
+      const drainOrderAdapter: TimeMachineArmAdapter = {
+        id: 'partial-timeout-drain-check',
+        version: '0.0.1',
+        async execute(input) {
+          try {
+            input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.25 });
+          } catch {}
+          await new Promise(r => setTimeout(r, 120));
+          sawRestoredKeyAfterExit = process.env[testEnvKey] === synthSecret;
+          return createKeylessReferenceProposedAdapter().execute(input);
+        },
+      };
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [sample],
+          arms: ['no_memory', 'proposed_selection'],
+          horizons: [30],
+          timeBudgetMs: 30,
+          proposedAdapter: drainOrderAdapter,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+      expect(sawRestoredKeyAfterExit).toBe(false);
+    } finally {
+      if (prevEnv === undefined) delete process.env[testEnvKey];
+      else process.env[testEnvKey] = prevEnv;
+    }
+
+    // 3. authorizedPrivateHeldout live ledger reconciliation: zero double-counting on $0.60 settled + partial,
+    //    caps mixed $0.60 ledger + $0.50 vm_usd, reconciles charged-reservation failed call instead of $0,
+    //    rejects setRunBudget raise, finished run, sibling-worker overspend on BudgetRun.join, and external guard.
+    const privTask = structuredClone(sample);
+    privTask.id = 'priv-p7-task-01';
+    privTask.task_freeze_sha256 = hSha({
+      id: privTask.id,
+      split_id: privTask.split_id,
+      project_id: privTask.project_id,
+      person_id: privTask.person_id,
+      cluster_id: privTask.cluster_id,
+      task_class: privTask.task_class,
+      cutoff_utc: privTask.cutoff_utc,
+      prompt: privTask.prompt,
+      query_terms: privTask.query_terms,
+      current_turn_context: privTask.current_turn_context,
+      horizon_seals: {
+        30: privTask.horizons[30].seal_sha256,
+        90: privTask.horizons[90].seal_sha256,
+        180: privTask.horizons[180].seal_sha256,
+      },
+      future_canary_seal: hSha(privTask.future_canary),
+      irrelevant_distractor_pool_seal: hSha(privTask.irrelevant_distractor_pool),
+      hidden_rubric_seal: privTask.hidden_rubric.seal_sha256,
+    });
+    const incLive: TimeMachineArmAdapter = {
+      id: 'live-inc-p7',
+      version: '0.0.1',
+      execute(input) {
+        return createIncumbentRetrievalAdapter().execute(input);
+      },
+    };
+    const makeP7Manifest = (proposedId: string, privateWindow?: { start_utc: string; end_utc: string }) =>
+      createPreRegistrationManifest({
+        target_split: privTask.split_id,
+        arms: ['incumbent_production_retrieval', 'proposed_selection'],
+        horizons_days: [30],
+        cohorts: [privTask.task_class],
+        baseline_arm: 'incumbent_production_retrieval',
+        treatment_arm: 'proposed_selection',
+        adapters_by_arm: {
+          incumbent_production_retrieval: { id: 'live-inc-p7', version: '0.0.1' },
+          proposed_selection: { id: proposedId, version: '0.0.1' },
+        },
+        private_time_window_utc: privateWindow,
+        baseline_discordance: 0.35,
+        minimum_useful_effect: 0.2,
+        fixture_bundle_sha256: computeFixtureBundleSha256([privTask]),
+      });
+
+    const p7LedgerDir = mkdtempSync(join(tmpdir(), 'tm-pr14-p7-ledger-'));
+    const p7LedgerPath = join(p7LedgerDir, 'ledger.sqlite');
+    try {
+      // 3a. No double-counting: $0.60 settled in budgetRun + report_partial_cost($0.60) passes under maxSpendUsd=1.0
+      const runOk = BudgetRun.open({ runner: 'p7-no-dbl', budgetUsd: 1, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      const adapter060: TimeMachineArmAdapter = {
+        id: 'live-060-p7',
+        version: '0.0.1',
+        execute(input) {
+          const rid = runOk.reserve(0.6, 'call-1');
+          runOk.settle(rid, { usd: 0.6, input_tokens: 100, output_tokens: 20 });
+          input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.6, llm_input_tokens: 100, llm_output_tokens: 20 });
+          return {
+            ...createKeylessReferenceProposedAdapter().execute(input),
+            cost_buckets: { ...zeroCostBuckets(), llm_list_usd: 0.6, llm_input_tokens: 100, llm_output_tokens: 20 },
+          };
+        },
+      };
+      const mOk = makeP7Manifest('live-060-p7', { start_utc: '2025-01-01T00:00:00Z', end_utc: '2025-12-31T23:59:59Z' });
+      const repOk = await runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [privTask],
+        arms: ['incumbent_production_retrieval', 'proposed_selection'],
+        horizons: [30],
+        authorizedPrivateHeldout: true,
+        maxSpendUsd: 1.0,
+        budgetRun: runOk,
+        preregistrationManifest: mOk,
+        expectedManifestSha256: mOk.manifest_sha256,
+        incumbentAdapter: incLive,
+        proposedAdapter: adapter060,
+      });
+      expect(repOk.total_cost.llm_list_usd).toBeCloseTo(0.6, 6);
+      closeRun(p7LedgerPath, runOk.runId);
+
+      // 3b. Mixed $0.60 ledger + $0.50 vm_usd exceeds maxSpendUsd=1.0 -> BudgetExceededError
+      const runMix = BudgetRun.open({ runner: 'p7-mix', budgetUsd: 1, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      const adapterMix: TimeMachineArmAdapter = {
+        id: 'live-mix-p7',
+        version: '0.0.1',
+        execute(input) {
+          const rid = runMix.reserve(0.6, 'call-mix');
+          runMix.settle(rid, { usd: 0.6, input_tokens: 50, output_tokens: 10 });
+          return {
+            ...createKeylessReferenceProposedAdapter().execute(input),
+            cost_buckets: { ...zeroCostBuckets(), vm_usd: 0.5 },
+          };
+        },
+      };
+      const mMix = makeP7Manifest('live-mix-p7');
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1.0,
+          budgetRun: runMix,
+          preregistrationManifest: mMix,
+          expectedManifestSha256: mMix.manifest_sha256,
+          incumbentAdapter: incLive,
+          proposedAdapter: adapterMix,
+        }),
+      ).rejects.toThrow(BudgetExceededError);
+      closeRun(p7LedgerPath, runMix.runId);
+
+      // 3c. Charged-reservation failed call reconciles real ledger USD instead of recording $0
+      const runCharged = BudgetRun.open({ runner: 'p7-charged', budgetUsd: 1, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      const adapterCharged: TimeMachineArmAdapter = {
+        id: 'live-charged-p7',
+        version: '0.0.1',
+        execute(input) {
+          const rid = runCharged.reserve(0.35, 'call-failed');
+          runCharged.settle(rid, null);
+          return {
+            ...createKeylessReferenceProposedAdapter().execute(input),
+            missing_or_error: true,
+            error_reason: 'upstream_502',
+            cost_buckets: zeroCostBuckets(),
+          };
+        },
+      };
+      const mCharged = makeP7Manifest('live-charged-p7');
+      const repCharged = await runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [privTask],
+        arms: ['incumbent_production_retrieval', 'proposed_selection'],
+        horizons: [30],
+        authorizedPrivateHeldout: true,
+        maxSpendUsd: 1.0,
+        budgetRun: runCharged,
+        preregistrationManifest: mCharged,
+        expectedManifestSha256: mCharged.manifest_sha256,
+        incumbentAdapter: incLive,
+        proposedAdapter: adapterCharged,
+      });
+      const chargedTrial = repCharged.trials.find(t => t.arm === 'proposed_selection')!;
+      expect(chargedTrial.cost_buckets.llm_list_usd).toBeCloseTo(0.35, 6);
+      expect(repCharged.total_cost.llm_list_usd).toBeCloseTo(0.35, 6);
+      expect(repCharged.scoreboards_by_arm.proposed_selection.secondary.cost_usd.total).toBeCloseTo(0.35, 6);
+      closeRun(p7LedgerPath, runCharged.runId);
+
+      // 3d. Rejects already-finished BudgetRun, live setRunBudget raise past maxSpendUsd, external guard, and BudgetRun.join sibling overspend
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1.0,
+          budgetRun: runOk,
+          preregistrationManifest: mOk,
+          expectedManifestSha256: mOk.manifest_sha256,
+          incumbentAdapter: incLive,
+          proposedAdapter: adapter060,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+
+      const runRaised = BudgetRun.open({ runner: 'p7-raised', budgetUsd: 0.8, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      setRunBudget({ ledgerPath: p7LedgerPath, runId: runRaised.runId, budgetUsd: 2.0 });
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1.0,
+          budgetRun: runRaised,
+          preregistrationManifest: mOk,
+          expectedManifestSha256: mOk.manifest_sha256,
+          incumbentAdapter: incLive,
+          proposedAdapter: adapter060,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+      closeRun(p7LedgerPath, runRaised.runId);
+
+      const runOther = BudgetRun.open({ runner: 'p7-other', budgetUsd: 1.0, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      const runSmall = BudgetRun.open({ runner: 'p7-small', budgetUsd: 1.0, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      const extGuard = installPaidRequestGuard(runOther);
+      try {
+        await expect(
+          runTimeMachineSuite({
+            splits: ['dev'],
+            tasks: [privTask],
+            arms: ['incumbent_production_retrieval', 'proposed_selection'],
+            horizons: [30],
+            authorizedPrivateHeldout: true,
+            maxSpendUsd: 1.0,
+            budgetRun: runSmall,
+            preregistrationManifest: mOk,
+            expectedManifestSha256: mOk.manifest_sha256,
+            incumbentAdapter: incLive,
+            proposedAdapter: adapter060,
+          }),
+        ).rejects.toThrow(TimeMachineContractError);
+      } finally {
+        extGuard.uninstall();
+        closeRun(p7LedgerPath, runOther.runId);
+        closeRun(p7LedgerPath, runSmall.runId);
+      }
+
+      const runSharedParent = BudgetRun.open({ runner: 'p7-join', budgetUsd: 1.0, programCapUsd: 10, ledgerPath: p7LedgerPath });
+      const sibId = runSharedParent.reserve(0.75, 'sibling-work');
+      runSharedParent.settle(sibId, { usd: 0.75, input_tokens: 10, output_tokens: 10 });
+      const runJoined = BudgetRun.join({ runId: runSharedParent.runId, ledgerPath: p7LedgerPath });
+      const adapter040: TimeMachineArmAdapter = {
+        id: 'live-040-join',
+        version: '0.0.1',
+        execute(input) {
+          return {
+            ...createKeylessReferenceProposedAdapter().execute(input),
+            cost_buckets: { ...zeroCostBuckets(), vm_usd: 0.4 },
+          };
+        },
+      };
+      const mJoin = makeP7Manifest('live-040-join');
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1.0,
+          budgetRun: runJoined,
+          preregistrationManifest: mJoin,
+          expectedManifestSha256: mJoin.manifest_sha256,
+          incumbentAdapter: incLive,
+          proposedAdapter: adapter040,
+        }),
+      ).rejects.toThrow(BudgetExceededError);
+      closeRun(p7LedgerPath, runSharedParent.runId);
+    } finally {
+      closeLedger(p7LedgerPath);
+      rmSync(p7LedgerDir, { recursive: true, force: true });
+    }
+
+    // 4. verifySplitHygiene throws TimeMachineFixtureInvariantError (not TypeError) on multi-split non-finite timestamps
+    const badDev = structuredClone(allTasks.find(t => t.split_id === 'dev')!);
+    badDev.cutoff_utc = 'invalid-date';
+    for (const h of [30, 90, 180] as const) {
+      for (const r of badDev.horizons[h].records) r.timestamp = 'invalid-date';
+    }
+    for (const r of badDev.irrelevant_distractor_pool) r.timestamp = 'invalid-date';
+    const goodVal = allTasks.find(t => t.split_id === 'validation')!;
+    expect(() => verifySplitHygiene([badDev, goodVal], { enforceSyntheticCalendar: false })).toThrow(
+      TimeMachineFixtureInvariantError,
+    );
+
+    // 5. private_time_window_utc manifest validation & allowedTimeWindowUtc enforcement
+    expect(() =>
+      makeP7Manifest('live-bad-win', { start_utc: '2026-06-02T00:00:00Z', end_utc: '2026-06-01T00:00:00Z' }),
+    ).toThrow(TimeMachinePreRegError);
+    expect(() =>
+      makeP7Manifest('live-nan-win', { start_utc: 'not-a-date', end_utc: '2026-06-01T00:00:00Z' }),
+    ).toThrow(TimeMachinePreRegError);
+    expect(() =>
+      verifySplitHygiene([privTask], {
+        enforceSyntheticCalendar: false,
+        allowedTimeWindowUtc: { start_utc: '2026-01-01T00:00:00Z', end_utc: '2026-12-31T23:59:59Z' },
+      }),
+    ).toThrow(TimeMachineFixtureInvariantError);
   }, 60_000);
 });

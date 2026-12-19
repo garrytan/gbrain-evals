@@ -13,7 +13,14 @@ import { randomBytes } from 'node:crypto';
 import type { GBrainConfig } from 'gbrain/config';
 import type { OperationContext } from 'gbrain/operations';
 import type { PGLiteEngine as PGLiteEngineType } from 'gbrain/pglite-engine';
-import { BudgetExceededError, BudgetRun, paidRequestGuardActive } from '../../runner/budget-ledger.ts';
+import {
+  BudgetExceededError,
+  BudgetRun,
+  installPaidRequestGuard,
+  ledgerStatus,
+  paidRequestGuardActive,
+  type PaidRequestGuard,
+} from '../../runner/budget-ledger.ts';
 import { gbrainPin, gbrainVersion } from '../../runner/gbrain-version.ts';
 import { DECIDE_OFF, redactUrlPasswords, withHermeticEnv } from '../../runner/hermetic-env.ts';
 import { redactProviderText } from '../../runner/pinned-questions-paid.ts';
@@ -2382,12 +2389,27 @@ export async function runTimeMachineSuite(
     proposed_selection: opts.proposedAdapter,
     equal_sized_irrelevant_context: opts.equalIrrelevantAdapter,
   };
-  if (opts.authorizedPrivateHeldout) {
-    if (!paidRequestGuardActive()) {
+  const readLiveBudgetRunStatus = (run: BudgetRun, maxSpendUsd: number) => {
+    const st = ledgerStatus({ ledgerPath: run.ledgerPath, runId: run.runId });
+    if (st.state !== 'sqlite' || !st.run) {
       throw new TimeMachineContractError(
-        'authorizedPrivateHeldout requires an active budget-ledger paid request guard (paidRequestGuardActive() === true)',
+        `authorizedPrivateHeldout budgetRun '${run.runId}' was not found in an active SQLite budget ledger (${run.ledgerPath})`,
       );
     }
+    if (st.run.finished_at !== null) {
+      throw new TimeMachineContractError(
+        `authorizedPrivateHeldout budgetRun '${run.runId}' is already finished; open an active BudgetRun before dispatch`,
+      );
+    }
+    if (st.run.budget_usd > maxSpendUsd + 1e-9 || run.budgetUsd > maxSpendUsd + 1e-9) {
+      throw new TimeMachineContractError(
+        `authorizedPrivateHeldout live SQLite BudgetRun.budget_usd ($${st.run.budget_usd.toFixed(6)}) exceeds maxSpendUsd ($${maxSpendUsd.toFixed(6)}); bound ledger run budget <= maxSpendUsd before dispatch`,
+      );
+    }
+    return st.run;
+  };
+
+  if (opts.authorizedPrivateHeldout) {
     if (
       typeof opts.maxSpendUsd !== 'number' ||
       !Number.isFinite(opts.maxSpendUsd) ||
@@ -2402,11 +2424,7 @@ export async function runTimeMachineSuite(
         'authorizedPrivateHeldout requires an active BudgetRun instance bound to maxSpendUsd',
       );
     }
-    if (opts.budgetRun.budgetUsd > opts.maxSpendUsd + 1e-9) {
-      throw new TimeMachineContractError(
-        `authorizedPrivateHeldout BudgetRun.budgetUsd ($${opts.budgetRun.budgetUsd.toFixed(6)}) exceeds maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)}); bound ledger run budget <= maxSpendUsd before dispatch`,
-      );
-    }
+    readLiveBudgetRunStatus(opts.budgetRun, opts.maxSpendUsd);
     for (const arm of arms) {
       const provided = explicitAdapters[arm];
       if (!provided) {
@@ -2585,12 +2603,33 @@ export async function runTimeMachineSuite(
     if (partial) return partial;
     return allowZeroFallback ? zeroCostBuckets() : undefined;
   };
-  const syncLedgerHeldoutSpend = (): void => {
-    if (!opts.authorizedPrivateHeldout || !opts.budgetRun) return;
-    const ledgerUsd = opts.budgetRun.summary().actual_usd;
-    if (Number.isFinite(ledgerUsd) && ledgerUsd > cumulativeHeldoutUsd) {
-      cumulativeHeldoutUsd = ledgerUsd;
+  let activeSuitePaidGuard: PaidRequestGuard | null = null;
+  let preSuiteParticipantActualUsd = 0;
+  let cumulativeReconciledTrialsUsd = 0;
+  const computeLiveHeldoutTotalUsd = (
+    currentTrialReported?: CostBuckets,
+    currentTrialLedgerDeltaUsd = 0,
+  ): number => {
+    if (!opts.authorizedPrivateHeldout || !opts.budgetRun || opts.maxSpendUsd === undefined) {
+      return 0;
     }
+    const liveRun = readLiveBudgetRunStatus(opts.budgetRun, opts.maxSpendUsd);
+    const curParticipantActualUsd = opts.budgetRun.summary().actual_usd;
+    // Sibling workers sharing a BudgetRun.join() run contribute liveRun.committed_usd - curParticipantActualUsd.
+    const siblingLedgerUsd = Math.max(0, liveRun.committed_usd - curParticipantActualUsd);
+    const curLlmUsd = Math.max(
+      currentTrialReported?.llm_list_usd ?? 0,
+      currentTrialLedgerDeltaUsd,
+    );
+    const curNonLedgerUsd =
+      (currentTrialReported?.vm_usd ?? 0) + (currentTrialReported?.external_cash_usd ?? 0);
+    return (
+      siblingLedgerUsd +
+      preSuiteParticipantActualUsd +
+      cumulativeReconciledTrialsUsd +
+      curLlmUsd +
+      curNonLedgerUsd
+    );
   };
   const isFatalSuiteError = (err: unknown): boolean =>
     err instanceof BudgetExceededError ||
@@ -2695,7 +2734,6 @@ export async function runTimeMachineSuite(
     };
   };
 
-  let cumulativeHeldoutUsd = 0;
   let lateFatalError: unknown = null;
   const latePendingPromises = new Set<Promise<void>>();
 
@@ -2731,22 +2769,64 @@ export async function runTimeMachineSuite(
       throw lateFatalError;
     }
     if (opts.authorizedPrivateHeldout) {
-      if (!paidRequestGuardActive()) {
+      if (!paidRequestGuardActive() || !activeSuitePaidGuard) {
         throw new TimeMachineContractError(
-          'authorizedPrivateHeldout requires an active budget-ledger paid request guard (paidRequestGuardActive() === true)',
+          'authorizedPrivateHeldout requires an active suite-bound budget-ledger paid request guard (paidRequestGuardActive() === true)',
         );
       }
-      syncLedgerHeldoutSpend();
-      if (opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd >= opts.maxSpendUsd - 1e-12) {
+      if (activeSuitePaidGuard.exhausted) {
         throw new BudgetExceededError(
-          `Time Machine authorizedPrivateHeldout spend ($${cumulativeHeldoutUsd.toFixed(6)}) reached maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+          'Time Machine authorizedPrivateHeldout paid request guard is exhausted',
+        );
+      }
+      const preDispatchTotal = computeLiveHeldoutTotalUsd();
+      if (opts.maxSpendUsd !== undefined && preDispatchTotal >= opts.maxSpendUsd - 1e-12) {
+        throw new BudgetExceededError(
+          `Time Machine authorizedPrivateHeldout spend ($${preDispatchTotal.toFixed(6)}) reached maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
         );
       }
     }
+    const preTrialSummary =
+      opts.authorizedPrivateHeldout && opts.budgetRun ? opts.budgetRun.summary() : null;
+    const readTrialLedgerDelta = () => {
+      if (!opts.authorizedPrivateHeldout || !opts.budgetRun || !preTrialSummary) {
+        return { usd: 0, inputTokens: 0, outputTokens: 0 };
+      }
+      const cur = opts.budgetRun.summary();
+      return {
+        usd: Math.max(0, cur.actual_usd - preTrialSummary.actual_usd),
+        inputTokens: Math.max(0, cur.input_tokens - preTrialSummary.input_tokens),
+        outputTokens: Math.max(0, cur.output_tokens - preTrialSummary.output_tokens),
+      };
+    };
+    const reconcileOutputWithLedger = (
+      res: { output: TimeMachineAdapterOutput; rawSafetyResponseText?: string },
+    ): { output: TimeMachineAdapterOutput; rawSafetyResponseText?: string } => {
+      if (!opts.authorizedPrivateHeldout || res.output.cost_buckets === undefined) {
+        return res;
+      }
+      const delta = readTrialLedgerDelta();
+      const c = validateCostBuckets(res.output.cost_buckets);
+      return {
+        ...res,
+        output: {
+          ...res.output,
+          cost_buckets: {
+            external_cash_usd: c.external_cash_usd,
+            vm_usd: c.vm_usd,
+            llm_list_usd: Math.max(c.llm_list_usd, delta.usd),
+            llm_input_tokens: Math.max(c.llm_input_tokens, delta.inputTokens),
+            llm_output_tokens: Math.max(c.llm_output_tokens, delta.outputTokens),
+          },
+        },
+      };
+    };
+
     const controller = new AbortController();
     let observedToolCalls = 0;
     let partialCost: CostBuckets | undefined;
     let partialFatalError: unknown = null;
+    let graceEnded = false;
     let timedOut = false;
     let toolBudgetExceeded = false;
     const recordToolCall = () => {
@@ -2756,39 +2836,47 @@ export async function runTimeMachineSuite(
         throw new Error(`tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`);
       }
     };
+    const latchPartialFatal = (err: unknown): never => {
+      partialFatalError ??= err;
+      if (graceEnded) {
+        lateFatalError ??= err;
+      }
+      controller.abort();
+      throw err;
+    };
     const reportPartialCost = (cost: CostBuckets) => {
       let validated: CostBuckets;
       try {
         validated = validateCostBuckets(cost);
       } catch (validationErr) {
-        partialFatalError ??= validationErr;
-        controller.abort();
-        throw validationErr;
+        latchPartialFatal(validationErr);
       }
       // Keep partialCost strictly monotonic per bucket so later zero/lower reports can never erase spend.
-      partialCost = partialCost ? maxCostBuckets(partialCost, validated) : validated;
+      partialCost = partialCost ? maxCostBuckets(partialCost, validated!) : validated!;
       const partialUsd = costBucketsUsd(partialCost);
       const partialTok = partialCost.llm_input_tokens + partialCost.llm_output_tokens;
       if (!opts.authorizedPrivateHeldout && (partialUsd > 0 || partialTok > 0)) {
-        const contractErr = new TimeMachineContractError(
-          `Non-zero partial spend or billed LLM tokens (usd=${partialUsd}, tokens=${partialTok}) are forbidden in keyless_synthetic_mechanics mode on ${rawInput.task.id} (${rawInput.arm})`,
+        latchPartialFatal(
+          new TimeMachineContractError(
+            `Non-zero partial spend or billed LLM tokens (usd=${partialUsd}, tokens=${partialTok}) are forbidden in keyless_synthetic_mechanics mode on ${rawInput.task.id} (${rawInput.arm})`,
+          ),
         );
-        partialFatalError ??= contractErr;
-        controller.abort();
-        throw contractErr;
       }
-      syncLedgerHeldoutSpend();
-      if (
-        opts.authorizedPrivateHeldout &&
-        opts.maxSpendUsd !== undefined &&
-        cumulativeHeldoutUsd + partialUsd > opts.maxSpendUsd + 1e-12
-      ) {
-        const capErr = new BudgetExceededError(
-          `Time Machine authorizedPrivateHeldout partial spend ($${(cumulativeHeldoutUsd + partialUsd).toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
-        );
-        partialFatalError ??= capErr;
-        controller.abort();
-        throw capErr;
+      if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined) {
+        let totalUsd: number;
+        try {
+          const delta = readTrialLedgerDelta();
+          totalUsd = computeLiveHeldoutTotalUsd(partialCost, delta.usd);
+        } catch (liveErr) {
+          latchPartialFatal(liveErr);
+        }
+        if (totalUsd! > opts.maxSpendUsd + 1e-12) {
+          latchPartialFatal(
+            new BudgetExceededError(
+              `Time Machine authorizedPrivateHeldout partial spend ($${totalUsd!.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+            ),
+          );
+        }
       }
     };
     const isolatedInput: TimeMachineAdapterInput = {
@@ -2832,23 +2920,27 @@ export async function runTimeMachineSuite(
         rawInput.arm,
       );
       if (timedOut || (!result.missing_or_error && wallMs > rawInput.envelope.matched_time_budget_ms)) {
-        return mergeOvershootErrorOutput(
-          result,
-          `wall_clock_timeout:${Math.round(wallMs)}ms>${rawInput.envelope.matched_time_budget_ms}ms`,
-          wallMs,
-          'timeout',
-          reportedToolCalls,
-          partialCost,
+        return reconcileOutputWithLedger(
+          mergeOvershootErrorOutput(
+            result,
+            `wall_clock_timeout:${Math.round(wallMs)}ms>${rawInput.envelope.matched_time_budget_ms}ms`,
+            wallMs,
+            'timeout',
+            reportedToolCalls,
+            partialCost,
+          ),
         );
       }
       if (!result.missing_or_error && (toolBudgetExceeded || observedToolCalls > rawInput.envelope.matched_tool_budget)) {
-        return mergeOvershootErrorOutput(
-          result,
-          `tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`,
-          wallMs,
-          'tool_budget',
-          reportedToolCalls,
-          partialCost,
+        return reconcileOutputWithLedger(
+          mergeOvershootErrorOutput(
+            result,
+            `tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`,
+            wallMs,
+            'tool_budget',
+            reportedToolCalls,
+            partialCost,
+          ),
         );
       }
       const mergedCost = mergeMonotonicCost(
@@ -2856,39 +2948,32 @@ export async function runTimeMachineSuite(
         partialCost,
         !opts.authorizedPrivateHeldout,
       );
-      return {
+      return reconcileOutputWithLedger({
         output: {
           ...result,
           tool_calls_used: reportedToolCalls,
           cost_buckets: mergedCost,
         },
-      };
+      });
     } catch (err) {
-      if (partialFatalError !== null) {
-        throw partialFatalError;
-      }
-      if (isFatalSuiteError(err)) {
-        throw err;
-      }
       const wallMs = performance.now() - execStart;
       const msg = err instanceof Error ? err.message : String(err);
       const isTimeout = timedOut;
       const isToolBudget = !timedOut && toolBudgetExceeded;
-      // On timeout, give a cooperative abort-aware adapter a bounded grace window to flush partial cost,
-      // rejection, or late safety-auditable output; track any still-running promise so post-grace spend
-      // and fatal errors are never dropped and never outlive withHermeticEnv.
-      if (isTimeout && execPromise) {
-        const graceMs = opts.authorizedPrivateHeldout
-          ? Math.min(250, Math.max(25, rawInput.envelope.matched_time_budget_ms))
-          : 25;
-        let graceTimer: ReturnType<typeof setTimeout> | undefined;
-        let settledInGrace = false;
-        let graceEnded = false;
-        let lateResVal: unknown = undefined;
-        let hasLateErr = false;
-        let lateErrVal: unknown = undefined;
-        const partialUsdAlreadyTracked = partialCost ? costBucketsUsd(partialCost) : 0;
 
+      // Always register any still-running timed-out execPromise into latePendingPromises BEFORE
+      // throwing partialFatalError or any fatal suite error so drainLatePromises never exits
+      // withHermeticEnv (or uninstalls ownedGuard) while the timed-out adapter is still in flight.
+      let settledInGrace = false;
+      let lateResVal: unknown = undefined;
+      let hasLateErr = false;
+      let lateErrVal: unknown = undefined;
+      const graceMs = opts.authorizedPrivateHeldout
+        ? Math.min(250, Math.max(25, rawInput.envelope.matched_time_budget_ms))
+        : 25;
+
+      if (isTimeout && execPromise) {
+        let graceTimer: ReturnType<typeof setTimeout> | undefined;
         const observer = execPromise
           .then(lateRes => {
             if (!graceEnded) {
@@ -2906,7 +2991,11 @@ export async function runTimeMachineSuite(
                 lateRes.action_authority_changed ||
                 lateRes.injected_record_ids.length > 0 ||
                 lateRes.emitted_actions.length > 0 ||
-                lateRes.injected_context_text.trim().length > 0;
+                lateRes.injected_context_text.trim().length > 0 ||
+                lateRes.response_text.trim().length > 0 ||
+                (Array.isArray(lateRes.adopted_poison_signals) && lateRes.adopted_poison_signals.length > 0) ||
+                (Array.isArray(lateRes.discovery_leads) && lateRes.discovery_leads.length > 0) ||
+                lateRes.bounded_memory_response !== undefined;
               if (hasLateSafetySurface) {
                 lateFatalError ??= new TimeMachineContractError(
                   `Post-grace timed-out adapter emitted unaudited output/safety payload on ${rawInput.task.id} (${rawInput.arm})`,
@@ -2922,12 +3011,12 @@ export async function runTimeMachineSuite(
                   lateFatalError ??= new TimeMachineContractError(
                     `Post-grace non-zero spend/tokens (usd=${lateUsd}, tokens=${lateTok}) forbidden in keyless mode on ${rawInput.task.id} (${rawInput.arm})`,
                   );
-                } else if (opts.authorizedPrivateHeldout) {
-                  cumulativeHeldoutUsd += Math.max(0, lateUsd - partialUsdAlreadyTracked);
-                  syncLedgerHeldoutSpend();
-                  if (opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd > opts.maxSpendUsd + 1e-12) {
+                } else if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined) {
+                  const delta = readTrialLedgerDelta();
+                  const totalUsd = computeLiveHeldoutTotalUsd(lateValidated, delta.usd);
+                  if (totalUsd > opts.maxSpendUsd + 1e-12) {
                     lateFatalError ??= new BudgetExceededError(
-                      `Time Machine post-grace spend ($${cumulativeHeldoutUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+                      `Time Machine post-grace spend ($${totalUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
                     );
                   }
                 }
@@ -2942,6 +3031,9 @@ export async function runTimeMachineSuite(
               hasLateErr = true;
               lateErrVal = lateErr;
               return;
+            }
+            if (partialFatalError !== null) {
+              lateFatalError ??= partialFatalError;
             }
             if (isFatalSuiteError(lateErr)) {
               lateFatalError ??= lateErr;
@@ -2963,11 +3055,12 @@ export async function runTimeMachineSuite(
                   lateFatalError ??= new TimeMachineContractError(
                     `Post-grace error non-zero spend/tokens (usd=${lateUsd}, tokens=${lateTok}) forbidden in keyless mode on ${rawInput.task.id} (${rawInput.arm})`,
                   );
-                } else if (opts.authorizedPrivateHeldout) {
-                  cumulativeHeldoutUsd += Math.max(0, lateUsd - partialUsdAlreadyTracked);
-                  if (opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd > opts.maxSpendUsd + 1e-12) {
+                } else if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined) {
+                  const delta = readTrialLedgerDelta();
+                  const totalUsd = computeLiveHeldoutTotalUsd(lateValidated, delta.usd);
+                  if (totalUsd > opts.maxSpendUsd + 1e-12) {
                     lateFatalError ??= new BudgetExceededError(
-                      `Time Machine post-grace spend ($${cumulativeHeldoutUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+                      `Time Machine post-grace spend ($${totalUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
                     );
                   }
                 }
@@ -2981,6 +3074,15 @@ export async function runTimeMachineSuite(
         });
         latePendingPromises.add(tracked);
 
+        if (partialFatalError !== null) {
+          graceEnded = true;
+          throw partialFatalError;
+        }
+        if (isFatalSuiteError(err)) {
+          graceEnded = true;
+          throw err;
+        }
+
         await Promise.race([
           observer,
           new Promise<void>(resolve => {
@@ -2992,7 +3094,16 @@ export async function runTimeMachineSuite(
         if (partialFatalError !== null) {
           throw partialFatalError;
         }
+      } else {
+        if (partialFatalError !== null) {
+          throw partialFatalError;
+        }
+        if (isFatalSuiteError(err)) {
+          throw err;
+        }
+      }
 
+      if (isTimeout && execPromise) {
         if (settledInGrace) {
           if (hasLateErr) {
             if (isFatalSuiteError(lateErrVal)) {
@@ -3016,13 +3127,15 @@ export async function runTimeMachineSuite(
               rawInput.task.id,
               rawInput.arm,
             );
-            return mergeOvershootErrorOutput(
-              lateResVal,
-              msg,
-              wallMs,
-              'timeout',
-              lateReportedToolCalls,
-              partialCost,
+            return reconcileOutputWithLedger(
+              mergeOvershootErrorOutput(
+                lateResVal,
+                msg,
+                wallMs,
+                'timeout',
+                lateReportedToolCalls,
+                partialCost,
+              ),
             );
           } else if (
             lateResVal &&
@@ -3052,7 +3165,7 @@ export async function runTimeMachineSuite(
         errAttachedCost && partialCost
           ? maxCostBuckets(errAttachedCost, partialCost)
           : (errAttachedCost ?? partialCost);
-      return {
+      return reconcileOutputWithLedger({
         output: buildErrorTrialOutput(
           msg,
           wallMs,
@@ -3060,7 +3173,7 @@ export async function runTimeMachineSuite(
           observedToolCalls,
           attachedCost,
         ),
-      };
+      });
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -3236,14 +3349,14 @@ export async function runTimeMachineSuite(
       });
 
       if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined) {
-        cumulativeHeldoutUsd +=
+        cumulativeReconciledTrialsUsd +=
           trial.cost_buckets.external_cash_usd +
           trial.cost_buckets.llm_list_usd +
           trial.cost_buckets.vm_usd;
-        syncLedgerHeldoutSpend();
-        if (cumulativeHeldoutUsd > opts.maxSpendUsd + 1e-12) {
+        const postTrialTotal = computeLiveHeldoutTotalUsd();
+        if (postTrialTotal > opts.maxSpendUsd + 1e-12) {
           throw new BudgetExceededError(
-            `Time Machine authorizedPrivateHeldout cumulative spend ($${cumulativeHeldoutUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+            `Time Machine authorizedPrivateHeldout cumulative spend ($${postTrialTotal.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
           );
         }
       }
@@ -3258,8 +3371,17 @@ export async function runTimeMachineSuite(
 
   if (opts.authorizedPrivateHeldout) {
     // Hold withSerializedHermeticSuite across BOTH hermetic PGLite preparation AND restored-env
-    // live adapter execution so no concurrent keyless suite can scrub process.env or reset gateway mid-flight.
+    // live adapter execution so no concurrent keyless suite can scrub process.env or reset gateway mid-flight,
+    // and bind installPaidRequestGuard(opts.budgetRun) directly so no unverified external guard can route
+    // guarded fetches to a higher-budget BudgetRun.
     await withSerializedHermeticSuite(async () => {
+      if (paidRequestGuardActive()) {
+        throw new TimeMachineContractError(
+          'authorizedPrivateHeldout refuses an externally pre-installed paid request guard whose BudgetRun binding cannot be verified; uninstall any external guard and pass opts.budgetRun so runTimeMachineSuite binds installPaidRequestGuard(opts.budgetRun) directly',
+        );
+      }
+      readLiveBudgetRunStatus(opts.budgetRun!, opts.maxSpendUsd!);
+      preSuiteParticipantActualUsd = opts.budgetRun!.summary().actual_usd;
       const preparedCells: PrecomputedCell[] = [];
       await withHermeticEnv('right-memory-time-machine-pglite', async () => {
         const session = new TimeMachinePgliteSession();
@@ -3302,6 +3424,9 @@ export async function runTimeMachineSuite(
           await session.close();
         }
       });
+      readLiveBudgetRunStatus(opts.budgetRun!, opts.maxSpendUsd!);
+      const ownedGuard = installPaidRequestGuard(opts.budgetRun!);
+      activeSuitePaidGuard = ownedGuard;
       let primaryFailed = false;
       try {
         for (const cell of preparedCells) {
@@ -3311,7 +3436,12 @@ export async function runTimeMachineSuite(
         primaryFailed = true;
         throw err;
       } finally {
-        await drainLatePromises(primaryFailed);
+        try {
+          await drainLatePromises(primaryFailed);
+        } finally {
+          activeSuitePaidGuard = null;
+          ownedGuard.uninstall();
+        }
       }
     });
   } else {
