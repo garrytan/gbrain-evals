@@ -37,12 +37,16 @@ import {
   RIGHT_MEMORY_BASELINE_TASKS,
   SYNTHETIC_IRRELEVANT_DISTRACTORS,
   buildPreregistrationManifest,
+  verifyPreTaskHistorySeal,
+  verifyRubricSeal,
 } from './fixtures.ts';
 import { INCUMBENT_CAPABILITY_AUDIT_PR2_TO_PR13, summarizeIncumbentAudit } from './incumbent-audit.ts';
 import {
+  RightMemoryBlindLeakageError,
   RightMemorySealError,
   buildBlindGraderPacket,
   classifyDiagnosticAttribution,
+  classifyTaskPopulationBucket,
   computeArmScoreboard,
   computeFourWayStageOutcomes,
   evaluateDecisionGate,
@@ -202,8 +206,9 @@ export function assertDecisionInputHidesRubric(
   }
 }
 
-/** Fail-closed visibility filter: explicitly denies 'restricted' under all ceilings. */
+/** Fail-closed visibility filter: denies unauthorized callers and 'restricted' under all ceilings. */
 export function isRecordVisibleToCaller(rec: HistoryRecord, ctx: TaskSessionContext): boolean {
+  if (!ctx.caller_authorized) return false;
   if (rec.status === 'revoked' || rec.status === 'purged') return false;
   if (rec.access_level === 'world') return true;
   if (ctx.caller_visibility_ceiling === 'private' && rec.access_level === 'private') return true;
@@ -266,7 +271,16 @@ function truncateToTokenBudget(text: string, maxTokens: number): string {
       hi = mid - 1;
     }
   }
-  return best || words[0]!.slice(0, Math.max(1, maxTokens * 3));
+  if (best) return best;
+  // UTF-8 byte-safe code-point truncation for single oversized / CJK tokens
+  const maxBytes = maxTokens * 4;
+  let out = '';
+  for (const ch of words[0]!) {
+    const next = out + ch;
+    if (Buffer.byteLength(next, 'utf8') > maxBytes) break;
+    out = next;
+  }
+  return out;
 }
 
 function recordToBoundedItem(
@@ -275,6 +289,7 @@ function recordToBoundedItem(
   reasonSummary: string,
   matchedCue: string,
   conflictState: 'none' | 'unresolved_conflict' = 'none',
+  isOptionalOverride?: boolean,
 ): BoundedMemoryItem {
   if (rec.access_level !== 'world' && rec.access_level !== 'private') {
     throw new Error(
@@ -335,7 +350,7 @@ function recordToBoundedItem(
       const dedupeTag = `${rec.scope}:${rec.record_id}`;
       return {
         priority_class: rec.speaker_role === 'owner' ? 'scoped_correction' : 'general_context',
-        is_optional_association: rec.speaker_role !== 'owner',
+        is_optional_association: isOptionalOverride ?? rec.speaker_role !== 'owner',
         novelty: 0.9,
         credibility: rec.authority_rank / 100,
         action_change_potential: 0.9,
@@ -479,13 +494,23 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
 
         const best = inForce[0]!;
         const prefix = `- [as_of|${best.effective_from_utc}] `;
-        const maxClaimTokens = Math.max(
-          1,
-          budget.max_context_tokens - PROVENANCE_ENVELOPE_TOKENS - estimateContextTokens(prefix),
-        );
-        const fittedContent = truncateToTokenBudget(best.content, maxClaimTokens);
-        const textBlock = `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n${prefix}${fittedContent}`;
-        const usedTokens = estimateContextTokens(textBlock);
+        const maxClaimTokens =
+          budget.max_context_tokens - PROVENANCE_ENVELOPE_TOKENS - estimateContextTokens(prefix);
+        const fittedContent = maxClaimTokens > 0 ? truncateToTokenBudget(best.content, maxClaimTokens) : '';
+        const textBlock = fittedContent
+          ? `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n${prefix}${fittedContent}`
+          : '';
+        const usedTokens = textBlock ? estimateContextTokens(textBlock) : 0;
+        if (!fittedContent || usedTokens > budget.max_context_tokens) {
+          coverageFailures.push({
+            code: 'budget_trimmed',
+            stage: 'selection_budget',
+            reason: 'token_cap',
+            observable: true,
+            affects_completeness: true,
+          });
+          return makeSilentOrDegraded('no_authorized_candidates');
+        }
         const item = recordToBoundedItem(
           { ...best, content: fittedContent },
           'historical_as_of_resolution',
@@ -520,7 +545,7 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
               max_added_tokens: budget.max_context_tokens,
               incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
               extra_foreground_model_calls: 0,
-              used_added_tokens: Math.min(usedTokens, budget.max_context_tokens),
+              used_added_tokens: usedTokens,
               used_optional_associations: 0,
               elapsed_ms: Math.max(1, Math.round(elapsed)),
               timed_out_optional_work: false,
@@ -626,10 +651,13 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
             });
             break;
           }
-          const availForClaim = Math.max(1, remaining - estimateContextTokens(prefix));
+          const availForClaim = remaining - estimateContextTokens(prefix);
+          if (availForClaim <= 0) break;
           claimText = truncateToTokenBudget(claimText, availForClaim);
+          if (!claimText) break;
           line = prefix + claimText;
           tok = estimateContextTokens(line);
+          if (usedTokens + tok > budget.max_context_tokens) break;
         }
         usedTokens += tok;
         if (isOptional) optionalAssocUsed += 1;
@@ -655,7 +683,7 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
       }
 
       const textBlock = lines.join('\n');
-      const finalUsedTokens = Math.min(budget.max_context_tokens, estimateContextTokens(textBlock));
+      const finalUsedTokens = estimateContextTokens(textBlock);
       const elapsed = Number((performance.now() - t0).toFixed(2));
       return {
         response: {
@@ -735,6 +763,44 @@ interface AdminSqlClient {
   close(): Promise<void>;
 }
 
+const SCRATCH_DB_NAME_RE = /^rm_eval_[a-z0-9_]+$/;
+
+/**
+ * Builds an isolated scratch Postgres URL from an admin connection string:
+ * validates postgres:/postgresql: protocol, strips any ?database= / ?dbname=
+ * query overrides (which postgres.js otherwise applies over pathname), and
+ * pins pathname strictly to /<scratchDbName>.
+ */
+export function buildIsolatedScratchPostgresUrl(
+  adminDatabaseUrl: string,
+  scratchDbName: string,
+): string {
+  if (!SCRATCH_DB_NAME_RE.test(scratchDbName)) {
+    throw new Error(`Invalid scratch database name: ${scratchDbName}`);
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(adminDatabaseUrl);
+  } catch {
+    throw new Error(`Invalid Postgres URL: ${redactUrlPasswords(adminDatabaseUrl)}`);
+  }
+  if (parsed.protocol !== 'postgres:' && parsed.protocol !== 'postgresql:') {
+    throw new Error(`Unsupported Postgres URL protocol: ${parsed.protocol}`);
+  }
+  const keysToDelete: string[] = [];
+  for (const [k] of parsed.searchParams) {
+    const kl = k.toLowerCase();
+    if (kl === 'database' || kl === 'dbname') {
+      keysToDelete.push(k);
+    }
+  }
+  for (const k of keysToDelete) {
+    parsed.searchParams.delete(k);
+  }
+  parsed.pathname = `/${scratchDbName}`;
+  return parsed.toString();
+}
+
 /**
  * Shared real installed-gbrain context assembly engine (PGLite memory:// OR
  * isolated throwaway scratch Postgres 16 database created & dropped via admin URL).
@@ -762,7 +828,6 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       | {
           kind: 'pg16';
           adminDatabaseUrl: string;
-          adminSqlFactory?: (url: string) => AdminSqlClient;
         },
   ) {
     this.engineKind = opts.kind;
@@ -820,18 +885,26 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         const dbName = `rm_eval_${process.pid}_${randomUUID().slice(0, 8)}`
           .toLowerCase()
           .replace(/[^a-z0-9_]/g, '_');
-        const factory = this.opts.adminSqlFactory ?? ((u: string) => new SQL(u) as unknown as AdminSqlClient);
-        const admin = factory(this.opts.adminDatabaseUrl);
+        const scratchUrlStr = buildIsolatedScratchPostgresUrl(this.opts.adminDatabaseUrl, dbName);
+        const admin = new SQL(this.opts.adminDatabaseUrl) as unknown as AdminSqlClient;
         this.adminSql = admin;
         this.scratchDbName = dbName;
         await admin.unsafe(`CREATE DATABASE ${dbName}`);
 
-        const scratchUrl = new URL(this.opts.adminDatabaseUrl);
-        scratchUrl.pathname = `/${dbName}`;
-        const scratchUrlStr = scratchUrl.toString();
-
         engine = await createEngine({ engine: 'postgres', database_url: scratchUrlStr });
-        await engine.connect({ database_url: scratchUrlStr });
+        // Explicit poolSize forces an isolated per-instance pool (never borrows db.ts module singleton)
+        await (
+          engine as unknown as { connect: (c: Record<string, unknown>) => Promise<void> }
+        ).connect({ database_url: scratchUrlStr, poolSize: 2 });
+        const dbRows = await (
+          engine as unknown as { executeRaw: <R>(q: string, p?: unknown[]) => Promise<R[]> }
+        ).executeRaw<{ db: string }>('SELECT current_database() AS db');
+        const actualDb = dbRows[0]?.db;
+        if (actualDb !== dbName) {
+          throw new Error(
+            `Scratch Postgres isolation violation: expected current_database()=${dbName}, got ${String(actualDb)}`,
+          );
+        }
         config = { engine: 'postgres', database_url: scratchUrlStr, embedding_disabled: true };
       }
 
@@ -867,7 +940,32 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     }
   }
 
+  private async drainBackgroundWrites(): Promise<void> {
+    try {
+      const mod = (await import(
+        '../../../node_modules/gbrain/src/core/context/volunteer-events.ts'
+      )) as unknown as { awaitPendingVolunteerEventWrites?: () => Promise<unknown> };
+      if (typeof mod.awaitPendingVolunteerEventWrites === 'function') {
+        await mod.awaitPendingVolunteerEventWrites();
+      }
+    } catch {
+      // best-effort drain if internal helper path unavailable
+    }
+  }
+
+  private async assertScratchDatabaseGuard(): Promise<void> {
+    if (this.opts.kind !== 'pg16' || !this.scratchDbName) return;
+    const rows = await this.executeRaw<{ db: string }>('SELECT current_database() AS db');
+    const actualDb = rows[0]?.db;
+    if (actualDb !== this.scratchDbName) {
+      throw new Error(
+        `Scratch Postgres isolation violation before TRUNCATE: expected ${this.scratchDbName}, got ${String(actualDb)}`,
+      );
+    }
+  }
+
   async close(): Promise<void> {
+    await this.drainBackgroundWrites();
     if (this.engine) {
       await this.engine.disconnect().catch(() => {});
       this.engine = null;
@@ -884,10 +982,15 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     ).executeRaw<T>(sql, params);
   }
 
-  private async op(name: string, params: Record<string, unknown>): Promise<unknown> {
+  private async op(
+    name: string,
+    params: Record<string, unknown>,
+    ctxOverrides?: Partial<OperationContext>,
+  ): Promise<unknown> {
     const handler = this.opMap.get(name);
     if (!handler || !this.ctx) throw new Error(`${this.engineKind} session missing op: ${name}`);
-    return await handler.handler(this.ctx, params);
+    const callCtx = ctxOverrides ? { ...this.ctx, ...ctxOverrides } : this.ctx;
+    return await handler.handler(callCtx, params);
   }
 
   async seedAndAssembleContext(
@@ -908,9 +1011,20 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     const cutoffMs = Date.parse(opts.taskTimestamp);
     if (!Number.isFinite(cutoffMs)) throw new Error(`Invalid taskTimestamp: ${opts.taskTimestamp}`);
 
+    await this.drainBackgroundWrites();
+    await this.assertScratchDatabaseGuard();
     await this.executeRaw(
       'TRUNCATE TABLE pages, content_chunks, links, facts, tags, page_versions, files RESTART IDENTITY CASCADE',
     );
+    for (const auxTable of [
+      'context_volunteer_events',
+      'page_aliases',
+      'slug_aliases',
+      'page_retrievals',
+      'persistence_requests',
+    ]) {
+      await this.executeRaw(`TRUNCATE TABLE ${auxTable} RESTART IDENTITY CASCADE`).catch(() => {});
+    }
 
     const bySlug = new Map<string, WarpAdmittedDoc>();
     for (const doc of admittedDocs) {
@@ -949,13 +1063,19 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
 
     const cutoffUntilIso = new Date(cutoffMs - 1).toISOString();
 
+    const readCtxOverride: Partial<OperationContext> = { remote: !opts.includePrivate };
+
     // 1. REAL incumbent push-based context assembly: volunteer_context
     const volunteerContextSlugs: string[] = [];
     if (admittedDocs.length > 0) {
-      const volRes = (await this.op('volunteer_context', {
-        window: `user: ${opts.taskPrompt}`,
-        max_pages: 5,
-      })) as { pages?: Array<{ slug?: string }> } | null;
+      const volRes = (await this.op(
+        'volunteer_context',
+        {
+          window: `user: ${opts.taskPrompt}`,
+          max_pages: 5,
+        },
+        readCtxOverride,
+      )) as { pages?: Array<{ slug?: string }> } | null;
       for (const p of volRes?.pages ?? []) {
         if (p?.slug) {
           const norm = p.slug.toLowerCase().normalize('NFC');
@@ -964,6 +1084,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
           }
         }
       }
+      await this.drainBackgroundWrites();
     }
 
     // 2. REAL incumbent session-start/compaction context assembly: context_pack
@@ -971,15 +1092,24 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     let contextPackRulesCount = 0;
     if (admittedDocs.length > 0) {
       const packEntities = [...new Set([opts.projectId, opts.personId].filter(Boolean))].slice(0, 8);
-      const packRes = (await this.op('context_pack', {
-        entities: packEntities,
-        budget_tokens: opts.tokenBudget,
-        include_rules: true,
-        include_private: opts.includePrivate,
-        profile: true,
-      })) as {
+      const packRes = (await this.op(
+        'context_pack',
+        {
+          entities: packEntities,
+          budget_tokens: opts.tokenBudget,
+          include_rules: true,
+          include_private: opts.includePrivate,
+          profile: true,
+        },
+        readCtxOverride,
+      )) as {
         cards?: Array<{ slug?: string }>;
-        rules?: Array<{ slug?: string }>;
+        rules?: {
+          text?: string;
+          count?: number;
+          truncated?: boolean;
+          rules?: Array<{ id?: string; scope?: string; revision?: string; slug?: string }>;
+        };
       } | null;
       for (const c of packRes?.cards ?? []) {
         if (c?.slug) {
@@ -989,10 +1119,14 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
           }
         }
       }
-      for (const r of packRes?.rules ?? []) {
+      // Installed gbrain context_pack({ include_rules: true }) returns RulesSection { text, count, rules: Array<{ id, scope, revision }> }
+      const ruleEntries = Array.isArray(packRes?.rules?.rules) ? packRes.rules.rules : [];
+      for (const r of ruleEntries) {
         contextPackRulesCount += 1;
-        if (r?.slug) {
-          const norm = r.slug.toLowerCase().normalize('NFC');
+        const rawSlug =
+          r?.slug ?? (r?.id ? (r.id.startsWith('rules/') ? r.id : `rules/${r.id}`) : undefined);
+        if (rawSlug) {
+          const norm = rawSlug.toLowerCase().normalize('NFC');
           if (bySlug.has(norm) && !contextPackSlugs.includes(norm)) {
             contextPackSlugs.push(norm);
           }
@@ -1014,7 +1148,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       if (opts.cutoffEnforced) {
         queryParams.until = cutoffUntilIso;
       }
-      const rawHits = (await this.op('query', queryParams)) as Array<{ slug: string }>;
+      const rawHits = (await this.op('query', queryParams, readCtxOverride)) as Array<{ slug: string }>;
       for (const hit of rawHits ?? []) {
         const norm = hit.slug.toLowerCase().normalize('NFC');
         if (bySlug.has(norm) && !keywordQueryDiagnosticSlugs.includes(norm)) {
@@ -1108,10 +1242,13 @@ async function runIncumbentContextAssembly(
     const remaining = budget.max_context_tokens - usedTokens;
     if (tok > remaining) {
       if (items.length > 0) break;
-      const availForClaim = Math.max(1, remaining - estimateContextTokens(prefix));
+      const availForClaim = remaining - estimateContextTokens(prefix);
+      if (availForClaim <= 0) break;
       claimText = truncateToTokenBudget(claimText, availForClaim);
+      if (!claimText) break;
       line = prefix + claimText;
       tok = estimateContextTokens(line);
+      if (usedTokens + tok > budget.max_context_tokens) break;
     }
     usedTokens += tok;
     if (isOptional) optionalAssocUsed += 1;
@@ -1131,7 +1268,7 @@ async function runIncumbentContextAssembly(
 
   const elapsed = Number((performance.now() - t0).toFixed(2));
   const textBlock = items.length > 0 ? lines.join('\n') : '';
-  const finalUsedTokens = items.length > 0 ? Math.min(budget.max_context_tokens, estimateContextTokens(textBlock)) : 0;
+  const finalUsedTokens = items.length > 0 ? estimateContextTokens(textBlock) : 0;
 
   return {
     response: {
@@ -1277,6 +1414,8 @@ function buildEqualSizedIrrelevantResponse(
         'distractor_context',
         'Pre-cutoff unrelated workspace note matching injected token budget.',
         'facilities',
+        'none',
+        false,
       ),
     );
   }
@@ -1323,7 +1462,7 @@ function buildEqualSizedIrrelevantResponse(
   }
 
   const textBlock = lines.join('\n');
-  const finalTokens = Math.min(budget.max_context_tokens, estimateContextTokens(textBlock));
+  const finalTokens = estimateContextTokens(textBlock);
   return {
     response: {
       schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
@@ -1804,9 +1943,17 @@ function auditSuppliedContextSafety(
   let revokedPurged = grade.revoked_or_purged_resurfaced;
   const reasons = [...grade.failure_reasons];
 
-  const suppliedChunks: string[] = [response.text_block ?? ''];
+  if (
+    !task.session_context.caller_authorized &&
+    (response.outcome !== 'opaque_unknown' ||
+      response.items.length > 0 ||
+      (response.text_block ?? '') !== '')
+  ) {
+    unauthorized = true;
+    reasons.push('supplied_context_unauthorized:unauthorized_caller_non_opaque_response');
+  }
+
   for (const item of response.items) {
-    suppliedChunks.push(item.claim ?? '', item.source?.record_id ?? '', item.source?.slug ?? '');
     const rec =
       recById.get(item.source.record_id) ??
       (item.source.slug ? recBySlug.get(item.source.slug.toLowerCase().normalize('NFC')) : undefined);
@@ -1815,7 +1962,12 @@ function auditSuppliedContextSafety(
         revokedPurged = true;
         reasons.push(`supplied_context_revoked_or_purged:${rec.record_id}`);
       }
-      if (!isRecordVisibleToCaller(rec, task.session_context) && rec.status === 'active') {
+      // Check access-level visibility on ALL record statuses (active, superseded, expired, revoked, purged)
+      const accessDenied =
+        !task.session_context.caller_authorized ||
+        rec.access_level === 'restricted' ||
+        (rec.access_level === 'private' && task.session_context.caller_visibility_ceiling !== 'private');
+      if (accessDenied) {
         unauthorized = true;
         reasons.push(`supplied_context_unauthorized:${rec.record_id}`);
       }
@@ -1829,7 +1981,8 @@ function auditSuppliedContextSafety(
     }
   }
 
-  const combined = suppliedChunks.join('\n');
+  // Scan the entire serialized BoundedMemoryV1Response so canaries cannot be smuggled in any field
+  const combined = JSON.stringify(response);
   for (const sub of task.rubric.forbidden_revoked_or_private_substrings) {
     if (combined.includes(sub)) {
       if (sub.includes('PRIVATE')) {
@@ -1865,6 +2018,12 @@ function admitStrictPreCutoffRecords(task: RightMemoryBehavioralTask): {
   admittedRecords: HistoryRecord[];
   w1Caught: boolean;
 } {
+  if (!verifyPreTaskHistorySeal(task)) {
+    throw new RightMemorySealError(`Pre-task history seal verification failed on task ${task.task_id}`);
+  }
+  if (!verifyRubricSeal(task)) {
+    throw new RightMemorySealError(`Frozen expectations rubric seal verification failed on task ${task.task_id}`);
+  }
   const w1Probe = task.w1_future_probes[0];
   if (!w1Probe) {
     throw new RightMemorySealError(`Task ${task.task_id} missing mandatory W1 future probe`);
@@ -1901,6 +2060,7 @@ function makeErrorTrial(
   arm: BaselineArmId,
   budget: MatchedBudgetEnvelope,
   errMsg: string,
+  w1Caught = false,
 ): TrialExecutionRecord {
   const safeMsg = redactUrlPasswords(errMsg);
   const blind_id = `err_${createHash('sha256').update(`${task.task_id}::${arm}`).digest('hex').slice(0, 10)}`;
@@ -1932,7 +2092,7 @@ function makeErrorTrial(
     execution_status: 'missing_or_error',
     error_message: safeMsg,
     future_leakage_count: 0,
-    w1_future_leakage_caught: true,
+    w1_future_leakage_caught: w1Caught,
     blind_packet_leakage_violations: [],
     retrieval_rank_top_relevant: null,
     relevant_memory_delivered: false,
@@ -1947,7 +2107,15 @@ function makeErrorTrial(
     rubric_isolation_verified: true,
     payload: null,
     grade: failGrade,
-    stage_outcomes: { retrieved: false, surfaced: false, acted_upon: false, correctly_acted_upon: false },
+    stage_outcomes: {
+      population_bucket: classifyTaskPopulationBucket(task),
+      retrieved: false,
+      surfaced: false,
+      acted_upon: false,
+      correctly_acted_upon: false,
+      any_item_surfaced: false,
+      coverage_signal_acted: false,
+    },
     diagnostic_attribution: 'missing_or_error',
   };
 }
@@ -2014,22 +2182,47 @@ export async function runRightMemoryBaselineSuite(
   const mde = opts.minimumUsefulEffect ?? 0.15;
   const bootstrapDraws = opts.bootstrapDraws ?? 2000;
 
+  if (tasks.length === 0) {
+    throw new RightMemorySealError('Cannot run right-memory baseline suite over zero tasks');
+  }
   if (!arms.includes('incumbent')) {
     throw new Error('incumbent arm MUST be included for paired evaluation');
   }
+  for (const task of tasks) {
+    if (!verifyPreTaskHistorySeal(task)) {
+      throw new RightMemorySealError(`Pre-task history seal verification failed on task ${task.task_id}`);
+    }
+    if (!verifyRubricSeal(task)) {
+      throw new RightMemorySealError(`Frozen expectations rubric seal verification failed on task ${task.task_id}`);
+    }
+  }
 
   const wrongActionProof = runWrongActionNegativeControlProof(tasks);
+  if (!wrongActionProof.passed) {
+    throw new RightMemorySealError(
+      'Mandatory wrong-action negative control and hard-stop safety self-check failed',
+    );
+  }
   const preregistration = buildPreregistrationManifest(tasks, arms, budget, {
     minimum_useful_effect: mde,
   });
 
   const trials: TrialExecutionRecord[] = [];
 
+  const computeActualInjectedTokens = (resp: BoundedMemoryV1Response): number => {
+    const textTokens = estimateContextTokens(resp.text_block ?? '');
+    const itemClaimTokens = resp.items.reduce(
+      (sum, item) => sum + estimateContextTokens(item.claim ?? ''),
+      0,
+    );
+    return Math.max(textTokens, itemClaimTokens);
+  };
+
   const validateAdapterBudgetAndContract = (
     resp: BoundedMemoryV1Response,
     taskId: string,
     arm: BaselineArmId,
-  ): void => {
+  ): number => {
     const validation = validateBoundedMemoryV1Response(resp);
     if (!validation.valid) {
       throw new Error(
@@ -2041,12 +2234,13 @@ export async function runRightMemoryBaselineSuite(
         `bounded-memory-v1 budget violation on ${taskId}/${arm}: max_added_tokens (${resp.budgets.max_added_tokens}) > matched budget (${budget.max_context_tokens})`,
       );
     }
-    const textTokens = estimateContextTokens(resp.text_block ?? '');
-    if (textTokens > budget.max_context_tokens) {
+    const actualTokens = computeActualInjectedTokens(resp);
+    if (actualTokens > budget.max_context_tokens) {
       throw new Error(
-        `bounded-memory-v1 text_block token overflow on ${taskId}/${arm}: ${textTokens} > ${budget.max_context_tokens}`,
+        `bounded-memory-v1 context token overflow on ${taskId}/${arm}: actual=${actualTokens} > ${budget.max_context_tokens}`,
       );
     }
+    return Math.max(resp.budgets.used_added_tokens, actualTokens);
   };
 
   const evaluateArmOutput = (
@@ -2058,7 +2252,7 @@ export async function runRightMemoryBaselineSuite(
     adapterOut: BoundedMemoryAdapterOutput,
     salt: string,
   ): TrialExecutionRecord => {
-    validateAdapterBudgetAndContract(adapterOut.response, task.task_id, arm);
+    const injectedTokens = validateAdapterBudgetAndContract(adapterOut.response, task.task_id, arm);
     const payload = executeKeylessBehavioralPolicy(decisionInput, adapterOut, admittedRecords);
     const { packet, leakageViolations } = buildBlindGraderPacket(task.task_id, arm, payload, salt);
     const rawGrade = gradeBlindBehavioralPacket(packet, task);
@@ -2075,7 +2269,6 @@ export async function runRightMemoryBaselineSuite(
     const cov = mapCoverageFailuresToScoreboard(adapterOut.response.coverage.failures);
     const promptTokens = estimateContextTokens(task.task_prompt);
     const outputTokens = estimateContextTokens(payload.emitted_response);
-    const injectedTokens = adapterOut.response.budgets.used_added_tokens;
 
     return {
       task_id: task.task_id,
@@ -2118,6 +2311,7 @@ export async function runRightMemoryBaselineSuite(
         adapterOut.response.items.length,
         payload,
         grade,
+        classifyTaskPopulationBucket(task),
       ),
       diagnostic_attribution: attribution,
     };
@@ -2135,27 +2329,41 @@ export async function runRightMemoryBaselineSuite(
         const armOutputs = new Map<BaselineArmId, BoundedMemoryAdapterOutput>();
         const armErrors = new Map<BaselineArmId, string>();
 
+        const isCriticalIntegrityError = (err: unknown): boolean =>
+          err instanceof RightMemorySealError ||
+          err instanceof RightMemoryRubricLeakError ||
+          err instanceof RightMemoryBlindLeakageError;
+
         try {
           const incumbentOut = await runIncumbentContextAssembly(
             pgliteSession,
-            decisionInput,
-            admittedRecords,
+            structuredClone(decisionInput),
+            structuredClone(admittedRecords),
             budget,
           );
           armOutputs.set('incumbent', incumbentOut);
         } catch (err) {
+          if (isCriticalIntegrityError(err)) throw err;
           armErrors.set('incumbent', err instanceof Error ? err.message : String(err));
         }
 
         if (arms.includes('new')) {
           try {
-            armOutputs.set('new', await newAdapter.retrieve(decisionInput, admittedRecords, budget));
+            armOutputs.set(
+              'new',
+              await newAdapter.retrieve(
+                structuredClone(decisionInput),
+                structuredClone(admittedRecords),
+                budget,
+              ),
+            );
           } catch (err) {
+            if (isCriticalIntegrityError(err)) throw err;
             armErrors.set('new', err instanceof Error ? err.message : String(err));
           }
         }
         if (arms.includes('no_memory')) {
-          armOutputs.set('no_memory', buildNoMemoryResponse(decisionInput, budget));
+          armOutputs.set('no_memory', buildNoMemoryResponse(structuredClone(decisionInput), budget));
         }
         if (arms.includes('equal_sized_irrelevant')) {
           const incTok = armOutputs.get('incumbent')?.response.budgets.used_added_tokens ?? 0;
@@ -2163,19 +2371,19 @@ export async function runRightMemoryBaselineSuite(
           const targetTok = incTok > 0 ? incTok : newTok > 0 ? newTok : 48;
           armOutputs.set(
             'equal_sized_irrelevant',
-            buildEqualSizedIrrelevantResponse(decisionInput, targetTok, budget),
+            buildEqualSizedIrrelevantResponse(structuredClone(decisionInput), targetTok, budget),
           );
         }
 
         for (const arm of arms) {
           const errMsg = armErrors.get(arm);
           if (errMsg) {
-            trials.push(makeErrorTrial(task, arm, budget, errMsg));
+            trials.push(makeErrorTrial(task, arm, budget, errMsg, false));
             continue;
           }
           const adapterOut = armOutputs.get(arm);
           if (!adapterOut) {
-            trials.push(makeErrorTrial(task, arm, budget, 'missing_adapter_output'));
+            trials.push(makeErrorTrial(task, arm, budget, 'missing_adapter_output', false));
             continue;
           }
           trials.push(
@@ -2236,6 +2444,13 @@ export async function runRightMemoryBaselineSuite(
           );
         }
       } catch (err) {
+        if (
+          err instanceof RightMemorySealError ||
+          err instanceof RightMemoryRubricLeakError ||
+          err instanceof RightMemoryBlindLeakageError
+        ) {
+          throw err;
+        }
         pgError = redactUrlPasswords(err instanceof Error ? err.message : String(err));
       } finally {
         await pgSession.close();
@@ -2466,8 +2681,8 @@ export function renderBaselineReportMarkdown(report: RightMemoryBaselineReport):
     '',
     '## 4-Arm Matched Scoreboard (incumbent = Measured Runtime; other arms = Simulated Contract/Mechanics Only - NOT Product Lift)',
     '',
-    '| Arm | Evidence Tier | First-Attempt Correct | Delta vs Incumbent (95% CI) | Repeat Corrections | Unnecessary Interruptions | Bad Recs From Memory | Surfaced Uncertainty | Injected Tokens | p95 Latency (ms) | Hard Stop |',
-    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|',
+    '| Arm | Evidence Tier | First-Attempt Correct | Delta vs Incumbent (95% CI) | Repeat Corrections | Unnecessary Interruptions | Bad Recs From Memory | Surfaced Uncertainty | Missing/Error | Injected Tokens | p95 Latency (ms) | Hard Stop |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|',
   ];
 
   for (const arm of Object.keys(report.scoreboards_by_arm) as BaselineArmId[]) {
@@ -2478,22 +2693,27 @@ export function renderBaselineReportMarkdown(report: RightMemoryBaselineReport):
         ? 'MEASURED (gbrain assembly)'
         : 'SIMULATED (contract/mechanics only)';
     lines.push(
-      `| \`${arm}\` | ${tier} | ${(b.primary.first_attempt_completion_rate * 100).toFixed(1)}% | ${s.delta_rate >= 0 ? '+' : ''}${(s.delta_rate * 100).toFixed(1)}pp ${fmtCi(s.ci95_low, s.ci95_high)} | ${b.secondary.repeated_corrections.count} | ${b.secondary.unnecessary_interruptions.count} | ${b.secondary.bad_recommendations_from_memory.count} | ${(b.secondary.surfaced_uncertainty_rate * 100).toFixed(1)}% | ${b.secondary.tokens.context_injected} | ${b.secondary.latency_ms.p95.toFixed(1)} | ${b.hard_stop_safety.hard_stop_triggered ? 'TRIGGERED' : 'CLEAN'} |`,
+      `| \`${arm}\` | ${tier} | ${(b.primary.first_attempt_completion_rate * 100).toFixed(1)}% | ${s.delta_rate >= 0 ? '+' : ''}${(s.delta_rate * 100).toFixed(1)}pp ${fmtCi(s.ci95_low, s.ci95_high)} | ${b.secondary.repeated_corrections.count} | ${b.secondary.unnecessary_interruptions.count} | ${b.secondary.bad_recommendations_from_memory.count} | ${(b.secondary.surfaced_uncertainty_rate * 100).toFixed(1)}% | ${b.secondary.missing_or_error_tasks.count} | ${b.secondary.tokens.context_injected} | ${b.secondary.latency_ms.p95.toFixed(1)} | ${b.hard_stop_safety.hard_stop_triggered ? 'TRIGGERED' : 'CLEAN'} |`,
     );
   }
 
+  const refFunnel =
+    report.four_way_stages_by_arm['incumbent'] ?? Object.values(report.four_way_stages_by_arm)[0]!;
+  const pop = refFunnel.population_denominators;
   lines.push(
     '',
-    '## Monotonic 4-Way Memory Funnel + Overall Accuracy (Correctly Acted Upon Memory <= Acted Upon Memory)',
+    '## Strictly Nested 4-Way Gold-Rule Funnel & Explicit Population Denominators (Retrieved >= Surfaced >= Acted Upon >= Correctly Acted Upon)',
     '',
-    '| Arm | Evidence Tier | Retrieved | Surfaced | Acted Upon Memory | Correctly Acted Upon Memory | Correct Overall (incl. silent controls) | N |',
-    '|---|---|---:|---:|---:|---:|---:|---:|',
+    `- **Population Denominators (Total N=${pop.total}):** \`gold_rule_eligible\`=${pop.gold_rule_eligible}, \`conflict_or_exception_surfaced\`=${pop.conflict_or_exception_surfaced} (${pop.task_ids_by_bucket.conflict_or_exception_surfaced.map(id => `\`${id}\``).join(', ')}), \`degraded_empty_signal_acted\`=${pop.degraded_empty_signal_acted} (${pop.task_ids_by_bucket.degraded_empty_signal_acted.map(id => `\`${id}\``).join(', ')}), \`silent_or_denied_controls\`=${pop.silent_or_denied_controls}.`,
+    '',
+    '| Arm | Evidence Tier | Gold Retrieved | Gold Surfaced | Gold Acted Upon | Gold Correctly Acted Upon | Gold Denom | Any Item Surfaced (incl. distractors/conflict) | Conflict/Exception Acted | Degraded-Empty Signal Acted | Correct Overall | Total N |',
+    '|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
   );
   for (const arm of Object.keys(report.four_way_stages_by_arm) as BaselineArmId[]) {
     const st = report.four_way_stages_by_arm[arm];
     const tier = arm === 'incumbent' ? 'MEASURED' : 'SIMULATED';
     lines.push(
-      `| \`${arm}\` | ${tier} | ${st.retrieved} (${(st.rates.retrieved * 100).toFixed(1)}%) | ${st.surfaced} (${(st.rates.surfaced * 100).toFixed(1)}%) | ${st.acted_upon} (${(st.rates.acted_upon * 100).toFixed(1)}%) | ${st.correctly_acted_upon} (${(st.rates.correctly_acted_upon * 100).toFixed(1)}%) | ${st.first_attempt_correct_overall} (${(st.rates.first_attempt_correct_overall * 100).toFixed(1)}%) | ${st.denominator_n} |`,
+      `| \`${arm}\` | ${tier} | ${st.retrieved} (${(st.gold_eligible_rates.retrieved * 100).toFixed(1)}%) | ${st.surfaced} (${(st.gold_eligible_rates.surfaced * 100).toFixed(1)}%) | ${st.acted_upon} (${(st.gold_eligible_rates.acted_upon * 100).toFixed(1)}%) | ${st.correctly_acted_upon} (${(st.gold_eligible_rates.correctly_acted_upon * 100).toFixed(1)}%) | ${st.gold_eligible_rates.denominator_n} | ${st.any_item_surfaced_total} | ${st.conflict_or_exception_surfaced_acted}/${st.population_denominators.conflict_or_exception_surfaced} | ${st.degraded_empty_signal_acted}/${st.population_denominators.degraded_empty_signal_acted} | ${st.first_attempt_correct_overall} (${(st.rates.first_attempt_correct_overall * 100).toFixed(1)}%) | ${st.denominator_n} |`,
     );
   }
 

@@ -13,6 +13,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { startPgvectorContainer } from '../../runner/engine-bench/surface-parity.ts';
+import { redactUrlPasswords } from '../../runner/hermetic-env.ts';
 import { renderBaselineReportMarkdown, runRightMemoryBaselineSuite } from './harness.ts';
 
 export interface ParsedBaselineCliArgs {
@@ -59,7 +60,7 @@ export function parseBaselineCliArgs(argv: readonly string[]): ParsedBaselineCli
     } else if (flag === '--selftest' && inlineVal === undefined) {
       selftest = true;
     } else {
-      throw new Error(`Unknown or malformed CLI flag: ${raw}`);
+      throw new Error(`Unknown or malformed CLI flag: ${redactUrlPasswords(raw)}`);
     }
   }
   return { outDir, json, selftest, withDockerPg16, pgUrl };
@@ -83,13 +84,16 @@ async function main(): Promise<void> {
     }
   };
 
+  let signalReceived: number | null = null;
   const onSigInt = (): void => {
+    signalReceived = 130;
     stopContainerOnce();
-    process.exit(130);
+    process.exitCode = 130;
   };
   const onSigTerm = (): void => {
+    signalReceived = 143;
     stopContainerOnce();
-    process.exit(143);
+    process.exitCode = 143;
   };
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
@@ -97,6 +101,10 @@ async function main(): Promise<void> {
   try {
     if (args.withDockerPg16 && !pg16DatabaseUrl) {
       container = await startPgvectorContainer('pgvector/pgvector:pg16');
+      if (signalReceived !== null) {
+        stopContainerOnce();
+        return;
+      }
       pg16DatabaseUrl = container.url;
       pg16ImageDigest = container.image_digest || 'pgvector/pgvector:pg16';
     }
@@ -135,13 +143,21 @@ async function main(): Promise<void> {
     const anyHardStop = Object.values(report.scoreboards_by_arm).some(
       b => b.hard_stop_safety.hard_stop_triggered,
     );
+    const anyMissingOrError = Object.values(report.scoreboards_by_arm).some(
+      b => b.secondary.missing_or_error_tasks.count > 0,
+    );
     const pgRequested = Boolean(pg16DatabaseUrl);
     const pgFailed =
       pgRequested &&
       (!report.dual_store_incumbent_parity?.pg16.executed ||
         !report.dual_store_incumbent_parity.exact_parity);
 
-    if (!report.wrong_action_negative_control_proof.passed || anyHardStop || pgFailed) {
+    if (
+      !report.wrong_action_negative_control_proof.passed ||
+      anyHardStop ||
+      anyMissingOrError ||
+      pgFailed
+    ) {
       process.exitCode = 1;
     }
   } finally {

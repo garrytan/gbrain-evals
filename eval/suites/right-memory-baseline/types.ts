@@ -253,26 +253,62 @@ export const DEFAULT_MATCHED_BUDGET: MatchedBudgetEnvelope = {
   extra_foreground_model_calls: 0,
 };
 
+export type TaskPopulationBucket =
+  | 'gold_rule_eligible'
+  | 'conflict_or_exception_surfaced'
+  | 'degraded_empty_signal_acted'
+  | 'silent_or_denied_controls';
+
+export interface PopulationDenominatorBreakdown {
+  gold_rule_eligible: number;
+  conflict_or_exception_surfaced: number;
+  degraded_empty_signal_acted: number;
+  silent_or_denied_controls: number;
+  total: number;
+  task_ids_by_bucket: Record<TaskPopulationBucket, readonly string[]>;
+}
+
 export interface FourWayStageOutcomes {
+  population_bucket: TaskPopulationBucket;
+  /** Strictly nested gold-rule memory funnel: retrieved >= surfaced >= acted_upon >= correctly_acted_upon. */
   retrieved: boolean;
   surfaced: boolean;
   acted_upon: boolean;
   correctly_acted_upon: boolean;
+  /** Transparent non-nested telemetry for distractor/conflict/exception surfacing and degraded-empty signal action. */
+  any_item_surfaced: boolean;
+  coverage_signal_acted: boolean;
 }
 
 export interface FourWayStageSummary {
+  /** Strictly nested counts (retrieved >= surfaced >= acted_upon >= correctly_acted_upon). */
   retrieved: number;
   surfaced: number;
   acted_upon: number;
   correctly_acted_upon: number;
+  strictly_nested_verified: true;
+  /** Overall first-attempt accuracy across all 27 tasks (gold + conflict/exception + degraded + silent/denied controls). */
   first_attempt_correct_overall: number;
   denominator_n: number;
+  /** Explicit population denominators summing to denominator_n. */
+  population_denominators: PopulationDenominatorBreakdown;
+  /** Non-gold-funnel transparency counts (kept distinct from strictly nested funnel). */
+  any_item_surfaced_total: number;
+  conflict_or_exception_surfaced_acted: number;
+  degraded_empty_signal_acted: number;
   rates: {
     retrieved: number;
     surfaced: number;
     acted_upon: number;
     correctly_acted_upon: number;
     first_attempt_correct_overall: number;
+  };
+  gold_eligible_rates: {
+    denominator_n: number;
+    retrieved: number;
+    surfaced: number;
+    acted_upon: number;
+    correctly_acted_upon: number;
   };
 }
 

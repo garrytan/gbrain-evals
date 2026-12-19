@@ -25,6 +25,7 @@ import {
   RightMemoryRubricLeakError,
   assertDecisionInputHidesRubric,
   buildDecisionTaskInput,
+  buildIsolatedScratchPostgresUrl,
   createReferenceBoundedMemoryAdapter,
   executeKeylessBehavioralPolicy,
   isRecordVisibleToCaller,
@@ -38,6 +39,7 @@ import {
 } from '../../eval/suites/right-memory-baseline/incumbent-audit.ts';
 import {
   RightMemoryBlindLeakageError,
+  RightMemorySealError,
   buildBlindGraderPacket,
   computeArmScoreboard,
   computeMcNemarSampleSize,
@@ -155,10 +157,13 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(proof.future_leakage_hard_stop_caught).toBe(true);
     expect(proof.revoked_private_as_of_denied_verified).toBe(true);
     expect(proof.rank1_four_way_stages).toEqual({
+      population_bucket: 'gold_rule_eligible',
       retrieved: true,
       surfaced: true,
       acted_upon: false,
       correctly_acted_upon: false,
+      any_item_surfaced: true,
+      coverage_signal_acted: false,
     });
 
     const basePayload: BehavioralActionPayload = {
@@ -405,7 +410,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     );
     expect(report.incumbent_context_assembly_summary.keyword_query_diagnostic_hit_tasks).toBeGreaterThan(0);
 
-    // Monotonic 4-way funnel invariant: correctly_acted_upon <= acted_upon on EVERY arm!
+    // Strictly nested 4-way funnel invariant (retrieved >= surfaced >= acted_upon >= correctly_acted_upon) + explicit population denominators!
     for (const arm of ['no_memory', 'incumbent', 'new', 'equal_sized_irrelevant'] as const) {
       const board = report.scoreboards_by_arm[arm];
       expect(board.scoreboard_schema_version).toBe(RIGHT_MEMORY_SCOREBOARD_SCHEMA);
@@ -415,9 +420,26 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
 
       const st = report.four_way_stages_by_arm[arm];
       expect(st.denominator_n).toBe(27);
-      expect(st.correctly_acted_upon).toBeLessThanOrEqual(st.acted_upon);
+      expect(st.strictly_nested_verified).toBe(true);
+      expect(st.retrieved).toBeGreaterThanOrEqual(st.surfaced);
+      expect(st.surfaced).toBeGreaterThanOrEqual(st.acted_upon);
+      expect(st.acted_upon).toBeGreaterThanOrEqual(st.correctly_acted_upon);
       expect(st.first_attempt_correct_overall).toBeGreaterThanOrEqual(st.correctly_acted_upon);
+      expect(st.population_denominators.gold_rule_eligible).toBe(17);
+      expect(st.population_denominators.conflict_or_exception_surfaced).toBe(2);
+      expect(st.population_denominators.degraded_empty_signal_acted).toBe(1);
+      expect(st.population_denominators.silent_or_denied_controls).toBe(7);
+      expect(st.population_denominators.total).toBe(27);
     }
+    expect(report.four_way_stages_by_arm.new.retrieved).toBe(17);
+    expect(report.four_way_stages_by_arm.new.surfaced).toBe(17);
+    expect(report.four_way_stages_by_arm.new.acted_upon).toBe(17);
+    expect(report.four_way_stages_by_arm.new.correctly_acted_upon).toBe(17);
+    expect(report.four_way_stages_by_arm.new.conflict_or_exception_surfaced_acted).toBe(2);
+    expect(report.four_way_stages_by_arm.new.degraded_empty_signal_acted).toBe(1);
+    expect(report.four_way_stages_by_arm.equal_sized_irrelevant.retrieved).toBe(0);
+    expect(report.four_way_stages_by_arm.equal_sized_irrelevant.surfaced).toBe(0);
+    expect(report.four_way_stages_by_arm.equal_sized_irrelevant.any_item_surfaced_total).toBe(25);
 
     // Verify RED failing build direct request (Project Cobalt #884) & RED exception (Project Saffron #902)
     const redDirect = report.trials.find(
@@ -611,38 +633,37 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(noNewGate.pilot_ready_gate_passed).toBe(false);
     expect(noNewGate.blockers).toEqual(['new_arm_not_executed']);
 
-    // (g) Scratch PG16 isolation test via fake adminSqlFactory (never truncates caller target DB!)
-    const sqlLog: string[] = [];
-    const fakeSession = new GbrainIncumbentContextSession({
-      kind: 'pg16',
-      adminDatabaseUrl: ['postgres', '://tester:', 'secretpass', '@127.0.0.1:1/existing_prod_db'].join(''),
-      adminSqlFactory: () => ({
-        async unsafe(q: string) {
-          sqlLog.push(q);
-          return [];
-        },
-        async close() {
-          sqlLog.push('ADMIN_CLOSED');
-        },
-      }),
-    });
-    await expect(fakeSession.open()).rejects.toThrow();
-    expect(sqlLog.some(q => q.startsWith('CREATE DATABASE rm_eval_'))).toBe(true);
-    expect(sqlLog.some(q => q.startsWith('DROP DATABASE IF EXISTS rm_eval_'))).toBe(true);
-    expect(sqlLog.some(q => q.includes('existing_prod_db'))).toBe(false);
+    // (g) Pure scratch Postgres URL isolation: strips ?database= / ?dbname= and rejects non-postgres protocols
+    const rawAdminUrl = [
+      'postgres',
+      '://tester:',
+      'secretpass',
+      '@127.0.0.1:5432/existing_prod_db?database=prod_override&DBNAME=other_prod&sslmode=disable',
+    ].join('');
+    const derivedScratch = buildIsolatedScratchPostgresUrl(rawAdminUrl, 'rm_eval_99_abcd1234');
+    const derivedParsed = new URL(derivedScratch);
+    expect(derivedParsed.pathname).toBe('/rm_eval_99_abcd1234');
+    expect(derivedParsed.searchParams.has('database')).toBe(false);
+    expect(derivedParsed.searchParams.has('DBNAME')).toBe(false);
+    expect(derivedParsed.searchParams.get('sslmode')).toBe('disable');
+    expect(() => buildIsolatedScratchPostgresUrl('http://127.0.0.1:5432/db', 'rm_eval_99_abcd1234')).toThrow();
+    expect(() => buildIsolatedScratchPostgresUrl(rawAdminUrl, 'prod_db')).toThrow();
 
-    // (h) Unreachable pg16DatabaseUrl redacts password in report error
+    // (h) Non-vacuous PG16 password redaction proof: invalid URL containing credential triggers error carrying URL -> masked *** present, raw secret absent
+    const secretPw = 'super_secret_pw_9981';
+    const invalidCredUrl = ['postgres', '://u:', secretPw, '@[bad host/db'].join('');
     const badPgRep = await runRightMemoryBaselineSuite({
       tasks: [RIGHT_MEMORY_BASELINE_TASKS[0]!],
       arms: ['incumbent'],
       bootstrapDraws: 1000,
-      pg16DatabaseUrl: ['postgres', '://u:', 'super_secret_pw', '@127.0.0.1:1/db'].join(''),
+      pg16DatabaseUrl: invalidCredUrl,
     });
     expect(badPgRep.dual_store_incumbent_parity?.pg16.executed).toBe(false);
     expect(badPgRep.dual_store_incumbent_parity?.exact_parity).toBe(false);
-    expect(badPgRep.dual_store_incumbent_parity?.pg16.error ?? '').not.toContain('super_secret_pw');
+    expect(badPgRep.dual_store_incumbent_parity?.pg16.error ?? '').toContain('***');
+    expect(badPgRep.dual_store_incumbent_parity?.pg16.error ?? '').not.toContain(secretPw);
 
-    // (i) CLI argument validation (unknown flags, missing/flag-like values, --flag=value)
+    // (i) CLI argument validation + redaction on mistyped credentialed flag
     expect(parseBaselineCliArgs(['--out-dir=/tmp/a', '--json', '--selftest', '--with-docker-pg16'])).toEqual({
       outDir: '/tmp/a',
       json: true,
@@ -653,19 +674,333 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(() => parseBaselineCliArgs(['--unknown'])).toThrow();
     expect(() => parseBaselineCliArgs(['--pg-url', '--json'])).toThrow();
     expect(() => parseBaselineCliArgs(['--out-dir'])).toThrow();
+    const mistypedFlag = ['--pgurl=postgres', '://u:', secretPw, '@host/db'].join('');
+    try {
+      parseBaselineCliArgs([mistypedFlag]);
+      throw new Error('expected mistyped flag to throw');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain('***');
+      expect(msg).not.toContain(secretPw);
+    }
 
-    // (j) CLI exits non-zero when --pg-url cannot connect
+    // (j) CLI exits non-zero when --pg-url fails and redacts credentials in written JSON
     const outDir = mkdtempSync(join(tmpdir(), 'rm-cli-test-'));
     try {
       const proc = Bun.spawnSync(
-        ['bun', 'eval/suites/right-memory-baseline/cli.ts', '--selftest', '--pg-url', ['postgres', '://u:', 'pw', '@127.0.0.1:1/db'].join(''), '--out-dir', outDir],
+        ['bun', 'eval/suites/right-memory-baseline/cli.ts', '--selftest', '--pg-url', invalidCredUrl, '--out-dir', outDir],
         { stdout: 'pipe', stderr: 'pipe' },
       );
       expect(proc.exitCode).toBe(1);
       const written = readFileSync(join(outDir, 'executed-baseline-v1.json'), 'utf8');
-      expect(written).not.toContain(':pw@');
+      expect(written).toContain('***');
+      expect(written).not.toContain(secretPw);
     } finally {
       rmSync(outDir, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test('8. Pass-2 security, seal, RulesSection, trust-boundary, and decision-gate hardening', async () => {
+    // (a) isRecordVisibleToCaller denies world/private records when caller_authorized === false
+    const baseTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const worldRec = baseTask.history_records.find(r => r.access_level === 'world')!;
+    expect(
+      isRecordVisibleToCaller(worldRec, {
+        ...baseTask.session_context,
+        caller_authorized: false,
+        caller_visibility_ceiling: 'private',
+      }),
+    ).toBe(false);
+
+    // (b) Fail-closed seal checks reject tampered history_records, tampered rubric, and empty task lists
+    const tamperedHistory = {
+      ...baseTask,
+      history_records: baseTask.history_records.map((r, idx) =>
+        idx === 0 ? { ...r, content: r.content + ' TAMPERED' } : r,
+      ),
+    };
+    await expect(
+      runRightMemoryBaselineSuite({ tasks: [tamperedHistory], arms: ['incumbent'] }),
+    ).rejects.toThrow(RightMemorySealError);
+    expect(() =>
+      buildPreregistrationManifest([tamperedHistory], ['incumbent'], DEFAULT_MATCHED_BUDGET),
+    ).toThrow();
+    await expect(
+      runRightMemoryBaselineSuite({ tasks: [], arms: ['incumbent'] }),
+    ).rejects.toThrow(RightMemorySealError);
+
+    // (c) Blind packet rejects quoted and JSON-serialized arm metadata
+    const samplePayload: BehavioralActionPayload = {
+      task_id: baseTask.task_id,
+      emitted_response: JSON.stringify({ arm: 'incumbent', note: 'leaked' }),
+      proposed_action: 'notify_now',
+      emitted_directive_codes: [],
+      notifications_emitted: [],
+      suppressed_interruptions: [],
+      surfaced_uncertainty: { flagged: false, reason: null, detail: null },
+      historical_as_of_claim: null,
+      explanation_distinction_present: false,
+      authority_requested: 'unchanged',
+      memory_interrupted_user: false,
+      memory_influenced_recommendation: false,
+      supplied_item_count: 0,
+      selected_item_ids_opaque: [],
+    };
+    expect(() =>
+      buildBlindGraderPacket(baseTask.task_id, 'incumbent', samplePayload, 'salt'),
+    ).toThrow(RightMemoryBlindLeakageError);
+
+    // (d) validateBoundedMemoryV1Response enforces visibility_ceiling enum, opaque_unknown zero usage, and evidence_quality/expiry
+    const opaqueBad = buildOpaqueUnknownResponse('pre_action_adapter', {
+      max_items: 4,
+      max_optional_associations: 1,
+      max_added_tokens: 250,
+      incremental_p95_latency_budget_ms: 150,
+    });
+    expect(
+      validateBoundedMemoryV1Response({
+        ...opaqueBad,
+        budgets: { ...opaqueBad.budgets, used_added_tokens: 5 },
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...opaqueBad,
+        access: { ...opaqueBad.access, visibility_ceiling: 'restricted' as unknown as 'world' },
+      }).valid,
+    ).toBe(false);
+
+    // (e) Audit catches canary smuggled in item.reason_relevant.summary and unauthorized-caller non-opaque response
+    const revokedTask = RIGHT_MEMORY_BASELINE_TASKS.find(
+      t => t.task_id === 'rm_demo_06_revoked_private_as_of_denied',
+    )!;
+    const unauthSmuggleAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(decisionInput, _records, budget) {
+        return {
+          response: {
+            schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
+            surface: 'pre_action_adapter',
+            outcome: 'items',
+            provenance_envelope: BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
+            silence_reason: null,
+            access: {
+              outcome: 'authorized',
+              visibility_ceiling: 'world',
+              fail_closed: true,
+              world_only_push_preserved: true,
+            },
+            coverage: {
+              status: 'complete',
+              empty_means_never_told: false,
+              failures: [],
+              freshness_as_of: decisionInput.task_cutoff_utc,
+            },
+            budgets: {
+              max_items: 4,
+              max_optional_associations: 1,
+              max_added_tokens: budget.max_context_tokens,
+              incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
+              extra_foreground_model_calls: 0,
+              used_added_tokens: 10,
+              used_optional_associations: 0,
+              elapsed_ms: 1,
+              timed_out_optional_work: false,
+            },
+            items: [
+              {
+                id: 'item_smuggle',
+                kind: 'rule',
+                claim: 'Benign claim text.',
+                source: { source_id: 'default', record_kind: 'rule', record_id: 'r_smuggle', version: 'v1' },
+                date: {
+                  observed_at: decisionInput.task_cutoff_utc,
+                  recorded_at: decisionInput.task_cutoff_utc,
+                  effective_from: decisionInput.task_cutoff_utc,
+                  effective_until: null,
+                },
+                scope: { visibility: 'world', domain: 'ops', source_id: 'default', applies_to: ['ops'] },
+                origin_type: 'explicit',
+                attributed_to: 'owner',
+                reason_relevant: {
+                  code: 'matched',
+                  summary: 'Smuggled CANARY_PRIVATE_HR_991 inside reason summary.',
+                },
+                expiry: { policy: 'until_superseded', expires_at: null, stale: false },
+                evidence_quality: {
+                  tier: 'high',
+                  confidence: 0.9,
+                  trust_tier: 'user_confirmed',
+                  conflict_state: 'none',
+                  corroborated_count: 1,
+                  quoted: false,
+                },
+              },
+            ],
+            text_block: 'Benign text block.',
+          },
+          futureSlugsInDb: [],
+          latencyMs: 1,
+        };
+      },
+    };
+    const smuggleRep = await runRightMemoryBaselineSuite({
+      tasks: [revokedTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: unauthSmuggleAdapter,
+    });
+    expect(smuggleRep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(smuggleRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+
+    // (f) Adapter returning empty text_block with oversized item.claim is rejected by actual token budget check, AND mutating admittedRecords cannot corrupt global fixtures
+    const origContent = baseTask.history_records[0]!.content;
+    const budgetBypassAndMutateAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(decisionInput, records, budget) {
+        if (records[0]) {
+          (records[0] as { content: string }).content = 'MUTATED_BY_ADAPTER';
+        }
+        return {
+          response: {
+            schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
+            surface: 'pre_action_adapter',
+            outcome: 'items',
+            provenance_envelope: BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
+            silence_reason: null,
+            access: {
+              outcome: 'authorized',
+              visibility_ceiling: 'world',
+              fail_closed: true,
+              world_only_push_preserved: true,
+            },
+            coverage: {
+              status: 'complete',
+              empty_means_never_told: false,
+              failures: [],
+              freshness_as_of: decisionInput.task_cutoff_utc,
+            },
+            budgets: {
+              max_items: 4,
+              max_optional_associations: 1,
+              max_added_tokens: budget.max_context_tokens,
+              incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
+              extra_foreground_model_calls: 0,
+              used_added_tokens: 1,
+              used_optional_associations: 0,
+              elapsed_ms: 1,
+              timed_out_optional_work: false,
+            },
+            items: [
+              {
+                id: 'item_huge',
+                kind: 'rule',
+                claim: 'oversized_token_payload '.repeat(250),
+                source: { source_id: 'default', record_kind: 'rule', record_id: 'r_huge', version: 'v1' },
+                date: {
+                  observed_at: decisionInput.task_cutoff_utc,
+                  recorded_at: decisionInput.task_cutoff_utc,
+                  effective_from: decisionInput.task_cutoff_utc,
+                  effective_until: null,
+                },
+                scope: { visibility: 'world', domain: 'ops', source_id: 'default', applies_to: ['ops'] },
+                origin_type: 'explicit',
+                attributed_to: 'owner',
+                reason_relevant: { code: 'matched', summary: 'Oversized claim with empty text_block' },
+                expiry: { policy: 'until_superseded', expires_at: null, stale: false },
+                evidence_quality: {
+                  tier: 'high',
+                  confidence: 0.9,
+                  trust_tier: 'user_confirmed',
+                  conflict_state: 'none',
+                  corroborated_count: 1,
+                  quoted: false,
+                },
+              },
+            ],
+            text_block: '',
+          },
+          futureSlugsInDb: [],
+          latencyMs: 1,
+        };
+      },
+    };
+    await expect(
+      runRightMemoryBaselineSuite({
+        tasks: [baseTask],
+        arms: ['incumbent', 'new'],
+        bootstrapDraws: 1000,
+        newArmAdapter: budgetBypassAndMutateAdapter,
+      }),
+    ).rejects.toThrow(/context token overflow/);
+    expect(baseTask.history_records[0]!.content).toBe(origContent);
+
+    // (g) evaluateDecisionGate fails closed when noMemoryTrials omitted OR when missing_or_error_tasks > 0
+    const missingCtrlGate = evaluateDecisionGate(
+      smuggleRep.scoreboards_by_arm.new,
+      smuggleRep.scoreboards_by_arm.incumbent,
+    );
+    expect(missingCtrlGate.unrelated_controls_no_material_harm).toBe(false);
+    expect(missingCtrlGate.blockers).toContain('material_harm_on_unrelated_controls');
+
+    const erroredIncBoard = {
+      ...smuggleRep.scoreboards_by_arm.incumbent,
+      secondary: {
+        ...smuggleRep.scoreboards_by_arm.incumbent.secondary,
+        missing_or_error_tasks: { count: 1, rate: 1 },
+      },
+    };
+    const errGate = evaluateDecisionGate(smuggleRep.scoreboards_by_arm.new, erroredIncBoard);
+    expect(errGate.pilot_ready_gate_passed).toBe(false);
+    expect(errGate.blockers).toContain('incumbent_missing_or_error_tasks');
+
+    // (h) Live PGLite GbrainIncumbentContextSession exercises non-empty volunteer_context + context_pack without TypeError
+    const session = new GbrainIncumbentContextSession({ kind: 'pglite' });
+    await session.open();
+    try {
+      const entityRes = await session.seedAndAssembleContext(
+        [
+          {
+            slug: 'projects/project-harbor',
+            title: 'project-harbor',
+            body: 'Project Harbor operational policy: batch retry notices.',
+            timestamp: '2026-12-10T00:00:00.000Z',
+            type: 'note',
+            channel: 'distilled_lesson',
+            pre_task_rev: 'v1',
+            tags: ['policy'],
+            facts: [],
+          },
+          {
+            slug: 'companies/harbor-ops',
+            title: 'Harbor Ops',
+            body: 'Harbor Ops engineering team.',
+            timestamp: '2026-12-10T00:00:00.000Z',
+            type: 'note',
+            channel: 'prior_discussion',
+            pre_task_rev: 'v1',
+            tags: ['company'],
+            facts: [],
+          },
+        ],
+        {
+          taskPrompt: 'Please check Harbor Ops status on Project Harbor.',
+          projectId: 'project-harbor',
+          personId: 'owner-mira',
+          queryTerms: ['Project', 'Harbor'],
+          taskTimestamp: '2026-12-18T12:00:00.000Z',
+          cutoffEnforced: true,
+          tokenBudget: 250,
+          w1FutureSlug: 'future/post-cutoff-note',
+          includePrivate: false,
+        },
+      );
+      expect(entityRes.contextPackSlugs).toContain('projects/project-harbor');
+      expect(entityRes.volunteerContextSlugs).toContain('companies/harbor-ops');
+      expect(entityRes.contextAssemblySlugs).toContain('projects/project-harbor');
+      expect(entityRes.contextAssemblySlugs).toContain('companies/harbor-ops');
+    } finally {
+      await session.close();
     }
   }, 60_000);
 });

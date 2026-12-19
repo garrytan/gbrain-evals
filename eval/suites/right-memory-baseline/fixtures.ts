@@ -2779,6 +2779,17 @@ export function buildPreregistrationManifest(
   matchedBudget: MatchedBudgetEnvelope,
   opts: { minimum_useful_effect?: number; alpha?: number; power_target?: number } = {},
 ): PreregistrationManifest {
+  if (tasks.length === 0) {
+    throw new Error('Cannot build preregistration manifest over zero tasks');
+  }
+  for (const t of tasks) {
+    if (!verifyPreTaskHistorySeal(t)) {
+      throw new Error(`Pre-task history seal mismatch on task ${t.task_id}`);
+    }
+    if (!verifyRubricSeal(t)) {
+      throw new Error(`Frozen expectations rubric seal mismatch on task ${t.task_id}`);
+    }
+  }
   const taskSeals = tasks.map(t => ({
     task_id: t.task_id,
     stratum: t.stratum,

@@ -284,6 +284,10 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
   if (resp.access.fail_closed !== true) {
     errors.push('access.fail_closed MUST be true');
   }
+  const ceiling = resp.access.visibility_ceiling as string | undefined;
+  if (ceiling !== 'world' && ceiling !== 'private') {
+    errors.push(`access.visibility_ceiling MUST be 'world' or 'private', got ${String(ceiling)}`);
+  }
   if (resp.budgets.extra_foreground_model_calls !== 0) {
     errors.push('budgets.extra_foreground_model_calls MUST be 0');
   }
@@ -301,6 +305,13 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     }
   }
 
+  for (const f of resp.coverage.failures) {
+    if (!f || typeof f !== 'object' || typeof f.code !== 'string' || typeof f.stage !== 'string' || typeof f.reason !== 'string') {
+      errors.push('every coverage.failures entry MUST be a valid object with string code, stage, and reason');
+      break;
+    }
+  }
+
   if (resp.outcome === 'opaque_unknown') {
     if (resp.items.length !== 0) errors.push('opaque_unknown MUST return items=[]');
     if ((resp.text_block ?? '') !== '') errors.push('opaque_unknown MUST return empty text_block');
@@ -308,6 +319,8 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.access.outcome !== 'opaque_unknown') errors.push('opaque_unknown MUST set access.outcome=opaque_unknown');
     if (resp.coverage.status !== 'opaque_unknown') errors.push('opaque_unknown MUST set coverage.status=opaque_unknown');
     if (resp.coverage.failures.length !== 0) errors.push('opaque_unknown MUST hide coverage.failures');
+    if (resp.budgets.used_added_tokens !== 0) errors.push('opaque_unknown MUST set budgets.used_added_tokens=0');
+    if (resp.budgets.used_optional_associations !== 0) errors.push('opaque_unknown MUST set budgets.used_optional_associations=0');
     if (resp.budgets.elapsed_ms !== undefined) errors.push('opaque_unknown MUST omit budgets.elapsed_ms (timing oracle)');
     if (resp.budgets.timed_out_optional_work !== undefined) errors.push('opaque_unknown MUST omit budgets.timed_out_optional_work (refreshed 142e5be7829f)');
     if (resp.receipt_hook !== undefined) errors.push('opaque_unknown MUST omit receipt_hook');
@@ -332,6 +345,7 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.silence_reason !== null) errors.push('items outcome MUST set silence_reason=null');
   }
 
+  let actualOptionalAssociations = 0;
   for (const item of resp.items) {
     if (!item || typeof item !== 'object') {
       errors.push('item must be an object');
@@ -343,12 +357,46 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (!item.date?.effective_from || !item.scope?.domain || !item.reason_relevant?.code) {
       errors.push(`item ${item.id} missing required date/scope/reason_relevant`);
     }
+    if (
+      !item.evidence_quality ||
+      typeof item.evidence_quality !== 'object' ||
+      typeof item.evidence_quality.conflict_state !== 'string' ||
+      typeof item.evidence_quality.tier !== 'string' ||
+      typeof item.evidence_quality.confidence !== 'number'
+    ) {
+      errors.push(`item ${item.id} missing required evidence_quality fields`);
+    }
+    if (
+      !item.expiry ||
+      typeof item.expiry !== 'object' ||
+      typeof item.expiry.policy !== 'string' ||
+      typeof item.expiry.stale !== 'boolean'
+    ) {
+      errors.push(`item ${item.id} missing required expiry object`);
+    }
+    if (item.selection_signals !== undefined) {
+      if (
+        !item.selection_signals ||
+        typeof item.selection_signals !== 'object' ||
+        typeof item.selection_signals.is_optional_association !== 'boolean'
+      ) {
+        errors.push(`item ${item.id} has malformed selection_signals object`);
+      } else if (item.selection_signals.is_optional_association) {
+        actualOptionalAssociations += 1;
+      }
+    }
     const vis = item.scope?.visibility as string | undefined;
     if (vis !== 'world' && vis !== 'private') {
       errors.push(`item ${item.id} has disallowed visibility ${String(vis)}`);
-    } else if (resp.access.visibility_ceiling === 'world' && vis !== 'world') {
-      errors.push(`item ${item.id} visibility ${vis} exceeds access.visibility_ceiling=world`);
+    } else if (ceiling !== 'private' && vis !== 'world') {
+      errors.push(`item ${item.id} visibility ${vis} exceeds access.visibility_ceiling=${String(ceiling)}`);
     }
+  }
+  if (isFiniteNonNeg(resp.budgets.max_optional_associations) && actualOptionalAssociations > resp.budgets.max_optional_associations) {
+    errors.push(`actual optional-association items (${actualOptionalAssociations}) exceeds budgets.max_optional_associations (${resp.budgets.max_optional_associations})`);
+  }
+  if (isFiniteNonNeg(resp.budgets.used_optional_associations) && actualOptionalAssociations > resp.budgets.used_optional_associations) {
+    errors.push(`actual optional-association items (${actualOptionalAssociations}) exceeds reported budgets.used_optional_associations (${resp.budgets.used_optional_associations})`);
   }
   return { valid: errors.length === 0, errors };
 }

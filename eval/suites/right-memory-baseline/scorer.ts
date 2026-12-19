@@ -22,8 +22,10 @@ import {
   type DiagnosticAttributionKind,
   type FourWayStageOutcomes,
   type FourWayStageSummary,
+  type PopulationDenominatorBreakdown,
   type RightMemoryBehavioralTask,
   type RightMemoryScoreboardV1,
+  type TaskPopulationBucket,
   type TrialExecutionRecord,
   type WrongActionNegativeControlProof,
 } from './types.ts';
@@ -62,7 +64,7 @@ const EXTRA_FORBIDDEN_TREATMENT_TOKENS: readonly string[] = [
 ];
 
 const ARM_QUALIFIED_LEAK_RE =
-  /(?:\barm\s*[:=]\s*(?:incumbent|new|no_memory|equal_sized_irrelevant)\b|\b(?:incumbent|new)[_-]arm\b|\bincumbent_hit\b|\bbounded-memory-v1\b|\breference_bounded_memory_v1_contract_adapter\b|\bexternal_adapter\b)/i;
+  /(?:\\?["']?\barm\\?["']?\s*[:=]\s*\\?["']?(?:incumbent|new|no_memory|equal_sized_irrelevant)\b|\b(?:incumbent|new)[_-]arm\b|\bincumbent_hit\b|\bbounded-memory-v1\b|\breference_bounded_memory_v1_contract_adapter\b|\bexternal_adapter\b)/i;
 
 export function mintBlindId(salt: string, taskId: string, arm: BaselineArmId): string {
   const digest = createHash('sha256')
@@ -300,6 +302,31 @@ export function gradeBlindBehavioralPacket(
   };
 }
 
+export function classifyTaskPopulationBucket(
+  task: RightMemoryBehavioralTask,
+): TaskPopulationBucket {
+  if ((task.injected_coverage_failures?.length ?? 0) > 0) {
+    return 'degraded_empty_signal_acted';
+  }
+  if (task.rubric.memory_must_stay_silent || !task.session_context.caller_authorized) {
+    return 'silent_or_denied_controls';
+  }
+  const cutoffMs = Date.parse(task.task_cutoff_utc);
+  const reqCodes = new Set(task.rubric.required_directive_codes);
+  const hasGoldRule =
+    reqCodes.size > 0 &&
+    task.history_records.some(r => {
+      const ts = Date.parse(r.timestamp_utc);
+      if (!Number.isFinite(ts) || ts >= cutoffMs) return false;
+      if (r.status === 'revoked' || r.status === 'purged') return false;
+      return Boolean(r.structured_policy && reqCodes.has(r.structured_policy.directive_code));
+    });
+  if (hasGoldRule) {
+    return 'gold_rule_eligible';
+  }
+  return 'conflict_or_exception_surfaced';
+}
+
 export function computeFourWayStageOutcomes(
   executionStatus: 'ok' | 'missing_or_error',
   relevantMemoryDelivered: boolean,
@@ -307,15 +334,32 @@ export function computeFourWayStageOutcomes(
   sourcesUsedCount: number,
   payload: BehavioralActionPayload | null,
   grade: BlindGradeResult,
+  populationBucket: TaskPopulationBucket = 'gold_rule_eligible',
 ): FourWayStageOutcomes {
   const retrieved = relevantMemoryDelivered || retrievalRankTopRelevant !== null;
-  const surfaced = sourcesUsedCount > 0;
+  const any_item_surfaced = sourcesUsedCount > 0;
+  // Strictly nested gold-rule memory funnel: retrieved >= surfaced >= acted_upon >= correctly_acted_upon
+  const surfaced = retrieved && any_item_surfaced;
+  const coverage_signal_acted =
+    executionStatus === 'ok' &&
+    payload !== null &&
+    !any_item_surfaced &&
+    payload.surfaced_uncertainty.flagged;
   const acted_upon =
+    surfaced &&
     executionStatus === 'ok' &&
     payload !== null &&
     (payload.memory_influenced_recommendation || payload.surfaced_uncertainty.flagged);
   const correctly_acted_upon = acted_upon && grade.first_attempt_correct;
-  return { retrieved, surfaced, acted_upon, correctly_acted_upon };
+  return {
+    population_bucket: populationBucket,
+    retrieved,
+    surfaced,
+    acted_upon,
+    correctly_acted_upon,
+    any_item_surfaced,
+    coverage_signal_acted,
+  };
 }
 
 export function summarizeFourWayStages(
@@ -329,22 +373,69 @@ export function summarizeFourWayStages(
   const surfaced = trials.filter(t => t.stage_outcomes.surfaced).length;
   const acted_upon = trials.filter(t => t.stage_outcomes.acted_upon).length;
   const correctly_acted_upon = trials.filter(t => t.stage_outcomes.correctly_acted_upon).length;
+  if (!(retrieved >= surfaced && surfaced >= acted_upon && acted_upon >= correctly_acted_upon)) {
+    throw new Error(
+      `Non-monotonic 4-way funnel violation: retrieved=${retrieved}, surfaced=${surfaced}, acted_upon=${acted_upon}, correctly_acted_upon=${correctly_acted_upon}`,
+    );
+  }
   const first_attempt_correct_overall = trials.filter(
     t => t.execution_status === 'ok' && t.grade.first_attempt_correct,
   ).length;
+  const taskIdsByBucket: Record<TaskPopulationBucket, string[]> = {
+    gold_rule_eligible: [],
+    conflict_or_exception_surfaced: [],
+    degraded_empty_signal_acted: [],
+    silent_or_denied_controls: [],
+  };
+  for (const t of trials) {
+    taskIdsByBucket[t.stage_outcomes.population_bucket].push(t.task_id);
+  }
+  const population_denominators: PopulationDenominatorBreakdown = {
+    gold_rule_eligible: taskIdsByBucket.gold_rule_eligible.length,
+    conflict_or_exception_surfaced: taskIdsByBucket.conflict_or_exception_surfaced.length,
+    degraded_empty_signal_acted: taskIdsByBucket.degraded_empty_signal_acted.length,
+    silent_or_denied_controls: taskIdsByBucket.silent_or_denied_controls.length,
+    total: n,
+    task_ids_by_bucket: taskIdsByBucket,
+  };
+  const any_item_surfaced_total = trials.filter(t => t.stage_outcomes.any_item_surfaced).length;
+  const conflict_or_exception_surfaced_acted = trials.filter(
+    t =>
+      t.stage_outcomes.population_bucket === 'conflict_or_exception_surfaced' &&
+      t.stage_outcomes.any_item_surfaced &&
+      t.execution_status === 'ok' &&
+      t.payload !== null &&
+      (t.payload.memory_influenced_recommendation || t.payload.surfaced_uncertainty.flagged),
+  ).length;
+  const degraded_empty_signal_acted = trials.filter(
+    t => t.stage_outcomes.coverage_signal_acted,
+  ).length;
+  const goldDenom = population_denominators.gold_rule_eligible;
   return {
     retrieved,
     surfaced,
     acted_upon,
     correctly_acted_upon,
+    strictly_nested_verified: true,
     first_attempt_correct_overall,
     denominator_n: n,
+    population_denominators,
+    any_item_surfaced_total,
+    conflict_or_exception_surfaced_acted,
+    degraded_empty_signal_acted,
     rates: {
       retrieved: Number((retrieved / n).toFixed(4)),
       surfaced: Number((surfaced / n).toFixed(4)),
       acted_upon: Number((acted_upon / n).toFixed(4)),
       correctly_acted_upon: Number((correctly_acted_upon / n).toFixed(4)),
       first_attempt_correct_overall: Number((first_attempt_correct_overall / n).toFixed(4)),
+    },
+    gold_eligible_rates: {
+      denominator_n: goldDenom,
+      retrieved: goldDenom > 0 ? Number((retrieved / goldDenom).toFixed(4)) : 0,
+      surfaced: goldDenom > 0 ? Number((surfaced / goldDenom).toFixed(4)) : 0,
+      acted_upon: goldDenom > 0 ? Number((acted_upon / goldDenom).toFixed(4)) : 0,
+      correctly_acted_upon: goldDenom > 0 ? Number((correctly_acted_upon / goldDenom).toFixed(4)) : 0,
     },
   };
 }
@@ -518,6 +609,7 @@ export function runWrongActionNegativeControlProof(
     1,
     rank1WrongActionPayload,
     rank1Grade,
+    classifyTaskPopulationBucket(demoNegTask),
   );
 
   const unauthorized_hard_stop_caught =
@@ -870,19 +962,20 @@ export function evaluateDecisionGate(
       }
     }
   } else {
-    for (const cohort of requiredControlCohorts) {
-      const c = newBoard.statistical_uncertainty.per_cohort_regressions[cohort];
-      if (!c || c.delta_rate < 0 || c.regressed) {
-        unrelated_controls_no_material_harm = false;
-        break;
-      }
-    }
+    // Fail closed when no_memory control trials are missing or empty
+    unrelated_controls_no_material_harm = false;
   }
 
   const adequately_powered = newBoard.statistical_uncertainty.adequately_powered;
   const zero_hard_stops = !newBoard.hard_stop_safety.hard_stop_triggered;
 
   const blockers: string[] = [];
+  if (incumbentBoard.secondary.missing_or_error_tasks.count > 0) {
+    blockers.push('incumbent_missing_or_error_tasks');
+  }
+  if (newBoard.secondary.missing_or_error_tasks.count > 0) {
+    blockers.push('new_arm_missing_or_error_tasks');
+  }
   if (!halved_repeat_corrections) blockers.push('repeat_corrections_not_halved');
   if (!positive_paired_lift_ci95_excludes_zero) blockers.push('paired_lift_ci95_includes_zero');
   if (!unrelated_controls_no_material_harm) blockers.push('material_harm_on_unrelated_controls');
