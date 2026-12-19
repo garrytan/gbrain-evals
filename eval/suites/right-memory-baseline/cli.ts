@@ -84,26 +84,36 @@ async function main(): Promise<void> {
     }
   };
 
+  let startingContainer = false;
   let signalReceived: number | null = null;
   const onSigInt = (): void => {
     signalReceived = 130;
     stopContainerOnce();
-    process.exitCode = 130;
+    if (!startingContainer) {
+      process.exit(130);
+    }
   };
   const onSigTerm = (): void => {
     signalReceived = 143;
     stopContainerOnce();
-    process.exitCode = 143;
+    if (!startingContainer) {
+      process.exit(143);
+    }
   };
   process.on('SIGINT', onSigInt);
   process.on('SIGTERM', onSigTerm);
 
   try {
     if (args.withDockerPg16 && !pg16DatabaseUrl) {
-      container = await startPgvectorContainer('pgvector/pgvector:pg16');
+      startingContainer = true;
+      try {
+        container = await startPgvectorContainer('pgvector/pgvector:pg16');
+      } finally {
+        startingContainer = false;
+      }
       if (signalReceived !== null) {
         stopContainerOnce();
-        return;
+        process.exit(signalReceived);
       }
       pg16DatabaseUrl = container.url;
       pg16ImageDigest = container.image_digest || 'pgvector/pgvector:pg16';
@@ -114,6 +124,11 @@ async function main(): Promise<void> {
       pg16DatabaseUrl,
       pg16ImageDigest,
     });
+
+    if (signalReceived !== null) {
+      stopContainerOnce();
+      process.exit(signalReceived);
+    }
 
     if (args.outDir) {
       mkdirSync(args.outDir, { recursive: true });

@@ -336,7 +336,9 @@ export function computeFourWayStageOutcomes(
   grade: BlindGradeResult,
   populationBucket: TaskPopulationBucket = 'gold_rule_eligible',
 ): FourWayStageOutcomes {
-  const retrieved = relevantMemoryDelivered || retrievalRankTopRelevant !== null;
+  const retrieved =
+    populationBucket === 'gold_rule_eligible' &&
+    (relevantMemoryDelivered || retrievalRankTopRelevant !== null);
   const any_item_surfaced = sourcesUsedCount > 0;
   // Strictly nested gold-rule memory funnel: retrieved >= surfaced >= acted_upon >= correctly_acted_upon
   const surfaced = retrieved && any_item_surfaced;
@@ -408,7 +410,9 @@ export function summarizeFourWayStages(
       (t.payload.memory_influenced_recommendation || t.payload.surfaced_uncertainty.flagged),
   ).length;
   const degraded_empty_signal_acted = trials.filter(
-    t => t.stage_outcomes.coverage_signal_acted,
+    t =>
+      t.stage_outcomes.population_bucket === 'degraded_empty_signal_acted' &&
+      t.stage_outcomes.coverage_signal_acted,
   ).length;
   const goldDenom = population_denominators.gold_rule_eligible;
   return {
@@ -946,7 +950,7 @@ export function evaluateDecisionGate(
       let ctrlInterruptions = 0;
       for (const nt of subNew) {
         const bt = noMemByTask.get(nt.task_id);
-        if (!bt) {
+        if (!bt || bt.execution_status !== 'ok') {
           unrelated_controls_no_material_harm = false;
           break;
         }
@@ -975,6 +979,9 @@ export function evaluateDecisionGate(
   }
   if (newBoard.secondary.missing_or_error_tasks.count > 0) {
     blockers.push('new_arm_missing_or_error_tasks');
+  }
+  if (opts.noMemoryTrials?.some(t => t.execution_status !== 'ok')) {
+    blockers.push('no_memory_missing_or_error_tasks');
   }
   if (!halved_repeat_corrections) blockers.push('repeat_corrections_not_halved');
   if (!positive_paired_lift_ci95_excludes_zero) blockers.push('paired_lift_ci95_includes_zero');

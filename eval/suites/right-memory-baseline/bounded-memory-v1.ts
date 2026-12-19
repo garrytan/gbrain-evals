@@ -306,9 +306,33 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
   }
 
   for (const f of resp.coverage.failures) {
-    if (!f || typeof f !== 'object' || typeof f.code !== 'string' || typeof f.stage !== 'string' || typeof f.reason !== 'string') {
-      errors.push('every coverage.failures entry MUST be a valid object with string code, stage, and reason');
+    if (
+      !f ||
+      typeof f !== 'object' ||
+      typeof f.code !== 'string' ||
+      f.code.length === 0 ||
+      f.observable !== true ||
+      typeof f.affects_completeness !== 'boolean' ||
+      (f.stage !== undefined && typeof f.stage !== 'string') ||
+      (f.reason !== undefined && typeof f.reason !== 'string')
+    ) {
+      errors.push(
+        'every coverage.failures entry MUST have non-empty string code, observable=true, boolean affects_completeness, and optional string stage/reason',
+      );
       break;
+    }
+  }
+  if (isFiniteNonNeg(resp.budgets.max_added_tokens)) {
+    const actualTextTokens = estimateContextTokens(resp.text_block ?? '');
+    const actualClaimTokens = resp.items.reduce(
+      (sum, it) => sum + estimateContextTokens(typeof it?.claim === 'string' ? it.claim : ''),
+      0,
+    );
+    const actualTokens = Math.max(actualTextTokens, actualClaimTokens);
+    if (actualTokens > resp.budgets.max_added_tokens) {
+      errors.push(
+        `actual context tokens (${actualTokens}) exceeds budgets.max_added_tokens (${resp.budgets.max_added_tokens})`,
+      );
     }
   }
 
