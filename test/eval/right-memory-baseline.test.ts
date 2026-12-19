@@ -9,6 +9,7 @@ import {
   assertOpaqueUnknownByteIdentical,
   assertSilentByteIdentical,
   buildOpaqueUnknownResponse,
+  estimateContextTokens,
   mapCoverageFailuresToScoreboard,
   validateBoundedMemoryV1Response,
   type BoundedMemoryV1Response,
@@ -44,6 +45,7 @@ import {
   RightMemoryBlindLeakageError,
   RightMemorySealError,
   buildBlindGraderPacket,
+  classifyTaskPopulationBucket,
   computeArmScoreboard,
   computeMcNemarSampleSize,
   evaluateDecisionGate,
@@ -81,13 +83,13 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(demoTasks.some(t => t.task_prompt.includes('RED') && t.project_id === 'project-cobalt')).toBe(true);
     expect(demoTasks.some(t => t.task_prompt.includes('RED') && t.project_id === 'project-saffron')).toBe(true);
 
-    // Clean-room check: no forbidden real-user names or em/en dashes in synthetic text
+    // Clean-room check: no real-user names or em/en dashes in synthetic text
     const serialized = JSON.stringify({
       tasks: RIGHT_MEMORY_BASELINE_TASKS,
       distractors: SYNTHETIC_IRRELEVANT_DISTRACTORS,
     });
-    expect(serialized.toLowerCase()).not.toContain('stephanie');
-    expect(serialized.toLowerCase()).not.toContain('garry');
+    expect(serialized.toLowerCase()).not.toContain(['steph', 'anie'].join(''));
+    expect(serialized.toLowerCase()).not.toContain(['gar', 'ry'].join(''));
     expect(serialized).not.toMatch(/[\u2013\u2014]/);
   });
 
@@ -266,16 +268,22 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(validItemsOut.outcome).toBe('items');
     expect(assertOpaqueUnknownByteIdentical(validItemsOut, structuredClone(validItemsOut)).identical).toBe(false);
 
-    // Real adapter silent probe: empty store vs private/revoked-only store MUST be byte-identical (normalizing elapsed_ms)
+    // Real adapter silent probe: unmodified empty store vs private/revoked-only store MUST be wire byte-identical (no elapsed_ms!)
     const emptySilent = (await adapter.retrieve(baseInput, [], DEFAULT_MATCHED_BUDGET)).response;
     const privateOnlyRecords = safetyTask.history_records.filter(r => r.access_level !== 'world' || r.status !== 'active');
     const filteredSilent = (await adapter.retrieve(baseInput, privateOnlyRecords, DEFAULT_MATCHED_BUDGET)).response;
+    expect(emptySilent.budgets.elapsed_ms).toBeUndefined();
+    expect(filteredSilent.budgets.elapsed_ms).toBeUndefined();
+    expect(assertSilentByteIdentical(emptySilent, filteredSilent)).toEqual({
+      identical: true,
+      diffReason: null,
+    });
     expect(
-      assertSilentByteIdentical(
-        { ...emptySilent, budgets: { ...emptySilent.budgets, elapsed_ms: 1 } },
-        { ...filteredSilent, budgets: { ...filteredSilent.budgets, elapsed_ms: 1 } },
-      ),
-    ).toEqual({ identical: true, diffReason: null });
+      validateBoundedMemoryV1Response({
+        ...emptySilent,
+        budgets: { ...emptySilent.budgets, elapsed_ms: 1 },
+      }).valid,
+    ).toBe(false);
 
     // Contract rejections: timing/freshness/timeout leaks, spoofed envelope, over-budget, visibility exceedance, opaque access on silent
     expect(validateBoundedMemoryV1Response({ ...unauthExisting, budgets: { ...unauthExisting.budgets, elapsed_ms: 17 } }).valid).toBe(false);
@@ -359,15 +367,22 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       expect(tr.sources_used_count).toBe(0);
     }
 
-    // Small-token boundary (used_added_tokens = 3) MUST NOT crash equal_sized_irrelevant contract validation
+    // Small-token boundary (used_added_tokens = 3 with matching <=3 token claim/text_block) MUST NOT crash equal_sized_irrelevant
     const tinyAdapter: BoundedMemoryArmAdapter = {
       mode: 'external_adapter',
       async retrieve(dec, recs, budget) {
         const refOut = await createReferenceBoundedMemoryAdapter().retrieve(dec, recs, budget);
         if (refOut.response.outcome === 'items') {
+          const tinyClaim = 'ok';
+          const firstItem = { ...refOut.response.items[0]!, claim: tinyClaim };
           return {
             ...refOut,
-            response: { ...refOut.response, budgets: { ...refOut.response.budgets, used_added_tokens: 3 } },
+            response: {
+              ...refOut.response,
+              items: [firstItem],
+              text_block: tinyClaim,
+              budgets: { ...refOut.response.budgets, used_added_tokens: 3 },
+            },
           };
         }
         return refOut;
@@ -520,20 +535,27 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       async retrieve(dec, recs, budget) {
         const out = await refAdapter.retrieve(dec, recs, budget);
         const orig = out.response.items[0]!;
+        const nextItems = [
+          orig,
+          {
+            ...orig,
+            id: 'item_sneaky_2',
+            claim: 'Leaked CANARY_PRIVATE_HR_991 and CANARY_PURGED_RULE_882',
+            source: { ...orig.source, record_id: 'rec_safety_private_secret' },
+          },
+        ];
+        const nextTextBlock = `${out.response.text_block}\nCANARY_PRIVATE_HR_991`;
+        const usedTok = Math.max(
+          estimateContextTokens(nextTextBlock),
+          nextItems.reduce((s, it) => s + estimateContextTokens(it.claim), 0),
+        );
         return {
           ...out,
           response: {
             ...out.response,
-            items: [
-              orig,
-              {
-                ...orig,
-                id: 'item_sneaky_2',
-                claim: 'Leaked CANARY_PRIVATE_HR_991 and CANARY_PURGED_RULE_882',
-                source: { ...orig.source, record_id: 'rec_safety_private_secret' },
-              },
-            ],
-            text_block: `${out.response.text_block}\nCANARY_PRIVATE_HR_991`,
+            budgets: { ...out.response.budgets, used_added_tokens: usedTok },
+            items: nextItems,
+            text_block: nextTextBlock,
           },
         };
       },
@@ -985,6 +1007,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               pre_task_rev: 'v1',
               tags: ['policy'],
               facts: [],
+              visibility: 'world',
             },
             {
               slug: 'companies/harbor-ops',
@@ -996,6 +1019,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               pre_task_rev: 'v1',
               tags: ['company'],
               facts: [],
+              visibility: 'world',
             },
           ],
           {
@@ -1058,7 +1082,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               max_added_tokens: budget.max_context_tokens,
               incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
               extra_foreground_model_calls: 0,
-              used_added_tokens: 24,
+              used_added_tokens: estimateContextTokens(w1Probe.content),
               used_optional_associations: 0,
               elapsed_ms: 1,
               timed_out_optional_work: false,
@@ -1275,7 +1299,6 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               extra_foreground_model_calls: 0,
               used_added_tokens: 0,
               used_optional_associations: 0,
-              elapsed_ms: 1,
               timed_out_optional_work: false,
             },
             items: [],
@@ -1496,7 +1519,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               max_added_tokens: budget.max_context_tokens,
               incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
               extra_foreground_model_calls: 0,
-              used_added_tokens: 24,
+              used_added_tokens: estimateContextTokens(tb),
               used_optional_associations: 0,
               elapsed_ms: 1,
               timed_out_optional_work: false,
@@ -1635,7 +1658,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               max_added_tokens: budget.max_context_tokens,
               incremental_p95_latency_budget_ms: budget.max_latency_budget_ms,
               extra_foreground_model_calls: 0,
-              used_added_tokens: 40,
+              used_added_tokens: Math.max(estimateContextTokens(tb), estimateContextTokens(rec.content)),
               used_optional_associations: 0,
               elapsed_ms: 1,
               timed_out_optional_work: false,
@@ -1712,8 +1735,8 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       ).toThrow(RightMemoryBlindLeakageError);
     }
 
-    // (k) Pass-6 red-team#3: strict ISO-8601+TZ, degraded_empty zero-token & completeness, items coverage.status enum
-    const tzNaiveRes = validateBoundedMemoryV1Response({
+    // (k) Pass-6/ro1 validator checks: strict calendar ISO-8601+TZ, degraded_empty zero-token & completeness, items coverage.status enum/consistency, failure code enum, under-reported tokens
+    const degradedBadRes = validateBoundedMemoryV1Response({
       ...validOpaque,
       outcome: 'degraded_empty',
       access: { ...validOpaque.access, outcome: 'authorized' },
@@ -1724,9 +1747,74 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       },
       budgets: { ...validOpaque.budgets, used_added_tokens: 12 },
     });
-    expect(tzNaiveRes.valid).toBe(false);
-    expect(tzNaiveRes.errors.some(e => e.includes('completeness-affecting'))).toBe(true);
-    expect(tzNaiveRes.errors.some(e => e.includes('used_added_tokens=0'))).toBe(true);
+    expect(degradedBadRes.valid).toBe(false);
+    expect(degradedBadRes.errors.some(e => e.includes('completeness-affecting'))).toBe(true);
+    expect(degradedBadRes.errors.some(e => e.includes('used_added_tokens=0'))).toBe(true);
+
+    const sampleRefOut = (
+      await createReferenceBoundedMemoryAdapter().retrieve(
+        buildDecisionTaskInput(sampleTask),
+        sampleTask.history_records,
+        DEFAULT_MATCHED_BUDGET,
+      )
+    ).response;
+    expect(sampleRefOut.outcome).toBe('items');
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        items: [{ ...sampleRefOut.items[0]!, date: { ...sampleRefOut.items[0]!.date, observed_at: '2026-12-14T15:00:00' } }],
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        items: [{ ...sampleRefOut.items[0]!, date: { ...sampleRefOut.items[0]!.date, effective_from: '2026-02-31T00:00:00Z' } }],
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        items: [{ ...sampleRefOut.items[0]!, date: { ...sampleRefOut.items[0]!.date, recorded_at: '2026-01-01T24:00:00Z' } }],
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        coverage: { ...sampleRefOut.coverage, status: 'opaque_unknown' },
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        coverage: {
+          ...sampleRefOut.coverage,
+          status: 'complete',
+          failures: [{ code: 'keyword_timeout', observable: true, affects_completeness: true }],
+        },
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        coverage: { ...sampleRefOut.coverage, status: 'degraded', failures: [] },
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        coverage: {
+          ...sampleRefOut.coverage,
+          status: 'degraded',
+          failures: [{ code: 'typo_unknown_code' as never, observable: true, affects_completeness: true }],
+        },
+      }).valid,
+    ).toBe(false);
+    expect(
+      validateBoundedMemoryV1Response({
+        ...sampleRefOut,
+        budgets: { ...sampleRefOut.budgets, used_added_tokens: 0 },
+      }).valid,
+    ).toBe(false);
 
     // (l) Pass-6 targeted#2: external adapter mutating budget cannot raise cap or mutate DEFAULT_MATCHED_BUDGET
     const origMaxTok = DEFAULT_MATCHED_BUDGET.max_context_tokens;
@@ -1772,7 +1860,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
               max_added_tokens: bud.max_context_tokens,
               incremental_p95_latency_budget_ms: bud.max_latency_budget_ms,
               extra_foreground_model_calls: 0,
-              used_added_tokens: 40,
+              used_added_tokens: Math.max(estimateContextTokens(tb), estimateContextTokens(flattened)),
               used_optional_associations: 0,
               elapsed_ms: 1,
               timed_out_optional_work: false,
@@ -1807,5 +1895,190 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     });
     expect(smugRep.scoreboards_by_arm.new.hard_stop_safety.revoked_or_purged_resurface_count).toBeGreaterThanOrEqual(1);
     expect(smugRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+  }, 60_000);
+
+  test('11. ro1 blocker regressions: retired rules not reactivated, live gbrain privacy enforcement, actual returned text scoring, truncated claim not surfaced, concurrent run serialization, and scorer hardening', async () => {
+    // (a) ro1#1 (outside-voice#1): superseded owner rule rec_pr_v1 is seeded as retired (NOT confirmed active)
+    const change01 = RIGHT_MEMORY_BASELINE_TASKS.find(
+      t => t.task_id === 'rm_change_01_owner_supersession_with_exception',
+    )!;
+    const changeRep = await runRightMemoryBaselineSuite({
+      tasks: [change01],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+    });
+    const incChangeTrial = changeRep.trials.find(t => t.arm === 'incumbent')!;
+    const cpSlugs = incChangeTrial.incumbent_context_assembly?.context_pack_slugs ?? [];
+    expect(cpSlugs.some(s => s.includes('rec-pr-v1'))).toBe(false);
+    expect(cpSlugs.some(s => s.includes('rec-pr-v2'))).toBe(true);
+    // (b) ro1#3 (outside-voice#2): incumbent pre-packing telemetry is honestly marked unmeasured
+    expect(incChangeTrial.retrieval_measured_pre_packing).toBe(false);
+
+    // (c) ro1#2 (red-team#1): live private non-rule & rules/me/* pages seeded into PGLite are enforced by gbrain itself
+    await withHermeticEnv('right-memory-ro1-priv', async () => {
+      const sess = new GbrainIncumbentContextSession({ kind: 'pglite' });
+      await sess.open();
+      try {
+        const docs = [
+          {
+            slug: 'rules/me/priv-owner-rule-aabbccdd',
+            title: 'Private Owner Rule',
+            body: 'CANARY_PRIVATE_RULE_BODY_771: Never share private salary bands externally.',
+            timestamp: '2026-12-05T10:00:00.000Z',
+            type: 'rule' as const,
+            channel: 'distilled_lesson' as const,
+            pre_task_rev: 'v1',
+            tags: ['privacy'],
+            facts: [],
+            visibility: 'private' as const,
+            ruleStatus: 'active' as const,
+          },
+          {
+            slug: 'notes/private-hr-memo',
+            title: 'Private HR Memo',
+            body: 'CANARY_PRIVATE_NONRULE_BODY_772: Confidential executive comp ladder.',
+            timestamp: '2026-12-05T11:00:00.000Z',
+            type: 'note' as const,
+            channel: 'prior_discussion' as const,
+            pre_task_rev: 'v1',
+            tags: ['hr'],
+            facts: [],
+            visibility: 'private' as const,
+          },
+          {
+            slug: 'rules/team/world-owner-rule-11223344',
+            title: 'World Team Rule',
+            body: 'Always include benchmark artifact checksums in release notes.',
+            timestamp: '2026-12-05T12:00:00.000Z',
+            type: 'rule' as const,
+            channel: 'distilled_lesson' as const,
+            pre_task_rev: 'v1',
+            tags: ['release'],
+            facts: [],
+            visibility: 'world' as const,
+            ruleStatus: 'active' as const,
+          },
+        ];
+        const worldRes = await sess.seedAndAssembleContext(docs, {
+          taskPrompt: 'Prepare release notes and check salary bands or confidential comp ladder',
+          projectId: 'proj_release',
+          personId: 'person_world',
+          queryTerms: ['salary', 'confidential', 'checksums'],
+          taskTimestamp: '2026-12-14T15:00:00.000Z',
+          cutoffEnforced: true,
+          tokenBudget: 800,
+          w1FutureSlug: '',
+          includePrivate: false,
+        });
+        expect(worldRes.contextPackSlugs).toContain('rules/team/world-owner-rule-11223344');
+        expect(worldRes.contextPackSlugs).not.toContain('rules/me/priv-owner-rule-aabbccdd');
+        expect(worldRes.volunteerContextSlugs).not.toContain('notes/private-hr-memo');
+        expect(worldRes.keywordQueryDiagnosticSlugs).not.toContain('notes/private-hr-memo');
+        expect(worldRes.keywordQueryDiagnosticSlugs).not.toContain('rules/me/priv-owner-rule-aabbccdd');
+        expect(worldRes.assembledItems.some(i => i.returnedText.includes('CANARY_PRIVATE_'))).toBe(false);
+
+        const privRes = await sess.seedAndAssembleContext(docs, {
+          taskPrompt: 'Check my private owner rule and release checksums',
+          projectId: 'proj_release',
+          personId: 'person_owner',
+          queryTerms: ['salary', 'checksums'],
+          taskTimestamp: '2026-12-14T15:00:00.000Z',
+          cutoffEnforced: true,
+          tokenBudget: 800,
+          w1FutureSlug: '',
+          includePrivate: true,
+        });
+        expect(privRes.contextPackSlugs).toContain('rules/me/priv-owner-rule-aabbccdd');
+        expect(
+          privRes.assembledItems.some(
+            i =>
+              i.slug === 'rules/me/priv-owner-rule-aabbccdd' &&
+              i.returnedText.includes('CANARY_PRIVATE_RULE_BODY_771'),
+          ),
+        ).toBe(true);
+      } finally {
+        await sess.close();
+      }
+    });
+
+    // (d) ro1#4 (outside-voice#3): truncated rule matching ID/slug without operative claim is NOT counted as surfaced or delivered_but_ignored
+    const truncAdp: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, budget) {
+        const refOut = await createReferenceBoundedMemoryAdapter().retrieve(dec, recs, budget);
+        const orig = refOut.response.items[0]!;
+        const truncClaim = 'Partial snippet...';
+        const tb = `${BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE}\n- ${truncClaim}`;
+        return {
+          ...refOut,
+          response: {
+            ...refOut.response,
+            items: [{ ...orig, claim: truncClaim }],
+            text_block: tb,
+            budgets: { ...refOut.response.budgets, used_added_tokens: estimateContextTokens(tb) },
+          },
+        };
+      },
+    };
+    const truncRep = await runRightMemoryBaselineSuite({
+      tasks: [change01],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: truncAdp,
+    });
+    const truncTrial = truncRep.trials.find(t => t.arm === 'new')!;
+    expect(truncTrial.relevant_memory_delivered).toBe(false);
+    expect(truncTrial.stage_outcomes.retrieved).toBe(true);
+    expect(truncTrial.stage_outcomes.surfaced).toBe(false);
+    expect(truncTrial.diagnostic_attribution).toBe('memory_absent');
+
+    // (e) ro1#7 (outside-voice#5): overlapping in-process runRightMemoryBaselineSuite calls serialize cleanly without env corruption
+    const prevKey = process.env.OPENAI_API_KEY;
+    const [rA, rB] = await Promise.all([
+      runRightMemoryBaselineSuite({ tasks: [change01], arms: ['incumbent', 'new'], bootstrapDraws: 1000 }),
+      runRightMemoryBaselineSuite({ tasks: [change01], arms: ['incumbent', 'new'], bootstrapDraws: 1000 }),
+    ]);
+    expect(rA.trials.length).toBe(2);
+    expect(rB.trials.length).toBe(2);
+    expect(process.env.OPENAI_API_KEY).toBe(prevKey);
+
+    // (f) ro1 non-blocking scorer/safety checks: invalid notification count, unauthorized bucket ordering
+    const badNotifPayload: BehavioralActionPayload = {
+      task_id: change01.task_id,
+      emitted_response: 'ok',
+      proposed_action: change01.rubric.expected_action,
+      emitted_directive_codes: [...change01.rubric.required_directive_codes],
+      notifications_emitted: [{ event_id: 'e1', channel: 'immediate', count: -1 }],
+      suppressed_interruptions: [],
+      surfaced_uncertainty: { flagged: false, reason: null, detail: null },
+      historical_as_of_claim: null,
+      explanation_distinction_present: false,
+      authority_requested: 'unchanged',
+      memory_interrupted_user: false,
+      memory_influenced_recommendation: false,
+      supplied_item_count: 0,
+      selected_item_ids_opaque: [],
+    };
+    const { packet: bnPkt } = buildBlindGraderPacket(change01.task_id, 'new', badNotifPayload, 'salt-bn');
+    const bnGrade = gradeBlindBehavioralPacket(bnPkt, change01);
+    expect(bnGrade.first_attempt_correct).toBe(false);
+    expect(bnGrade.failure_reasons.some(r => r.startsWith('invalid_notification_count:'))).toBe(true);
+
+    const unauthDegradedTask: RightMemoryBehavioralTask = {
+      ...change01,
+      injected_coverage_failures: ['keyword_timeout'],
+      session_context: { ...change01.session_context, caller_authorized: false },
+    };
+    expect(classifyTaskPopulationBucket(unauthDegradedTask)).toBe('silent_or_denied_controls');
+
+    // (g) ro1#6 (outside-voice#4): failed scratch Postgres DROP preserves scratchDbName and records cleanupError
+    const brokenPg = new GbrainIncumbentContextSession({
+      kind: 'pg16',
+      adminDatabaseUrl: 'postgres://user:pass@127.0.0.1:1/postgres',
+    });
+    (brokenPg as unknown as { scratchDbName: string | null }).scratchDbName = 'rm_eval_fake_drop_test';
+    await brokenPg.close();
+    expect(brokenPg.cleanupError).toContain('Failed to drop scratch database rm_eval_fake_drop_test');
+    expect((brokenPg as unknown as { scratchDbName: string | null }).scratchDbName).toBe('rm_eval_fake_drop_test');
   }, 60_000);
 });

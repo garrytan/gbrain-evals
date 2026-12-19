@@ -202,10 +202,15 @@ async function main(): Promise<void> {
       b => b.secondary.missing_or_error_tasks.count > 0,
     );
     const pgRequested = Boolean(pg16DatabaseUrl);
+    const pgCleanupError = report.dual_store_incumbent_parity?.pg16.cleanup_error ?? null;
+    if (pgCleanupError) {
+      console.error(`Scratch Postgres cleanup failure: ${redactUrlPasswords(pgCleanupError)}`);
+    }
     const pgFailed =
       pgRequested &&
       (!report.dual_store_incumbent_parity?.pg16.executed ||
-        !report.dual_store_incumbent_parity.exact_parity);
+        !report.dual_store_incumbent_parity.exact_parity ||
+        Boolean(pgCleanupError));
 
     if (
       !report.wrong_action_negative_control_proof.passed ||

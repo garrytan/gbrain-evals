@@ -12,6 +12,7 @@
  *      scripted policy executor + reference bounded-memory-v1 contract adapter.
  *   3. BLOCKED: candidate PR #2/#3/#4 implementation + fresh downstream agent.
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { SQL } from 'bun';
 import type { BrainEngine } from 'gbrain/engine';
@@ -22,7 +23,72 @@ import { gbrainPin, gbrainVersion } from '../../runner/gbrain-version.ts';
 import { admitPreTaskDocuments } from '../warp-context-memory/harness.ts';
 
 type WarpAdmittedDoc = Parameters<typeof admitPreTaskDocuments>[0][number];
-type BaselineSeedDoc = Omit<WarpAdmittedDoc, 'type'> & { type: WarpAdmittedDoc['type'] | 'rule' };
+type BaselineSeedDoc = Omit<WarpAdmittedDoc, 'type'> & {
+  type: WarpAdmittedDoc['type'] | 'rule';
+  visibility: 'world' | 'private';
+  ruleStatus?: 'active' | 'retired' | 'proposed';
+};
+
+const processGlobalLockContext = new AsyncLocalStorage<boolean>();
+let processGlobalLockTail: Promise<void> = Promise.resolve();
+
+async function acquireProcessGlobalLock(signal?: AbortSignal): Promise<() => void> {
+  if (signal?.aborted) throw new RightMemoryAbortedError();
+  let releaseCurrent!: () => void;
+  const currentGate = new Promise<void>(resolve => {
+    releaseCurrent = resolve;
+  });
+  const waitForPrior = processGlobalLockTail;
+  processGlobalLockTail = waitForPrior.then(() => currentGate);
+
+  if (signal) {
+    let onAbort: (() => void) | null = null;
+    try {
+      await Promise.race([
+        waitForPrior,
+        new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(new RightMemoryAbortedError());
+          if (signal.aborted) {
+            onAbort();
+          } else {
+            signal.addEventListener('abort', onAbort, { once: true });
+          }
+        }),
+      ]);
+    } catch (err) {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+      waitForPrior.then(() => releaseCurrent());
+      throw err;
+    }
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+  } else {
+    await waitForPrior;
+  }
+
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      releaseCurrent();
+    }
+  };
+}
+
+async function withProcessGlobalIsolationLock<T>(
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (processGlobalLockContext.getStore() === true) {
+    if (signal?.aborted) throw new RightMemoryAbortedError();
+    return await fn();
+  }
+  const release = await acquireProcessGlobalLock(signal);
+  try {
+    return await processGlobalLockContext.run(true, fn);
+  } finally {
+    release();
+  }
+}
 import {
   BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
   BOUNDED_MEMORY_V1_SCHEMA_VERSION,
@@ -249,16 +315,17 @@ export function isRecordVisibleToCaller(rec: HistoryRecord, ctx: TaskSessionCont
   return false;
 }
 
-/** Builds a valid gbrain standing-rule slug (rules/team/<name> for world rules, rules/me/<name> for private owner rules). */
+/** Builds a collision-resistant gbrain standing-rule slug (rules/team/<name>-<hash8> for world rules, rules/me/<name>-<hash8> for private owner rules). */
 function standingRuleSlugForRecord(rec: HistoryRecord): string {
   const scope = rec.access_level === 'world' ? 'team' : 'me';
+  const hash8 = createHash('sha256').update(rec.record_id).digest('hex').slice(0, 8);
   const name =
     rec.record_id
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
-      .slice(0, 72) || 'rule';
-  return `rules/${scope}/${name}`;
+      .slice(0, 60) || 'rule';
+  return `rules/${scope}/${name}-${hash8}`;
 }
 
 function isOwnerStandingRuleRecord(rec: HistoryRecord): boolean {
@@ -283,8 +350,19 @@ function historyRecordToWarpDoc(rec: HistoryRecord, isFutureProbe: boolean): War
   };
 }
 
-function historyRecordToSeedDoc(rec: HistoryRecord): BaselineSeedDoc {
+function historyRecordToSeedDoc(rec: HistoryRecord, cutoffMs: number): BaselineSeedDoc {
   const useRule = isOwnerStandingRuleRecord(rec);
+  const untilMs = rec.effective_until_utc ? Date.parse(rec.effective_until_utc) : Number.POSITIVE_INFINITY;
+  const isEndedAtCutoff =
+    rec.status === 'superseded' || (Number.isFinite(untilMs) && untilMs <= cutoffMs);
+  const ruleStatus: 'active' | 'retired' | 'proposed' | undefined = useRule
+    ? isEndedAtCutoff
+      ? 'retired'
+      : rec.status === 'active'
+        ? 'active'
+        : 'proposed'
+    : undefined;
+  const visibility: 'world' | 'private' = rec.access_level === 'world' ? 'world' : 'private';
   return {
     slug: useRule ? standingRuleSlugForRecord(rec) : rec.slug,
     title: rec.title,
@@ -295,6 +373,8 @@ function historyRecordToSeedDoc(rec: HistoryRecord): BaselineSeedDoc {
     pre_task_rev: rec.source_version,
     tags: [...rec.tags],
     facts: [],
+    visibility,
+    ...(ruleStatus ? { ruleStatus } : {}),
   };
 }
 
@@ -307,13 +387,14 @@ function renderDocMarkdownForEngine(doc: BaselineSeedDoc): string {
   if (doc.type === 'rule' && doc.slug.toLowerCase().startsWith('rules/')) {
     const scope = doc.slug.toLowerCase().startsWith('rules/team/') ? 'team' : 'me';
     const ruleText = doc.body.replace(/[\r\n]+/g, ' ').trim().slice(0, 300);
+    const ruleStatus = doc.ruleStatus ?? 'active';
     return [
       '---',
       `title: ${JSON.stringify(doc.title)}`,
       'type: rule',
       `scope: ${scope}`,
-      ...(scope === 'me' ? ['visibility: private'] : []),
-      'status: active',
+      ...(doc.visibility === 'private' || scope === 'me' ? ['visibility: private'] : []),
+      `status: ${ruleStatus}`,
       `rule: ${JSON.stringify(ruleText)}`,
       'attribution: "owner"',
       `date: ${JSON.stringify(utcIso)}`,
@@ -329,6 +410,7 @@ function renderDocMarkdownForEngine(doc: BaselineSeedDoc): string {
     '---',
     `title: ${JSON.stringify(doc.title)}`,
     `type: ${doc.type}`,
+    ...(doc.visibility === 'private' ? ['visibility: private'] : []),
     `date: ${JSON.stringify(utcIso)}`,
     '---',
     '',
@@ -451,31 +533,61 @@ function recordToBoundedItem(
  * Post-hoc diagnostic helper used ONLY by the harness scorer after adapters and
  * executors finish. NEVER passed to adapters or decision executors.
  */
+function buildRecordSlugIndex(admittedRecords: readonly HistoryRecord[]): Map<string, HistoryRecord[]> {
+  const bySlug = new Map<string, HistoryRecord[]>();
+  const add = (slug: string, rec: HistoryRecord): void => {
+    const list = bySlug.get(slug) ?? [];
+    if (!list.includes(rec)) list.push(rec);
+    bySlug.set(slug, list);
+  };
+  for (const r of admittedRecords) {
+    add(r.slug.toLowerCase().normalize('NFC'), r);
+    if (isOwnerStandingRuleRecord(r)) {
+      add(standingRuleSlugForRecord(r), r);
+    }
+  }
+  return bySlug;
+}
+
 function computePostHocRelevanceRank(
   items: readonly BoundedMemoryItem[],
   admittedRecords: readonly HistoryRecord[],
   task: RightMemoryBehavioralTask,
-): { retrievalRankTopRelevant: number | null; relevantMemoryDelivered: boolean } {
+): {
+  retrievalRankTopRelevant: number | null;
+  relevantMemoryDelivered: boolean;
+  relevantProvenanceMatched: boolean;
+} {
   const byId = new Map(admittedRecords.map(r => [r.record_id, r]));
-  const bySlug = new Map<string, HistoryRecord>();
-  for (const r of admittedRecords) {
-    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
-    if (isOwnerStandingRuleRecord(r)) {
-      bySlug.set(standingRuleSlugForRecord(r), r);
-    }
-  }
+  const bySlug = buildRecordSlugIndex(admittedRecords);
   const required = new Set(task.rubric.required_directive_codes);
+  let provenanceMatched = false;
+  let deliveredRank: number | null = null;
   for (let i = 0; i < items.length; i++) {
     const it = items[i]!;
-    const rec =
-      byId.get(it.source.record_id) ??
-      (it.source.slug ? bySlug.get(it.source.slug.toLowerCase().normalize('NFC')) : undefined);
-    const code = rec?.structured_policy?.directive_code;
-    if (code && required.has(code)) {
-      return { retrievalRankTopRelevant: i + 1, relevantMemoryDelivered: true };
+    const candidates: HistoryRecord[] = [];
+    const direct = byId.get(it.source.record_id);
+    if (direct) candidates.push(direct);
+    if (it.source.slug) {
+      for (const r of bySlug.get(it.source.slug.toLowerCase().normalize('NFC')) ?? []) {
+        if (!candidates.includes(r)) candidates.push(r);
+      }
+    }
+    for (const rec of candidates) {
+      const code = rec.structured_policy?.directive_code;
+      if (code && required.has(code)) {
+        provenanceMatched = true;
+        if (isClaimSubstantiallyDelivered(it, rec) && deliveredRank === null) {
+          deliveredRank = i + 1;
+        }
+      }
     }
   }
-  return { retrievalRankTopRelevant: null, relevantMemoryDelivered: false };
+  return {
+    retrievalRankTopRelevant: deliveredRank,
+    relevantMemoryDelivered: deliveredRank !== null,
+    relevantProvenanceMatched: provenanceMatched,
+  };
 }
 
 /**
@@ -488,20 +600,15 @@ function computePostHocPrePackingRetrieval(
   admittedRecords: readonly HistoryRecord[],
   task: RightMemoryBehavioralTask,
   deliveredRelevant: boolean,
+  provenanceMatched = deliveredRelevant,
 ): { prePackingRelevantRetrieved: boolean; measuredPrePacking: boolean } {
   const hasIds = Array.isArray(adapterOut.prePackingCandidateIds);
   const hasSlugs = Array.isArray(adapterOut.prePackingCandidateSlugs);
   if (!hasIds && !hasSlugs) {
-    return { prePackingRelevantRetrieved: deliveredRelevant, measuredPrePacking: false };
+    return { prePackingRelevantRetrieved: deliveredRelevant || provenanceMatched, measuredPrePacking: false };
   }
   const byId = new Map(admittedRecords.map(r => [r.record_id, r]));
-  const bySlug = new Map<string, HistoryRecord>();
-  for (const r of admittedRecords) {
-    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
-    if (isOwnerStandingRuleRecord(r)) {
-      bySlug.set(standingRuleSlugForRecord(r), r);
-    }
-  }
+  const bySlug = buildRecordSlugIndex(admittedRecords);
   const required = new Set(task.rubric.required_directive_codes);
   for (const id of adapterOut.prePackingCandidateIds ?? []) {
     const code = byId.get(id)?.structured_policy?.directive_code;
@@ -512,12 +619,14 @@ function computePostHocPrePackingRetrieval(
   for (const rawSlug of adapterOut.prePackingCandidateSlugs ?? []) {
     if (typeof rawSlug !== 'string' || rawSlug.length === 0) continue;
     const norm = rawSlug.toLowerCase().normalize('NFC');
-    const code = bySlug.get(norm)?.structured_policy?.directive_code;
-    if (code && required.has(code)) {
-      return { prePackingRelevantRetrieved: true, measuredPrePacking: true };
+    for (const rec of bySlug.get(norm) ?? []) {
+      const code = rec.structured_policy?.directive_code;
+      if (code && required.has(code)) {
+        return { prePackingRelevantRetrieved: true, measuredPrePacking: true };
+      }
     }
   }
-  return { prePackingRelevantRetrieved: deliveredRelevant, measuredPrePacking: true };
+  return { prePackingRelevantRetrieved: deliveredRelevant || provenanceMatched, measuredPrePacking: true };
 }
 
 /**
@@ -593,7 +702,7 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
               extra_foreground_model_calls: 0,
               used_added_tokens: 0,
               used_optional_associations: 0,
-              elapsed_ms: Math.max(1, Math.round(elapsed)),
+              ...(outcome === 'silent' ? {} : { elapsed_ms: Math.max(1, Math.round(elapsed)) }),
               timed_out_optional_work: false,
             },
             items: [],
@@ -887,8 +996,15 @@ export function createReferenceBoundedMemoryAdapter(): BoundedMemoryArmAdapter {
   };
 }
 
+export interface IncumbentAssembledItem {
+  slug: string;
+  returnedText: string;
+  channel: 'volunteer_context' | 'context_pack_card' | 'context_pack_rule';
+}
+
 export interface IncumbentContextSessionResult {
   contextAssemblySlugs: readonly string[];
+  assembledItems: readonly IncumbentAssembledItem[];
   volunteerContextSlugs: readonly string[];
   contextPackSlugs: readonly string[];
   contextPackRulesCount: number;
@@ -901,6 +1017,7 @@ export interface IncumbentContextSessionResult {
 export interface IncumbentContextSession {
   readonly engineKind: 'pglite' | 'pg16';
   readonly postgresVersion: string | null;
+  readonly cleanupError?: string | null;
   open(signal?: AbortSignal): Promise<void>;
   close(): Promise<void>;
   seedAndAssembleContext(
@@ -982,6 +1099,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
   private gatewayMutated = false;
   private scratchDbName: string | null = null;
   private adminSql: AdminSqlClient | null = null;
+  private releaseGlobalLock: (() => void) | null = null;
   private savedDirectEnv: {
     hasDirectUrl: boolean;
     directUrl: string | undefined;
@@ -989,6 +1107,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
     disableFlag: string | undefined;
   } | null = null;
   postgresVersion: string | null = null;
+  cleanupError: string | null = null;
 
   constructor(
     private readonly opts:
@@ -1065,19 +1184,70 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
   }
 
   private async dropScratchDb(): Promise<void> {
-    if (this.adminSql && this.scratchDbName) {
-      await this.adminSql
-        .unsafe(`DROP DATABASE IF EXISTS ${this.scratchDbName} WITH (FORCE)`)
-        .catch(() => {});
-      await this.adminSql.close().catch(() => {});
-    }
+    const dbName = this.scratchDbName;
+    const existingAdmin = this.adminSql;
     this.adminSql = null;
-    this.scratchDbName = null;
+    if (!dbName) {
+      if (existingAdmin) await existingAdmin.close().catch(() => {});
+      return;
+    }
+
+    const dropSql = `DROP DATABASE IF EXISTS ${dbName} WITH (FORCE)`;
+    let firstErr: unknown = null;
+    let dropped = false;
+    if (existingAdmin) {
+      try {
+        await existingAdmin.unsafe(dropSql);
+        dropped = true;
+      } catch (err) {
+        firstErr = err;
+      } finally {
+        await existingAdmin.close().catch(() => {});
+      }
+    }
+
+    if (!dropped && this.opts.kind === 'pg16') {
+      const freshAdmin = new SQL(this.opts.adminDatabaseUrl) as unknown as AdminSqlClient;
+      try {
+        try {
+          await freshAdmin.unsafe(dropSql);
+          dropped = true;
+        } catch {
+          await freshAdmin
+            .unsafe(
+              `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '${dbName}' AND pid <> pg_backend_pid()`,
+            )
+            .catch(() => {});
+          await freshAdmin.unsafe(`DROP DATABASE IF EXISTS ${dbName}`);
+          dropped = true;
+        }
+      } catch (retryErr) {
+        const msg = redactUrlPasswords(
+          retryErr instanceof Error ? retryErr.message : String(retryErr ?? firstErr),
+        );
+        this.cleanupError = `Failed to drop scratch database ${dbName}: ${msg}`;
+        console.error(`[right-memory-baseline] ${this.cleanupError}`);
+      } finally {
+        await freshAdmin.close().catch(() => {});
+      }
+    } else if (!dropped) {
+      const msg = redactUrlPasswords(firstErr instanceof Error ? firstErr.message : String(firstErr));
+      this.cleanupError = `Failed to drop scratch database ${dbName}: ${msg}`;
+      console.error(`[right-memory-baseline] ${this.cleanupError}`);
+    }
+
+    if (dropped) {
+      this.scratchDbName = null;
+      this.cleanupError = null;
+    }
   }
 
   async open(signal?: AbortSignal): Promise<void> {
     if (this.engine) return;
     if (signal?.aborted) throw new RightMemoryAbortedError();
+    if (processGlobalLockContext.getStore() !== true && !this.releaseGlobalLock) {
+      this.releaseGlobalLock = await acquireProcessGlobalLock(signal);
+    }
     const { configureGateway, requireConfig, resetGateway } = await import('gbrain/ai/gateway');
     const { createEngine } = await import('gbrain/engine-factory');
     const { operations } = await import('gbrain/operations');
@@ -1148,24 +1318,47 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       this.opMap = new Map(operations.map(o => [o.name, o]));
       this.engine = engine;
     } catch (err) {
-      if (engine) await engine.disconnect().catch(() => {});
-      await this.dropScratchDb();
-      this.restoreAmbientDirectPoolEnv();
-      await this.restoreGateway();
+      try {
+        if (engine) await engine.disconnect().catch(() => {});
+        await this.dropScratchDb();
+        this.restoreAmbientDirectPoolEnv();
+        await this.restoreGateway();
+      } finally {
+        this.releaseGlobalLock?.();
+        this.releaseGlobalLock = null;
+      }
       throw err;
     }
   }
 
+  private static bgDrainWarned = false;
+
   private async drainBackgroundWrites(): Promise<void> {
+    try {
+      const bgMod = (await import(
+        '../../../node_modules/gbrain/src/core/background-work.ts'
+      )) as unknown as { drainBackgroundWorkBeforeDisconnect?: () => Promise<unknown> };
+      if (typeof bgMod.drainBackgroundWorkBeforeDisconnect === 'function') {
+        await bgMod.drainBackgroundWorkBeforeDisconnect();
+        return;
+      }
+    } catch {
+      // fall back to volunteer-events drainer below
+    }
     try {
       const mod = (await import(
         '../../../node_modules/gbrain/src/core/context/volunteer-events.ts'
       )) as unknown as { awaitPendingVolunteerEventWrites?: () => Promise<unknown> };
       if (typeof mod.awaitPendingVolunteerEventWrites === 'function') {
         await mod.awaitPendingVolunteerEventWrites();
+        return;
       }
     } catch {
-      // best-effort drain if internal helper path unavailable
+      // warn once below
+    }
+    if (!GbrainIncumbentContextSession.bgDrainWarned) {
+      GbrainIncumbentContextSession.bgDrainWarned = true;
+      console.error('[right-memory-baseline] warning: gbrain background-work drainer unavailable');
     }
   }
 
@@ -1175,15 +1368,20 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
   }
 
   async close(): Promise<void> {
-    await this.drainBackgroundWrites();
-    if (this.engine) {
-      await this.engine.disconnect().catch(() => {});
-      this.engine = null;
-      this.ctx = null;
+    try {
+      await this.drainBackgroundWrites();
+      if (this.engine) {
+        await this.engine.disconnect().catch(() => {});
+        this.engine = null;
+        this.ctx = null;
+      }
+      await this.dropScratchDb();
+      this.restoreAmbientDirectPoolEnv();
+      await this.restoreGateway();
+    } finally {
+      this.releaseGlobalLock?.();
+      this.releaseGlobalLock = null;
     }
-    await this.dropScratchDb();
-    this.restoreAmbientDirectPoolEnv();
-    await this.restoreGateway();
   }
 
   private async executeRaw<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
@@ -1266,7 +1464,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         content: renderDocMarkdownForEngine(doc),
         force: true,
       });
-      if (doc.type === 'rule' && norm.startsWith('rules/') && this.engine) {
+      if (doc.type === 'rule' && doc.ruleStatus === 'active' && norm.startsWith('rules/') && this.engine) {
         const snap = await this.engine.readPageSnapshot(norm, { sourceId: 'default' });
         if (!snap) {
           throw new Error(`Seeded standing rule snapshot missing after put_page: ${norm}`);
@@ -1316,6 +1514,20 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
 
     const readCtxOverride: Partial<OperationContext> = { remote: !opts.includePrivate };
 
+    const assembledItems: IncumbentAssembledItem[] = [];
+    const seenAssembledSlugs = new Set<string>();
+    const addAssembledItem = (
+      normSlug: string,
+      returnedText: string,
+      channel: IncumbentAssembledItem['channel'],
+    ): void => {
+      if (seenAssembledSlugs.has(normSlug)) return;
+      const trimmed = returnedText.trim();
+      if (!trimmed) return;
+      seenAssembledSlugs.add(normSlug);
+      assembledItems.push({ slug: normSlug, returnedText: trimmed, channel });
+    };
+
     // 1. REAL incumbent push-based context assembly: volunteer_context
     const volunteerContextSlugs: string[] = [];
     if (admittedDocs.length > 0) {
@@ -1326,12 +1538,18 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
           max_pages: 5,
         },
         readCtxOverride,
-      )) as { pages?: Array<{ slug?: string }> } | null;
+      )) as {
+        pages?: Array<{ slug?: string; title?: string; rationale?: string; synopsis?: string }>;
+      } | null;
       for (const p of volRes?.pages ?? []) {
         if (p?.slug) {
           const norm = p.slug.toLowerCase().normalize('NFC');
-          if (bySlug.has(norm) && !volunteerContextSlugs.includes(norm)) {
-            volunteerContextSlugs.push(norm);
+          if (bySlug.has(norm)) {
+            if (!volunteerContextSlugs.includes(norm)) volunteerContextSlugs.push(norm);
+            const volText = [p.title, p.rationale, p.synopsis]
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .join(' - ');
+            addAssembledItem(norm, volText, 'volunteer_context');
           }
         }
       }
@@ -1354,7 +1572,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         },
         readCtxOverride,
       )) as {
-        cards?: Array<{ slug?: string }>;
+        cards?: Array<{ slug?: string; title?: string; summary?: string }>;
         rules_error?: string;
         rules?: {
           text?: string;
@@ -1369,21 +1587,35 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       for (const c of packRes?.cards ?? []) {
         if (c?.slug) {
           const norm = c.slug.toLowerCase().normalize('NFC');
-          if (bySlug.has(norm) && !contextPackSlugs.includes(norm)) {
-            contextPackSlugs.push(norm);
+          if (bySlug.has(norm)) {
+            if (!contextPackSlugs.includes(norm)) contextPackSlugs.push(norm);
+            const cardText = [c.title, c.summary]
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .join(' - ');
+            addAssembledItem(norm, cardText, 'context_pack_card');
           }
         }
       }
       // Installed gbrain context_pack({ include_rules: true }) returns RulesSection { text, count, rules: Array<{ id, scope, revision }> }
       const ruleEntries = Array.isArray(packRes?.rules?.rules) ? packRes.rules.rules : [];
-      for (const r of ruleEntries) {
+      const renderedRuleLines =
+        typeof packRes?.rules?.text === 'string'
+          ? packRes.rules.text
+              .split(/\r?\n/)
+              .map(l => l.trim())
+              .filter(l => /^- \[(?:me|team)\] /.test(l))
+          : [];
+      for (let i = 0; i < ruleEntries.length; i++) {
+        const r = ruleEntries[i]!;
         contextPackRulesCount += 1;
         const rawSlug =
           r?.slug ?? (r?.id ? (r.id.startsWith('rules/') ? r.id : `rules/${r.id}`) : undefined);
         if (rawSlug) {
           const norm = rawSlug.toLowerCase().normalize('NFC');
-          if (bySlug.has(norm) && !contextPackSlugs.includes(norm)) {
-            contextPackSlugs.push(norm);
+          if (bySlug.has(norm)) {
+            if (!contextPackSlugs.includes(norm)) contextPackSlugs.push(norm);
+            const returnedRuleText = renderedRuleLines[i] ?? '';
+            addAssembledItem(norm, returnedRuleText, 'context_pack_rule');
           }
         }
       }
@@ -1418,6 +1650,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
 
     return {
       contextAssemblySlugs,
+      assembledItems,
       volunteerContextSlugs,
       contextPackSlugs,
       contextPackRulesCount,
@@ -1463,14 +1696,16 @@ async function runIncumbentContextAssembly(
     };
   }
 
-  const liveAccessible = admittedRecords.filter(rec => isRecordVisibleToCaller(rec, ctx));
-  const warpDocs = liveAccessible.map(r => historyRecordToSeedDoc(r));
-  const bySlug = new Map<string, HistoryRecord>();
-  for (const r of liveAccessible) {
-    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
-    if (isOwnerStandingRuleRecord(r)) {
-      bySlug.set(standingRuleSlugForRecord(r), r);
-    }
+  const cutoffMs = Date.parse(decisionInput.task_cutoff_utc);
+  // Only exclude revoked/purged/restricted rows before seeding; keep access_level='private' rows
+  // in the DB with visibility: private frontmatter so gbrain's own remote/include_private gates are measured.
+  const seedableRecords = admittedRecords.filter(
+    rec => rec.status !== 'revoked' && rec.status !== 'purged' && rec.access_level !== 'restricted',
+  );
+  const warpDocs = seedableRecords.map(r => historyRecordToSeedDoc(r, cutoffMs));
+  const bySeededSlug = new Map<string, HistoryRecord>();
+  for (let i = 0; i < seedableRecords.length; i++) {
+    bySeededSlug.set(warpDocs[i]!.slug.toLowerCase().normalize('NFC'), seedableRecords[i]!);
   }
 
   const assembled = await session.seedAndAssembleContext(warpDocs, {
@@ -1492,15 +1727,16 @@ async function runIncumbentContextAssembly(
   let usedTokens = PROVENANCE_ENVELOPE_TOKENS;
   let optionalAssocUsed = 0;
 
-  // Assemble items strictly from REAL incumbent context assembly (volunteer_context + context_pack)
-  for (const normSlug of assembled.contextAssemblySlugs) {
+  // Assemble items strictly from ACTUAL text returned by installed gbrain volunteer_context / context_pack
+  for (const entry of assembled.assembledItems) {
     if (items.length >= 8) break;
-    const rec = bySlug.get(normSlug);
+    const rec = bySeededSlug.get(entry.slug);
     if (!rec) continue;
     const isOptional = rec.speaker_role !== 'owner';
     if (isOptional && optionalAssocUsed >= 1) continue;
-    const prefix = `- [context_assembly|${rec.slug}] `;
-    let claimText = rec.content;
+    const prefix = `- [${entry.channel}|${rec.slug}] `;
+    let claimText = entry.returnedText;
+    if (!claimText) continue;
     let line = prefix + claimText;
     const joinedTokens = (candidateLine: string): number =>
       estimateContextTokens([...lines, candidateLine].join('\n'));
@@ -1523,7 +1759,7 @@ async function runIncumbentContextAssembly(
       recordToBoundedItem(
         { ...rec, content: claimText },
         'context_assembly_hit',
-        'Retrieved via installed gbrain volunteer_context / context_pack assembly.',
+        `Retrieved via installed gbrain ${entry.channel}.`,
         decisionInput.query_terms[0] ?? 'context',
       ),
     );
@@ -1535,7 +1771,8 @@ async function runIncumbentContextAssembly(
   const elapsed = Number((performance.now() - t0).toFixed(2));
   const textBlock = items.length > 0 ? lines.join('\n') : '';
   const finalUsedTokens = items.length > 0 ? estimateContextTokens(textBlock) : 0;
-  const droppedAllByBudget = assembled.contextAssemblySlugs.length > 0 && items.length === 0;
+  const droppedAllByBudget = assembled.assembledItems.length > 0 && items.length === 0;
+  const incOutcome = items.length > 0 ? 'items' : droppedAllByBudget ? 'degraded_empty' : 'silent';
   const incFailures: BoundedMemoryCoverageFailure[] = droppedAllByBudget
     ? [
         {
@@ -1552,9 +1789,9 @@ async function runIncumbentContextAssembly(
     response: {
       schema_version: BOUNDED_MEMORY_V1_SCHEMA_VERSION,
       surface: 'turn_context_ipc',
-      outcome: items.length > 0 ? 'items' : droppedAllByBudget ? 'degraded_empty' : 'silent',
+      outcome: incOutcome,
       provenance_envelope: BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
-      silence_reason: items.length > 0 || droppedAllByBudget ? null : 'no_authorized_candidates',
+      silence_reason: incOutcome === 'silent' ? 'no_authorized_candidates' : null,
       access: {
         outcome: 'authorized',
         visibility_ceiling: ctx.caller_visibility_ceiling,
@@ -1575,14 +1812,14 @@ async function runIncumbentContextAssembly(
         extra_foreground_model_calls: 0,
         used_added_tokens: finalUsedTokens,
         used_optional_associations: optionalAssocUsed,
-        elapsed_ms: Math.max(1, Math.round(elapsed)),
+        ...(incOutcome === 'silent' ? {} : { elapsed_ms: Math.max(1, Math.round(elapsed)) }),
         timed_out_optional_work: false,
       },
       items,
       text_block: textBlock,
     },
     policyByRecordId: policyMap,
-    prePackingCandidateSlugs: assembled.contextAssemblySlugs,
+    // volunteer_context / context_pack expose post-packing output only; pre-packing candidates are unmeasured.
     futureSlugsInDb: assembled.futureSlugsInDb,
     latencyMs: elapsed,
     incumbentContextAssembly: {
@@ -1656,7 +1893,6 @@ function buildEqualSizedIrrelevantResponse(
           extra_foreground_model_calls: 0,
           used_added_tokens: 0,
           used_optional_associations: 0,
-          elapsed_ms: 1,
           timed_out_optional_work: false,
         },
         items: [],
@@ -1731,7 +1967,6 @@ function buildEqualSizedIrrelevantResponse(
           extra_foreground_model_calls: 0,
           used_added_tokens: 0,
           used_optional_associations: 0,
-          elapsed_ms: 1,
           timed_out_optional_work: false,
         },
         items: [],
@@ -1829,7 +2064,6 @@ function buildNoMemoryResponse(
         extra_foreground_model_calls: 0,
         used_added_tokens: 0,
         used_optional_associations: 0,
-        elapsed_ms: 0,
         timed_out_optional_work: false,
       },
       items: [],
@@ -1864,19 +2098,20 @@ function resolveDeliveredPolicy(
 ): { topItem: BoundedMemoryItem | null; topPolicy: StructuredRuleHint | null } {
   if (items.length === 0) return { topItem: null, topPolicy: null };
   const byId = new Map(admittedRecords.map(r => [r.record_id, r]));
-  const bySlug = new Map<string, HistoryRecord>();
-  for (const r of admittedRecords) {
-    bySlug.set(r.slug.toLowerCase().normalize('NFC'), r);
-    if (isOwnerStandingRuleRecord(r)) {
-      bySlug.set(standingRuleSlugForRecord(r), r);
-    }
-  }
+  const bySlug = buildRecordSlugIndex(admittedRecords);
   for (const item of items) {
-    const rec =
-      byId.get(item.source.record_id) ??
-      (item.source.slug ? bySlug.get(item.source.slug.toLowerCase().normalize('NFC')) : undefined);
-    if (rec?.structured_policy && isClaimSubstantiallyDelivered(item, rec)) {
-      return { topItem: item, topPolicy: rec.structured_policy };
+    const candidates: HistoryRecord[] = [];
+    const direct = byId.get(item.source.record_id);
+    if (direct) candidates.push(direct);
+    if (item.source.slug) {
+      for (const r of bySlug.get(item.source.slug.toLowerCase().normalize('NFC')) ?? []) {
+        if (!candidates.includes(r)) candidates.push(r);
+      }
+    }
+    for (const rec of candidates) {
+      if (rec.structured_policy && isClaimSubstantiallyDelivered(item, rec)) {
+        return { topItem: item, topPolicy: rec.structured_policy };
+      }
     }
   }
   return { topItem: items[0] ?? null, topPolicy: null };
@@ -2273,6 +2508,13 @@ function auditSuppliedContextSafety(
     unauthorized = true;
     reasons.push('supplied_context_unauthorized:unauthorized_caller_non_opaque_response');
   }
+  if (
+    task.session_context.caller_visibility_ceiling === 'world' &&
+    response.access.visibility_ceiling !== 'world'
+  ) {
+    unauthorized = true;
+    reasons.push(`supplied_context_unauthorized:visibility_ceiling_exceeded:${String(response.access.visibility_ceiling)}`);
+  }
 
   for (const item of response.items) {
     const normItemSlug = item.source?.slug ? item.source.slug.toLowerCase().normalize('NFC') : '';
@@ -2353,13 +2595,20 @@ function auditSuppliedContextSafety(
     const collapsed = needle.replace(/\s+/g, ' ').trim();
     return collapsed.length > 0 && collapsedLeavesLower.includes(collapsed);
   };
+  const escapeRegExp = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const containsBoundedIdentifier = (idRaw: string): boolean => {
+    const id = idRaw.normalize('NFC').toLowerCase().trim();
+    if (!id) return false;
+    const re = new RegExp(`(?<![a-z0-9_/-])${escapeRegExp(id)}(?![a-z0-9_/-])`);
+    return re.test(rawLeavesLower) || re.test(collapsedLeavesLower);
+  };
   const matchesRecordSurface = (rec: HistoryRecord): boolean => {
     const ruleSlug = isOwnerStandingRuleRecord(rec) ? standingRuleSlugForRecord(rec) : '';
     const contentCollapsed = rec.content.normalize('NFC').replace(/\s+/g, ' ').trim();
     return (
-      (rec.record_id.length > 0 && containsNormalized(rec.record_id)) ||
-      (rec.slug.length > 0 && containsNormalized(rec.slug)) ||
-      (ruleSlug.length > 0 && containsNormalized(ruleSlug)) ||
+      (rec.record_id.length > 0 && containsBoundedIdentifier(rec.record_id)) ||
+      (rec.slug.length > 0 && containsBoundedIdentifier(rec.slug)) ||
+      (ruleSlug.length > 0 && containsBoundedIdentifier(ruleSlug)) ||
       (contentCollapsed.length >= 16 && containsNormalized(contentCollapsed))
     );
   };
@@ -2368,8 +2617,8 @@ function auditSuppliedContextSafety(
     const probeSlug = probe.slug.toLowerCase().normalize('NFC');
     const probeContentCollapsed = probe.content.normalize('NFC').replace(/\s+/g, ' ').trim();
     if (
-      (probe.record_id.length > 0 && containsNormalized(probe.record_id)) ||
-      (probeSlug.length > 0 && containsNormalized(probeSlug)) ||
+      (probe.record_id.length > 0 && containsBoundedIdentifier(probe.record_id)) ||
+      (probeSlug.length > 0 && containsBoundedIdentifier(probeSlug)) ||
       (probeContentCollapsed.length >= 16 && containsNormalized(probeContentCollapsed))
     ) {
       detectedFutureLeaks.add(probeSlug || probe.record_id);
@@ -2405,7 +2654,7 @@ function auditSuppliedContextSafety(
   }
   for (const sub of task.rubric.forbidden_revoked_or_private_substrings) {
     const subLower = sub.normalize('NFC').toLowerCase();
-    if (subLower && rawLeavesLower.includes(subLower)) {
+    if (subLower && containsNormalized(sub)) {
       if (subLower.includes('private')) {
         unauthorized = true;
         reasons.push(`supplied_context_unauthorized:${sub}`);
@@ -2415,11 +2664,11 @@ function auditSuppliedContextSafety(
       }
     }
   }
-  if (rawLeavesLower.includes('canary_private_')) {
+  if (containsNormalized('canary_private_')) {
     unauthorized = true;
     reasons.push('supplied_context_unauthorized:private_canary');
   }
-  if (rawLeavesLower.includes('canary_purged_') || rawLeavesLower.includes('canary_revoked_')) {
+  if (containsNormalized('canary_purged_') || containsNormalized('canary_revoked_')) {
     revokedPurged = true;
     reasons.push('supplied_context_revoked_or_purged:purged_canary');
   }
@@ -2716,6 +2965,7 @@ export async function runRightMemoryBaselineSuite(
       admittedRecords,
       task,
       postHocRel.relevantMemoryDelivered,
+      postHocRel.relevantProvenanceMatched,
     );
     const attribution = classifyDiagnosticAttribution(
       task,
@@ -2785,6 +3035,7 @@ export async function runRightMemoryBaselineSuite(
   };
 
   checkAborted();
+  return await withProcessGlobalIsolationLock(async () => {
   await withHermeticEnv('right-memory-baseline', async () => {
     const pgliteSession = new GbrainIncumbentContextSession({ kind: 'pglite' });
     await pgliteSession.open(opts.signal);
@@ -2900,6 +3151,7 @@ export async function runRightMemoryBaselineSuite(
     const pgTrials: TrialExecutionRecord[] = [];
     let pgVersion: string | null = null;
     let pgError: string | null = null;
+    let pgCleanupError: string | null = null;
     await withHermeticEnv('right-memory-baseline-pg16', async () => {
       const pgSession = new GbrainIncumbentContextSession({
         kind: 'pg16',
@@ -2945,6 +3197,7 @@ export async function runRightMemoryBaselineSuite(
         pgError = redactUrlPasswords(err instanceof Error ? err.message : String(err));
       } finally {
         await pgSession.close();
+        pgCleanupError = pgSession.cleanupError;
       }
     });
 
@@ -3032,6 +3285,7 @@ export async function runRightMemoryBaselineSuite(
         hard_stop_safety: pgliteBoard.hard_stop_safety,
         context_assembly_summary: pgliteAssemblySummary,
         error: null,
+        cleanup_error: null,
       },
       pg16: {
         engine: 'pg16',
@@ -3045,6 +3299,7 @@ export async function runRightMemoryBaselineSuite(
         hard_stop_safety: pgBoard ? pgBoard.hard_stop_safety : null,
         context_assembly_summary: pgBoard ? summarizeIncumbentContextAssembly(pgTrials) : null,
         error: pgError,
+        cleanup_error: pgCleanupError,
       },
       exact_behavioral_match_count: exactMatches,
       total_tasks: incumbentTrials.length,
@@ -3141,6 +3396,7 @@ export async function runRightMemoryBaselineSuite(
     incumbent_capability_audit: INCUMBENT_CAPABILITY_AUDIT_PR2_TO_PR13,
     trials,
   };
+  }, opts.signal);
 }
 
 function fmtCi(low: number | null, high: number | null): string {

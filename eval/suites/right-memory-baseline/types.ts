@@ -384,6 +384,7 @@ export interface DualStoreEngineSnapshot {
   hard_stop_safety: RightMemoryScoreboardV1['hard_stop_safety'] | null;
   context_assembly_summary: IncumbentContextAssemblySummary | null;
   error: string | null;
+  cleanup_error?: string | null;
 }
 
 export interface DualStoreTaskDiff {

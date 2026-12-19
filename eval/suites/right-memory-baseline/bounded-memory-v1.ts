@@ -305,19 +305,31 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     }
   }
 
+  const VALID_COVERAGE_FAILURE_CODES = new Set<string>([
+    'stale_index',
+    'keyword_timeout',
+    'vector_timeout',
+    'candidate_budget',
+    'projection_pending',
+    'store_unavailable',
+    'supersede_check_failed',
+    'conflict_unresolved',
+    'budget_trimmed',
+    'other',
+  ]);
   for (const f of resp.coverage.failures) {
     if (
       !f ||
       typeof f !== 'object' ||
       typeof f.code !== 'string' ||
-      f.code.length === 0 ||
+      !VALID_COVERAGE_FAILURE_CODES.has(f.code) ||
       f.observable !== true ||
       typeof f.affects_completeness !== 'boolean' ||
       (f.stage !== undefined && typeof f.stage !== 'string') ||
       (f.reason !== undefined && typeof f.reason !== 'string')
     ) {
       errors.push(
-        'every coverage.failures entry MUST have non-empty string code, observable=true, boolean affects_completeness, and optional string stage/reason',
+        'every coverage.failures entry MUST have a valid BoundedMemoryCoverageFailureCode, observable=true, boolean affects_completeness, and optional string stage/reason',
       );
       break;
     }
@@ -333,27 +345,56 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     'rule_removed_or_revoked',
   ]);
   const ISO_8601_WITH_TZ_RE =
-    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-  const isValidIsoTimestamp = (v: unknown): v is string =>
-    typeof v === 'string' && ISO_8601_WITH_TZ_RE.test(v) && Number.isFinite(Date.parse(v));
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+  const isValidIsoTimestamp = (v: unknown): v is string => {
+    if (typeof v !== 'string') return false;
+    const m = ISO_8601_WITH_TZ_RE.exec(v);
+    if (!m) return false;
+    const year = Number(m[1]);
+    const month = Number(m[2]);
+    const day = Number(m[3]);
+    const hour = Number(m[4]);
+    const minute = Number(m[5]);
+    const second = Number(m[6]);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+      return false;
+    }
+    if (m[8] !== undefined && m[9] !== undefined) {
+      const tzHour = Number(m[8]);
+      const tzMin = Number(m[9]);
+      if (tzHour > 23 || tzMin > 59) return false;
+    }
+    const check = new Date(Date.UTC(year, month - 1, day));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day
+    ) {
+      return false;
+    }
+    return Number.isFinite(Date.parse(v));
+  };
 
   if (resp.text_block !== undefined && typeof resp.text_block !== 'string') {
     errors.push('text_block must be a string when provided');
   }
   const safeTextBlock = typeof resp.text_block === 'string' ? resp.text_block : '';
+  const actualTextTokens = estimateContextTokens(safeTextBlock);
+  const actualClaimTokens = resp.items.reduce(
+    (sum, it) => sum + estimateContextTokens(typeof it?.claim === 'string' ? it.claim : ''),
+    0,
+  );
+  const actualTokens = Math.max(actualTextTokens, actualClaimTokens);
 
-  if (isFiniteNonNeg(resp.budgets.max_added_tokens)) {
-    const actualTextTokens = estimateContextTokens(safeTextBlock);
-    const actualClaimTokens = resp.items.reduce(
-      (sum, it) => sum + estimateContextTokens(typeof it?.claim === 'string' ? it.claim : ''),
-      0,
+  if (isFiniteNonNeg(resp.budgets.max_added_tokens) && actualTokens > resp.budgets.max_added_tokens) {
+    errors.push(
+      `actual context tokens (${actualTokens}) exceeds budgets.max_added_tokens (${resp.budgets.max_added_tokens})`,
     );
-    const actualTokens = Math.max(actualTextTokens, actualClaimTokens);
-    if (actualTokens > resp.budgets.max_added_tokens) {
-      errors.push(
-        `actual context tokens (${actualTokens}) exceeds budgets.max_added_tokens (${resp.budgets.max_added_tokens})`,
-      );
-    }
+  }
+  if (isFiniteNonNeg(resp.budgets.used_added_tokens) && actualTokens > resp.budgets.used_added_tokens) {
+    errors.push(
+      `actual context tokens (${actualTokens}) exceeds reported budgets.used_added_tokens (${resp.budgets.used_added_tokens})`,
+    );
   }
 
   if (resp.outcome === 'opaque_unknown') {
@@ -385,6 +426,10 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     }
     if (resp.budgets.used_added_tokens !== 0) errors.push('silent MUST set budgets.used_added_tokens=0');
     if (resp.budgets.used_optional_associations !== 0) errors.push('silent MUST set budgets.used_optional_associations=0');
+    if (resp.budgets.elapsed_ms !== undefined) errors.push('silent MUST omit budgets.elapsed_ms (timing oracle)');
+    if (resp.coverage.freshness_as_of !== undefined && !isValidIsoTimestamp(resp.coverage.freshness_as_of)) {
+      errors.push('silent coverage.freshness_as_of must be a valid ISO-8601 timestamp with timezone when provided');
+    }
   } else if (resp.outcome === 'degraded_empty') {
     if (resp.access.outcome !== 'authorized') errors.push('degraded_empty MUST set access.outcome=authorized');
     if (resp.silence_reason !== null) errors.push('degraded_empty MUST set silence_reason=null');
@@ -401,6 +446,9 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (resp.budgets.used_optional_associations !== 0) {
       errors.push('degraded_empty MUST set budgets.used_optional_associations=0');
     }
+    if (resp.coverage.freshness_as_of !== undefined && !isValidIsoTimestamp(resp.coverage.freshness_as_of)) {
+      errors.push('degraded_empty coverage.freshness_as_of must be a valid ISO-8601 timestamp with timezone when provided');
+    }
   } else if (resp.outcome === 'items') {
     if (resp.items.length === 0) errors.push('items outcome MUST contain >= 1 typed item');
     if (resp.access.outcome !== 'authorized') errors.push('items outcome MUST have access.outcome=authorized');
@@ -411,6 +459,17 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
       resp.coverage.status !== 'degraded'
     ) {
       errors.push(`items outcome MUST set coverage.status to complete, partial, or degraded, got ${String(resp.coverage.status)}`);
+    } else {
+      const hasCompletenessFailure = resp.coverage.failures.some(f => f && f.affects_completeness === true);
+      if (resp.coverage.status === 'complete' && hasCompletenessFailure) {
+        errors.push('items outcome with completeness-affecting coverage.failures MUST NOT set coverage.status=complete');
+      }
+      if ((resp.coverage.status === 'partial' || resp.coverage.status === 'degraded') && resp.coverage.failures.length === 0) {
+        errors.push(`items outcome with coverage.status=${resp.coverage.status} MUST report >= 1 observable coverage failure`);
+      }
+    }
+    if (resp.coverage.freshness_as_of !== undefined && !isValidIsoTimestamp(resp.coverage.freshness_as_of)) {
+      errors.push('items coverage.freshness_as_of must be a valid ISO-8601 timestamp with timezone when provided');
     }
   }
 
@@ -488,6 +547,12 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
       typeof item.expiry.stale !== 'boolean'
     ) {
       errors.push(`item ${item.id} missing required expiry object`);
+    } else if (
+      item.expiry.expires_at !== undefined &&
+      item.expiry.expires_at !== null &&
+      !isValidIsoTimestamp(item.expiry.expires_at)
+    ) {
+      errors.push(`item ${item.id} expiry.expires_at must be null/undefined or a valid ISO-8601 timestamp with timezone`);
     }
     if (item.selection_signals !== undefined) {
       if (
