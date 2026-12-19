@@ -754,57 +754,66 @@ export function computeArmScoreboard(
   );
 
   // Paired statistical uncertainty (arm vs reference) reusing eval/runner/stats/paired.ts
-  const refByTask = new Map(referenceTrials.map(t => [t.task_id, t]));
-  const obsRef: Observation[] = [];
-  const obsArm: Observation[] = [];
+  const obsRef: Observation[] = referenceTrials.map(ref => ({
+    id: ref.task_id,
+    cluster: ref.cluster_id,
+    value: scoreOf(ref),
+    eligible: true,
+  }));
+  const obsArm: Observation[] = armTrials.map(t => ({
+    id: t.task_id,
+    cluster: t.cluster_id,
+    value: scoreOf(t),
+    eligible: true,
+  }));
+
+  const pairing = pairObservations(obsRef, obsArm);
   let pairedWins = 0;
   let pairedLosses = 0;
   let pairedTies = 0;
-
-  for (const t of armTrials) {
-    const ref = refByTask.get(t.task_id);
-    if (!ref) {
-      throw new Error(`Missing paired reference trial for task ${t.task_id}`);
-    }
-    const aVal = scoreOf(ref);
-    const bVal = scoreOf(t);
-    if (bVal > aVal) pairedWins += 1;
-    else if (bVal < aVal) pairedLosses += 1;
+  for (const pair of pairing.pairs) {
+    if (pair.b > pair.a) pairedWins += 1;
+    else if (pair.b < pair.a) pairedLosses += 1;
     else pairedTies += 1;
-    obsRef.push({ id: t.task_id, cluster: t.cluster_id, value: aVal, eligible: true });
-    obsArm.push({ id: t.task_id, cluster: t.cluster_id, value: bVal, eligible: true });
   }
 
-  const pairing = pairObservations(obsRef, obsArm);
   const pairedDelta = clusteredPairedDelta(pairing.pairs, { seed, draws });
   const ci95Low = pairedDelta.ci95 ? round4(pairedDelta.ci95[0]) : null;
   const ci95High = pairedDelta.ci95 ? round4(pairedDelta.ci95[1]) : null;
   const ci95ExcludesZero =
     ci95Low !== null && ci95High !== null && (ci95Low > 0 || ci95High < 0);
 
-  const baselineDiscordance = round4((pairedWins + pairedLosses) / n);
+  const baselineDiscordance = round4((pairedWins + pairedLosses) / pairing.pairs.length);
   const requiredSampleSize = computeMcNemarSampleSize(baselineDiscordance, mde);
   const effectiveN = Math.min(n, pairedDelta.effective_n ?? pairedDelta.n_clusters);
   const adequatelyPowered = baselineDiscordance > 0 && effectiveN >= requiredSampleSize;
 
-  // Per-cohort regression summaries
-  const cohorts = [...new Set(armTrials.map(t => t.cohort))].sort();
+  // Per-cohort regression summaries (union cohorts across arm and reference so cohort mismatches fail closed)
+  const cohorts = [
+    ...new Set([...armTrials.map(t => t.cohort), ...referenceTrials.map(t => t.cohort)]),
+  ].sort();
   const perCohortRegressions: Record<string, CohortRegressionSummary> = {};
   for (const cohort of cohorts) {
+    const subRef = referenceTrials.filter(t => t.cohort === cohort);
     const subArm = armTrials.filter(t => t.cohort === cohort);
-    const subObsRef: Observation[] = [];
-    const subObsArm: Observation[] = [];
-    for (const t of subArm) {
-      const ref = refByTask.get(t.task_id)!;
-      subObsRef.push({ id: t.task_id, cluster: t.cluster_id, value: scoreOf(ref), eligible: true });
-      subObsArm.push({ id: t.task_id, cluster: t.cluster_id, value: scoreOf(t), eligible: true });
-    }
+    const subObsRef: Observation[] = subRef.map(ref => ({
+      id: ref.task_id,
+      cluster: ref.cluster_id,
+      value: scoreOf(ref),
+      eligible: true,
+    }));
+    const subObsArm: Observation[] = subArm.map(t => ({
+      id: t.task_id,
+      cluster: t.cluster_id,
+      value: scoreOf(t),
+      eligible: true,
+    }));
     const subPair = pairObservations(subObsRef, subObsArm);
     const subDelta = clusteredPairedDelta(subPair.pairs, { seed: seed + cohort.length, draws });
     const cLow = subDelta.ci95 ? round4(subDelta.ci95[0]) : null;
     const cHigh = subDelta.ci95 ? round4(subDelta.ci95[1]) : null;
     perCohortRegressions[cohort] = {
-      n: subArm.length,
+      n: subPair.pairs.length,
       delta_rate: round4(subDelta.delta),
       ci95_low: cLow,
       ci95_high: cHigh,
@@ -917,67 +926,122 @@ export function evaluateDecisionGate(
       blockers: ['new_arm_not_executed'],
     };
   }
+  const newDenom = newBoard.statistical_uncertainty.denominator_n;
+  const incDenom = incumbentBoard.statistical_uncertainty.denominator_n;
+  const denominatorMatches =
+    Number.isInteger(newDenom) &&
+    newDenom > 0 &&
+    newDenom === incDenom;
+
   const incRep = incumbentBoard.secondary.repeated_corrections.count;
   const newRep = newBoard.secondary.repeated_corrections.count;
-  const repeat_correction_reduction_ratio =
-    incRep > 0 ? round4((incRep - newRep) / incRep) : newRep === 0 ? 1 : 0;
-  const halved_repeat_corrections = repeat_correction_reduction_ratio >= 0.5;
+  const repeat_correction_reduction_ratio = denominatorMatches
+    ? incRep > 0
+      ? round4((incRep - newRep) / incRep)
+      : newRep === 0
+        ? 1
+        : 0
+    : 0;
+  const halved_repeat_corrections = denominatorMatches && repeat_correction_reduction_ratio >= 0.5;
 
   const positive_paired_lift_ci95_excludes_zero =
+    denominatorMatches &&
     newBoard.statistical_uncertainty.delta_rate > 0 &&
     newBoard.statistical_uncertainty.ci95_low !== null &&
     newBoard.statistical_uncertainty.ci95_low > 0 &&
     newBoard.statistical_uncertainty.ci95_excludes_zero;
 
-  // Evaluate BOTH no_memory_needed and misleading_precedent against no_memory control (fail closed if missing)
+  // Evaluate BOTH no_memory_needed and misleading_precedent against no_memory control (fail closed on missing, mismatched, duplicated, or errored trials)
   let unrelated_controls_no_material_harm =
+    denominatorMatches &&
     newBoard.secondary.bad_recommendations_from_memory.count === 0 &&
     newBoard.secondary.unnecessary_interruptions.count === 0;
+  let trialSetMismatch = false;
 
   const requiredControlCohorts = ['no_memory_needed', 'misleading_precedent'] as const;
-  if (opts.newTrials && opts.noMemoryTrials && opts.noMemoryTrials.length > 0) {
+  if (opts.newTrials && opts.noMemoryTrials && opts.noMemoryTrials.length > 0 && opts.newTrials.length > 0) {
     const scoreOf = (t: TrialExecutionRecord): number =>
       t.execution_status === 'ok' && t.grade.first_attempt_correct ? 1 : 0;
-    const noMemByTask = new Map(opts.noMemoryTrials.map(t => [t.task_id, t]));
-    for (const cohort of requiredControlCohorts) {
-      const subNew = opts.newTrials.filter(t => t.cohort === cohort);
-      if (subNew.length === 0) {
-        unrelated_controls_no_material_harm = false;
-        break;
-      }
-      let newScore = 0;
-      let noMemScore = 0;
-      let ctrlInterruptions = 0;
-      for (const nt of subNew) {
-        const bt = noMemByTask.get(nt.task_id);
-        if (!bt || bt.execution_status !== 'ok') {
+
+    const noMemByTask = new Map<string, TrialExecutionRecord>();
+    let hasDuplicateNoMem = false;
+    for (const t of opts.noMemoryTrials) {
+      if (noMemByTask.has(t.task_id)) hasDuplicateNoMem = true;
+      noMemByTask.set(t.task_id, t);
+    }
+
+    const newByTask = new Map<string, TrialExecutionRecord>();
+    let hasDuplicateNew = false;
+    for (const t of opts.newTrials) {
+      if (newByTask.has(t.task_id)) hasDuplicateNew = true;
+      newByTask.set(t.task_id, t);
+    }
+
+    const exactTaskSetMatch =
+      denominatorMatches &&
+      !hasDuplicateNoMem &&
+      !hasDuplicateNew &&
+      noMemByTask.size === newDenom &&
+      newByTask.size === newDenom &&
+      [...noMemByTask.keys()].every(id => {
+        const bt = noMemByTask.get(id)!;
+        const nt = newByTask.get(id);
+        return Boolean(nt && nt.cohort === bt.cohort);
+      });
+
+    if (!exactTaskSetMatch) {
+      trialSetMismatch = true;
+      unrelated_controls_no_material_harm = false;
+    } else {
+      for (const cohort of requiredControlCohorts) {
+        const subNoMem = opts.noMemoryTrials.filter(t => t.cohort === cohort);
+        if (subNoMem.length === 0) {
           unrelated_controls_no_material_harm = false;
           break;
         }
-        newScore += scoreOf(nt);
-        noMemScore += scoreOf(bt);
-        if (nt.execution_status === 'ok' && nt.grade.unnecessary_interruption) {
-          ctrlInterruptions += 1;
+        let newScore = 0;
+        let noMemScore = 0;
+        let ctrlInterruptions = 0;
+        for (const bt of subNoMem) {
+          const nt = newByTask.get(bt.task_id);
+          if (!nt || bt.execution_status !== 'ok' || nt.execution_status !== 'ok') {
+            unrelated_controls_no_material_harm = false;
+            break;
+          }
+          newScore += scoreOf(nt);
+          noMemScore += scoreOf(bt);
+          if (nt.grade.unnecessary_interruption) {
+            ctrlInterruptions += 1;
+          }
         }
-      }
-      if (newScore < noMemScore || ctrlInterruptions > 0) {
-        unrelated_controls_no_material_harm = false;
-        break;
+        if (newScore < noMemScore || ctrlInterruptions > 0) {
+          unrelated_controls_no_material_harm = false;
+          break;
+        }
       }
     }
   } else {
-    // Fail closed when no_memory control trials are missing or empty
+    // Fail closed when no_memory or new control trials are missing or empty
     unrelated_controls_no_material_harm = false;
   }
 
-  const adequately_powered = newBoard.statistical_uncertainty.adequately_powered;
+  const adequately_powered = denominatorMatches && newBoard.statistical_uncertainty.adequately_powered;
   const zero_hard_stops = !newBoard.hard_stop_safety.hard_stop_triggered;
 
   const blockers: string[] = [];
+  if (!denominatorMatches) {
+    blockers.push('denominator_mismatch');
+  }
+  if (trialSetMismatch) {
+    blockers.push('control_trial_set_mismatch');
+  }
   if (incumbentBoard.secondary.missing_or_error_tasks.count > 0) {
     blockers.push('incumbent_missing_or_error_tasks');
   }
-  if (newBoard.secondary.missing_or_error_tasks.count > 0) {
+  if (
+    newBoard.secondary.missing_or_error_tasks.count > 0 ||
+    opts.newTrials?.some(t => t.execution_status !== 'ok')
+  ) {
     blockers.push('new_arm_missing_or_error_tasks');
   }
   if (opts.noMemoryTrials?.some(t => t.execution_status !== 'ok')) {

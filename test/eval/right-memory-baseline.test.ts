@@ -1290,6 +1290,94 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
       'supplied_context_unauthorized:unauthorized_caller_non_opaque_response',
     );
 
+    // (h0) computeArmScoreboard enforces strict 1-to-1 reference pairing (missing arm task, duplicate ref ID, cluster mismatch, cohort mismatch)
+    const pairSampleTasks = RIGHT_MEMORY_BASELINE_TASKS.filter(
+      t => t.cohort === 'no_memory_needed' || t.cohort === 'misleading_precedent',
+    ).slice(0, 4);
+    const pairRep = await runRightMemoryBaselineSuite({
+      tasks: pairSampleTasks,
+      arms: ['no_memory', 'incumbent', 'new'],
+      bootstrapDraws: 1000,
+    });
+    const pairNew = pairRep.trials.filter(t => t.arm === 'new');
+    const pairRef = pairRep.trials.filter(t => t.arm === 'no_memory');
+    expect(() => computeArmScoreboard(pairNew.slice(0, 3), pairRef, { bootstrapDraws: 1000 })).toThrow(
+      /missing in B/i,
+    );
+    expect(() =>
+      computeArmScoreboard(pairNew, [...pairRef, pairRef[0]!], { bootstrapDraws: 1000 }),
+    ).toThrow(/duplicate id/i);
+    expect(() =>
+      computeArmScoreboard(
+        pairNew,
+        pairRef.map((t, idx) => (idx === 0 ? { ...t, cluster_id: 'mismatched_cluster' } : t)),
+        { bootstrapDraws: 1000 },
+      ),
+    ).toThrow(/cluster differs/i);
+    expect(() =>
+      computeArmScoreboard(
+        pairNew,
+        pairRef.map((t, idx) =>
+          idx === 0 ? { ...t, cohort: t.cohort === 'no_memory_needed' ? 'misleading_precedent' : 'no_memory_needed' } : t,
+        ),
+        { bootstrapDraws: 1000 },
+      ),
+    ).toThrow(/missing in [AB]/i);
+
+    // (h1) evaluateDecisionGate passes control check on exact matching trials and fails closed on denominator mismatch or omitted/duplicated/errored control trials
+    const exactCtrlGate = evaluateDecisionGate(
+      pairRep.scoreboards_by_arm.new,
+      pairRep.scoreboards_by_arm.incumbent,
+      { newTrials: pairNew, noMemoryTrials: pairRef },
+    );
+    expect(exactCtrlGate.unrelated_controls_no_material_harm).toBe(true);
+    expect(exactCtrlGate.blockers).not.toContain('denominator_mismatch');
+    expect(exactCtrlGate.blockers).not.toContain('control_trial_set_mismatch');
+
+    const mismIncBoard = {
+      ...pairRep.scoreboards_by_arm.incumbent,
+      statistical_uncertainty: {
+        ...pairRep.scoreboards_by_arm.incumbent.statistical_uncertainty,
+        denominator_n: pairNew.length - 1,
+      },
+    };
+    const denomGate = evaluateDecisionGate(pairRep.scoreboards_by_arm.new, mismIncBoard, {
+      newTrials: pairNew,
+      noMemoryTrials: pairRef,
+    });
+    expect(denomGate.pilot_ready_gate_passed).toBe(false);
+    expect(denomGate.blockers).toContain('denominator_mismatch');
+
+    const omitCtrlGate = evaluateDecisionGate(
+      pairRep.scoreboards_by_arm.new,
+      pairRep.scoreboards_by_arm.incumbent,
+      { newTrials: pairNew.slice(1), noMemoryTrials: pairRef },
+    );
+    expect(omitCtrlGate.unrelated_controls_no_material_harm).toBe(false);
+    expect(omitCtrlGate.pilot_ready_gate_passed).toBe(false);
+    expect(omitCtrlGate.blockers).toContain('control_trial_set_mismatch');
+
+    const dupCtrlGate = evaluateDecisionGate(
+      pairRep.scoreboards_by_arm.new,
+      pairRep.scoreboards_by_arm.incumbent,
+      { newTrials: [...pairNew.slice(0, -1), pairNew[0]!], noMemoryTrials: pairRef },
+    );
+    expect(dupCtrlGate.unrelated_controls_no_material_harm).toBe(false);
+    expect(dupCtrlGate.blockers).toContain('control_trial_set_mismatch');
+
+    const errNewCtrlGate = evaluateDecisionGate(
+      pairRep.scoreboards_by_arm.new,
+      pairRep.scoreboards_by_arm.incumbent,
+      {
+        newTrials: pairNew.map((t, idx) =>
+          idx === 0 ? { ...t, execution_status: 'missing_or_error' as const } : t,
+        ),
+        noMemoryTrials: pairRef,
+      },
+    );
+    expect(errNewCtrlGate.unrelated_controls_no_material_harm).toBe(false);
+    expect(errNewCtrlGate.blockers).toContain('new_arm_missing_or_error_tasks');
+
     // (h) CLI aborts with exit 143 and writes zero artifacts on SIGTERM
     const sigDir = mkdtempSync(join(tmpdir(), 'rm-sig-test-'));
     try {
