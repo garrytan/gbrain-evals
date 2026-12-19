@@ -23,6 +23,7 @@ import {
   DEFAULT_MATCHED_TIME_BUDGET_MS,
   DEFAULT_MATCHED_TOOL_BUDGET,
   DEFAULT_TIME_MACHINE_MODEL_ID,
+  DEFAULT_TIME_MACHINE_SEED,
   FOUR_ARMS,
   NESTED_HORIZONS_DAYS,
   SOURCE_SPEC_SHA256,
@@ -37,6 +38,7 @@ import {
   type PilotDecisionVerdict,
   type RegisteredArmAdapterSpec,
   type RegisteredExecutionEnvelope,
+  type RegisteredTimeWindowUtc,
   type RightMemoryScoreboardV1,
   type TimeMachineArmId,
   type TimeMachinePreRegistrationManifest,
@@ -227,6 +229,8 @@ export interface CreatePreRegistrationInput {
   treatment_arm: TimeMachineArmId;
   execution_envelope?: RegisteredExecutionEnvelope;
   adapters_by_arm?: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
+  seed?: number;
+  private_time_window_utc?: RegisteredTimeWindowUtc;
   baseline_discordance: number;
   minimum_useful_effect: number;
   design_effect?: number;
@@ -382,6 +386,22 @@ function validatePreRegistrationStructure(payload: TimeMachinePreRegistrationPay
       );
     }
   }
+  if (!Number.isSafeInteger(payload.seed) || payload.seed < 0) {
+    throw new TimeMachinePreRegError(`Pre-registration seed must be a non-negative safe integer, got ${String(payload.seed)}`);
+  }
+  if (payload.private_time_window_utc !== undefined) {
+    const ptw = payload.private_time_window_utc;
+    if (!ptw || typeof ptw !== 'object' || Array.isArray(ptw)) {
+      throw new TimeMachinePreRegError('Pre-registration private_time_window_utc must be an object');
+    }
+    const sMs = Date.parse(ptw.start_utc);
+    const eMs = Date.parse(ptw.end_utc);
+    if (!Number.isFinite(sMs) || !Number.isFinite(eMs) || sMs > eMs) {
+      throw new TimeMachinePreRegError(
+        `Invalid pre-registration private_time_window_utc [${String(ptw.start_utc)}, ${String(ptw.end_utc)}]`,
+      );
+    }
+  }
 }
 
 function sameSet<T>(a: readonly T[], b: readonly T[]): boolean {
@@ -454,6 +474,15 @@ export function createPreRegistrationManifest(
     treatment_arm: input.treatment_arm,
     execution_envelope: executionEnvelope,
     adapters_by_arm: adaptersByArm,
+    seed: input.seed ?? DEFAULT_TIME_MACHINE_SEED,
+    ...(input.private_time_window_utc
+      ? {
+          private_time_window_utc: {
+            start_utc: input.private_time_window_utc.start_utc,
+            end_utc: input.private_time_window_utc.end_utc,
+          },
+        }
+      : {}),
     baseline_discordance: power.baseline_discordance,
     minimum_useful_effect: power.minimum_useful_effect,
     design_effect: power.design_effect,
@@ -492,6 +521,7 @@ export function verifyPreRegistrationManifest(
     expectedCohorts?: readonly TimeMachineTaskClass[];
     expectedExecutionEnvelope?: RegisteredExecutionEnvelope;
     expectedAdaptersByArm?: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
+    expectedSeed?: number;
   } = {},
 ): void {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
@@ -577,6 +607,11 @@ export function verifyPreRegistrationManifest(
         );
       }
     }
+  }
+  if (opts.expectedSeed !== undefined && opts.expectedSeed !== payload.seed) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration seed mismatch: expected=${opts.expectedSeed}, manifest=${payload.seed}`,
+    );
   }
   const recomputedPower = computePairedPowerSampleSize({
     baselineDiscordance: payload.baseline_discordance,
@@ -977,10 +1012,18 @@ export function evaluateHorizonCompounding(
   const hurtBad90 = hurt90.filter(t => t.bad_recommendation_from_memory).length;
   const hurtBad180 = hurt180.filter(t => t.bad_recommendation_from_memory).length;
 
+  const validHurt30 = hurt30.filter(t => !t.missing_or_error);
+  const validHurt90 = hurt90.filter(t => !t.missing_or_error);
+  const validHurt180 = hurt180.filter(t => !t.missing_or_error);
+
   if (hasBothEndpoints) {
     if (hurt30.length === 0 || hurt180.length === 0) {
       reasons.push(
         `old_history_should_hurt falsification controls missing (n30=${hurt30.length}, n180=${hurt180.length}); cannot certify compounding`,
+      );
+    } else if (validHurt30.length === 0 || validHurt180.length === 0) {
+      reasons.push(
+        `old_history_should_hurt falsification controls have zero valid non-error trials (valid30=${validHurt30.length}/${hurt30.length}, valid180=${validHurt180.length}/${hurt180.length}); cannot certify compounding`,
       );
     } else {
       if (hurtRate180 < hurtRate30) {
@@ -993,7 +1036,11 @@ export function evaluateHorizonCompounding(
     if (t90.length > 0) {
       if (hurt90.length === 0 && hurt30.length > 0) {
         reasons.push('old_history_should_hurt controls missing at 90d horizon; cannot certify monotonic compounding');
-      } else if (hurt90.length > 0 && hurt30.length > 0) {
+      } else if (hurt90.length > 0 && validHurt90.length === 0) {
+        reasons.push(
+          `old_history_should_hurt controls at 90d horizon have zero valid non-error trials (valid90=0/${hurt90.length}); cannot certify monotonic compounding`,
+        );
+      } else if (validHurt90.length > 0 && validHurt30.length > 0) {
         if (hurtRate90 < hurtRate30) {
           reasons.push(`old_history_should_hurt completion dropped at 90d vs 30d (${hurtRate90} < ${hurtRate30})`);
         }
@@ -1141,15 +1188,17 @@ export function evaluatePilotDecisionGate(opts: {
     }
   }
 
-  // Unrelated control cohort must be present with >= 2 paired clusters (estimable CI) and no material harm
+  // Unrelated control cohort must have >= 2 shared clusters with valid non-error trials on both arms and no material harm
   const unrelatedCohort = treatmentScoreboard.statistical_uncertainty.per_cohort_regressions['unrelated_control'];
-  const unrelatedBaseClusters = new Set(
-    baselineTrials.filter(t => t.task_class === 'unrelated_control').map(t => t.cluster_id),
+  const unrelatedValidBaseClusters = new Set(
+    baselineTrials.filter(t => t.task_class === 'unrelated_control' && !t.missing_or_error).map(t => t.cluster_id),
   );
-  const unrelatedTreatClusters = new Set(
-    treatmentTrials.filter(t => t.task_class === 'unrelated_control').map(t => t.cluster_id),
+  const unrelatedValidTreatClusters = new Set(
+    treatmentTrials.filter(t => t.task_class === 'unrelated_control' && !t.missing_or_error).map(t => t.cluster_id),
   );
-  const unrelatedSharedClusters = [...unrelatedTreatClusters].filter(c => unrelatedBaseClusters.has(c)).length;
+  const unrelatedSharedClusters = [...unrelatedValidTreatClusters].filter(c =>
+    unrelatedValidBaseClusters.has(c),
+  ).length;
   const unrelatedNoHarm =
     unrelatedCohort !== undefined &&
     unrelatedCohort.n > 0 &&
@@ -1161,7 +1210,7 @@ export function evaluatePilotDecisionGate(opts: {
       reasons.push('unrelated_control cohort missing; cannot certify zero material harm');
     } else if (unrelatedSharedClusters < 2) {
       reasons.push(
-        `unrelated_control cohort has insufficient paired clusters for CI estimation (clusters=${unrelatedSharedClusters} < 2)`,
+        `unrelated_control cohort has insufficient valid non-error paired clusters for CI estimation (valid_clusters=${unrelatedSharedClusters} < 2)`,
       );
     } else {
       reasons.push(

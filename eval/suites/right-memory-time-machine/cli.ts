@@ -15,17 +15,17 @@ import {
   chmodSync,
   closeSync,
   fsyncSync,
-  linkSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { assertOutDirOutsideRepo } from '../warp-context-memory/mine-candidates.ts';
 import {
@@ -86,18 +86,39 @@ function parseCliFlags(
   return out;
 }
 
-export interface AtomicReceiptFile {
+interface AtomicReceiptFile {
   name: string;
   content: string;
   mode: number;
 }
 
-export function precheckExclusiveReceiptDir(
+function assertNoSymlinkOutDirComponent(rawOutDir: string): void {
+  const rawResolved = resolve(rawOutDir);
+  const tmpRaw = resolve(tmpdir());
+  let cursor = rawResolved;
+  while (cursor !== dirname(cursor) && cursor !== tmpRaw && cursor !== '/tmp' && cursor !== '/var') {
+    try {
+      const st = lstatSync(cursor);
+      if (st.isSymbolicLink()) {
+        throw new Error(`Refusing to write through symlinked --out-dir path: ${cursor}`);
+      }
+      break;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
+    }
+    cursor = dirname(cursor);
+  }
+}
+
+function precheckExclusiveReceiptDir(
   outDir: string,
   repoRoot: string,
   filenames: readonly string[],
 ): string {
+  // Check raw --out-dir symlink components BEFORE canonicalization in assertOutDirOutsideRepo.
+  assertNoSymlinkOutDirComponent(outDir);
   const safeOut = assertOutDirOutsideRepo(outDir, repoRoot);
+  let existsAsDir = false;
   try {
     const dirStat = lstatSync(safeOut);
     if (dirStat.isSymbolicLink()) {
@@ -106,22 +127,31 @@ export function precheckExclusiveReceiptDir(
     if (!dirStat.isDirectory()) {
       throw new Error(`--out-dir path exists and is not a directory: ${safeOut}`);
     }
+    existsAsDir = true;
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
   }
-  for (const filename of filenames) {
-    const targetPath = join(safeOut, filename);
-    assertOutDirOutsideRepo(targetPath, repoRoot);
-    try {
-      const stat = lstatSync(targetPath);
-      if (stat.isSymbolicLink()) {
-        throw new Error(`Refusing to write through symlinked receipt path: ${targetPath}`);
+  if (existsAsDir) {
+    for (const filename of filenames) {
+      const targetPath = join(safeOut, filename);
+      assertOutDirOutsideRepo(targetPath, repoRoot);
+      try {
+        const stat = lstatSync(targetPath);
+        if (stat.isSymbolicLink()) {
+          throw new Error(`Refusing to write through symlinked receipt path: ${targetPath}`);
+        }
+        throw new Error(
+          `Refusing to overwrite existing receipt file ${targetPath}; supply a fresh or empty --out-dir to preserve prior evidence`,
+        );
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
       }
+    }
+    const existingEntries = readdirSync(safeOut);
+    if (existingEntries.length > 0) {
       throw new Error(
-        `Refusing to overwrite existing receipt file ${targetPath}; supply a fresh --out-dir to preserve prior evidence`,
+        `Refusing to write receipts into non-empty --out-dir ${safeOut}; supply a fresh or empty --out-dir for atomic multi-file publishing`,
       );
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
     }
   }
   return safeOut;
@@ -137,7 +167,7 @@ function writeFsyncedFile(filePath: string, content: string, mode: number): void
   }
 }
 
-export function publishReceiptsAtomically(
+function publishReceiptsAtomically(
   outDir: string,
   repoRoot: string,
   files: readonly AtomicReceiptFile[],
@@ -147,56 +177,23 @@ export function publishReceiptsAtomically(
     repoRoot,
     files.map(f => f.name),
   );
-  let outDirExists = false;
-  try {
-    outDirExists = lstatSync(safeOut).isDirectory();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') throw err;
-  }
-
-  if (!outDirExists) {
-    const parentDir = dirname(safeOut);
-    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
-    const stageDir = mkdtempSync(join(parentDir, '.tm-stage-'));
-    chmodSync(stageDir, 0o700);
-    let published = false;
-    try {
-      for (const f of files) {
-        writeFsyncedFile(join(stageDir, f.name), f.content, f.mode);
-      }
-      renameSync(stageDir, safeOut);
-      published = true;
-    } finally {
-      if (!published) {
-        rmSync(stageDir, { recursive: true, force: true });
-      }
-    }
-    return safeOut;
-  }
-
-  const stageDir = mkdtempSync(join(safeOut, '.tm-stage-'));
+  const parentDir = dirname(safeOut);
+  mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  const stageDir = mkdtempSync(join(parentDir, '.tm-stage-'));
   chmodSync(stageDir, 0o700);
-  const linkedTargets: string[] = [];
+  let published = false;
   try {
     for (const f of files) {
       writeFsyncedFile(join(stageDir, f.name), f.content, f.mode);
     }
-    for (const f of files) {
-      const targetPath = join(safeOut, f.name);
-      assertOutDirOutsideRepo(targetPath, repoRoot);
-      // linkSync is POSIX-atomic and fails with EEXIST if target already exists (zero TOCTOU overwrite)
-      linkSync(join(stageDir, f.name), targetPath);
-      linkedTargets.push(targetPath);
-    }
-  } catch (err) {
-    for (const p of linkedTargets) {
-      try {
-        unlinkSync(p);
-      } catch {}
-    }
-    throw err;
+    // Single POSIX atomic directory rename: publishes all fsynced receipts together onto either
+    // a non-existent path or an empty existing directory (atomically fails ENOTEMPTY if raced).
+    renameSync(stageDir, safeOut);
+    published = true;
   } finally {
-    rmSync(stageDir, { recursive: true, force: true });
+    if (!published) {
+      rmSync(stageDir, { recursive: true, force: true });
+    }
   }
   return safeOut;
 }

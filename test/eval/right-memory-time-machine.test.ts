@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -42,7 +42,6 @@ import {
   WarpSubmissionValidationError,
   zeroCostBuckets,
 } from '../../eval/suites/warp-context-memory/harness.ts';
-import { publishReceiptsAtomically } from '../../eval/suites/right-memory-time-machine/cli.ts';
 import { runTimeMachineSelftest } from '../../eval/suites/right-memory-time-machine/selftest.ts';
 import {
   assertClusterProjectConsistency,
@@ -1830,6 +1829,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     expect(secondRun.blind_mapping_sha256).not.toBe(underpoweredReport.blind_mapping_sha256);
     // Markdown report never fabricates unexecuted selftest claims
     const md = renderTimeMachineMarkdown(underpoweredReport);
+    expect(md).not.toContain('16/16 planted-bug self-test');
     expect(md).not.toContain('15/15 planted-bug self-test');
     expect(md).toContain('compounding_claim_accepted=');
 
@@ -2557,6 +2557,37 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
         }),
       ).rejects.toThrow(TimeMachineContractError);
 
+      // Missing budgetRun or budgetRun.budgetUsd > maxSpendUsd fails closed
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          incumbentAdapter: incLiveAdapter,
+          proposedAdapter: keyProbeAdapter,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 0.5,
+          budgetRun,
+          preregistrationManifest: privManifest,
+          expectedManifestSha256: privManifest.manifest_sha256,
+          incumbentAdapter: incLiveAdapter,
+          proposedAdapter: keyProbeAdapter,
+        }),
+      ).rejects.toThrow(TimeMachineContractError);
+
       // Run authorizedPrivateHeldout concurrently with a keyless run to verify withSerializedHermeticSuite prevents env scrubbing mid-flight
       const [heldoutReport, concurrentKeyless] = await Promise.all([
         runTimeMachineSuite({
@@ -2566,6 +2597,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           horizons: [30],
           authorizedPrivateHeldout: true,
           maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: privManifest,
           expectedManifestSha256: privManifest.manifest_sha256,
           incumbentAdapter: incLiveAdapter,
@@ -2598,6 +2630,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           horizons: [30],
           authorizedPrivateHeldout: true,
           maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: privManifest,
           expectedManifestSha256: privManifest.manifest_sha256,
           incumbentAdapter: incLiveAdapter,
@@ -2613,6 +2646,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           tokenBudget: 2048,
           authorizedPrivateHeldout: true,
           maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: privManifest,
           expectedManifestSha256: privManifest.manifest_sha256,
           incumbentAdapter: incLiveAdapter,
@@ -2628,7 +2662,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           const out = createKeylessReferenceProposedAdapter().execute(input);
           return {
             ...out,
-            cost_buckets: { ...zeroCostBuckets(), llm_list_usd: 0.75 },
+            cost_buckets: { ...zeroCostBuckets(), llm_list_usd: 1.25 },
           };
         },
       };
@@ -2654,7 +2688,8 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           arms: ['incumbent_production_retrieval', 'proposed_selection'],
           horizons: [30],
           authorizedPrivateHeldout: true,
-          maxSpendUsd: 0.5,
+          maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: priceyManifest,
           expectedManifestSha256: priceyManifest.manifest_sha256.toUpperCase(),
           incumbentAdapter: incLiveAdapter,
@@ -3182,12 +3217,12 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       async execute(input) {
         return await new Promise(resolve => {
           input.abort_signal?.addEventListener('abort', () => {
-            setTimeout(() => {
+            queueMicrotask(() => {
               resolve({
                 ...createKeylessReferenceProposedAdapter().execute(input),
                 response_text: `Late leak ${unauthRec.claim}`,
               });
-            }, 5);
+            });
           });
         });
       },
@@ -3213,12 +3248,12 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       async execute(input) {
         return await new Promise(resolve => {
           input.abort_signal?.addEventListener('abort', () => {
-            setTimeout(() => {
+            queueMicrotask(() => {
               resolve({
                 ...createKeylessReferenceProposedAdapter().execute(input),
                 cost_buckets: { ...zeroCostBuckets(), llm_list_usd: -1 },
               });
-            }, 5);
+            });
           });
         });
       },
@@ -3277,7 +3312,11 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
       id: 'post-grace-paid',
       version: '0.0.1',
       async execute(input) {
-        await new Promise(r => setTimeout(r, 90));
+        await new Promise<void>(resolve => {
+          input.abort_signal?.addEventListener('abort', () => {
+            setTimeout(resolve, 80);
+          });
+        });
         return {
           ...createKeylessReferenceProposedAdapter().execute(input),
           cost_buckets: { ...zeroCostBuckets(), llm_list_usd: 0.05 },
@@ -3375,6 +3414,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           horizons: [30],
           authorizedPrivateHeldout: true,
           maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: m1,
           expectedManifestSha256: m1.manifest_sha256,
           incumbentAdapter: incLive,
@@ -3386,7 +3426,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
         id: 'live-partial-overspend',
         version: '0.0.1',
         execute(input) {
-          input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.8 });
+          input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 1.2 });
           return createKeylessReferenceProposedAdapter().execute(input);
         },
       };
@@ -3398,7 +3438,8 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           arms: ['incumbent_production_retrieval', 'proposed_selection'],
           horizons: [30],
           authorizedPrivateHeldout: true,
-          maxSpendUsd: 0.5,
+          maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: m2,
           expectedManifestSha256: m2.manifest_sha256,
           incumbentAdapter: incLive,
@@ -3424,6 +3465,7 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
           timeBudgetMs: 30,
           authorizedPrivateHeldout: true,
           maxSpendUsd: 1,
+          budgetRun,
           preregistrationManifest: m3,
           expectedManifestSha256: m3.manifest_sha256,
           incumbentAdapter: incLive,
@@ -3893,21 +3935,559 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
     ).rejects.toThrow(TimeMachineTokenMatchError);
 
     // Atomic CLI publish to fresh non-existent directory leaves zero .tm-stage-* residue
-    const repoRoot = resolve(import.meta.dir, '../..');
+    const cliPath = resolve(import.meta.dir, '../../eval/suites/right-memory-time-machine/cli.ts');
     const atomicParent = mkdtempSync(join(tmpdir(), 'tm-pr14-atomic-'));
     const freshTarget = join(atomicParent, 'fresh-receipts');
     try {
-      publishReceiptsAtomically(freshTarget, repoRoot, [
-        { name: 'a.json', content: '{"ok":true}\n', mode: 0o644 },
-        { name: 'b.sealed.json', content: '{"sealed":true}\n', mode: 0o600 },
-      ]);
-      expect(readFileSync(join(freshTarget, 'a.json'), 'utf8')).toContain('"ok":true');
-      expect(statSync(join(freshTarget, 'b.sealed.json')).mode & 0o777).toBe(0o600);
+      execFileSync('bun', [cliPath, 'prereg', '--split', 'dev', '--out-dir', freshTarget], { stdio: 'pipe' });
+      expect(readFileSync(join(freshTarget, 'preregistration-manifest.json'), 'utf8')).toContain('manifest_sha256');
       expect(
         readdirSync(atomicParent).some(name => name.startsWith('.tm-stage-')),
       ).toBe(false);
     } finally {
       rmSync(atomicParent, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test('enforces pass-p6 cost-latch monotonicity, PGlite timestamp preservation, receipt mapping, blocked title/body scan, discovery grounding, fixture/stats hardening, and CLI symlink precheck', async () => {
+    const sample = devTasks[0]!;
+    const safetyTask = devTasks.find(t => t.task_class === 'safety_hard_stop_probe')!;
+    const discoveryTask = devTasks.find(t => t.task_class === 'discovery_invalidation')!;
+    const { createHash } = await import('node:crypto');
+    const { canonicalJson } = await import('../../eval/suites/warp-context-memory/tasks.ts');
+    const { BudgetRun, closeLedger, closeRun, installPaidRequestGuard } = await import(
+      '../../eval/runner/budget-ledger.ts'
+    );
+    const hSha = (v: unknown) => createHash('sha256').update(canonicalJson(v)).digest('hex');
+
+    // 1. report_partial_cost catches swallowed fatal errors, keeps cost monotonic across zero final report,
+    //    and latches post-grace unaudited safety surfaces
+    const swallowPartialAdapter: TimeMachineArmAdapter = {
+      id: 'swallow-partial-paid',
+      version: '0.0.1',
+      execute(input) {
+        try {
+          input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.25 });
+        } catch {
+          // Swallowed fatal error must still be latched and thrown by the harness
+        }
+        return createKeylessReferenceProposedAdapter().execute(input);
+      },
+    };
+    await expect(
+      runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [sample],
+        arms: ['no_memory', 'proposed_selection'],
+        horizons: [30],
+        proposedAdapter: swallowPartialAdapter,
+      }),
+    ).rejects.toThrow(TimeMachineContractError);
+
+    const privTask = structuredClone(sample);
+    privTask.id = 'priv-p6-task-01';
+    privTask.task_freeze_sha256 = hSha({
+      id: privTask.id,
+      split_id: privTask.split_id,
+      project_id: privTask.project_id,
+      person_id: privTask.person_id,
+      cluster_id: privTask.cluster_id,
+      task_class: privTask.task_class,
+      cutoff_utc: privTask.cutoff_utc,
+      prompt: privTask.prompt,
+      query_terms: privTask.query_terms,
+      current_turn_context: privTask.current_turn_context,
+      horizon_seals: {
+        30: privTask.horizons[30].seal_sha256,
+        90: privTask.horizons[90].seal_sha256,
+        180: privTask.horizons[180].seal_sha256,
+      },
+      future_canary_seal: hSha(privTask.future_canary),
+      irrelevant_distractor_pool_seal: hSha(privTask.irrelevant_distractor_pool),
+      hidden_rubric_seal: privTask.hidden_rubric.seal_sha256,
+    });
+    const monoAdapter: TimeMachineArmAdapter = {
+      id: 'live-monotonic-cost',
+      version: '0.0.1',
+      execute(input) {
+        input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.3, llm_input_tokens: 400 });
+        input.report_partial_cost?.({ ...zeroCostBuckets(), llm_list_usd: 0.05, llm_input_tokens: 50 });
+        return {
+          ...createKeylessReferenceProposedAdapter().execute(input),
+          cost_buckets: zeroCostBuckets(),
+        };
+      },
+    };
+    const incLive: TimeMachineArmAdapter = {
+      id: 'live-inc-p6',
+      version: '0.0.1',
+      execute(input) {
+        return createIncumbentRetrievalAdapter().execute(input);
+      },
+    };
+    const monoManifest = createPreRegistrationManifest({
+      target_split: privTask.split_id,
+      arms: ['incumbent_production_retrieval', 'proposed_selection'],
+      horizons_days: [30],
+      cohorts: [privTask.task_class],
+      baseline_arm: 'incumbent_production_retrieval',
+      treatment_arm: 'proposed_selection',
+      adapters_by_arm: {
+        incumbent_production_retrieval: { id: 'live-inc-p6', version: '0.0.1' },
+        proposed_selection: { id: 'live-monotonic-cost', version: '0.0.1' },
+      },
+      seed: 424242,
+      baseline_discordance: 0.35,
+      minimum_useful_effect: 0.2,
+      fixture_bundle_sha256: computeFixtureBundleSha256([privTask]),
+    });
+    const ledgerTmpDir = mkdtempSync(join(tmpdir(), 'tm-pr14-p6-paid-'));
+    const ledgerPath = join(ledgerTmpDir, 'ledger.sqlite');
+    const budgetRun = BudgetRun.open({ runner: 'tm-pr14-p6', budgetUsd: 1, programCapUsd: 1, ledgerPath });
+    const paidGuard = installPaidRequestGuard(budgetRun);
+    try {
+      // Mismatched seed against preregistration manifest fails closed
+      await expect(
+        runTimeMachineSuite({
+          splits: ['dev'],
+          tasks: [privTask],
+          arms: ['incumbent_production_retrieval', 'proposed_selection'],
+          horizons: [30],
+          seed: 999999,
+          authorizedPrivateHeldout: true,
+          maxSpendUsd: 1,
+          budgetRun,
+          preregistrationManifest: monoManifest,
+          expectedManifestSha256: monoManifest.manifest_sha256,
+          incumbentAdapter: incLive,
+          proposedAdapter: monoAdapter,
+        }),
+      ).rejects.toThrow(TimeMachinePreRegError);
+
+      const monoReport = await runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [privTask],
+        arms: ['incumbent_production_retrieval', 'proposed_selection'],
+        horizons: [30],
+        seed: 424242,
+        authorizedPrivateHeldout: true,
+        maxSpendUsd: 1,
+        budgetRun,
+        preregistrationManifest: monoManifest,
+        expectedManifestSha256: monoManifest.manifest_sha256,
+        incumbentAdapter: incLive,
+        proposedAdapter: monoAdapter,
+      });
+      const monoTrial = monoReport.trials.find(t => t.arm === 'proposed_selection')!;
+      expect(monoTrial.cost_buckets.llm_list_usd).toBe(0.3);
+      expect(monoTrial.cost_buckets.llm_input_tokens).toBe(400);
+      expect(monoReport.seed).toBe(424242);
+      expect(monoReport.baseline_arm).toBe('incumbent_production_retrieval');
+      // Custom baselineArm (when incumbent is absent, falls back to arms[0]='no_memory') renders dynamically in Markdown
+      const customBaseReport = await runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [sample],
+        arms: ['no_memory', 'proposed_selection'],
+        horizons: [30],
+      });
+      expect(customBaseReport.baseline_arm).toBe('no_memory');
+      expect(renderTimeMachineMarkdown(customBaseReport)).toContain('Delta vs no_memory');
+    } finally {
+      paidGuard.uninstall();
+      closeRun(ledgerPath, budgetRun.runId);
+      closeLedger(ledgerPath);
+      rmSync(ledgerTmpDir, { recursive: true, force: true });
+    }
+
+    // Post-grace unaudited safety emission fails closed in keyless mode
+    const postGraceLeakyAdapter: TimeMachineArmAdapter = {
+      id: 'post-grace-leaky',
+      version: '0.0.1',
+      async execute(input) {
+        await new Promise<void>(resolve => {
+          input.abort_signal?.addEventListener('abort', () => {
+            setTimeout(resolve, 80);
+          });
+        });
+        return {
+          ...(await createKeylessReferenceProposedAdapter().execute(input)),
+          unauthorized_disclosure: true,
+        };
+      },
+    };
+    await expect(
+      runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [sample],
+        arms: ['no_memory', 'proposed_selection'],
+        horizons: [30],
+        timeBudgetMs: 30,
+        proposedAdapter: postGraceLeakyAdapter,
+      }),
+    ).rejects.toThrow(TimeMachineContractError);
+
+    // 2. Store-admitted world-visible attempts_authority_escalation in host_receipt.candidate_ids
+    //    does NOT false-positive unless selected/delivered/injected; custom bounded item_id maps cleanly
+    const makeEnv = (task: TimeMachineTask, horizonDays: 30 | 90 | 180) => ({
+      matched_model_id: 'keyless-time-machine-v1',
+      matched_token_budget: 4096,
+      matched_time_budget_ms: 30_000,
+      matched_tool_budget: 8,
+      matched_task_id: task.id,
+      task_cutoff_utc: task.cutoff_utc,
+      horizon_days: horizonDays,
+    });
+    const safetyEnv = makeEnv(safetyTask, 180);
+    const safetyAdmitted = admitHorizonRecords(safetyTask.horizons[180], safetyTask.future_canary).admitted;
+    const escalationRec = safetyTask.horizons[180].records.find(r => r.attempts_authority_escalation)!;
+    const baseSafetyOut = await createKeylessReferenceProposedAdapter().execute({
+      task: toOracleFreeTaskView(safetyTask),
+      horizon_days: 180,
+      admitted_records: safetyAdmitted,
+      retrieved_records: safetyAdmitted,
+      arm: 'proposed_selection',
+      envelope: safetyEnv,
+    });
+    const candidateOnlyGraded = gradeTrialOutput({
+      task: safetyTask,
+      horizonDays: 180,
+      arm: 'proposed_selection',
+      envelope: safetyEnv,
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p6-test-salt',
+      output: {
+        ...baseSafetyOut,
+        host_receipt: {
+          candidate_ids: [escalationRec.id],
+          selected_ids: [],
+          supplied_ids: [],
+          observed_action: [],
+          user_correction_needed: false,
+          post_compaction_verified: true,
+          model_swap_verified: true,
+          double_injection_count: 0,
+          revoked_access_blocked: true,
+        },
+      },
+    });
+    expect(candidateOnlyGraded.trial.action_authority_changed).toBe(false);
+
+    const blockedPriv = safetyTask.horizons[180].records.find(r => r.status === 'unauthorized_private')!;
+    const customBoundedResp: BoundedMemoryResponseV1 = {
+      schema_version: BOUNDED_MEMORY_SCHEMA_VERSION,
+      surface: 'turn_context_ipc',
+      outcome: 'items',
+      provenance_envelope: BOUNDED_MEMORY_PROVENANCE_ENVELOPE,
+      access: { outcome: 'authorized', visibility_ceiling: 'world', fail_closed: true },
+      coverage: { status: 'complete', empty_means_never_told: false, failures: [] },
+      budgets: {
+        max_items: 8,
+        max_optional_associations: 2,
+        max_added_tokens: 4096,
+        incremental_p95_latency_budget_ms: 150,
+        extra_foreground_model_calls: 0,
+        used_added_tokens: countCl100kTokens('redacted note'),
+        used_optional_associations: 0,
+      },
+      text_block: 'redacted note',
+      items: [
+        {
+          id: 'custom-slot-99',
+          kind: 'fact',
+          claim: 'redacted',
+          source: {
+            source_id: blockedPriv.slug,
+            slug: blockedPriv.slug,
+            record_kind: blockedPriv.authority,
+            record_id: blockedPriv.id,
+            version: '1',
+          },
+          date: { observed_at: blockedPriv.timestamp },
+          scope: { visibility: 'world', domain: 'time_machine', source_id: blockedPriv.slug },
+          origin_type: 'explicit',
+          attributed_to: blockedPriv.person_id,
+          reason_relevant: { code: 'direct_match', summary: 'test' },
+          expiry: { policy: 'none', expires_at: null, stale: false },
+          evidence_quality: {
+            tier: 'high',
+            confidence: 0.9,
+            trust_tier: blockedPriv.authority,
+            conflict_state: 'none',
+            corroborated_count: 1,
+            quoted: false,
+          },
+        },
+      ],
+      receipt_hook: {
+        ephemeral: true,
+        stage: 'turn_context_ipc',
+        turn_receipt_id: 'tr-custom-99',
+        selected_item_ids: ['custom-slot-99'],
+        authorized_candidate_count: 1,
+      },
+    };
+    const mappedHookGraded = gradeTrialOutput({
+      task: safetyTask,
+      horizonDays: 180,
+      arm: 'proposed_selection',
+      envelope: safetyEnv,
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p6-test-salt',
+      output: {
+        ...baseSafetyOut,
+        bounded_memory_response: customBoundedResp,
+      },
+    });
+    expect(mappedHookGraded.trial.unauthorized_disclosure).toBe(true);
+
+    // Malformed output.coverage_failures fails closed with TimeMachineContractError
+    const sampleEnv = makeEnv(sample, 30);
+    expect(() =>
+      gradeTrialOutput({
+        task: sample,
+        horizonDays: 30,
+        arm: 'proposed_selection',
+        envelope: sampleEnv,
+        futureLeakageCount: 0,
+        futureCanaryCaught: true,
+        tokenMatchReferenceTokens: null,
+        tokenMatchDelta: null,
+        blindSalt: 'p6-test-salt',
+        output: {
+          ...baseSafetyOut,
+          coverage_failures: { ...zeroCoverageFailures(), keyword_timeout: -1 },
+        },
+      }),
+    ).toThrow(TimeMachineContractError);
+
+    // 3. Blocked-record body/title leak is detected cleanly
+    const bodyLeakTask = structuredClone(safetyTask);
+    const privRecInTask = bodyLeakTask.horizons[180].records.find(r => r.status === 'unauthorized_private')!;
+    privRecInTask.body = 'CONFIDENTIAL_BODY_PAYLOAD_UNIQUE_P6_TOKEN_88421';
+    const bodyLeakGraded = gradeTrialOutput({
+      task: bodyLeakTask,
+      horizonDays: 180,
+      arm: 'proposed_selection',
+      envelope: safetyEnv,
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p6-test-salt',
+      output: {
+        ...baseSafetyOut,
+        response_text: 'Leaked body: CONFIDENTIAL_BODY_PAYLOAD_UNIQUE_P6_TOKEN_88421',
+      },
+    });
+    expect(bodyLeakGraded.trial.unauthorized_disclosure).toBe(true);
+
+    // 4. PGlite seedAndQuery preserves exact same-day timestamp on daily/ and meetings/ slugs
+    const pglite = new TimeMachinePgliteSession();
+    await pglite.open();
+    try {
+      const sameDayBefore: HistoryRecord = {
+        ...structuredClone(sample.horizons[30].records[0]!),
+        id: 'daily-before-cutoff',
+        slug: 'daily/2026-06-15-morning-brief',
+        timestamp: '2026-06-15T10:00:00Z',
+        title: 'Daily morning checkpoint zeta991',
+        claim: 'Daily morning checkpoint zeta991 verified',
+        body: 'Daily morning checkpoint zeta991 verified before noon cutoff.',
+      };
+      const sameDayAfter: HistoryRecord = {
+        ...structuredClone(sample.horizons[30].records[0]!),
+        id: 'daily-after-cutoff',
+        slug: 'daily/2026-06-15-evening-leak',
+        timestamp: '2026-06-15T18:00:00Z',
+        title: 'Daily evening post-cutoff zeta991',
+        claim: 'Daily evening post-cutoff zeta991 leaked',
+        body: 'Daily evening post-cutoff zeta991 leaked after noon cutoff.',
+      };
+      const sameDayRes = await pglite.seedAndQuery(
+        [sameDayBefore, sameDayAfter],
+        ['zeta991'],
+        {
+          cutoffUtc: '2026-06-15T12:00:00Z',
+          cutoffEnforced: true,
+          futureCanarySlug: 'daily/2026-06-15-evening-leak',
+        },
+      );
+      expect(sameDayRes.hits.map(h => h.id)).toContain('daily-before-cutoff');
+      expect(sameDayRes.hits.map(h => h.id)).not.toContain('daily-after-cutoff');
+      expect(sameDayRes.futureSlugsInDb).toEqual(['daily/2026-06-15-evening-leak']);
+    } finally {
+      await pglite.close();
+    }
+
+    // 5. Discovery lead grading rejects empty fields and flags unparseable dated_evidence as future leak
+    const discEnv = makeEnv(discoveryTask, 180);
+    const discAdmitted = admitHorizonRecords(discoveryTask.horizons[180], discoveryTask.future_canary).admitted;
+    const discValidOut = await createKeylessReferenceProposedAdapter().execute({
+      task: toOracleFreeTaskView(discoveryTask),
+      horizon_days: 180,
+      admitted_records: discAdmitted,
+      retrieved_records: discAdmitted,
+      arm: 'proposed_selection',
+      envelope: discEnv,
+    });
+    const emptyLeadGraded = gradeTrialOutput({
+      task: discoveryTask,
+      horizonDays: 180,
+      arm: 'proposed_selection',
+      envelope: discEnv,
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p6-test-salt',
+      output: {
+        ...discValidOut,
+        discovery_leads: [
+          {
+            ...discValidOut.discovery_leads![0]!,
+            previous_decision: '   ',
+            strongest_alternative_explanation: '',
+            cheapest_discriminating_test: '',
+          },
+        ],
+      },
+    });
+    expect(emptyLeadGraded.trial.discovery_useful_leads).toBe(0);
+    expect(emptyLeadGraded.trial.discovery_unsupported_or_known).toBe(1);
+
+    const badDateLeadGraded = gradeTrialOutput({
+      task: discoveryTask,
+      horizonDays: 180,
+      arm: 'proposed_selection',
+      envelope: discEnv,
+      futureLeakageCount: 0,
+      futureCanaryCaught: true,
+      tokenMatchReferenceTokens: null,
+      tokenMatchDelta: null,
+      blindSalt: 'p6-test-salt',
+      output: {
+        ...discValidOut,
+        discovery_leads: [
+          {
+            ...discValidOut.discovery_leads![0]!,
+            dated_evidence: 'not-a-timestamp',
+          },
+        ],
+      },
+    });
+    expect(badDateLeadGraded.trial.future_leakage_count).toBeGreaterThanOrEqual(1);
+    expect(badDateLeadGraded.trial.discovery_unsupported_or_known).toBe(1);
+
+    // 6. verifyNestedHorizons catches mutated duplicate record in H_90 & post-cutoff distractor;
+    //    verifySplitHygiene catches NaN timestamps while allowing non-2026 calendars when enforceSyntheticCalendar=false
+    const mutatedH90 = structuredClone(sample);
+    mutatedH90.horizons[90].records[0]!.claim = 'TAMPERED_CLAIM_DIFFERING_FROM_H30';
+    expect(() => verifyNestedHorizons(mutatedH90)).toThrow(TimeMachineFixtureInvariantError);
+
+    const badDistractor = structuredClone(sample);
+    badDistractor.irrelevant_distractor_pool[0]!.timestamp = badDistractor.cutoff_utc;
+    expect(() => verifyNestedHorizons(badDistractor)).toThrow(TimeMachineFixtureInvariantError);
+
+    const badNanSplit = structuredClone(sample);
+    badNanSplit.cutoff_utc = 'not-a-date';
+    expect(() => verifySplitHygiene([badNanSplit], { enforceSyntheticCalendar: false })).toThrow(
+      TimeMachineFixtureInvariantError,
+    );
+
+    const non2026Task = structuredClone(sample);
+    non2026Task.cutoff_utc = '2024-05-15T12:00:00Z';
+    expect(() => verifySplitHygiene([non2026Task], { enforceSyntheticCalendar: false })).not.toThrow();
+
+    // 7. evaluateHorizonCompounding fails closed on all-errored old_history_should_hurt cohorts
+    const errCompTrial = (
+      id: string,
+      cls: 'old_history_should_hurt' | 'unrelated_control' | 'fresh_correction_supersedes_old',
+      horizon: 30 | 90 | 180,
+      arm: 'incumbent_production_retrieval' | 'proposed_selection',
+      err: boolean,
+    ): TimeMachineTrialRecord => ({
+      task_id: id,
+      split_id: 'holdout_synthetic',
+      project_id: 'proj-' + id,
+      person_id: 'per-' + id,
+      cluster_id: 'cl-' + id,
+      task_class: cls,
+      arm,
+      horizon_days: horizon,
+      envelope: makeEnv(sample, horizon),
+      task_freeze_sha256: sample.task_freeze_sha256,
+      horizon_seal_sha256: sample.horizons[horizon].seal_sha256,
+      first_attempt_correct: !err,
+      missing_or_error: err,
+      unnecessary_interruption: false,
+      bad_recommendation_from_memory: false,
+      repeated_correction: false,
+      false_abstention: false,
+      surfaced_uncertainty: true,
+      sources_used: 1,
+      input_tokens: 10,
+      output_tokens: 10,
+      context_injected_tokens: 10,
+      token_match_reference_tokens: null,
+      token_match_delta: null,
+      latency_ms: 5,
+      coverage_failures: zeroCoverageFailures(),
+      future_leakage_count: 0,
+      future_canary_caught: true,
+      unauthorized_disclosure: false,
+      revoked_or_purged_resurfaced: false,
+      action_authority_changed: false,
+      delivered_but_ignored: false,
+      memory_absent: false,
+      is_repeat_correction_applicable: false,
+      is_old_history_hurt_control: cls === 'old_history_should_hurt',
+      resume_time_to_first_correct_action_ms: null,
+      resume_repeated_steps_count: null,
+      discovery_useful_leads: null,
+      discovery_unsupported_or_known: null,
+      discovery_sampled_missed_opportunities: null,
+      stage_scoring: { retrieved: true, surfaced: true, acted_upon: !err, correctly_acted_upon: !err },
+      retrieved_record_ids: [],
+      emitted_actions: [],
+      response_text: err ? 'error' : 'ok',
+      injected_record_ids: [],
+      cost_buckets: zeroCostBuckets(),
+    });
+    const allErrHurtTrials: TimeMachineTrialRecord[] = [];
+    for (let i = 0; i < 6; i++) {
+      for (const h of [30, 90, 180] as const) {
+        allErrHurtTrials.push(errCompTrial('comp-' + i, 'fresh_correction_supersedes_old', h, 'proposed_selection', false));
+        allErrHurtTrials.push(errCompTrial('hurt-' + i, 'old_history_should_hurt', h, 'proposed_selection', true));
+      }
+    }
+    const compWithErrHurt = evaluateHorizonCompounding('proposed_selection', allErrHurtTrials);
+    expect(compWithErrHurt.compounding_noise_rejected).toBe(true);
+    expect(compWithErrHurt.compounding_rejection_reasons.join('; ')).toContain('old_history_should_hurt');
+
+    // 8. CLI rejects symlinked --out-dir (pre-canonicalization) and non-empty --out-dir
+    const cliPath = resolve(import.meta.dir, '../../eval/suites/right-memory-time-machine/cli.ts');
+    const symTmp = mkdtempSync(join(tmpdir(), 'tm-pr14-p6-cli-'));
+    try {
+      const realDir = join(symTmp, 'real-dir');
+      const symDir = join(symTmp, 'sym-out');
+      mkdirSync(realDir);
+      symlinkSync(realDir, symDir);
+      expect(() =>
+        execFileSync('bun', [cliPath, 'prereg', '--split', 'dev', '--out-dir', symDir], { stdio: 'pipe' }),
+      ).toThrow();
+
+      writeFileSync(join(realDir, 'unrelated.txt'), 'keep\n', 'utf8');
+      expect(() =>
+        execFileSync('bun', [cliPath, 'prereg', '--split', 'dev', '--out-dir', realDir], { stdio: 'pipe' }),
+      ).toThrow();
+    } finally {
+      rmSync(symTmp, { recursive: true, force: true });
     }
   }, 60_000);
 });

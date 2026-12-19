@@ -553,6 +553,12 @@ export interface RightMemoryScoreboardV1 {
 export const DEFAULT_TIME_MACHINE_MODEL_ID = 'keyless-time-machine-v1' as const;
 export const DEFAULT_MATCHED_TIME_BUDGET_MS = 30_000;
 export const DEFAULT_MATCHED_TOOL_BUDGET = 8;
+export const DEFAULT_TIME_MACHINE_SEED = 285825;
+
+export interface RegisteredTimeWindowUtc {
+  start_utc: string;
+  end_utc: string;
+}
 
 export interface RegisteredArmAdapterSpec {
   id: string;
@@ -585,6 +591,8 @@ export interface TimeMachinePreRegistrationPayload {
   treatment_arm: TimeMachineArmId;
   execution_envelope: RegisteredExecutionEnvelope;
   adapters_by_arm: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
+  seed: number;
+  private_time_window_utc?: RegisteredTimeWindowUtc;
   baseline_discordance: number;
   minimum_useful_effect: number;
   design_effect: number;
@@ -677,6 +685,9 @@ export interface TimeMachineRunReport {
   matched_token_budget: number;
   matched_time_budget_ms: number;
   matched_tool_budget: number;
+  seed: number;
+  baseline_arm: TimeMachineArmId;
+  treatment_arm: TimeMachineArmId;
   adapters_by_arm: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
   tokenizer: {
     package: string;

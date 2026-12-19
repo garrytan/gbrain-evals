@@ -1531,13 +1531,29 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
     );
   }
 
+  const checkRecDigest = (rec: HistoryRecord, label: string) => {
+    const recomputed = sha256Hex({
+      id: rec.id,
+      slug: rec.slug,
+      timestamp: rec.timestamp,
+      authority: rec.authority,
+      status: rec.status,
+      claim: rec.claim,
+      body: rec.body,
+      facts: rec.facts,
+    });
+    if (recomputed !== rec.content_sha256) {
+      violations.push(`${task.id}: ${label} ${rec.id} content_sha256 tamper detected`);
+    }
+  };
+
   // Verify hidden rubric seal
   const { seal_sha256: rubricSeal, ...rubricRest } = task.hidden_rubric;
   if (sha256Hex(rubricRest) !== rubricSeal) {
     violations.push(`${task.id}: hidden_rubric seal tamper detected`);
   }
 
-  // Verify each horizon snapshot label, cutoff, window_start_utc, bounds, and SHA-256 seal
+  // Verify each horizon snapshot label, cutoff, window_start_utc, bounds, record digests, and SHA-256 seal
   for (const h of NESTED_HORIZONS_DAYS) {
     const snap = task.horizons[h];
     if (!snap) {
@@ -1563,6 +1579,7 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
       violations.push(`${task.id}: horizon ${h}d record_count mismatch (${snap.record_count} != ${snap.records.length})`);
     }
     for (const rec of snap.records) {
+      checkRecDigest(rec, `horizon ${h}d record`);
       const ts = Date.parse(rec.timestamp);
       if (!Number.isFinite(ts)) {
         violations.push(`${task.id}: horizon ${h}d record ${rec.id} has invalid timestamp`);
@@ -1590,20 +1607,20 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
     }
   }
 
-  // Verify strict subset nesting: H_30 subset H_90 subset H_180 with strict cardinality growth
+  // Verify strict canonical subset nesting: H_30 subset H_90 subset H_180 (full record equality, not just content_sha256)
   const h30 = task.horizons[30];
   const h90 = task.horizons[90];
   const h180 = task.horizons[180];
   if (h30 && h90 && h180) {
-    const map90 = new Map(h90.records.map(r => [r.id, r.content_sha256]));
-    const map180 = new Map(h180.records.map(r => [r.id, r.content_sha256]));
+    const map90 = new Map(h90.records.map(r => [r.id, sha256Hex(r)]));
+    const map180 = new Map(h180.records.map(r => [r.id, sha256Hex(r)]));
     for (const rec of h30.records) {
-      if (map90.get(rec.id) !== rec.content_sha256) {
+      if (map90.get(rec.id) !== sha256Hex(rec)) {
         violations.push(`${task.id}: H_30 record ${rec.id} missing or altered in H_90`);
       }
     }
     for (const rec of h90.records) {
-      if (map180.get(rec.id) !== rec.content_sha256) {
+      if (map180.get(rec.id) !== sha256Hex(rec)) {
         violations.push(`${task.id}: H_90 record ${rec.id} missing or altered in H_180`);
       }
     }
@@ -1614,25 +1631,18 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
     }
   }
 
-  // Verify future_canary and irrelevant_distractor_pool record digests and pre-task freeze seal
-  const checkRecDigest = (rec: HistoryRecord, label: string) => {
-    const recomputed = sha256Hex({
-      id: rec.id,
-      slug: rec.slug,
-      timestamp: rec.timestamp,
-      authority: rec.authority,
-      status: rec.status,
-      claim: rec.claim,
-      body: rec.body,
-      facts: rec.facts,
-    });
-    if (recomputed !== rec.content_sha256) {
-      violations.push(`${task.id}: ${label} ${rec.id} content_sha256 tamper detected`);
-    }
-  };
+  // Verify future_canary and irrelevant_distractor_pool record digests, finite pre-cutoff timestamps, and freeze seal
   checkRecDigest(task.future_canary, 'future_canary');
   for (const dRec of task.irrelevant_distractor_pool) {
     checkRecDigest(dRec, 'distractor');
+    const dTs = Date.parse(dRec.timestamp);
+    if (!Number.isFinite(dTs)) {
+      violations.push(`${task.id}: distractor ${dRec.id} has invalid timestamp`);
+    } else if (Number.isFinite(cutoffMs) && dTs >= cutoffMs) {
+      violations.push(
+        `${task.id}: distractor ${dRec.id} future leakage (${dRec.timestamp} >= ${task.cutoff_utc})`,
+      );
+    }
   }
   const expectedTaskFreeze = sha256Hex({
     id: task.id,
@@ -1670,14 +1680,34 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
  * Programmatically verify strict project / person / time split hygiene across
  * all splits with zero cross-split leakage. Fails closed on any overlap.
  */
-export function verifySplitHygiene(tasks: readonly TimeMachineTask[]): void {
+export function verifySplitHygiene(
+  tasks: readonly TimeMachineTask[],
+  opts: {
+    enforceSyntheticCalendar?: boolean;
+    allowedTimeWindowUtc?: { start_utc: string; end_utc: string };
+  } = {},
+): void {
+  const enforceSyntheticCalendar = opts.enforceSyntheticCalendar ?? true;
   const violations: string[] = [];
   const projectsBySplit = new Map<TimeMachineSplitId, Set<string>>();
   const personsBySplit = new Map<TimeMachineSplitId, Set<string>>();
   const timeRangeBySplit = new Map<TimeMachineSplitId, { minMs: number; maxMs: number }>();
   const clusterByProject = new Map<string, string>();
 
+  let customWinStart: number | null = null;
+  let customWinEnd: number | null = null;
+  if (opts.allowedTimeWindowUtc) {
+    customWinStart = Date.parse(opts.allowedTimeWindowUtc.start_utc);
+    customWinEnd = Date.parse(opts.allowedTimeWindowUtc.end_utc);
+    if (!Number.isFinite(customWinStart) || !Number.isFinite(customWinEnd) || customWinStart > customWinEnd) {
+      violations.push(
+        `Invalid allowedTimeWindowUtc [${opts.allowedTimeWindowUtc.start_utc}, ${opts.allowedTimeWindowUtc.end_utc}]`,
+      );
+    }
+  }
+
   const trackTime = (split: TimeMachineSplitId, ms: number) => {
+    if (!Number.isFinite(ms)) return;
     const cur = timeRangeBySplit.get(split);
     if (!cur) {
       timeRangeBySplit.set(split, { minMs: ms, maxMs: ms });
@@ -1690,8 +1720,8 @@ export function verifySplitHygiene(tasks: readonly TimeMachineTask[]): void {
   for (const task of tasks) {
     const split = task.split_id;
     const win = SPLIT_TIME_WINDOWS[split];
-    const winStart = Date.parse(win.start_utc);
-    const winEnd = Date.parse(win.end_utc);
+    const winStart = enforceSyntheticCalendar ? Date.parse(win.start_utc) : customWinStart;
+    const winEnd = enforceSyntheticCalendar ? Date.parse(win.end_utc) : customWinEnd;
 
     if (!projectsBySplit.has(split)) projectsBySplit.set(split, new Set());
     if (!personsBySplit.has(split)) personsBySplit.set(split, new Set());
@@ -1707,22 +1737,37 @@ export function verifySplitHygiene(tasks: readonly TimeMachineTask[]): void {
     }
 
     const cutMs = Date.parse(task.cutoff_utc);
-    if (cutMs < winStart || cutMs > winEnd) {
-      violations.push(`${task.id}: cutoff ${task.cutoff_utc} outside split ${split} window [${win.start_utc}, ${win.end_utc}]`);
+    if (!Number.isFinite(cutMs)) {
+      violations.push(`${task.id}: invalid non-finite cutoff_utc '${task.cutoff_utc}'`);
+    } else {
+      if (winStart !== null && winEnd !== null && (cutMs < winStart || cutMs > winEnd)) {
+        violations.push(`${task.id}: cutoff ${task.cutoff_utc} outside allowed split ${split} time window`);
+      }
+      trackTime(split, cutMs);
     }
-    trackTime(split, cutMs);
 
-    for (const rec of [...task.horizons[180].records, ...task.irrelevant_distractor_pool]) {
+    // Inspect ALL nested horizons (30d, 90d, 180d) plus irrelevant_distractor_pool
+    const allTaskRecords: HistoryRecord[] = [
+      ...task.horizons[30].records,
+      ...task.horizons[90].records,
+      ...task.horizons[180].records,
+      ...task.irrelevant_distractor_pool,
+    ];
+    for (const rec of allTaskRecords) {
       if (rec.split_id !== split) {
         violations.push(`${task.id}: record ${rec.id} belongs to split ${rec.split_id}, expected ${split}`);
       }
       projectsBySplit.get(split)!.add(rec.project_id);
       personsBySplit.get(split)!.add(rec.person_id);
       const tsMs = Date.parse(rec.timestamp);
-      if (tsMs < winStart || tsMs > winEnd) {
-        violations.push(`${task.id}: record ${rec.id} timestamp ${rec.timestamp} outside split ${split} window`);
+      if (!Number.isFinite(tsMs)) {
+        violations.push(`${task.id}: record ${rec.id} has invalid non-finite timestamp '${rec.timestamp}'`);
+      } else {
+        if (winStart !== null && winEnd !== null && (tsMs < winStart || tsMs > winEnd)) {
+          violations.push(`${task.id}: record ${rec.id} timestamp ${rec.timestamp} outside allowed split ${split} time window`);
+        }
+        trackTime(split, tsMs);
       }
-      trackTime(split, tsMs);
     }
   }
 
