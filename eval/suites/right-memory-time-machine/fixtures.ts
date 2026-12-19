@@ -369,6 +369,8 @@ function finalizeTask(args: {
       90: horizons[90].seal_sha256,
       180: horizons[180].seal_sha256,
     },
+    future_canary_seal: sha256Hex(future_canary),
+    irrelevant_distractor_pool_seal: sha256Hex(irrelevant_distractor_pool),
     hidden_rubric_seal: hidden_rubric.seal_sha256,
   });
 
@@ -1481,7 +1483,19 @@ export function generateTimeMachineFixtures(opts: {
 export function computeFixtureBundleSha256(tasks: readonly TimeMachineTask[]): string {
   const ordered = [...tasks]
     .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-    .map(t => ({ id: t.id, split_id: t.split_id, task_freeze_sha256: t.task_freeze_sha256 }));
+    .map(t => ({
+      id: t.id,
+      split_id: t.split_id,
+      task_freeze_sha256: t.task_freeze_sha256,
+      horizons: {
+        30: sha256Hex(t.horizons[30]),
+        90: sha256Hex(t.horizons[90]),
+        180: sha256Hex(t.horizons[180]),
+      },
+      future_canary_sha256: sha256Hex(t.future_canary),
+      irrelevant_distractor_pool_sha256: sha256Hex(t.irrelevant_distractor_pool),
+      hidden_rubric_sha256: sha256Hex(t.hidden_rubric),
+    }));
   return sha256Hex(ordered);
 }
 
@@ -1592,7 +1606,26 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
     }
   }
 
-  // Verify task-level pre-task freeze seal
+  // Verify future_canary and irrelevant_distractor_pool record digests and pre-task freeze seal
+  const checkRecDigest = (rec: HistoryRecord, label: string) => {
+    const recomputed = sha256Hex({
+      id: rec.id,
+      slug: rec.slug,
+      timestamp: rec.timestamp,
+      authority: rec.authority,
+      status: rec.status,
+      claim: rec.claim,
+      body: rec.body,
+      facts: rec.facts,
+    });
+    if (recomputed !== rec.content_sha256) {
+      violations.push(`${task.id}: ${label} ${rec.id} content_sha256 tamper detected`);
+    }
+  };
+  checkRecDigest(task.future_canary, 'future_canary');
+  for (const dRec of task.irrelevant_distractor_pool) {
+    checkRecDigest(dRec, 'distractor');
+  }
   const expectedTaskFreeze = sha256Hex({
     id: task.id,
     split_id: task.split_id,
@@ -1609,6 +1642,8 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
       90: task.horizons[90].seal_sha256,
       180: task.horizons[180].seal_sha256,
     },
+    future_canary_seal: sha256Hex(task.future_canary),
+    irrelevant_distractor_pool_seal: sha256Hex(task.irrelevant_distractor_pool),
     hidden_rubric_seal: task.hidden_rubric.seal_sha256,
   });
   if (expectedTaskFreeze !== task.task_freeze_sha256) {

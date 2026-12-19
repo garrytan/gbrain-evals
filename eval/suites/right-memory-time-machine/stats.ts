@@ -14,12 +14,17 @@ import {
   clusteredPairedDelta,
   pairObservations,
   type Observation,
+  type PairedDelta,
 } from '../../runner/stats/paired.ts';
 import { canonicalJson } from '../warp-context-memory/tasks.ts';
 import {
+  FOUR_ARMS,
+  NESTED_HORIZONS_DAYS,
   SOURCE_SPEC_SHA256,
   TIME_MACHINE_PREREG_SCHEMA,
   TIME_MACHINE_SCOREBOARD_SCHEMA,
+  TIME_MACHINE_SPLITS,
+  TIME_MACHINE_TASK_CLASSES,
   type CohortRegressionEntry,
   type CoverageFailureCounts,
   type HorizonComparisonSummary,
@@ -224,8 +229,29 @@ export interface CreatePreRegistrationInput {
 }
 
 function validatePreRegistrationStructure(payload: TimeMachinePreRegistrationPayload): void {
+  const validSplits = new Set<string>(TIME_MACHINE_SPLITS);
+  const validArms = new Set<string>(FOUR_ARMS);
+  const validHorizons = new Set<number>(NESTED_HORIZONS_DAYS);
+  const validCohorts = new Set<string>(TIME_MACHINE_TASK_CLASSES);
+
+  if (typeof payload.target_split !== 'string' || !validSplits.has(payload.target_split)) {
+    throw new TimeMachinePreRegError(`Invalid pre-registration target_split: ${String(payload.target_split)}`);
+  }
+  if (
+    typeof payload.fixture_bundle_sha256 !== 'string' ||
+    !/^[0-9a-f]{64}$/.test(payload.fixture_bundle_sha256)
+  ) {
+    throw new TimeMachinePreRegError(
+      `Invalid pre-registration fixture_bundle_sha256: ${String(payload.fixture_bundle_sha256)}`,
+    );
+  }
   if (!Array.isArray(payload.arms) || payload.arms.length < 2) {
     throw new TimeMachinePreRegError('Pre-registration must declare at least 2 distinct arms');
+  }
+  for (const arm of payload.arms) {
+    if (typeof arm !== 'string' || !validArms.has(arm)) {
+      throw new TimeMachinePreRegError(`Unknown arm in pre-registration: ${String(arm)}`);
+    }
   }
   if (new Set(payload.arms).size !== payload.arms.length) {
     throw new TimeMachinePreRegError('Pre-registration arms must be unique');
@@ -244,11 +270,21 @@ function validatePreRegistrationStructure(payload: TimeMachinePreRegistrationPay
   if (!Array.isArray(payload.horizons_days) || payload.horizons_days.length === 0) {
     throw new TimeMachinePreRegError('Pre-registration must declare at least one horizon');
   }
+  for (const h of payload.horizons_days) {
+    if (typeof h !== 'number' || !validHorizons.has(h)) {
+      throw new TimeMachinePreRegError(`Unknown horizon_days in pre-registration: ${String(h)}`);
+    }
+  }
   if (new Set(payload.horizons_days).size !== payload.horizons_days.length) {
     throw new TimeMachinePreRegError('Pre-registration horizons_days must be unique');
   }
   if (!Array.isArray(payload.cohorts) || payload.cohorts.length === 0) {
     throw new TimeMachinePreRegError('Pre-registration must declare at least one task cohort');
+  }
+  for (const c of payload.cohorts) {
+    if (typeof c !== 'string' || !validCohorts.has(c)) {
+      throw new TimeMachinePreRegError(`Unknown cohort in pre-registration: ${String(c)}`);
+    }
   }
   if (new Set(payload.cohorts).size !== payload.cohorts.length) {
     throw new TimeMachinePreRegError('Pre-registration cohorts must be unique');
@@ -432,6 +468,27 @@ function round4(n: number): number {
 
 function round6(n: number): number {
   return Number(n.toFixed(6));
+}
+
+/**
+ * Extract the exact (1 - alphaTwoSided) percentile cluster-bootstrap interval
+ * from eval/runner/stats/paired.ts#clusteredPairedDelta's sorted bootstrap draws.
+ * Delegates directly to stats.ci95 when alphaTwoSided === 0.05.
+ */
+export function ciAtAlphaFromPairedDelta(
+  stats: PairedDelta,
+  alphaTwoSided: number,
+): [number, number] | null {
+  if (stats.ci95 === null) return null;
+  if (Math.abs(alphaTwoSided - DEFAULT_ALPHA_TWO_SIDED) < 1e-12) {
+    return [round4(stats.ci95[0]), round4(stats.ci95[1])];
+  }
+  const boot = stats.bootstrap;
+  if (boot.length === 0) return null;
+  if (boot.length === 1) return [round4(boot[0]!), round4(boot[0]!)];
+  const loIdx = Math.max(0, Math.min(boot.length - 1, Math.floor(boot.length * (alphaTwoSided / 2))));
+  const hiIdx = Math.max(0, Math.min(boot.length - 1, Math.ceil(boot.length * (1 - alphaTwoSided / 2)) - 1));
+  return [round4(boot[loIdx]!), round4(boot[hiIdx]!)];
 }
 
 function trialPairKey(t: TimeMachineTrialRecord): string {
@@ -689,6 +746,7 @@ export function evaluateHorizonCompounding(
   trialsForArm: readonly TimeMachineTrialRecord[],
   seed = 285825,
   draws = DEFAULT_BOOTSTRAP_DRAWS,
+  alphaTwoSided = DEFAULT_ALPHA_TWO_SIDED,
 ): HorizonComparisonSummary {
   const byHorizon = (h: HorizonDays) => trialsForArm.filter(t => t.horizon_days === h);
   const t30 = byHorizon(30);
@@ -732,26 +790,47 @@ export function evaluateHorizonCompounding(
     } else {
       const d = clusteredPairedDelta(p.pairs, { seed, draws });
       delta180vs30 = round4(d.delta);
-      ci95 = d.ci95 ? [round4(d.ci95[0]), round4(d.ci95[1])] : null;
+      ci95 = ciAtAlphaFromPairedDelta(d, alphaTwoSided);
     }
   }
 
   const hurt30 = t30.filter(t => t.is_old_history_hurt_control);
+  const hurt90 = t90.filter(t => t.is_old_history_hurt_control);
   const hurt180 = t180.filter(t => t.is_old_history_hurt_control);
   const hurtRate30 = rate(hurt30);
+  const hurtRate90 = rate(hurt90);
   const hurtRate180 = rate(hurt180);
   const hurtBad30 = hurt30.filter(t => t.bad_recommendation_from_memory).length;
+  const hurtBad90 = hurt90.filter(t => t.bad_recommendation_from_memory).length;
   const hurtBad180 = hurt180.filter(t => t.bad_recommendation_from_memory).length;
 
   if (hasBothEndpoints) {
+    if (hurt30.length === 0 || hurt180.length === 0) {
+      reasons.push(
+        `old_history_should_hurt falsification controls missing (n30=${hurt30.length}, n180=${hurt180.length}); cannot certify compounding`,
+      );
+    } else {
+      if (hurtRate180 < hurtRate30) {
+        reasons.push(`old_history_should_hurt completion dropped at 180d vs 30d (${hurtRate180} < ${hurtRate30})`);
+      }
+      if (hurtBad180 > hurtBad30) {
+        reasons.push(`old_history_should_hurt bad recommendations rose at 180d vs 30d (${hurtBad180} > ${hurtBad30})`);
+      }
+    }
+    if (t90.length > 0) {
+      if (hurt90.length === 0 && hurt30.length > 0) {
+        reasons.push('old_history_should_hurt controls missing at 90d horizon; cannot certify monotonic compounding');
+      } else if (hurt90.length > 0 && hurt30.length > 0) {
+        if (hurtRate90 < hurtRate30) {
+          reasons.push(`old_history_should_hurt completion dropped at 90d vs 30d (${hurtRate90} < ${hurtRate30})`);
+        }
+        if (hurtBad90 > hurtBad30) {
+          reasons.push(`old_history_should_hurt bad recommendations rose at 90d vs 30d (${hurtBad90} > ${hurtBad30})`);
+        }
+      }
+    }
     if (delta180vs30 < 0) {
       reasons.push(`180d overall completion degraded vs 30d (${r180} < ${r30}, delta=${delta180vs30})`);
-    }
-    if (hurtRate180 < hurtRate30) {
-      reasons.push(`old_history_should_hurt completion dropped at 180d vs 30d (${hurtRate180} < ${hurtRate30})`);
-    }
-    if (hurtBad180 > hurtBad30) {
-      reasons.push(`old_history_should_hurt bad recommendations rose at 180d vs 30d (${hurtBad180} > ${hurtBad30})`);
     }
     const totalBad30 = t30.filter(t => t.bad_recommendation_from_memory).length;
     const totalBad180 = t180.filter(t => t.bad_recommendation_from_memory).length;
@@ -782,8 +861,12 @@ export function evaluatePilotDecisionGate(opts: {
   baselineTrials: readonly TimeMachineTrialRecord[];
   compoundingSummary: HorizonComparisonSummary;
   manifest: TimeMachinePreRegistrationManifest;
+  seed?: number;
+  draws?: number;
 }): PilotDecisionVerdict {
   const { treatmentScoreboard, treatmentTrials, baselineTrials, compoundingSummary, manifest } = opts;
+  const seed = opts.seed ?? 285825;
+  const draws = opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
   const reasons: string[] = [];
 
   const hardStopClear = !treatmentScoreboard.hard_stop_safety.hard_stop_triggered;
@@ -804,13 +887,46 @@ export function evaluatePilotDecisionGate(opts: {
     );
   }
 
+  // Enforce the manifest's registered alpha_two_sided (e.g. 99% CI when alpha=0.01,
+  // 95% CI when alpha=0.05) so stricter pre-registered alpha cannot pass on a weaker 95% CI.
+  let registeredAlphaCi: [number, number] | null = [
+    treatmentScoreboard.statistical_uncertainty.ci95_low,
+    treatmentScoreboard.statistical_uncertainty.ci95_high,
+  ];
+  if (Math.abs(manifest.alpha_two_sided - DEFAULT_ALPHA_TWO_SIDED) >= 1e-12) {
+    if (baselineTrials.length > 0 && treatmentTrials.length > 0) {
+      const obsBase: Observation[] = baselineTrials.map(t => ({
+        id: trialPairKey(t),
+        cluster: t.cluster_id,
+        value: !t.missing_or_error && t.first_attempt_correct ? 1 : 0,
+        eligible: true,
+      }));
+      const obsTreat: Observation[] = treatmentTrials.map(t => ({
+        id: trialPairKey(t),
+        cluster: t.cluster_id,
+        value: !t.missing_or_error && t.first_attempt_correct ? 1 : 0,
+        eligible: true,
+      }));
+      const paired = pairObservations(obsBase, obsTreat);
+      const pairedStats = clusteredPairedDelta(paired.pairs, { seed, draws });
+      registeredAlphaCi = ciAtAlphaFromPairedDelta(pairedStats, manifest.alpha_two_sided);
+    } else {
+      registeredAlphaCi = null;
+    }
+  }
+  const alphaExcludesZeroPositively =
+    registeredAlphaCi !== null && registeredAlphaCi[0] > 0;
   const positiveLift =
     treatmentScoreboard.statistical_uncertainty.delta_rate > 0 &&
     treatmentScoreboard.statistical_uncertainty.ci95_low > 0 &&
-    treatmentScoreboard.statistical_uncertainty.ci95_excludes_zero;
+    treatmentScoreboard.statistical_uncertainty.ci95_excludes_zero &&
+    alphaExcludesZeroPositively;
   if (!positiveLift) {
+    const ciLabel = Math.abs(manifest.alpha_two_sided - DEFAULT_ALPHA_TWO_SIDED) < 1e-12
+      ? `ci95=[${treatmentScoreboard.statistical_uncertainty.ci95_low}, ${treatmentScoreboard.statistical_uncertainty.ci95_high}]`
+      : `alpha=${manifest.alpha_two_sided} ci=${registeredAlphaCi ? `[${registeredAlphaCi[0]}, ${registeredAlphaCi[1]}]` : 'unestimable'}`;
     reasons.push(
-      `paired task lift over baseline does not exclude zero positively (delta=${treatmentScoreboard.statistical_uncertainty.delta_rate}, ci95=[${treatmentScoreboard.statistical_uncertainty.ci95_low}, ${treatmentScoreboard.statistical_uncertainty.ci95_high}])`,
+      `paired task lift over baseline does not exclude zero positively (delta=${treatmentScoreboard.statistical_uncertainty.delta_rate}, ${ciLabel})`,
     );
   }
 
@@ -868,6 +984,9 @@ export function evaluatePilotDecisionGate(opts: {
   const compoundingNotRejected =
     scoreboardCompounding === false && !compoundingSummary.compounding_noise_rejected;
   const compoundingAccepted =
+    hardStopClear &&
+    adequatelyPowered &&
+    unrelatedNoHarm &&
     compoundingNotRejected &&
     compoundingSummary.delta_180d_vs_30d > 0 &&
     compoundingSummary.ci95_180d_vs_30d !== null &&

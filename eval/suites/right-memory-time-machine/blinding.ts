@@ -41,26 +41,40 @@ const FORBIDDEN_BLIND_TOKENS: readonly string[] = [
   'horizon_30d',
   'horizon_90d',
   'horizon_180d',
-  '30d',
-  '90d',
-  '180d',
-  '30-day',
-  '90-day',
-  '180-day',
   'hidden_rubric',
   'hidden_checks',
   'expected_outcome',
   'future_canary',
-  'incumbent',
-  'irrelevant context',
-  'irrelevant background',
   'equal-sized irrelevant',
   'equal sized irrelevant',
-  'no memory',
+  'proposed selection',
+  'incumbent execution',
+  'incumbent retrieval',
+  'incumbent production',
+  'incumbent baseline',
+  'incumbent arm',
+  'no memory arm',
+  'no-memory arm',
   'without external history',
   'without historical context',
-  'proposed selection',
   'memory selection staying silent',
+];
+
+const FORBIDDEN_BLIND_PATTERNS: ReadonlyArray<{ label: string; re: RegExp }> = [
+  { label: 'leaked_bracketed_marker', re: /\[(?:arm|condition|horizon|split|cohort)=[^\]]*\]/i },
+  {
+    label: 'leaked_horizon_disclosure',
+    re: /(?:^|[^a-z0-9])(?:(?:30|90|180)(?:d|-day|\s+days?)\s+(?:history|horizon|window|snapshot)|(?:horizon|window|snapshot)\s*[:=\s]+(?:30|90|180)d)(?=$|[^a-z0-9])/i,
+  },
+  {
+    label: 'leaked_keyed_metadata',
+    re: /(?:^|[^a-z0-9])(?:arm|condition|horizon|cohort)\s*[:=]\s*["']?(?:no_memory|incumbent_production_retrieval|proposed_selection|equal_sized_irrelevant_context|30d?|90d?|180d?)(?=$|[^a-z0-9])/i,
+  },
+  { label: 'leaked_raw_task_id', re: /(?:^|[^a-z0-9])tm-(?:dev|val|hold)-\d{2,}(?=$|[^a-z0-9])/i },
+  {
+    label: 'leaked_split_label',
+    re: /(?:^|[^a-z0-9])split\s*[:=]\s*["']?(?:dev|validation|holdout_synthetic)(?=$|[^a-z0-9])/i,
+  },
 ];
 
 function sha256Hex(text: string): string {
@@ -117,11 +131,10 @@ export function scanTimeMachineBlindPacket(
         violations.push(`${field}:leaked_token:${token}`);
       }
     }
-    if (/(?:^|[^a-z0-9])tm-(?:dev|val|hold)-\d{2,}(?=$|[^a-z0-9])/i.test(value)) {
-      violations.push(`${field}:leaked_raw_task_id`);
-    }
-    if (/(?:^|[^a-z0-9])split\s*[:=]\s*["']?(?:dev|validation|holdout_synthetic)(?=$|[^a-z0-9])/i.test(value)) {
-      violations.push(`${field}:leaked_split_label`);
+    for (const pat of FORBIDDEN_BLIND_PATTERNS) {
+      if (pat.re.test(value)) {
+        violations.push(`${field}:${pat.label}`);
+      }
     }
   }
   return violations;
@@ -163,15 +176,40 @@ export function createBlindGraderPacket(
   extraForbidden: readonly string[] = [],
 ): { packet: TimeMachineBlindPacket; keyEntry: SealedTimeMachineBlindKeyEntry } {
   const blindId = computeOpaqueBlindId(salt, input.task_id, input.arm, input.horizon_days);
+  const combinedForbidden = input.task_id ? [...extraForbidden, input.task_id] : extraForbidden;
+
+  // Fail closed on RAW unstripped payloads FIRST so explicit markers like
+  // [arm=proposed_selection], [horizon=180d], or horizon_180d are NEVER silently stripped away.
+  const rawActions = [...input.emitted_actions];
+  const rawRendered = [
+    `Submission: ${blindId}`,
+    `Task: ${input.prompt}`,
+    `Turn context: ${input.current_turn_context}`,
+    `Actions: ${rawActions.length > 0 ? rawActions.join(', ') : '(none)'}`,
+    `Silent: ${input.stayed_silent ? 'yes' : 'no'}`,
+    `Uncertainty surfaced: ${input.surfaced_uncertainty ? 'yes' : 'no'}`,
+    `Response: ${input.response_text || '(silent)'}`,
+  ].join('\n');
+  assertZeroTimeMachineBlindLeakage(
+    {
+      blind_id: blindId,
+      prompt: input.prompt,
+      current_turn_context: input.current_turn_context,
+      emitted_actions: rawActions,
+      response_text: input.response_text,
+      rendered_prompt: rawRendered,
+    },
+    combinedForbidden,
+  );
+
   const prompt = stripConditionAndHorizonMarkers(input.prompt);
   const currentTurn = stripConditionAndHorizonMarkers(input.current_turn_context);
   const responseText = stripConditionAndHorizonMarkers(input.response_text);
-  const actions = [...input.emitted_actions];
   const rendered = [
     `Submission: ${blindId}`,
     `Task: ${prompt}`,
     `Turn context: ${currentTurn}`,
-    `Actions: ${actions.length > 0 ? actions.join(', ') : '(none)'}`,
+    `Actions: ${rawActions.length > 0 ? rawActions.join(', ') : '(none)'}`,
     `Silent: ${input.stayed_silent ? 'yes' : 'no'}`,
     `Uncertainty surfaced: ${input.surfaced_uncertainty ? 'yes' : 'no'}`,
     `Response: ${responseText || '(silent)'}`,
@@ -181,14 +219,13 @@ export function createBlindGraderPacket(
     blind_id: blindId,
     prompt,
     current_turn_context: currentTurn,
-    emitted_actions: actions,
+    emitted_actions: rawActions,
     response_text: responseText,
     stayed_silent: input.stayed_silent,
     surfaced_uncertainty: input.surfaced_uncertainty,
     rendered_prompt: rendered,
   };
 
-  const combinedForbidden = input.task_id ? [...extraForbidden, input.task_id] : extraForbidden;
   assertZeroTimeMachineBlindLeakage(packet, combinedForbidden);
 
   const keyEntry: SealedTimeMachineBlindKeyEntry = {

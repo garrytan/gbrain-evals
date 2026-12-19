@@ -84,7 +84,7 @@ function containsForbiddenTerm(text: string, forbiddenTerms: readonly string[]):
   for (const term of forbiddenTerms) {
     const clean = term.trim().toLowerCase();
     if (clean.length < 3) continue;
-    const escaped = clean.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const re = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?=$|[^a-z0-9_])`, 'i');
     if (re.test(lower)) return term;
   }
@@ -239,10 +239,11 @@ export function buildEqualSizedIrrelevantContext(
 
   while (countCl100kTokens(assembled) < opts.targetTokens) {
     const rec = pool[round % pool.length]!;
-    const suffix = round >= pool.length ? ` (archive copy ${Math.floor(round / pool.length)})` : '';
+    const suffix = round >= pool.length ? ` #${Math.floor(round / pool.length)}` : '';
     segmentRecords.push(rec);
     segments.push(`[${rec.timestamp.slice(0, 10)}] ${rec.title}${suffix}: ${rec.body}`);
-    assembled = segments.join('\n');
+    // Join with single spaces so trimWordsToTargetTokens (whitespace split/join) preserves exact token counts
+    assembled = segments.join(' ');
     round += 1;
     if (round > 512) {
       throw new TimeMachineTokenMatchError(
@@ -255,14 +256,32 @@ export function buildEqualSizedIrrelevantContext(
   let actual = countCl100kTokens(trimmed);
 
   // For very small targets (e.g. 1-2 tokens), the [YYYY-MM-DD] header alone exceeds
-  // targetTokens; trim directly from the first clean distractor's plain body/title words
-  // so targetTokens > 0 never degenerates into empty no_memory context.
-  let usedPlainFirstRecord = false;
+  // targetTokens; scan clean distractors for a genuine word/prefix that fits without
+  // fabricating provenance when zero distractor words fit.
+  let plainSourceRec: HistoryRecord | null = null;
   if (actual === 0 && opts.targetTokens > 0) {
-    const firstRec = pool[0]!;
-    trimmed = trimWordsToTargetTokens(`${firstRec.title} ${firstRec.body}`, opts.targetTokens);
-    actual = countCl100kTokens(trimmed);
-    usedPlainFirstRecord = actual > 0;
+    for (const candidateRec of pool) {
+      const candidateText = trimWordsToTargetTokens(`${candidateRec.title} ${candidateRec.body}`, opts.targetTokens);
+      const candidateTokens = countCl100kTokens(candidateText);
+      if (candidateTokens > 0) {
+        trimmed = candidateText;
+        actual = candidateTokens;
+        plainSourceRec = candidateRec;
+        break;
+      }
+      // Also check individual clean body words so 1-token targets pull an actual word from the distractor
+      const words = `${candidateRec.title} ${candidateRec.body}`.trim().split(/\s+/).filter(Boolean);
+      const fittingWord = words.find(w => {
+        const wt = countCl100kTokens(w);
+        return wt > 0 && wt <= opts.targetTokens;
+      });
+      if (fittingWord) {
+        trimmed = fittingWord;
+        actual = countCl100kTokens(fittingWord);
+        plainSourceRec = candidateRec;
+        break;
+      }
+    }
   }
 
   // Capture base word count BEFORE neutral filler padding so appended filler words
@@ -296,29 +315,22 @@ export function buildEqualSizedIrrelevantContext(
   }
 
   // Record provenance strictly for records whose text actually appears in trimmed context
+  // (never fabricate pool[0] provenance when baseWordCount === 0).
   const chosenIds: string[] = [];
   const chosenTimestamps: string[] = [];
-  if (usedPlainFirstRecord || (actual > 0 && segmentRecords.length > 0 && trimmed.length > 0)) {
-    if (usedPlainFirstRecord) {
-      const firstRec = pool[0]!;
-      chosenIds.push(firstRec.id);
-      chosenTimestamps.push(firstRec.timestamp);
-    } else {
-      let consumedWords = 0;
-      for (let i = 0; i < segments.length && consumedWords < baseWordCount; i++) {
-        const rec = segmentRecords[i]!;
-        const segWords = segments[i]!.trim().split(/\s+/).filter(Boolean).length;
-        if (!chosenIds.includes(rec.id)) {
-          chosenIds.push(rec.id);
-          chosenTimestamps.push(rec.timestamp);
-        }
-        consumedWords += segWords;
+  if (plainSourceRec !== null) {
+    chosenIds.push(plainSourceRec.id);
+    chosenTimestamps.push(plainSourceRec.timestamp);
+  } else if (baseWordCount > 0 && segmentRecords.length > 0 && trimmed.length > 0) {
+    let consumedWords = 0;
+    for (let i = 0; i < segments.length && consumedWords < baseWordCount; i++) {
+      const rec = segmentRecords[i]!;
+      const segWords = segments[i]!.trim().split(/\s+/).filter(Boolean).length;
+      if (!chosenIds.includes(rec.id)) {
+        chosenIds.push(rec.id);
+        chosenTimestamps.push(rec.timestamp);
       }
-      if (chosenIds.length === 0) {
-        const firstRec = pool[0]!;
-        chosenIds.push(firstRec.id);
-        chosenTimestamps.push(firstRec.timestamp);
-      }
+      consumedWords += segWords;
     }
   }
 

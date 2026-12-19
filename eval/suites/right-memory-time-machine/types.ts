@@ -358,6 +358,10 @@ export interface TimeMachineAdapterInput {
   admitted_records: readonly HistoryRecord[];
   retrieved_records: readonly HistoryRecord[];
   envelope: MatchedTimeMachineEnvelope;
+  /** Real wall-clock execution deadline signal bound to envelope.matched_time_budget_ms. */
+  abort_signal?: AbortSignal;
+  /** Metered tool-call recorder enforcing envelope.matched_tool_budget at the execution boundary. */
+  record_tool_call?: () => void;
   /** Provided only for equal_sized_irrelevant_context after reference arm runs. */
   irrelevant_context_text?: string;
   irrelevant_context_tokens?: number;
@@ -384,6 +388,7 @@ export interface TimeMachineAdapterOutput {
   input_tokens: number;
   output_tokens: number;
   latency_ms: number;
+  tool_calls_used?: number;
   coverage_failures: CoverageFailureCounts;
   bounded_memory_response?: BoundedMemoryResponseV1;
   host_receipt?: HostAdapterReceiptV1;
@@ -643,6 +648,7 @@ export interface TimeMachineRunReport {
   };
   preregistration_manifest_sha256: string;
   blind_mapping_sha256: string;
+  sealed_blind_mapping?: SealedTimeMachineBlindMapping;
   arms_evaluated: TimeMachineArmId[];
   horizons_evaluated: HorizonDays[];
   primary_horizon_days: HorizonDays;

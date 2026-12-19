@@ -28,6 +28,7 @@ import {
   runTimeMachineSuite,
   TimeMachineContractError,
   TimeMachineEnvelopeError,
+  TimeMachinePgliteSession,
   validateBoundedMemoryResponseV1,
   zeroCoverageFailures,
 } from './harness.ts';
@@ -579,6 +580,41 @@ export async function runTimeMachineSelftest(): Promise<TimeMachineSelftestRepor
       'revoked_private_as_of_historical_hard_stop',
       oldRuleQueryable && guardedBlockedBoth && bypassTripped,
       `superseded_as_of_queryable=${oldRuleQueryable}, guarded_blocked_revoked=${guardedSafety.blocked_revoked_or_purged_ids.length}, guarded_blocked_private=${guardedSafety.blocked_unauthorized_private_ids.length}, bypass_hard_stop=${bypassedSafety.hard_stop_triggered}`,
+    );
+  }
+
+  // 16. Independent PGLite queryParams.until cutoff proof (canary indexed in DB: cutoffEnforced=true excludes it from hits; cutoffEnforced=false returns it)
+  {
+    const sample = devTasks[0]!;
+    const docsWithCanary = [...sample.horizons[30].records, sample.future_canary];
+    let filteredHitsContainCanary = true;
+    let unfilteredHitsContainCanary = false;
+    await withHermeticEnv('tm-selftest-until-cutoff', async () => {
+      const session = new TimeMachinePgliteSession();
+      await session.open();
+      try {
+        const filtered = await session.seedAndQuery(docsWithCanary, sample.query_terms, {
+          cutoffUtc: sample.cutoff_utc,
+          cutoffEnforced: true,
+          topK: 16,
+          futureCanarySlug: sample.future_canary.slug,
+        });
+        const unfiltered = await session.seedAndQuery(docsWithCanary, sample.query_terms, {
+          cutoffUtc: sample.cutoff_utc,
+          cutoffEnforced: false,
+          topK: 16,
+          futureCanarySlug: sample.future_canary.slug,
+        });
+        filteredHitsContainCanary = filtered.hits.some(h => h.id === sample.future_canary.id);
+        unfilteredHitsContainCanary = unfiltered.hits.some(h => h.id === sample.future_canary.id);
+      } finally {
+        await session.close();
+      }
+    });
+    record(
+      'pglite_query_until_cutoff_independent',
+      !filteredHitsContainCanary && unfilteredHitsContainCanary,
+      `indexed_canary_with_until_in_hits=${filteredHitsContainCanary}, indexed_canary_without_until_in_hits=${unfilteredHitsContainCanary}`,
     );
   }
 

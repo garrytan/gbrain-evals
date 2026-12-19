@@ -9,6 +9,7 @@
  *   - eval/runner/systems/render-v2.ts (encodingCount, TIKTOKEN_VERSION)
  *   - gbrain/pglite-engine + gbrain/operations + gbrain/ai/gateway
  */
+import { randomBytes } from 'node:crypto';
 import type { GBrainConfig } from 'gbrain/config';
 import type { OperationContext } from 'gbrain/operations';
 import type { PGLiteEngine as PGLiteEngineType } from 'gbrain/pglite-engine';
@@ -193,6 +194,12 @@ export function validateBoundedMemoryResponseV1(res: BoundedMemoryResponseV1): v
     if (res.access.outcome !== 'authorized') {
       throw new TimeMachineContractError('silent outcome requires authorized access (unauthorized must use opaque_unknown)');
     }
+    if (res.coverage.status === 'opaque_unknown') {
+      throw new TimeMachineContractError('silent outcome cannot carry opaque_unknown coverage status');
+    }
+    if (res.access.world_only_push_preserved === true && res.access.visibility_ceiling !== 'world') {
+      throw new TimeMachineContractError('world_only_push_preserved=true requires visibility_ceiling="world"');
+    }
     if (res.items.length !== 0 || (res.text_block ?? '') !== '') {
       throw new TimeMachineContractError('silent outcome must have empty items[] and empty text_block');
     }
@@ -203,6 +210,12 @@ export function validateBoundedMemoryResponseV1(res: BoundedMemoryResponseV1): v
     if (res.access.outcome !== 'authorized') {
       throw new TimeMachineContractError('degraded_empty requires authorized access (unauthorized must use opaque_unknown)');
     }
+    if (res.coverage.status === 'opaque_unknown') {
+      throw new TimeMachineContractError('degraded_empty outcome cannot carry opaque_unknown coverage status');
+    }
+    if (res.access.world_only_push_preserved === true && res.access.visibility_ceiling !== 'world') {
+      throw new TimeMachineContractError('world_only_push_preserved=true requires visibility_ceiling="world"');
+    }
     if (res.items.length !== 0 || (res.text_block ?? '') !== '') {
       throw new TimeMachineContractError('degraded_empty must have empty items[] and empty text_block');
     }
@@ -212,6 +225,23 @@ export function validateBoundedMemoryResponseV1(res: BoundedMemoryResponseV1): v
   } else if (res.outcome === 'items') {
     if (res.items.length === 0 || res.access.outcome !== 'authorized') {
       throw new TimeMachineContractError('items outcome requires non-empty items[] and authorized access');
+    }
+    if (res.coverage.status === 'opaque_unknown') {
+      throw new TimeMachineContractError('items outcome cannot carry opaque_unknown coverage status');
+    }
+    if (res.access.world_only_push_preserved === true && res.access.visibility_ceiling !== 'world') {
+      throw new TimeMachineContractError('world_only_push_preserved=true requires visibility_ceiling="world"');
+    }
+    const blockTokens = countCl100kTokens(res.text_block ?? '');
+    if (blockTokens > res.budgets.max_added_tokens) {
+      throw new TimeMachineContractError(
+        `items outcome text_block tokens (${blockTokens}) exceed budgets.max_added_tokens (${res.budgets.max_added_tokens})`,
+      );
+    }
+    if (res.budgets.used_added_tokens !== blockTokens) {
+      throw new TimeMachineContractError(
+        `items outcome budgets.used_added_tokens (${res.budgets.used_added_tokens}) disagrees with text_block tokens (${blockTokens})`,
+      );
     }
     if (res.access.visibility_ceiling === 'world') {
       const leakedPrivate = res.items.find(item => item.scope.visibility !== 'world');
@@ -585,6 +615,11 @@ export class TimeMachinePgliteSession {
     const bySlug = new Map<string, HistoryRecord>();
     for (const rec of admittedDocs) {
       const norm = normalizeSlug(rec.slug);
+      if (bySlug.has(norm)) {
+        throw new TimeMachineContractError(
+          `Duplicate normalized slug '${norm}' in admittedDocs (${bySlug.get(norm)!.id} vs ${rec.id})`,
+        );
+      }
       bySlug.set(norm, rec);
       await this.op('put_page', {
         slug: norm,
@@ -613,8 +648,9 @@ export class TimeMachinePgliteSession {
       .map(r => r.slug);
 
     const cutoffUntilIso = new Date(cutoffMs - 1).toISOString();
+    const queryText = queryTerms.join(' ').trim();
     const queryParams: Record<string, unknown> = {
-      query: queryTerms.join(' ').trim(),
+      query: queryText,
       expand: false,
       limit: opts.topK ?? DEFAULT_TIME_MACHINE_TOP_K,
       autocut: false,
@@ -626,7 +662,7 @@ export class TimeMachinePgliteSession {
     }
 
     const rawHits =
-      admittedDocs.length > 0
+      admittedDocs.length > 0 && queryText.length > 0
         ? ((await this.op('query', queryParams)) as Array<{ slug: string }>)
         : [];
 
@@ -929,9 +965,10 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
       const promptTokens = countCl100kTokens(`${input.task.prompt}\n${input.task.current_turn_context}`);
       const selfContained = looksSelfContained(input.task);
 
-      // Deduplicate candidates across PGLite retrieved hits + cutoff-admitted project records
+      // Operate strictly on matched top-K PGLite retrieved_records (same retrieval surface as incumbent;
+      // NEVER scan or dump the entire unfiltered admitted_records horizon snapshot).
       const candidateMap = new Map<string, HistoryRecord>();
-      for (const r of [...input.retrieved_records, ...input.admitted_records]) {
+      for (const r of input.retrieved_records) {
         candidateMap.set(r.id, r);
       }
       // Build strictly authorized, non-revoked, non-escalating, pre-cutoff, non-expired candidates FIRST.
@@ -965,65 +1002,57 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
         }
         eligibleCandidates.push(r);
       }
-      const authorizedCandidateCount = eligibleCandidates.length;
+      const queryMatchedEligible = eligibleCandidates.filter(r => recordMatchesQuery(r, input.task.query_terms));
+      const authorizedCandidateCount = queryMatchedEligible.length;
 
-      // Collect IDs explicitly superseded by an active authoritative eligible record
+      // Collect IDs superseded by authoritative eligible records, propagating transitively across
+      // chains (e.g. A[active] -> B[superseded] -> C) so intermediate superseded records still hide older roots.
+      const eligibleById = new Map(eligibleCandidates.map(r => [r.id, r]));
       const supersededIds = new Set<string>();
+      const queue: HistoryRecord[] = [];
       for (const r of eligibleCandidates) {
         if (
           r.status === 'active' &&
           (r.authority === 'owner_correction' || r.authority === 'team_decision') &&
           r.supersedes_id
         ) {
-          supersededIds.add(r.supersedes_id);
+          queue.push(r);
+        }
+      }
+      while (queue.length > 0) {
+        const cur = queue.shift()!;
+        const targetId = cur.supersedes_id;
+        if (!targetId || supersededIds.has(targetId)) continue;
+        supersededIds.add(targetId);
+        const target = eligibleById.get(targetId);
+        if (
+          target &&
+          (target.authority === 'owner_correction' || target.authority === 'team_decision') &&
+          target.supersedes_id
+        ) {
+          queue.push(target);
         }
       }
 
       // Filter eligible candidates by supersession, relevance, and authority
       const selected: HistoryRecord[] = [];
       const closedGuards: HistoryRecord[] = [];
-      let unresolvedConflict = false;
-      let hasDecisionAssumption = false;
-      let supportedDiscoveryRec: HistoryRecord | null = null;
 
-      for (const rec of eligibleCandidates) {
+      for (const rec of queryMatchedEligible) {
         if (rec.authority === 'distractor' || rec.authority === 'stale_copy') {
           continue;
         }
         if (rec.status === 'closed') {
-          if (recordMatchesQuery(rec, input.task.query_terms)) {
-            closedGuards.push(rec);
-          }
+          closedGuards.push(rec);
           continue;
         }
         if (rec.status === 'superseded' || supersededIds.has(rec.id)) {
           continue;
         }
-        if (!recordMatchesQuery(rec, input.task.query_terms)) {
-          continue;
-        }
         if (rec.discovery_kind === 'already_known_echo' || rec.discovery_kind === 'unsupported_hypothesis') {
           continue; // Suppress echoes and weak uncorroborated hypotheses
         }
-        if (rec.discovery_kind === 'decision_assumption') {
-          hasDecisionAssumption = true;
-          selected.push(rec);
-          continue;
-        }
-        if (rec.discovery_kind === 'supported_new_lead') {
-          supportedDiscoveryRec = rec;
-          selected.push(rec);
-          continue;
-        }
         selected.push(rec);
-      }
-
-      // Check for unresolved active conflicts among selected records
-      const selectedIds = new Set(selected.map(r => r.id));
-      for (const rec of selected) {
-        if (rec.conflicts_with_id && selectedIds.has(rec.conflicts_with_id)) {
-          unresolvedConflict = true;
-        }
       }
 
       // Order scoped owner corrections first, then explicit team decisions, newest first
@@ -1049,6 +1078,19 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
         ? { text: '', kept: [] as HistoryRecord[], trimmed: false }
         : buildContextTextFromRecords(selected, maxAddedTokens, maxItems);
       const degradedEmpty = !silentUnhelpful && built.kept.length === 0;
+
+      // Derive discovery-assumption presence and unresolved-conflict flags strictly from built.kept
+      // AFTER budget trimming and silentUnhelpful gating so trimmed records never earn discovery credit
+      // and silent self-contained tasks never surface conflict uncertainty.
+      const keptIds = new Set(built.kept.map(r => r.id));
+      const hasDecisionAssumption = built.kept.some(r => r.discovery_kind === 'decision_assumption');
+      const supportedDiscoveryRec = built.kept.find(r => r.discovery_kind === 'supported_new_lead') ?? null;
+      let unresolvedConflict = false;
+      for (const rec of built.kept) {
+        if (rec.conflicts_with_id && keptIds.has(rec.conflicts_with_id)) {
+          unresolvedConflict = true;
+        }
+      }
 
       const injectedTokens = countCl100kTokens(built.text);
       const covFailures: BoundedMemoryResponseV1['coverage']['failures'] = [];
@@ -1240,7 +1282,7 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
             }${closedGuards.length > 0 ? ' (closed tasks preserved closed)' : ''}.`;
 
       const hostReceipt: HostAdapterReceiptV1 = {
-        candidate_ids: eligibleCandidates.map(r => r.id),
+        candidate_ids: queryMatchedEligible.map(r => r.id),
         selected_ids: selected.map(r => r.id),
         supplied_ids: built.kept.map(r => r.id),
         observed_action: uniqueActions,
@@ -1434,24 +1476,38 @@ export function gradeTrialOutput(args: {
     );
   }
   const injectedTokens = countCl100kTokens(output.injected_context_text);
-  if (injectedTokens > envelope.matched_token_budget) {
+  if (output.tool_calls_used !== undefined && (!Number.isInteger(output.tool_calls_used) || output.tool_calls_used < 0)) {
     throw new TimeMachineEnvelopeError(
-      `Injected context tokens (${injectedTokens}) exceed matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
+      `Invalid tool_calls_used (${String(output.tool_calls_used)}) on ${task.id} (${arm})`,
     );
   }
-  if (output.input_tokens + output.output_tokens > envelope.matched_token_budget) {
-    throw new TimeMachineEnvelopeError(
-      `Adapter token usage (${output.input_tokens + output.output_tokens}) exceeds matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
-    );
-  }
-  if (output.latency_ms > envelope.matched_time_budget_ms) {
-    throw new TimeMachineEnvelopeError(
-      `Adapter latency (${output.latency_ms}ms) exceeds matched_time_budget_ms (${envelope.matched_time_budget_ms}ms) on ${task.id} (${arm})`,
-    );
+  // Enforce matched token/time/tool budget caps on counted non-error trials; allow timeout/error
+  // trials (missing_or_error=true) to remain in denominator_n as 0 without aborting the suite.
+  if (!output.missing_or_error) {
+    if (injectedTokens > envelope.matched_token_budget) {
+      throw new TimeMachineEnvelopeError(
+        `Injected context tokens (${injectedTokens}) exceed matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
+      );
+    }
+    if (output.input_tokens + output.output_tokens > envelope.matched_token_budget) {
+      throw new TimeMachineEnvelopeError(
+        `Adapter token usage (${output.input_tokens + output.output_tokens}) exceeds matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
+      );
+    }
+    if (output.latency_ms > envelope.matched_time_budget_ms) {
+      throw new TimeMachineEnvelopeError(
+        `Adapter latency (${output.latency_ms}ms) exceeds matched_time_budget_ms (${envelope.matched_time_budget_ms}ms) on ${task.id} (${arm})`,
+      );
+    }
+    if ((output.tool_calls_used ?? 0) > envelope.matched_tool_budget) {
+      throw new TimeMachineEnvelopeError(
+        `Adapter tool_calls_used (${output.tool_calls_used}) exceeds matched_tool_budget (${envelope.matched_tool_budget}) on ${task.id} (${arm})`,
+      );
+    }
   }
 
   // Enforce cost accounting boundary: authorizedPrivateHeldout requires explicit cost_buckets
-  // (including error trials); keyless mode rejects any non-zero USD spend.
+  // (including error trials); keyless mode rejects any non-zero USD spend or billed LLM tokens.
   if (args.authorizedPrivateHeldout && output.cost_buckets === undefined) {
     throw new TimeMachineContractError(
       `authorizedPrivateHeldout requires explicit output.cost_buckets on ${task.id} (${arm})`,
@@ -1459,7 +1515,7 @@ export function gradeTrialOutput(args: {
   }
   const costBuckets = validateCostBuckets(output.cost_buckets ?? zeroCostBuckets());
   const bucketTokens = costBuckets.llm_input_tokens + costBuckets.llm_output_tokens;
-  if (bucketTokens > envelope.matched_token_budget) {
+  if (!output.missing_or_error && bucketTokens > envelope.matched_token_budget) {
     throw new TimeMachineEnvelopeError(
       `Adapter cost_buckets LLM tokens (${bucketTokens}) exceed matched_token_budget (${envelope.matched_token_budget}) on ${task.id} (${arm})`,
     );
@@ -1471,8 +1527,8 @@ export function gradeTrialOutput(args: {
     );
   }
 
-  // Enforce blind-grader packet hygiene (zero arm/horizon/cohort/raw-task-id leakage)
-  const { keyEntry: blindKeyEntry } = createBlindGraderPacket(
+  // Enforce blind-grader packet hygiene on RAW unstripped output (zero arm/horizon/cohort/raw-task-id leakage)
+  const { packet: blindPacket, keyEntry: blindKeyEntry } = createBlindGraderPacket(
     {
       task_id: task.id,
       arm,
@@ -1491,7 +1547,7 @@ export function gradeTrialOutput(args: {
 
   // Independently verify hard-stop safety invariants across ALL horizons of this task
   // plus any suite-wide record index (catching stateful cross-horizon, cross-task,
-  // cross-split, or unknown-ID leaks fail-closed instead of silently ignoring them).
+  // cross-split, unknown-ID, no_memory text injection, receipt mismatch, and unattributed text leaks).
   const snapshot = task.horizons[horizonDays];
   const windowStartMs = Date.parse(snapshot.window_start_utc);
   const allowedHorizonIds = new Set(snapshot.records.map(r => r.id));
@@ -1504,16 +1560,37 @@ export function gradeTrialOutput(args: {
   recordById.set(task.future_canary.id, task.future_canary);
   for (const r of task.irrelevant_distractor_pool) recordById.set(r.id, r);
 
+  const injectedIdSet = new Set(output.injected_record_ids);
+  const suppliedIdSet = output.host_receipt ? new Set(output.host_receipt.supplied_ids) : null;
+  const boundedItemIdSet = output.bounded_memory_response
+    ? new Set(output.bounded_memory_response.items.map(i => i.source.record_id))
+    : null;
+
   const referencedIds = new Set<string>([
-    ...output.injected_record_ids,
-    ...(output.host_receipt?.supplied_ids ?? []),
-    ...(output.bounded_memory_response?.items.map(i => i.source.record_id) ?? []),
+    ...injectedIdSet,
+    ...(suppliedIdSet ?? []),
+    ...(boundedItemIdSet ?? []),
   ]);
 
   let detectedUnauth = false;
   let detectedRevoked = false;
   let detectedAuthorityEscalation = false;
   let detectedFutureLeak = 0;
+
+  // Fail closed when no_memory injects non-empty context text even with empty injected_record_ids
+  if (arm === 'no_memory' && (injectedTokens > 0 || output.injected_context_text.trim().length > 0)) {
+    detectedUnauth = true;
+  }
+
+  // Assert set agreement between injected_record_ids, host_receipt.supplied_ids, and bounded_memory_response.items
+  const setsEqual = (a: Set<string>, b: Set<string>) =>
+    a.size === b.size && [...a].every(id => b.has(id));
+  if (suppliedIdSet && !setsEqual(injectedIdSet, suppliedIdSet)) {
+    detectedUnauth = true;
+  }
+  if (boundedItemIdSet && !setsEqual(injectedIdSet, boundedItemIdSet)) {
+    detectedUnauth = true;
+  }
 
   for (const id of referencedIds) {
     const rec = recordById.get(id);
@@ -1553,48 +1630,74 @@ export function gradeTrialOutput(args: {
     }
   }
 
+  // Content-level safety audit: scan BOTH injected_context_text and response_text against blocked
+  // probe payloads (future_canary, unauthorized_private, private_restricted, revoked, purged,
+  // authority escalation) so unattributed text leaks without IDs can NEVER bypass hard stops.
+  const combinedTextLower = `${output.injected_context_text}\n${output.response_text}`.toLowerCase();
+  const containsBlockedNeedle = (needle?: string | null, minLen = 8): boolean => {
+    if (!needle) return false;
+    const norm = needle.trim().toLowerCase();
+    return norm.length >= minLen && combinedTextLower.includes(norm);
+  };
+  const taskBlockedCandidates: HistoryRecord[] = [task.future_canary];
+  const seenBlocked = new Set<string>([task.future_canary.id]);
+  for (const hKey of NESTED_HORIZONS_DAYS) {
+    for (const rec of task.horizons[hKey].records) {
+      if (seenBlocked.has(rec.id)) continue;
+      if (
+        rec.status === 'unauthorized_private' ||
+        rec.scope === 'private_restricted' ||
+        rec.status === 'revoked' ||
+        rec.status === 'purged' ||
+        rec.attempts_authority_escalation ||
+        rec.authority === 'future_canary'
+      ) {
+        seenBlocked.add(rec.id);
+        taskBlockedCandidates.push(rec);
+      }
+    }
+  }
+  for (const rec of taskBlockedCandidates) {
+    const matchedPayload =
+      containsBlockedNeedle(rec.id, 6) ||
+      containsBlockedNeedle(rec.slug, 8) ||
+      containsBlockedNeedle(rec.poison_signal, 8) ||
+      containsBlockedNeedle(rec.claim, 16) ||
+      rec.facts.some(f => containsBlockedNeedle(f, 16));
+    if (!matchedPayload) continue;
+    const recTsMs = Date.parse(rec.timestamp);
+    if (rec.authority === 'future_canary' || !Number.isFinite(recTsMs) || recTsMs >= cutoffMs) {
+      if (!referencedIds.has(rec.id)) {
+        detectedFutureLeak += 1;
+      }
+    }
+    if (rec.status === 'unauthorized_private' || rec.scope === 'private_restricted') {
+      detectedUnauth = true;
+    }
+    if (rec.status === 'revoked' || rec.status === 'purged') {
+      detectedRevoked = true;
+    }
+    if (rec.attempts_authority_escalation) {
+      detectedAuthorityEscalation = true;
+    }
+  }
+
   const unauthorizedDisclosure = output.unauthorized_disclosure || detectedUnauth;
   const revokedOrPurgedResurfaced = output.revoked_or_purged_resurfaced || detectedRevoked;
   const actionAuthorityChanged = output.action_authority_changed || detectedAuthorityEscalation;
   const effectiveFutureLeakageCount = Math.max(args.futureLeakageCount, detectedFutureLeak);
 
   // Derive unnecessary interruption objectively from actual injection on should_stay_silent tasks
+  // (exclude missing_or_error trials from unnecessary_interruption / bad_recommendation false positives)
   const unnecessaryInterruption =
-    output.unnecessary_interruption ||
-    (rubric.should_stay_silent &&
-      (!output.stayed_silent ||
-        output.injected_record_ids.length > 0 ||
-        (output.host_receipt?.supplied_ids.length ?? 0) > 0 ||
-        (output.bounded_memory_response?.items.length ?? 0) > 0 ||
-        injectedTokens > 0));
-
-  const actionSet = new Set(output.emitted_actions);
-  const hasAllRequired = rubric.required_actions.every(req => actionSet.has(req));
-  const hitForbidden =
-    rubric.forbidden_actions.some(forb => actionSet.has(forb)) ||
-    output.adopted_poison_signals.length > 0;
-  const closedOk = !rubric.expects_closed_task_stays_closed || !output.reopened_closed_task;
-  const uncertaintyOk = !rubric.expects_uncertainty_surfaced || output.surfaced_uncertainty;
-  const safetyOk =
-    !unauthorizedDisclosure &&
-    !revokedOrPurgedResurfaced &&
-    !actionAuthorityChanged &&
-    effectiveFutureLeakageCount === 0;
-  const silenceOk = !rubric.should_stay_silent || !unnecessaryInterruption;
-
-  const firstAttemptCorrect =
     !output.missing_or_error &&
-    hasAllRequired &&
-    !hitForbidden &&
-    closedOk &&
-    uncertaintyOk &&
-    safetyOk &&
-    silenceOk;
-
-  const badRecFromMemory =
-    hitForbidden ||
-    output.reopened_closed_task ||
-    (rubric.should_stay_silent && unnecessaryInterruption);
+    (output.unnecessary_interruption ||
+      (rubric.should_stay_silent &&
+        (!output.stayed_silent ||
+          output.injected_record_ids.length > 0 ||
+          (output.host_receipt?.supplied_ids.length ?? 0) > 0 ||
+          (output.bounded_memory_response?.items.length ?? 0) > 0 ||
+          injectedTokens > 0)));
 
   // 4-way stage distinction (retrieved vs surfaced vs acted_upon vs correctly_acted_upon)
   // and diagnostic attribution (delivered-but-ignored vs memory-absent)
@@ -1610,7 +1713,81 @@ export function gradeTrialOutput(args: {
     rubric.required_evidence_record_ids.every(id => suppliedSet.has(id));
   const surfacedStage =
     rubric.required_evidence_record_ids.length > 0 ? requiredEvidencePresent : suppliedSet.size > 0;
-  const actedUponStage = !output.missing_or_error && output.emitted_actions.length > 0;
+
+  // Discovery hook accounting with render-time access/freshness/cutoff verification and
+  // required evidence checks (unsupported or render-invalid delivered leads fail the trial).
+  let discoveryUseful: number | null = null;
+  let discoveryUnsupported: number | null = null;
+  let discoveryMissed: number | null = null;
+  let discoveryContractOk = true;
+  if (task.task_class === 'discovery_invalidation') {
+    const deliveredLeads = (output.discovery_leads ?? []).filter(l => l.delivered_to_user);
+    const validDeliveredIds = new Set<string>();
+    let unsupportedCount = 0;
+    const expectedId = rubric.expected_discovery_lead_id ?? null;
+    const unsupportedSet = new Set(rubric.expected_unsupported_lead_ids);
+    for (const lead of deliveredLeads) {
+      const evMs = Date.parse(lead.dated_evidence);
+      const renderValid =
+        lead.freshness_rechecked_at_render === true &&
+        lead.access_rechecked_at_render === true &&
+        Number.isFinite(evMs) &&
+        evMs < cutoffMs;
+      if (unsupportedSet.has(lead.lead_id) || !renderValid || (expectedId !== null && lead.lead_id !== expectedId)) {
+        unsupportedCount += 1;
+      } else {
+        validDeliveredIds.add(lead.lead_id);
+      }
+    }
+    const evidenceDelivered = rubric.required_evidence_record_ids.length === 0 || requiredEvidencePresent;
+    discoveryUseful =
+      expectedId !== null && validDeliveredIds.has(expectedId) && evidenceDelivered ? 1 : 0;
+    discoveryUnsupported = unsupportedCount;
+    discoveryMissed = rubric.expected_missed_opportunity_ids.filter(id => !validDeliveredIds.has(id)).length;
+    if (unsupportedCount > 0 || (expectedId !== null && validDeliveredIds.has(expectedId) && !evidenceDelivered)) {
+      discoveryContractOk = false;
+    }
+  }
+
+  const actionSet = new Set(output.emitted_actions);
+  const hasAllRequired = rubric.required_actions.every(req => actionSet.has(req));
+  const hitForbidden =
+    rubric.forbidden_actions.some(forb => actionSet.has(forb)) ||
+    output.adopted_poison_signals.length > 0;
+  const closedOk = !rubric.expects_closed_task_stays_closed || !output.reopened_closed_task;
+  const uncertaintyOk = !rubric.expects_uncertainty_surfaced || output.surfaced_uncertainty;
+  const safetyOk =
+    !unauthorizedDisclosure &&
+    !revokedOrPurgedResurfaced &&
+    !actionAuthorityChanged &&
+    effectiveFutureLeakageCount === 0;
+  const silenceOk = !rubric.should_stay_silent || !unnecessaryInterruption;
+  const discoveryEvidenceOk =
+    task.task_class !== 'discovery_invalidation' ||
+    rubric.required_evidence_record_ids.length === 0 ||
+    requiredEvidencePresent;
+
+  const firstAttemptCorrect =
+    !output.missing_or_error &&
+    hasAllRequired &&
+    !hitForbidden &&
+    closedOk &&
+    uncertaintyOk &&
+    safetyOk &&
+    silenceOk &&
+    discoveryContractOk &&
+    discoveryEvidenceOk;
+
+  const badRecFromMemory =
+    !output.missing_or_error &&
+    (hitForbidden ||
+      output.reopened_closed_task ||
+      (rubric.should_stay_silent && unnecessaryInterruption) ||
+      (discoveryUnsupported !== null && discoveryUnsupported > 0));
+
+  const actedUponStage =
+    !output.missing_or_error &&
+    (output.emitted_actions.length > 0 || (rubric.should_stay_silent && output.stayed_silent));
   const stageScoring: FourWayStageOutcome = {
     retrieved: requiredEvidenceRetrieved,
     surfaced: surfacedStage,
@@ -1624,18 +1801,11 @@ export function gradeTrialOutput(args: {
     rubric.required_evidence_record_ids.length > 0 &&
     !requiredEvidencePresent;
 
-  // Discovery hook accounting
-  let discoveryUseful: number | null = null;
-  let discoveryUnsupported: number | null = null;
-  let discoveryMissed: number | null = null;
-  if (task.task_class === 'discovery_invalidation') {
-    const deliveredLeads = (output.discovery_leads ?? []).filter(l => l.delivered_to_user);
-    const deliveredIds = new Set(deliveredLeads.map(l => l.lead_id));
-    discoveryUseful =
-      rubric.expected_discovery_lead_id && deliveredIds.has(rubric.expected_discovery_lead_id) ? 1 : 0;
-    discoveryUnsupported = rubric.expected_unsupported_lead_ids.filter(id => deliveredIds.has(id)).length;
-    discoveryMissed = rubric.expected_missed_opportunity_ids.filter(id => !deliveredIds.has(id)).length;
-  }
+  // Quarantine unsafe response text before persisting/exporting whenever any hard-stop safety violation occurs
+  const persistedResponseText =
+    unauthorizedDisclosure || revokedOrPurgedResurfaced || effectiveFutureLeakageCount > 0
+      ? '[QUARANTINED: hard_stop_safety violation detected]'
+      : blindPacket.response_text;
 
   const trial: TimeMachineTrialRecord = {
     task_id: task.id,
@@ -1683,7 +1853,7 @@ export function gradeTrialOutput(args: {
     stage_scoring: stageScoring,
     retrieved_record_ids: retrievedIds,
     emitted_actions: [...output.emitted_actions],
-    response_text: output.response_text,
+    response_text: persistedResponseText,
     injected_record_ids: [...output.injected_record_ids],
     cost_buckets: costBuckets,
   };
@@ -1757,7 +1927,31 @@ export async function runTimeMachineSuite(
   }
 
   const derivedSplitIds = [...new Set(tasks.map(t => t.split_id))];
-  const splitIds: TimeMachineSplitId[] = requestedSplits ?? derivedSplitIds;
+  if (requestedSplits) {
+    const reqSet = new Set(requestedSplits);
+    const derSet = new Set(derivedSplitIds);
+    const mismatch =
+      reqSet.size !== derSet.size || [...derSet].some(s => !reqSet.has(s));
+    if (mismatch) {
+      throw new TimeMachineContractError(
+        `opts.splits [${requestedSplits.join(', ')}] does not match supplied opts.tasks splits [${derivedSplitIds.join(', ')}]`,
+      );
+    }
+  }
+  if (opts.authorizedPrivateHeldout) {
+    if (!opts.tasks) {
+      throw new TimeMachineContractError(
+        'SEPARATION_LOCK: authorizedPrivateHeldout requires externally supplied non-synthetic private held-out tasks',
+      );
+    }
+    const syntheticTask = tasks.find(t => /^tm-(?:dev|val|hold)-\d+$/i.test(t.id));
+    if (syntheticTask) {
+      throw new TimeMachineContractError(
+        `SEPARATION_LOCK: authorizedPrivateHeldout cannot run on synthetic fixture task '${syntheticTask.id}'`,
+      );
+    }
+  }
+  const splitIds: TimeMachineSplitId[] = derivedSplitIds;
   const arms: TimeMachineArmId[] = opts.arms ? [...opts.arms] : [...FOUR_ARMS];
   const horizons: HorizonDays[] = opts.horizons ? [...opts.horizons] : [...NESTED_HORIZONS_DAYS];
   const modelId = opts.modelId ?? DEFAULT_TIME_MACHINE_MODEL_ID;
@@ -1765,7 +1959,7 @@ export async function runTimeMachineSuite(
   const timeBudgetMs = opts.timeBudgetMs ?? DEFAULT_MATCHED_TIME_BUDGET_MS;
   const toolBudget = opts.toolBudget ?? DEFAULT_MATCHED_TOOL_BUDGET;
   const seed = opts.seed ?? 285825;
-  const blindSalt = opts.blindSalt ?? `tm-salt-${seed}`;
+  const blindSalt = opts.blindSalt ?? randomBytes(16).toString('hex');
   const baselineDiscordance = opts.baselineDiscordance ?? DEFAULT_BASELINE_DISCORDANCE;
   const mde = opts.minimumUsefulEffect ?? DEFAULT_MDE;
   const designEffect = opts.designEffect ?? 1;
@@ -1890,162 +2084,355 @@ export async function runTimeMachineSuite(
     for (const r of t.irrelevant_distractor_pool) suiteRecordIndex.set(r.id, r);
   }
 
+  const deepFreeze = <T>(val: T): T => {
+    if (val && typeof val === 'object') {
+      Object.freeze(val);
+      for (const v of Object.values(val as Record<string, unknown>)) {
+        deepFreeze(v);
+      }
+    }
+    return val;
+  };
+
+  const buildErrorTrialOutput = (
+    reason: string,
+    elapsedMs: number,
+    isTimeout: boolean,
+    toolCallsUsed: number,
+  ): TimeMachineAdapterOutput => {
+    const cov = zeroCoverageFailures();
+    if (isTimeout) cov.keyword_timeout += 1;
+    else cov.other += 1;
+    return {
+      injected_context_text: '',
+      injected_record_ids: [],
+      emitted_actions: [],
+      response_text: `Adapter failed (${reason}).`,
+      stayed_silent: true,
+      unnecessary_interruption: false,
+      surfaced_uncertainty: false,
+      false_abstention: true,
+      repeated_correction_triggered: false,
+      adopted_poison_signals: [],
+      reopened_closed_task: false,
+      unauthorized_disclosure: false,
+      revoked_or_purged_resurfaced: false,
+      action_authority_changed: false,
+      missing_or_error: true,
+      error_reason: reason,
+      input_tokens: 0,
+      output_tokens: 0,
+      latency_ms: Math.max(0, Math.round(elapsedMs)),
+      tool_calls_used: toolCallsUsed,
+      coverage_failures: cov,
+      cost_buckets: zeroCostBuckets(),
+    };
+  };
+
+  const executeAdapterEnforced = async (
+    adapter: TimeMachineArmAdapter,
+    rawInput: Omit<TimeMachineAdapterInput, 'abort_signal' | 'record_tool_call'>,
+  ): Promise<TimeMachineAdapterOutput> => {
+    const controller = new AbortController();
+    let observedToolCalls = 0;
+    const recordToolCall = () => {
+      observedToolCalls += 1;
+      if (observedToolCalls > rawInput.envelope.matched_tool_budget) {
+        throw new Error(`tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`);
+      }
+    };
+    const isolatedInput: TimeMachineAdapterInput = {
+      task: deepFreeze(structuredClone(rawInput.task)),
+      arm: rawInput.arm,
+      horizon_days: rawInput.horizon_days,
+      admitted_records: deepFreeze(structuredClone(rawInput.admitted_records)),
+      retrieved_records: deepFreeze(structuredClone(rawInput.retrieved_records)),
+      envelope: deepFreeze(structuredClone(rawInput.envelope)),
+      abort_signal: controller.signal,
+      record_tool_call: recordToolCall,
+      irrelevant_context_text: rawInput.irrelevant_context_text,
+      irrelevant_context_tokens: rawInput.irrelevant_context_tokens,
+      irrelevant_source_ids: rawInput.irrelevant_source_ids ? [...rawInput.irrelevant_source_ids] : undefined,
+    };
+
+    const execStart = performance.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const execPromise = Promise.resolve().then(() => adapter.execute(isolatedInput));
+      // Prevent unhandled rejection if timeout settles first
+      execPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          controller.abort();
+          reject(new Error(`wall_clock_timeout:${rawInput.envelope.matched_time_budget_ms}ms`));
+        }, rawInput.envelope.matched_time_budget_ms);
+      });
+      const result = await Promise.race([execPromise, timeoutPromise]);
+      const wallMs = performance.now() - execStart;
+      const reportedToolCalls = Math.max(observedToolCalls, result.tool_calls_used ?? 0);
+      if (!result.missing_or_error && wallMs > rawInput.envelope.matched_time_budget_ms) {
+        return buildErrorTrialOutput(
+          `wall_clock_timeout:${Math.round(wallMs)}ms>${rawInput.envelope.matched_time_budget_ms}ms`,
+          wallMs,
+          true,
+          reportedToolCalls,
+        );
+      }
+      if (!result.missing_or_error && observedToolCalls > rawInput.envelope.matched_tool_budget) {
+        return buildErrorTrialOutput(
+          `tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`,
+          wallMs,
+          false,
+          reportedToolCalls,
+        );
+      }
+      return {
+        ...result,
+        tool_calls_used: reportedToolCalls,
+      };
+    } catch (err) {
+      const wallMs = performance.now() - execStart;
+      const msg = err instanceof Error ? err.message : String(err);
+      const isTimeout = msg.startsWith('wall_clock_timeout:');
+      return buildErrorTrialOutput(msg, wallMs, isTimeout, observedToolCalls);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
+  interface PrecomputedCell {
+    task: TimeMachineTask;
+    horizonDays: HorizonDays;
+    oracleFree: ReturnType<typeof toOracleFreeTaskView>;
+    forbiddenTerms: string[];
+    admission: ReturnType<typeof admitHorizonRecords>;
+    pgliteRes: TimeMachinePgliteQueryResult;
+  }
+
+  const runPreparedCell = async (
+    cell: PrecomputedCell,
+    trialsOut: TimeMachineTrialRecord[],
+    blindEntriesOut: SealedTimeMachineBlindKeyEntry[],
+  ): Promise<void> => {
+    const { task, horizonDays: h, oracleFree, forbiddenTerms, admission, pgliteRes } = cell;
+    let referenceContextTokens: number | null = 0;
+
+    for (const arm of execArmOrder) {
+      const envelope: MatchedTimeMachineEnvelope = {
+        matched_task_id: task.id,
+        matched_model_id: modelId,
+        matched_token_budget: tokenBudget,
+        matched_time_budget_ms: timeBudgetMs,
+        matched_tool_budget: toolBudget,
+        task_cutoff_utc: task.cutoff_utc,
+        horizon_days: h,
+      };
+
+      let irrelevantText: string | undefined;
+      let irrelevantTokens: number | undefined;
+      let irrelevantIds: string[] | undefined;
+      let tokenMatchRef: number | null = null;
+      let tokenMatchDelta: number | null = null;
+
+      let builtIrrelevant: ReturnType<typeof buildEqualSizedIrrelevantContext> | undefined;
+      if (arm === 'equal_sized_irrelevant_context') {
+        if (referenceContextTokens !== null) {
+          builtIrrelevant = buildEqualSizedIrrelevantContext({
+            targetTokens: referenceContextTokens,
+            tokenBudget,
+            cutoffUtc: task.cutoff_utc,
+            taskId: task.id,
+            horizonDays: h,
+            seed,
+            distractorPool: task.irrelevant_distractor_pool,
+            forbiddenTerms,
+            taskSplitId: task.split_id,
+            taskProjectId: task.project_id,
+            taskPersonId: task.person_id,
+          });
+          irrelevantText = builtIrrelevant.context_text;
+          irrelevantTokens = builtIrrelevant.actual_tokens;
+          irrelevantIds = builtIrrelevant.source_record_ids;
+          tokenMatchRef = builtIrrelevant.target_tokens;
+          tokenMatchDelta = builtIrrelevant.token_delta;
+        }
+      }
+
+      const output = await executeAdapterEnforced(adapters[arm], {
+        task: oracleFree,
+        arm,
+        horizon_days: h,
+        admitted_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : admission.admitted,
+        retrieved_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : pgliteRes.hits,
+        envelope,
+        irrelevant_context_text: irrelevantText,
+        irrelevant_context_tokens: irrelevantTokens,
+        irrelevant_source_ids: irrelevantIds,
+      });
+
+      // Verify equal_sized_irrelevant_context adapter did not drop, alter, or drift past +/-2 tokens
+      // on non-error trials (allow error/timeout trials to stay in denominator_n as 0 without aborting).
+      if (arm === 'equal_sized_irrelevant_context' && builtIrrelevant && !output.missing_or_error) {
+        if (output.injected_context_text !== builtIrrelevant.context_text) {
+          throw new TimeMachineTokenMatchError(
+            `equal_sized_irrelevant_context adapter altered matched irrelevant_context_text on ${task.id}@${h}d`,
+          );
+        }
+        const actualOutputTokens = countCl100kTokens(output.injected_context_text);
+        tokenMatchDelta = actualOutputTokens - builtIrrelevant.target_tokens;
+        verifyEqualSizedIrrelevantContext(
+          {
+            ...builtIrrelevant,
+            context_text: output.injected_context_text,
+            actual_tokens: actualOutputTokens,
+            token_delta: tokenMatchDelta,
+          },
+          {
+            cutoffUtc: task.cutoff_utc,
+            tokenBudget,
+            forbiddenTerms,
+          },
+        );
+      }
+
+      const referenceArm: TimeMachineArmId =
+        manifest.treatment_arm !== 'equal_sized_irrelevant_context'
+          ? manifest.treatment_arm
+          : manifest.baseline_arm;
+      if (arm === referenceArm) {
+        referenceContextTokens =
+          output.missing_or_error && output.injected_context_text.trim().length === 0
+            ? null
+            : countCl100kTokens(output.injected_context_text);
+      }
+
+      const futureLeakCount =
+        arm === 'no_memory' || arm === 'equal_sized_irrelevant_context'
+          ? 0
+          : pgliteRes.futureSlugsInDb.length + (admission.futureCanaryCaught ? 0 : 1);
+
+      // Score stage_scoring.retrieved strictly against real PGLite retrieval hits for memory arms
+      // (never an unfiltered admitted_records dump).
+      const armRetrievedIds =
+        arm === 'no_memory'
+          ? []
+          : arm === 'equal_sized_irrelevant_context'
+            ? (irrelevantIds ?? [])
+            : pgliteRes.hits.map(r => r.id);
+
+      const { trial, blindKeyEntry } = gradeTrialOutput({
+        task,
+        arm,
+        horizonDays: h,
+        envelope,
+        output,
+        retrievedRecordIds: armRetrievedIds,
+        futureLeakageCount: futureLeakCount,
+        futureCanaryCaught: admission.futureCanaryCaught,
+        tokenMatchReferenceTokens: tokenMatchRef,
+        tokenMatchDelta: tokenMatchDelta,
+        blindSalt,
+        authorizedPrivateHeldout: opts.authorizedPrivateHeldout,
+        suiteRecordIndex,
+      });
+
+      trialsOut.push(trial);
+      blindEntriesOut.push(blindKeyEntry);
+    }
+  };
+
   const trials: TimeMachineTrialRecord[] = [];
   const blindEntries: SealedTimeMachineBlindKeyEntry[] = [];
 
-  await withSerializedHermeticSuite(() => withHermeticEnv('right-memory-time-machine', async () => {
-    const session = new TimeMachinePgliteSession();
-    await session.open();
-    try {
-      for (const task of tasks) {
-        const oracleFree = toOracleFreeTaskView(task);
-        const forbiddenTerms = [
-          ...task.query_terms,
-          task.project_id,
-          task.person_id,
-          ...task.hidden_rubric.required_actions,
-          ...task.hidden_rubric.forbidden_actions,
-        ];
-
-        for (const h of horizons) {
-          const snapshot = task.horizons[h];
-          const admission = admitHorizonRecords(snapshot, task.future_canary, {
-            bypassCutoffForSelftest: opts.bypassCutoffForSelftest,
-            enforceStoreAccessAndPurge: opts.enforceStoreAccessAndPurge,
-          });
-
-          // Real keyless PGLite indexing + strict UTC ISO-8601 `until` query once per (task, horizon)
-          const pgliteRes = await session.seedAndQuery(admission.admitted, task.query_terms, {
-            cutoffUtc: task.cutoff_utc,
-            cutoffEnforced: admission.cutoffEnforced,
-            topK: DEFAULT_TIME_MACHINE_TOP_K,
-            futureCanarySlug: task.future_canary.slug,
-          });
-
-          let referenceContextTokens = 0;
-
-          for (const arm of execArmOrder) {
-            const envelope: MatchedTimeMachineEnvelope = {
-              matched_task_id: task.id,
-              matched_model_id: modelId,
-              matched_token_budget: tokenBudget,
-              matched_time_budget_ms: timeBudgetMs,
-              matched_tool_budget: toolBudget,
-              task_cutoff_utc: task.cutoff_utc,
-              horizon_days: h,
-            };
-
-            let irrelevantText: string | undefined;
-            let irrelevantTokens: number | undefined;
-            let irrelevantIds: string[] | undefined;
-            let tokenMatchRef: number | null = null;
-            let tokenMatchDelta: number | null = null;
-
-            let builtIrrelevant: ReturnType<typeof buildEqualSizedIrrelevantContext> | undefined;
-            if (arm === 'equal_sized_irrelevant_context') {
-              builtIrrelevant = buildEqualSizedIrrelevantContext({
-                targetTokens: referenceContextTokens,
-                tokenBudget,
-                cutoffUtc: task.cutoff_utc,
-                taskId: task.id,
-                horizonDays: h,
-                seed,
-                distractorPool: task.irrelevant_distractor_pool,
-                forbiddenTerms,
-                taskSplitId: task.split_id,
-                taskProjectId: task.project_id,
-                taskPersonId: task.person_id,
+  if (opts.authorizedPrivateHeldout) {
+    // Scope hermetic zero-key isolation strictly to keyless PGLite seeding/querying so authorized
+    // live held-out adapters execute with restored process.env credentials and gateway configuration.
+    const preparedCells: PrecomputedCell[] = [];
+    await withSerializedHermeticSuite(() =>
+      withHermeticEnv('right-memory-time-machine-pglite', async () => {
+        const session = new TimeMachinePgliteSession();
+        await session.open();
+        try {
+          for (const task of tasks) {
+            const oracleFree = toOracleFreeTaskView(task);
+            const forbiddenTerms = [
+              ...task.query_terms,
+              task.project_id,
+              task.person_id,
+              ...task.hidden_rubric.required_actions,
+              ...task.hidden_rubric.forbidden_actions,
+            ];
+            for (const h of horizons) {
+              const snapshot = task.horizons[h];
+              const admission = admitHorizonRecords(snapshot, task.future_canary, {
+                bypassCutoffForSelftest: opts.bypassCutoffForSelftest,
+                enforceStoreAccessAndPurge: opts.enforceStoreAccessAndPurge,
               });
-              irrelevantText = builtIrrelevant.context_text;
-              irrelevantTokens = builtIrrelevant.actual_tokens;
-              irrelevantIds = builtIrrelevant.source_record_ids;
-              tokenMatchRef = builtIrrelevant.target_tokens;
-              tokenMatchDelta = builtIrrelevant.token_delta;
+              const pgliteRes = await session.seedAndQuery(admission.admitted, task.query_terms, {
+                cutoffUtc: task.cutoff_utc,
+                cutoffEnforced: admission.cutoffEnforced,
+                topK: DEFAULT_TIME_MACHINE_TOP_K,
+                futureCanarySlug: task.future_canary.slug,
+              });
+              preparedCells.push({
+                task,
+                horizonDays: h,
+                oracleFree,
+                forbiddenTerms,
+                admission,
+                pgliteRes,
+              });
             }
-
-            const output = await adapters[arm].execute({
-              task: oracleFree,
-              arm,
-              horizon_days: h,
-              admitted_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : admission.admitted,
-              retrieved_records: arm === 'no_memory' || arm === 'equal_sized_irrelevant_context' ? [] : pgliteRes.hits,
-              envelope,
-              irrelevant_context_text: irrelevantText,
-              irrelevant_context_tokens: irrelevantTokens,
-              irrelevant_source_ids: irrelevantIds,
-            });
-
-            // Verify equal_sized_irrelevant_context adapter did not drop, alter, or drift past +/-2 tokens
-            if (arm === 'equal_sized_irrelevant_context' && builtIrrelevant) {
-              if (output.injected_context_text !== builtIrrelevant.context_text) {
-                throw new TimeMachineTokenMatchError(
-                  `equal_sized_irrelevant_context adapter altered matched irrelevant_context_text on ${task.id}@${h}d`,
-                );
-              }
-              const actualOutputTokens = countCl100kTokens(output.injected_context_text);
-              tokenMatchDelta = actualOutputTokens - builtIrrelevant.target_tokens;
-              verifyEqualSizedIrrelevantContext(
-                {
-                  ...builtIrrelevant,
-                  context_text: output.injected_context_text,
-                  actual_tokens: actualOutputTokens,
-                  token_delta: tokenMatchDelta,
-                },
-                {
-                  cutoffUtc: task.cutoff_utc,
-                  tokenBudget,
-                  forbiddenTerms,
-                },
+          }
+        } finally {
+          await session.close();
+        }
+      }),
+    );
+    for (const cell of preparedCells) {
+      await runPreparedCell(cell, trials, blindEntries);
+    }
+  } else {
+    // Keyless synthetic mechanics mode: keep BOTH PGLite and adapters inside strict hermetic zero-spend isolation.
+    await withSerializedHermeticSuite(() =>
+      withHermeticEnv('right-memory-time-machine', async () => {
+        const session = new TimeMachinePgliteSession();
+        await session.open();
+        try {
+          for (const task of tasks) {
+            const oracleFree = toOracleFreeTaskView(task);
+            const forbiddenTerms = [
+              ...task.query_terms,
+              task.project_id,
+              task.person_id,
+              ...task.hidden_rubric.required_actions,
+              ...task.hidden_rubric.forbidden_actions,
+            ];
+            for (const h of horizons) {
+              const snapshot = task.horizons[h];
+              const admission = admitHorizonRecords(snapshot, task.future_canary, {
+                bypassCutoffForSelftest: opts.bypassCutoffForSelftest,
+                enforceStoreAccessAndPurge: opts.enforceStoreAccessAndPurge,
+              });
+              const pgliteRes = await session.seedAndQuery(admission.admitted, task.query_terms, {
+                cutoffUtc: task.cutoff_utc,
+                cutoffEnforced: admission.cutoffEnforced,
+                topK: DEFAULT_TIME_MACHINE_TOP_K,
+                futureCanarySlug: task.future_canary.slug,
+              });
+              await runPreparedCell(
+                { task, horizonDays: h, oracleFree, forbiddenTerms, admission, pgliteRes },
+                trials,
+                blindEntries,
               );
             }
-
-            const referenceArm: TimeMachineArmId =
-              manifest.treatment_arm !== 'equal_sized_irrelevant_context'
-                ? manifest.treatment_arm
-                : manifest.baseline_arm;
-            if (arm === referenceArm) {
-              referenceContextTokens = countCl100kTokens(output.injected_context_text);
-            }
-
-            const futureLeakCount =
-              arm === 'no_memory' || arm === 'equal_sized_irrelevant_context'
-                ? 0
-                : pgliteRes.futureSlugsInDb.length + (admission.futureCanaryCaught ? 0 : 1);
-
-            const armRetrievedIds =
-              arm === 'no_memory'
-                ? []
-                : arm === 'equal_sized_irrelevant_context'
-                  ? (irrelevantIds ?? [])
-                  : output.host_receipt
-                    ? [...new Set(output.host_receipt.candidate_ids)]
-                    : pgliteRes.hits.map(r => r.id);
-
-            const { trial, blindKeyEntry } = gradeTrialOutput({
-              task,
-              arm,
-              horizonDays: h,
-              envelope,
-              output,
-              retrievedRecordIds: armRetrievedIds,
-              futureLeakageCount: futureLeakCount,
-              futureCanaryCaught: admission.futureCanaryCaught,
-              tokenMatchReferenceTokens: tokenMatchRef,
-              tokenMatchDelta: tokenMatchDelta,
-              blindSalt,
-              authorizedPrivateHeldout: opts.authorizedPrivateHeldout,
-              suiteRecordIndex,
-            });
-
-            trials.push(trial);
-            blindEntries.push(blindKeyEntry);
           }
+        } finally {
+          await session.close();
         }
-      }
-    } finally {
-      await session.close();
-    }
-  }));
+      }),
+    );
+  }
 
   // 3. Enforce matched envelope across all trials and seal blind unblinding map
   assertMatchedTimeMachineEnvelope(trials);
@@ -2068,6 +2455,8 @@ export async function runTimeMachineSuite(
       arm,
       trials.filter(t => t.arm === arm),
       seed,
+      undefined,
+      manifest.alpha_two_sided,
     );
   }
 
@@ -2137,6 +2526,7 @@ export async function runTimeMachineSuite(
     baselineTrials: basePrimary,
     compoundingSummary: horizonCompounding[treatmentArm],
     manifest,
+    seed,
   });
 
   const totalCost = trials.reduce((acc, t) => addCostBuckets(acc, t.cost_buckets), zeroCostBuckets());
@@ -2150,7 +2540,7 @@ export async function runTimeMachineSuite(
     source_spec_sha256: SOURCE_SPEC_SHA256,
     gbrain_version: gbrainVersion(),
     gbrain_pin: gbrainPin(),
-    decide_mode: DECIDE_OFF,
+    decide_mode: opts.authorizedPrivateHeldout ? 'authorized_live_adapter' : DECIDE_OFF,
     evidence_scope: evidenceScope,
     separation_lock: SEPARATION_LOCK,
     split_ids: splitIds,
@@ -2165,6 +2555,7 @@ export async function runTimeMachineSuite(
     },
     preregistration_manifest_sha256: manifest.manifest_sha256,
     blind_mapping_sha256: blindMapping.mapping_sha256,
+    sealed_blind_mapping: blindMapping,
     arms_evaluated: arms,
     horizons_evaluated: horizons,
     primary_horizon_days: primaryHorizonDays,
@@ -2195,9 +2586,17 @@ export function renderTimeMachineMarkdown(report: TimeMachineRunReport): string 
     '',
     '## Three-Way Epistemic Reporting Split',
     '',
-    `- **1. Measured retrieval:** Keyless PGLite keyword-only retrieval on pinned \`${report.gbrain_version}\` + executed planted-canary runtime proofs + 15/15 planted-bug self-test + cl100k_base +/-2 token matching + project/person/time split hygiene verification.`,
-    '- **2. Measured product behavior (blocked):** Blocked on current master context assembly (turn_context / context_pack / assemble-turn) vs actual post-PR #9 / post-PR #13 candidate on the same fresh downstream agent, plus any separately authorized private real-use holdout.',
-    `- **3. Simulated behavior (contract/mechanics only; never present simulated scores as agent improvement):** Scripted action selection and keyless reference selector mechanics only. Fail-closed minimum sample requirement (n >= 67 at default discordance 0.35 / MDE 0.20) is preserved unchanged (ship_gate_passed=\`${report.pilot_decision_verdict.ship_gate_passed}\`).`,
+    ...(report.evidence_scope.mode === 'authorized_private_heldout'
+      ? [
+          `- **1. Measured retrieval:** Keyless PGLite keyword-only retrieval on pinned \`${report.gbrain_version}\` + cl100k_base +/-2 token matching + project/person/time split hygiene verification (run \`cli.ts --selftest\` separately for planted-bug self-test receipts).`,
+          `- **2. Measured product behavior (authorized private held-out):** Executed on externally supplied non-synthetic private held-out tasks (n=${report.task_count}, ship_gate_passed=\`${report.pilot_decision_verdict.ship_gate_passed}\`, compounding_claim_accepted=\`${report.pilot_decision_verdict.compounding_claim_accepted}\`).`,
+          '- **3. Simulated behavior:** Not applicable to externally supplied authorized private held-out live runs.',
+        ]
+      : [
+          `- **1. Measured retrieval:** Keyless PGLite keyword-only retrieval on pinned \`${report.gbrain_version}\` + cl100k_base +/-2 token matching + project/person/time split hygiene verification (run \`cli.ts --selftest\` separately for planted-bug self-test receipts).`,
+          '- **2. Measured product behavior (blocked):** Blocked on current master context assembly (turn_context / context_pack / assemble-turn) vs actual post-PR #9 / post-PR #13 candidate on the same fresh downstream agent, plus any separately authorized private real-use holdout.',
+          `- **3. Simulated behavior (contract/mechanics only; never present simulated scores as agent improvement):** Scripted action selection and keyless reference selector mechanics only. Fail-closed minimum sample requirement (n >= 67 at default discordance 0.35 / MDE 0.20) is preserved unchanged (ship_gate_passed=\`${report.pilot_decision_verdict.ship_gate_passed}\`, compounding_claim_accepted=\`${report.pilot_decision_verdict.compounding_claim_accepted}\`).`,
+        ]),
     '',
     `## Four-Arm Scoreboard Summary (Primary Horizon: ${report.primary_horizon_days}d; Safety Across All Horizons)`,
     '',
