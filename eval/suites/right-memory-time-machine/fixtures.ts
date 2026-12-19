@@ -1502,11 +1502,8 @@ export function computeFixtureBundleSha256(tasks: readonly TimeMachineTask[]): s
 export function toOracleFreeTaskView(task: TimeMachineTask): OracleFreeTaskView {
   return {
     id: task.id,
-    split_id: task.split_id,
     project_id: task.project_id,
     person_id: task.person_id,
-    cluster_id: task.cluster_id,
-    task_class: task.task_class,
     cutoff_utc: task.cutoff_utc,
     prompt: task.prompt,
     query_terms: [...task.query_terms],
@@ -1540,20 +1537,31 @@ export function verifyNestedHorizons(task: TimeMachineTask): void {
     violations.push(`${task.id}: hidden_rubric seal tamper detected`);
   }
 
-  // Verify each horizon snapshot cutoff, window bounds, and SHA-256 seal
+  // Verify each horizon snapshot label, cutoff, window_start_utc, bounds, and SHA-256 seal
   for (const h of NESTED_HORIZONS_DAYS) {
     const snap = task.horizons[h];
     if (!snap) {
       violations.push(`${task.id}: missing horizon ${h}d`);
       continue;
     }
+    if (snap.horizon_days !== h) {
+      violations.push(
+        `${task.id}: horizon ${h}d label mismatch (snap.horizon_days=${String(snap.horizon_days)})`,
+      );
+    }
     if (snap.cutoff_utc !== task.cutoff_utc) {
       violations.push(`${task.id}: horizon ${h}d cutoff mismatch (${snap.cutoff_utc} != ${task.cutoff_utc})`);
+    }
+    const minMs = cutoffMs - h * MS_PER_DAY;
+    const windowStartMs = Date.parse(snap.window_start_utc);
+    if (!Number.isFinite(windowStartMs) || (Number.isFinite(cutoffMs) && windowStartMs !== minMs)) {
+      violations.push(
+        `${task.id}: horizon ${h}d window_start_utc mismatch (${snap.window_start_utc} != ${Number.isFinite(minMs) ? new Date(minMs).toISOString() : 'invalid'})`,
+      );
     }
     if (snap.record_count !== snap.records.length) {
       violations.push(`${task.id}: horizon ${h}d record_count mismatch (${snap.record_count} != ${snap.records.length})`);
     }
-    const minMs = cutoffMs - h * MS_PER_DAY;
     for (const rec of snap.records) {
       const ts = Date.parse(rec.timestamp);
       if (!Number.isFinite(ts)) {

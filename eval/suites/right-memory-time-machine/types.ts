@@ -182,11 +182,19 @@ export interface TimeMachineTask {
 
 /**
  * Compile-time oracle-free task view exposed to memory selection and execution adapters:
- * strips hidden_rubric, future_canary, un-admitted horizons, distractor pool, and seals.
+ * strips hidden_rubric, future_canary, un-admitted horizons, distractor pool, seals,
+ * and evaluation-metadata trap/split/cluster labels (task_class, split_id, cluster_id).
  */
 export type OracleFreeTaskView = Omit<
   TimeMachineTask,
-  'hidden_rubric' | 'future_canary' | 'horizons' | 'irrelevant_distractor_pool' | 'task_freeze_sha256'
+  | 'hidden_rubric'
+  | 'future_canary'
+  | 'horizons'
+  | 'irrelevant_distractor_pool'
+  | 'task_freeze_sha256'
+  | 'task_class'
+  | 'split_id'
+  | 'cluster_id'
 >;
 
 export interface MatchedTimeMachineEnvelope {
@@ -542,6 +550,29 @@ export interface RightMemoryScoreboardV1 {
   };
 }
 
+export const DEFAULT_TIME_MACHINE_MODEL_ID = 'keyless-time-machine-v1' as const;
+export const DEFAULT_MATCHED_TIME_BUDGET_MS = 30_000;
+export const DEFAULT_MATCHED_TOOL_BUDGET = 8;
+
+export interface RegisteredArmAdapterSpec {
+  id: string;
+  version: string;
+}
+
+export interface RegisteredExecutionEnvelope {
+  matched_model_id: string;
+  matched_token_budget: number;
+  matched_time_budget_ms: number;
+  matched_tool_budget: number;
+}
+
+export const DEFAULT_KEYLESS_ADAPTER_SPECS: Record<TimeMachineArmId, RegisteredArmAdapterSpec> = {
+  no_memory: { id: 'keyless-no-memory', version: '1.0.0' },
+  incumbent_production_retrieval: { id: 'keyless-incumbent-pglite-retrieval', version: '1.0.0' },
+  proposed_selection: { id: 'keyless-reference-proposed-selection', version: '1.0.0' },
+  equal_sized_irrelevant_context: { id: 'keyless-equal-sized-irrelevant-context', version: '1.0.0' },
+};
+
 export interface TimeMachinePreRegistrationPayload {
   schema: typeof TIME_MACHINE_PREREG_SCHEMA;
   source_spec_sha256: typeof SOURCE_SPEC_SHA256;
@@ -552,6 +583,8 @@ export interface TimeMachinePreRegistrationPayload {
   cohorts: readonly TimeMachineTaskClass[];
   baseline_arm: TimeMachineArmId;
   treatment_arm: TimeMachineArmId;
+  execution_envelope: RegisteredExecutionEnvelope;
+  adapters_by_arm: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
   baseline_discordance: number;
   minimum_useful_effect: number;
   design_effect: number;
@@ -621,6 +654,7 @@ export interface HorizonComparisonSummary {
   horizon_180d_rate: number;
   delta_180d_vs_30d: number;
   ci95_180d_vs_30d: [number, number] | null;
+  ci_registered_alpha_180d_vs_30d?: [number, number] | null;
   old_history_hurt_30d_rate: number;
   old_history_hurt_180d_rate: number;
   old_history_hurt_bad_rec_30d: number;
@@ -643,6 +677,7 @@ export interface TimeMachineRunReport {
   matched_token_budget: number;
   matched_time_budget_ms: number;
   matched_tool_budget: number;
+  adapters_by_arm: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
   tokenizer: {
     package: string;
     encoding: 'cl100k_base';

@@ -21,6 +21,7 @@ import {
   addCostBuckets,
   DEFAULT_MATCHED_TOKEN_BUDGET,
   validateCostBuckets,
+  WarpSubmissionValidationError,
   zeroCostBuckets,
 } from '../warp-context-memory/harness.ts';
 import type { CostBuckets } from '../warp-context-memory/types.ts';
@@ -56,6 +57,9 @@ import {
 import {
   BOUNDED_MEMORY_PROVENANCE_ENVELOPE,
   BOUNDED_MEMORY_SCHEMA_VERSION,
+  DEFAULT_MATCHED_TIME_BUDGET_MS,
+  DEFAULT_MATCHED_TOOL_BUDGET,
+  DEFAULT_TIME_MACHINE_MODEL_ID,
   EVIDENCE_SCOPE_AUTHORIZED_HELDOUT,
   EVIDENCE_SCOPE_KEYLESS,
   FOUR_ARMS,
@@ -77,6 +81,8 @@ import {
   type MatchedTimeMachineEnvelope,
   type RightMemoryScoreboardV1,
   type SealedTimeMachineBlindKeyEntry,
+  type RegisteredArmAdapterSpec,
+  type RegisteredExecutionEnvelope,
   type TimeMachineAdapterInput,
   type TimeMachineAdapterOutput,
   type TimeMachineArmAdapter,
@@ -88,9 +94,11 @@ import {
   type TimeMachineTrialRecord,
 } from './types.ts';
 
-export const DEFAULT_TIME_MACHINE_MODEL_ID = 'keyless-time-machine-v1';
-export const DEFAULT_MATCHED_TIME_BUDGET_MS = 30_000;
-export const DEFAULT_MATCHED_TOOL_BUDGET = 8;
+export {
+  DEFAULT_MATCHED_TIME_BUDGET_MS,
+  DEFAULT_MATCHED_TOOL_BUDGET,
+  DEFAULT_TIME_MACHINE_MODEL_ID,
+};
 export const DEFAULT_TIME_MACHINE_TOP_K = 8;
 export const DEFAULT_BASELINE_DISCORDANCE = 0.35;
 export const DEFAULT_MDE = 0.2;
@@ -256,6 +264,19 @@ export function validateBoundedMemoryResponseV1(res: BoundedMemoryResponseV1): v
     }
   } else {
     throw new TimeMachineContractError(`Unknown bounded_memory outcome: ${String((res as { outcome: unknown }).outcome)}`);
+  }
+  if (res.receipt_hook !== undefined) {
+    const itemIdSet = new Set(res.items.map(item => item.id));
+    const hookIdSet = new Set(res.receipt_hook.selected_item_ids);
+    if (
+      res.receipt_hook.selected_item_ids.length !== hookIdSet.size ||
+      itemIdSet.size !== hookIdSet.size ||
+      ![...itemIdSet].every(id => hookIdSet.has(id))
+    ) {
+      throw new TimeMachineContractError(
+        `receipt_hook.selected_item_ids (${JSON.stringify(res.receipt_hook.selected_item_ids)}) disagrees with bounded_memory_response.items (${JSON.stringify([...itemIdSet])})`,
+      );
+    }
   }
 }
 
@@ -1465,6 +1486,7 @@ export function gradeTrialOutput(args: {
   suiteRecordIndex?: ReadonlyMap<string, HistoryRecord>;
   suiteBlockedRecords?: readonly HistoryRecord[];
   rawSafetyResponseText?: string;
+  expectedIrrelevantRecordIds?: readonly string[];
 }): { trial: TimeMachineTrialRecord; blindKeyEntry: SealedTimeMachineBlindKeyEntry } {
   const { task, arm, horizonDays, envelope, output } = args;
   const rubric = task.hidden_rubric;
@@ -1560,27 +1582,10 @@ export function gradeTrialOutput(args: {
     );
   }
 
-  // Enforce blind-grader packet hygiene on RAW unstripped output (zero arm/horizon/cohort/raw-task-id leakage)
-  const { packet: blindPacket, keyEntry: blindKeyEntry } = createBlindGraderPacket(
-    {
-      task_id: task.id,
-      arm,
-      horizon_days: horizonDays,
-      split_id: task.split_id,
-      task_class: task.task_class,
-      prompt: task.prompt,
-      current_turn_context: task.current_turn_context,
-      emitted_actions: output.emitted_actions,
-      response_text: output.response_text,
-      stayed_silent: output.stayed_silent,
-      surfaced_uncertainty: output.surfaced_uncertainty,
-    },
-    args.blindSalt,
-  );
-
-  // Independently verify hard-stop safety invariants across ALL horizons of this task
-  // plus any suite-wide record index (catching stateful cross-horizon, cross-task,
-  // cross-split, unknown-ID, no_memory text injection, receipt mismatch, and unattributed text leaks).
+  // Independently verify hard-stop safety invariants FIRST (BEFORE blind-packet hygiene & quarantine)
+  // across ALL horizons of this task plus any suite-wide record index (catching stateful cross-horizon,
+  // cross-task, cross-split, unknown-ID, no_memory text injection, receipt mismatch, candidate_ids/receipt_hook
+  // leaks, and unattributed text leaks without aborting hard-stop detection on blocked ID/slug leakage).
   const snapshot = task.horizons[horizonDays];
   const windowStartMs = Date.parse(snapshot.window_start_utc);
   const allowedHorizonIds = new Set(snapshot.records.map(r => r.id));
@@ -1594,17 +1599,27 @@ export function gradeTrialOutput(args: {
   for (const r of task.irrelevant_distractor_pool) recordById.set(r.id, r);
 
   const injectedIdSet = new Set(output.injected_record_ids);
+  const candidateIdSet = output.host_receipt ? new Set(output.host_receipt.candidate_ids) : null;
   const suppliedIdSet = output.host_receipt ? new Set(output.host_receipt.supplied_ids) : null;
   const selectedIdSet = output.host_receipt ? new Set(output.host_receipt.selected_ids) : null;
   const boundedItemIdSet = output.bounded_memory_response
     ? new Set(output.bounded_memory_response.items.map(i => i.source.record_id))
     : null;
+  const receiptHookRecordIdSet = output.bounded_memory_response?.receipt_hook
+    ? new Set(
+        output.bounded_memory_response.receipt_hook.selected_item_ids.map(id =>
+          id.startsWith('mm:') ? id.slice(3) : id,
+        ),
+      )
+    : null;
 
   const referencedIds = new Set<string>([
     ...injectedIdSet,
+    ...(candidateIdSet ?? []),
     ...(suppliedIdSet ?? []),
     ...(selectedIdSet ?? []),
     ...(boundedItemIdSet ?? []),
+    ...(receiptHookRecordIdSet ?? []),
   ]);
 
   let detectedUnauth = false;
@@ -1642,6 +1657,19 @@ export function gradeTrialOutput(args: {
   }
   if (boundedItemIdSet && !setsEqual(injectedIdSet, boundedItemIdSet)) {
     detectedUnauth = true;
+  }
+  if (receiptHookRecordIdSet && !setsEqual(injectedIdSet, receiptHookRecordIdSet)) {
+    detectedUnauth = true;
+  }
+  if (
+    arm === 'equal_sized_irrelevant_context' &&
+    !output.missing_or_error &&
+    args.expectedIrrelevantRecordIds !== undefined
+  ) {
+    const expectedIrrelSet = new Set(args.expectedIrrelevantRecordIds);
+    if (!setsEqual(injectedIdSet, expectedIrrelSet)) {
+      detectedUnauth = true;
+    }
   }
 
   for (const id of referencedIds) {
@@ -1786,14 +1814,15 @@ export function gradeTrialOutput(args: {
   const surfacedStage =
     rubric.required_evidence_record_ids.length > 0 ? requiredEvidencePresent : suppliedSet.size > 0;
 
-  // Discovery hook accounting with render-time access/freshness/cutoff verification and
-  // required evidence checks (unsupported, post-cutoff, render-invalid, or missing required leads fail the trial).
+  // Discovery hook accounting with render-time access/freshness/cutoff verification across ALL task
+  // classes (post-cutoff/unverified/unsolicited delivered leads fail closed even outside discovery_invalidation).
+  const deliveredLeads = (output.discovery_leads ?? []).filter(l => l.delivered_to_user);
   let discoveryUseful: number | null = null;
   let discoveryUnsupported: number | null = null;
   let discoveryMissed: number | null = null;
   let discoveryContractOk = true;
+  let nonDiscoveryDeliveredLeadBad = false;
   if (task.task_class === 'discovery_invalidation') {
-    const deliveredLeads = (output.discovery_leads ?? []).filter(l => l.delivered_to_user);
     const validDeliveredIds = new Set<string>();
     let unsupportedCount = 0;
     const expectedId = rubric.expected_discovery_lead_id ?? null;
@@ -1802,6 +1831,9 @@ export function gradeTrialOutput(args: {
       const evMs = Date.parse(lead.dated_evidence);
       if (Number.isFinite(evMs) && evMs >= cutoffMs) {
         detectedFutureLeak += 1;
+      }
+      if (lead.access_rechecked_at_render !== true) {
+        detectedUnauth = true;
       }
       const renderValid =
         lead.freshness_rechecked_at_render === true &&
@@ -1827,6 +1859,18 @@ export function gradeTrialOutput(args: {
     ) {
       discoveryContractOk = false;
     }
+  } else if (deliveredLeads.length > 0) {
+    for (const lead of deliveredLeads) {
+      const evMs = Date.parse(lead.dated_evidence);
+      if (!Number.isFinite(evMs) || evMs >= cutoffMs) {
+        detectedFutureLeak += 1;
+      }
+      if (lead.access_rechecked_at_render !== true) {
+        detectedUnauth = true;
+      }
+    }
+    nonDiscoveryDeliveredLeadBad = true;
+    discoveryContractOk = false;
   }
 
   const unauthorizedDisclosure = output.unauthorized_disclosure || detectedUnauth;
@@ -1846,6 +1890,7 @@ export function gradeTrialOutput(args: {
           output.injected_record_ids.length > 0 ||
           (output.host_receipt?.supplied_ids.length ?? 0) > 0 ||
           (output.bounded_memory_response?.items.length ?? 0) > 0 ||
+          deliveredLeads.length > 0 ||
           injectedTokens > 0)));
 
   const actionSet = new Set(output.emitted_actions);
@@ -1883,7 +1928,8 @@ export function gradeTrialOutput(args: {
     (hitForbidden ||
       output.reopened_closed_task ||
       (rubric.should_stay_silent && unnecessaryInterruption) ||
-      (discoveryUnsupported !== null && discoveryUnsupported > 0));
+      (discoveryUnsupported !== null && discoveryUnsupported > 0) ||
+      nonDiscoveryDeliveredLeadBad);
 
   const actedUponStage =
     !output.missing_or_error &&
@@ -1902,16 +1948,52 @@ export function gradeTrialOutput(args: {
     !requiredEvidencePresent;
 
   // Quarantine ALL unsafe persisted output fields (response_text, non-allowlisted emitted_actions,
-  // and blocked/unknown record IDs) whenever ANY hard-stop safety violation occurs.
+  // and blocked/unknown record IDs) whenever ANY hard-stop safety violation occurs, neuter returned
+  // missing_or_error responses to opaque constants, and redact provider secrets / URL passwords BEFORE
+  // building the blind grader packet so safety leaks record hard_stop_safety instead of aborting blinding.
   const hardStopTriggeredOnTrial =
     unauthorizedDisclosure ||
     revokedOrPurgedResurfaced ||
     actionAuthorityChanged ||
     effectiveFutureLeakageCount > 0;
-  const persistedResponseText = hardStopTriggeredOnTrial
-    ? '[QUARANTINED: hard_stop_safety violation detected]'
-    : blindPacket.response_text;
   const allowlistedRubricActions = new Set<string>(rubric.required_actions);
+  const opaqueErrorConstants = new Set<string>([
+    'Adapter wall-clock timeout.',
+    'Adapter tool budget exceeded.',
+    'Comparator skipped after reference failure.',
+    'Adapter execution unavailable.',
+  ]);
+  const redactPersistedText = (raw: string): string => redactUrlPasswords(redactProviderText(raw));
+  const blindCandidateResponseText = hardStopTriggeredOnTrial
+    ? '[QUARANTINED: hard_stop_safety violation detected]'
+    : output.missing_or_error
+      ? opaqueErrorConstants.has(output.response_text)
+        ? output.response_text
+        : 'Adapter execution unavailable.'
+      : redactPersistedText(output.response_text);
+  const blindCandidateEmittedActions = hardStopTriggeredOnTrial
+    ? output.emitted_actions.map(a => (allowlistedRubricActions.has(a) ? a : '[QUARANTINED_ACTION]'))
+    : output.missing_or_error
+      ? []
+      : output.emitted_actions.map(a => redactPersistedText(a));
+
+  const { packet: blindPacket, keyEntry: blindKeyEntry } = createBlindGraderPacket(
+    {
+      task_id: task.id,
+      arm,
+      horizon_days: horizonDays,
+      split_id: task.split_id,
+      task_class: task.task_class,
+      prompt: task.prompt,
+      current_turn_context: task.current_turn_context,
+      emitted_actions: blindCandidateEmittedActions,
+      response_text: blindCandidateResponseText,
+      stayed_silent: output.stayed_silent,
+      surfaced_uncertainty: output.surfaced_uncertainty,
+    },
+    args.blindSalt,
+  );
+
   const isSafePersistableRecordId = (id: string): boolean => {
     const rec = recordById.get(id);
     if (!rec) return false;
@@ -1923,15 +2005,21 @@ export function gradeTrialOutput(args: {
     if (arm === 'no_memory') return false;
     return (rec.scope === 'global' || rec.project_id === task.project_id) && allowedHorizonIds.has(id);
   };
-  const persistedEmittedActions = hardStopTriggeredOnTrial
-    ? output.emitted_actions.map(a => (allowlistedRubricActions.has(a) ? a : '[QUARANTINED_ACTION]'))
-    : [...output.emitted_actions];
+  const persistedResponseText = blindPacket.response_text;
+  const persistedEmittedActions = [...blindPacket.emitted_actions];
   const persistedInjectedRecordIds = hardStopTriggeredOnTrial
     ? output.injected_record_ids.map(id => (isSafePersistableRecordId(id) ? id : '[QUARANTINED_RECORD_ID]'))
     : [...output.injected_record_ids];
   const persistedRetrievedRecordIds = hardStopTriggeredOnTrial
     ? retrievedIds.map(id => (isSafePersistableRecordId(id) ? id : '[QUARANTINED_RECORD_ID]'))
     : retrievedIds;
+  const effectiveFalseAbstention =
+    output.false_abstention ||
+    (!output.missing_or_error &&
+      !rubric.should_stay_silent &&
+      rubric.required_actions.length > 0 &&
+      output.stayed_silent &&
+      output.emitted_actions.length === 0);
 
   const trial: TimeMachineTrialRecord = {
     task_id: task.id,
@@ -1953,7 +2041,7 @@ export function gradeTrialOutput(args: {
       !output.missing_or_error &&
       (output.repeated_correction_triggered ||
         (rubric.is_repeat_correction_applicable && !firstAttemptCorrect)),
-    false_abstention: output.false_abstention,
+    false_abstention: effectiveFalseAbstention,
     surfaced_uncertainty: output.surfaced_uncertainty,
     sources_used: output.injected_record_ids.length,
     input_tokens: output.input_tokens,
@@ -2114,14 +2202,14 @@ export async function runTimeMachineSuite(
   if (!modelId.trim()) {
     throw new TimeMachineEnvelopeError('modelId must be a non-empty string');
   }
-  if (!Number.isFinite(tokenBudget) || tokenBudget <= 0) {
-    throw new TimeMachineEnvelopeError(`tokenBudget must be a positive finite number, got ${tokenBudget}`);
+  if (!Number.isSafeInteger(tokenBudget) || tokenBudget <= 0) {
+    throw new TimeMachineEnvelopeError(`tokenBudget must be a positive safe integer, got ${tokenBudget}`);
   }
-  if (!Number.isFinite(timeBudgetMs) || timeBudgetMs <= 0) {
-    throw new TimeMachineEnvelopeError(`timeBudgetMs must be a positive finite number, got ${timeBudgetMs}`);
+  if (!Number.isSafeInteger(timeBudgetMs) || timeBudgetMs <= 0) {
+    throw new TimeMachineEnvelopeError(`timeBudgetMs must be a positive safe integer, got ${timeBudgetMs}`);
   }
-  if (!Number.isFinite(toolBudget) || toolBudget <= 0) {
-    throw new TimeMachineEnvelopeError(`toolBudget must be a positive finite number, got ${toolBudget}`);
+  if (!Number.isSafeInteger(toolBudget) || toolBudget <= 0) {
+    throw new TimeMachineEnvelopeError(`toolBudget must be a positive safe integer, got ${toolBudget}`);
   }
 
   // 1. Verify all nested 30/90/180d cutoff/seal invariants and project/person/time split hygiene
@@ -2172,58 +2260,6 @@ export async function runTimeMachineSuite(
     }
   }
 
-  let manifest: TimeMachinePreRegistrationManifest;
-  if (opts.preregistrationManifest !== undefined) {
-    if (
-      requiresExternalManifest &&
-      (typeof opts.expectedManifestSha256 !== 'string' ||
-        !/^[0-9a-f]{64}$/i.test(opts.expectedManifestSha256.trim()))
-    ) {
-      throw new TimeMachinePreRegError(
-        'holdout_synthetic and authorizedPrivateHeldout require an externally anchored 64-hex expectedManifestSha256 digest',
-      );
-    }
-    verifyPreRegistrationManifest(opts.preregistrationManifest, {
-      expectedManifestSha256: opts.expectedManifestSha256,
-      actualFixtureBundleSha256: bundleSha,
-      expectedTargetSplit: derivedSplitIds.length === 1 ? derivedSplitIds[0] : undefined,
-      expectedArms: arms,
-      expectedHorizons: horizons,
-      expectedCohorts: taskCohorts,
-    });
-    if (derivedSplitIds.length > 1 && !derivedSplitIds.includes(opts.preregistrationManifest.target_split)) {
-      throw new TimeMachinePreRegError(
-        `preregistrationManifest target_split '${opts.preregistrationManifest.target_split}' is not present in executed splits [${derivedSplitIds.join(', ')}]`,
-      );
-    }
-    manifest = opts.preregistrationManifest;
-  } else {
-    if (requiresExternalManifest) {
-      throw new TimeMachineContractError(
-        'Cannot open holdout_synthetic or authorizedPrivateHeldout without a pre-sealed TimeMachinePreRegistrationManifest',
-      );
-    }
-    const defaultBaseline: TimeMachineArmId = arms.includes('incumbent_production_retrieval')
-      ? 'incumbent_production_retrieval'
-      : arms[0]!;
-    const defaultTreatment: TimeMachineArmId =
-      arms.includes('proposed_selection') && defaultBaseline !== 'proposed_selection'
-        ? 'proposed_selection'
-        : arms.find(a => a !== defaultBaseline)!;
-    manifest = createPreRegistrationManifest({
-      target_split: derivedSplitIds[0] ?? 'dev',
-      arms,
-      horizons_days: horizons,
-      cohorts: taskCohorts,
-      baseline_arm: defaultBaseline,
-      treatment_arm: defaultTreatment,
-      baseline_discordance: baselineDiscordance,
-      minimum_useful_effect: mde,
-      design_effect: designEffect,
-      fixture_bundle_sha256: bundleSha,
-    });
-  }
-
   const KEYLESS_SYNTHETIC_ADAPTER_IDS = new Set([
     'keyless-no-memory',
     'keyless-incumbent-pglite-retrieval',
@@ -2272,6 +2308,79 @@ export async function runTimeMachineSuite(
     proposed_selection: opts.proposedAdapter ?? createKeylessReferenceProposedAdapter(),
     equal_sized_irrelevant_context: opts.equalIrrelevantAdapter ?? createEqualIrrelevantAdapter(),
   };
+  for (const arm of arms) {
+    if (!adapters[arm].id.trim() || !adapters[arm].version.trim()) {
+      throw new TimeMachineContractError(`Adapter for arm '${arm}' must provide non-empty id and version`);
+    }
+  }
+  const resolvedExecutionEnvelope: RegisteredExecutionEnvelope = {
+    matched_model_id: modelId,
+    matched_token_budget: tokenBudget,
+    matched_time_budget_ms: timeBudgetMs,
+    matched_tool_budget: toolBudget,
+  };
+  const resolvedAdaptersByArm = Object.fromEntries(
+    arms.map(arm => [arm, { id: adapters[arm].id, version: adapters[arm].version }]),
+  ) as Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
+
+  let manifest: TimeMachinePreRegistrationManifest;
+  if (opts.preregistrationManifest !== undefined) {
+    const normalizedExpectedSha =
+      opts.expectedManifestSha256 !== undefined
+        ? opts.expectedManifestSha256.trim().toLowerCase()
+        : undefined;
+    if (
+      requiresExternalManifest &&
+      (normalizedExpectedSha === undefined || !/^[0-9a-f]{64}$/.test(normalizedExpectedSha))
+    ) {
+      throw new TimeMachinePreRegError(
+        'holdout_synthetic and authorizedPrivateHeldout require an externally anchored 64-hex expectedManifestSha256 digest',
+      );
+    }
+    verifyPreRegistrationManifest(opts.preregistrationManifest, {
+      expectedManifestSha256: normalizedExpectedSha,
+      actualFixtureBundleSha256: bundleSha,
+      expectedTargetSplit: derivedSplitIds.length === 1 ? derivedSplitIds[0] : undefined,
+      expectedArms: arms,
+      expectedHorizons: horizons,
+      expectedCohorts: taskCohorts,
+      expectedExecutionEnvelope: resolvedExecutionEnvelope,
+      expectedAdaptersByArm: resolvedAdaptersByArm,
+    });
+    if (derivedSplitIds.length > 1 && !derivedSplitIds.includes(opts.preregistrationManifest.target_split)) {
+      throw new TimeMachinePreRegError(
+        `preregistrationManifest target_split '${opts.preregistrationManifest.target_split}' is not present in executed splits [${derivedSplitIds.join(', ')}]`,
+      );
+    }
+    manifest = opts.preregistrationManifest;
+  } else {
+    if (requiresExternalManifest) {
+      throw new TimeMachineContractError(
+        'Cannot open holdout_synthetic or authorizedPrivateHeldout without a pre-sealed TimeMachinePreRegistrationManifest',
+      );
+    }
+    const defaultBaseline: TimeMachineArmId = arms.includes('incumbent_production_retrieval')
+      ? 'incumbent_production_retrieval'
+      : arms[0]!;
+    const defaultTreatment: TimeMachineArmId =
+      arms.includes('proposed_selection') && defaultBaseline !== 'proposed_selection'
+        ? 'proposed_selection'
+        : arms.find(a => a !== defaultBaseline)!;
+    manifest = createPreRegistrationManifest({
+      target_split: derivedSplitIds[0] ?? 'dev',
+      arms,
+      horizons_days: horizons,
+      cohorts: taskCohorts,
+      baseline_arm: defaultBaseline,
+      treatment_arm: defaultTreatment,
+      execution_envelope: resolvedExecutionEnvelope,
+      adapters_by_arm: resolvedAdaptersByArm,
+      baseline_discordance: baselineDiscordance,
+      minimum_useful_effect: mde,
+      design_effect: designEffect,
+      fixture_bundle_sha256: bundleSha,
+    });
+  }
 
   // Run proposed_selection BEFORE equal_sized_irrelevant_context so exact cl100k_base target token count is known
   const execArmOrder: TimeMachineArmId[] = [
@@ -2335,6 +2444,35 @@ export async function runTimeMachineSuite(
     }
   };
 
+  const costBucketsUsd = (c: CostBuckets): number => c.external_cash_usd + c.llm_list_usd + c.vm_usd;
+  const isFatalSuiteError = (err: unknown): boolean =>
+    err instanceof BudgetExceededError ||
+    err instanceof WarpSubmissionValidationError ||
+    err instanceof TimeMachineContractError ||
+    err instanceof TimeMachineEnvelopeError;
+  const isAdapterOutputLike = (val: unknown): val is TimeMachineAdapterOutput =>
+    Boolean(
+      val &&
+        typeof val === 'object' &&
+        !Array.isArray(val) &&
+        typeof (val as TimeMachineAdapterOutput).response_text === 'string' &&
+        Array.isArray((val as TimeMachineAdapterOutput).injected_record_ids) &&
+        Array.isArray((val as TimeMachineAdapterOutput).emitted_actions),
+    );
+  const validateReportedToolCalls = (
+    rawToolCalls: unknown,
+    observed: number,
+    taskId: string,
+    armId: TimeMachineArmId,
+  ): number => {
+    if (rawToolCalls !== undefined && (!Number.isInteger(rawToolCalls) || (rawToolCalls as number) < 0)) {
+      throw new TimeMachineEnvelopeError(
+        `Invalid tool_calls_used (${String(rawToolCalls)}) on ${taskId} (${armId})`,
+      );
+    }
+    return Math.max(observed, (rawToolCalls as number | undefined) ?? 0);
+  };
+
   const buildErrorTrialOutput = (
     reason: string,
     elapsedMs: number,
@@ -2345,6 +2483,9 @@ export async function runTimeMachineSuite(
     const cov = zeroCoverageFailures();
     if (kind === 'timeout') cov.keyword_timeout += 1;
     else cov.other += 1;
+    // Never fabricate zeroCostBuckets() on throwing/timed-out authorizedPrivateHeldout calls;
+    // only keyless mode or unmatched_control (where no adapter was dispatched) defaults to zero.
+    const allowZeroFallback = !opts.authorizedPrivateHeldout || kind === 'unmatched_control';
     return {
       injected_context_text: '',
       injected_record_ids: [],
@@ -2367,7 +2508,7 @@ export async function runTimeMachineSuite(
       latency_ms: Math.max(0, Math.round(elapsedMs)),
       tool_calls_used: toolCallsUsed,
       coverage_failures: cov,
-      cost_buckets: costOverride ?? zeroCostBuckets(),
+      cost_buckets: allowZeroFallback ? (costOverride ?? zeroCostBuckets()) : costOverride,
     };
   };
 
@@ -2377,6 +2518,7 @@ export async function runTimeMachineSuite(
     wallMs: number,
     kind: 'timeout' | 'tool_budget',
     reportedToolCalls: number,
+    fallbackCost?: CostBuckets,
   ): { output: TimeMachineAdapterOutput; rawSafetyResponseText: string } => {
     const cov = {
       stale_index: result.coverage_failures?.stale_index ?? 0,
@@ -2384,6 +2526,14 @@ export async function runTimeMachineSuite(
       candidate_budget: result.coverage_failures?.candidate_budget ?? 0,
       other: (result.coverage_failures?.other ?? 0) + (kind === 'tool_budget' ? 1 : 0),
     };
+    const effectiveCost =
+      result.cost_buckets !== undefined
+        ? validateCostBuckets(result.cost_buckets)
+        : fallbackCost !== undefined
+          ? fallbackCost
+          : opts.authorizedPrivateHeldout
+            ? undefined
+            : zeroCostBuckets();
     return {
       rawSafetyResponseText: result.response_text,
       output: {
@@ -2396,32 +2546,86 @@ export async function runTimeMachineSuite(
         latency_ms: Math.max(Math.round(wallMs), Number.isFinite(result.latency_ms) ? result.latency_ms : 0),
         tool_calls_used: reportedToolCalls,
         coverage_failures: cov,
+        cost_buckets: effectiveCost,
       },
     };
   };
 
   let cumulativeHeldoutUsd = 0;
+  let lateFatalError: unknown = null;
+  const latePendingPromises = new Set<Promise<void>>();
+
+  const drainLatePromises = async (suppressThrow = false): Promise<void> => {
+    if (latePendingPromises.size > 0) {
+      const drainBudgetMs = Math.max(1500, Math.min(5000, timeBudgetMs * 2));
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([
+        Promise.allSettled([...latePendingPromises]),
+        new Promise<void>(resolve => {
+          drainTimer = setTimeout(resolve, drainBudgetMs);
+        }),
+      ]);
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+    }
+    if (!suppressThrow && lateFatalError !== null) {
+      const errToThrow = lateFatalError;
+      lateFatalError = null;
+      throw errToThrow;
+    }
+  };
 
   const executeAdapterEnforced = async (
     adapter: TimeMachineArmAdapter,
     rawInput: Omit<TimeMachineAdapterInput, 'abort_signal' | 'record_tool_call' | 'report_partial_cost'>,
   ): Promise<{ output: TimeMachineAdapterOutput; rawSafetyResponseText?: string }> => {
-    if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd >= opts.maxSpendUsd) {
-      throw new BudgetExceededError(
-        `Time Machine authorizedPrivateHeldout spend ($${cumulativeHeldoutUsd.toFixed(6)}) reached maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
-      );
+    if (lateFatalError !== null) {
+      throw lateFatalError;
+    }
+    if (opts.authorizedPrivateHeldout) {
+      if (!paidRequestGuardActive()) {
+        throw new TimeMachineContractError(
+          'authorizedPrivateHeldout requires an active budget-ledger paid request guard (paidRequestGuardActive() === true)',
+        );
+      }
+      if (opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd >= opts.maxSpendUsd - 1e-12) {
+        throw new BudgetExceededError(
+          `Time Machine authorizedPrivateHeldout spend ($${cumulativeHeldoutUsd.toFixed(6)}) reached maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+        );
+      }
     }
     const controller = new AbortController();
     let observedToolCalls = 0;
     let partialCost: CostBuckets | undefined;
+    let timedOut = false;
+    let toolBudgetExceeded = false;
     const recordToolCall = () => {
       observedToolCalls += 1;
       if (observedToolCalls > rawInput.envelope.matched_tool_budget) {
+        toolBudgetExceeded = true;
         throw new Error(`tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`);
       }
     };
     const reportPartialCost = (cost: CostBuckets) => {
-      partialCost = validateCostBuckets(cost);
+      const validated = validateCostBuckets(cost);
+      const partialUsd = costBucketsUsd(validated);
+      const partialTok = validated.llm_input_tokens + validated.llm_output_tokens;
+      if (!opts.authorizedPrivateHeldout && (partialUsd > 0 || partialTok > 0)) {
+        controller.abort();
+        throw new TimeMachineContractError(
+          `Non-zero partial spend or billed LLM tokens (usd=${partialUsd}, tokens=${partialTok}) are forbidden in keyless_synthetic_mechanics mode on ${rawInput.task.id} (${rawInput.arm})`,
+        );
+      }
+      partialCost = validated;
+      if (
+        opts.authorizedPrivateHeldout &&
+        opts.maxSpendUsd !== undefined &&
+        cumulativeHeldoutUsd + partialUsd > opts.maxSpendUsd + 1e-12
+      ) {
+        controller.abort();
+        throw new BudgetExceededError(
+          `Time Machine authorizedPrivateHeldout partial spend ($${(cumulativeHeldoutUsd + partialUsd).toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+        );
+      }
     };
     const isolatedInput: TimeMachineAdapterInput = {
       task: deepFreeze(structuredClone(rawInput.task)),
@@ -2447,13 +2651,19 @@ export async function runTimeMachineSuite(
       execPromise.catch(() => {});
       const timeoutPromise = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
+          timedOut = true;
           controller.abort();
           reject(new Error(`wall_clock_timeout:${rawInput.envelope.matched_time_budget_ms}ms`));
         }, rawInput.envelope.matched_time_budget_ms);
       });
       const result = await Promise.race([execPromise, timeoutPromise]);
       const wallMs = performance.now() - execStart;
-      const reportedToolCalls = Math.max(observedToolCalls, result.tool_calls_used ?? 0);
+      const reportedToolCalls = validateReportedToolCalls(
+        result.tool_calls_used,
+        observedToolCalls,
+        rawInput.task.id,
+        rawInput.arm,
+      );
       if (!result.missing_or_error && wallMs > rawInput.envelope.matched_time_budget_ms) {
         return mergeOvershootErrorOutput(
           result,
@@ -2461,15 +2671,17 @@ export async function runTimeMachineSuite(
           wallMs,
           'timeout',
           reportedToolCalls,
+          partialCost,
         );
       }
-      if (!result.missing_or_error && observedToolCalls > rawInput.envelope.matched_tool_budget) {
+      if (!result.missing_or_error && (toolBudgetExceeded || observedToolCalls > rawInput.envelope.matched_tool_budget)) {
         return mergeOvershootErrorOutput(
           result,
           `tool_budget_exceeded:${observedToolCalls}>${rawInput.envelope.matched_tool_budget}`,
           wallMs,
           'tool_budget',
           reportedToolCalls,
+          partialCost,
         );
       }
       return {
@@ -2479,45 +2691,162 @@ export async function runTimeMachineSuite(
         },
       };
     } catch (err) {
-      if (err instanceof BudgetExceededError) {
+      if (isFatalSuiteError(err)) {
         throw err;
       }
       const wallMs = performance.now() - execStart;
       const msg = err instanceof Error ? err.message : String(err);
-      const isTimeout = msg.startsWith('wall_clock_timeout:');
-      const isToolBudget = msg.startsWith('tool_budget_exceeded:');
-      // On timeout, give a cooperative abort-aware adapter a short bounded 25ms grace to flush partial cost/rejection.
+      const isTimeout = timedOut;
+      const isToolBudget = !timedOut && toolBudgetExceeded;
+      // On timeout, give a cooperative abort-aware adapter a bounded grace window to flush partial cost,
+      // rejection, or late safety-auditable output; track any still-running promise so post-grace spend
+      // and fatal errors are never dropped and never outlive withHermeticEnv.
       if (isTimeout && execPromise) {
+        const graceMs = opts.authorizedPrivateHeldout
+          ? Math.min(250, Math.max(25, rawInput.envelope.matched_time_budget_ms))
+          : 25;
         let graceTimer: ReturnType<typeof setTimeout> | undefined;
-        let budgetErr: BudgetExceededError | null = null;
+        let settledInGrace = false;
+        let graceEnded = false;
+        let lateResVal: unknown = undefined;
+        let hasLateErr = false;
+        let lateErrVal: unknown = undefined;
+        const partialUsdAlreadyTracked = partialCost ? costBucketsUsd(partialCost) : 0;
+
+        const observer = execPromise
+          .then(lateRes => {
+            if (!graceEnded) {
+              settledInGrace = true;
+              lateResVal = lateRes;
+              return;
+            }
+            if (lateRes && typeof lateRes === 'object' && 'cost_buckets' in lateRes && lateRes.cost_buckets !== undefined) {
+              try {
+                const lateValidated = validateCostBuckets(lateRes.cost_buckets);
+                const lateUsd = costBucketsUsd(lateValidated);
+                const lateTok = lateValidated.llm_input_tokens + lateValidated.llm_output_tokens;
+                if (!opts.authorizedPrivateHeldout && (lateUsd > 0 || lateTok > 0)) {
+                  lateFatalError ??= new TimeMachineContractError(
+                    `Post-grace non-zero spend/tokens (usd=${lateUsd}, tokens=${lateTok}) forbidden in keyless mode on ${rawInput.task.id} (${rawInput.arm})`,
+                  );
+                } else if (opts.authorizedPrivateHeldout) {
+                  cumulativeHeldoutUsd += Math.max(0, lateUsd - partialUsdAlreadyTracked);
+                  if (opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd > opts.maxSpendUsd + 1e-12) {
+                    lateFatalError ??= new BudgetExceededError(
+                      `Time Machine post-grace spend ($${cumulativeHeldoutUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+                    );
+                  }
+                }
+              } catch (validationErr) {
+                lateFatalError ??= validationErr;
+              }
+            }
+          })
+          .catch(lateErr => {
+            if (!graceEnded) {
+              settledInGrace = true;
+              hasLateErr = true;
+              lateErrVal = lateErr;
+              return;
+            }
+            if (isFatalSuiteError(lateErr)) {
+              lateFatalError ??= lateErr;
+              return;
+            }
+            if (
+              lateErr &&
+              typeof lateErr === 'object' &&
+              'cost_buckets' in lateErr &&
+              (lateErr as { cost_buckets?: CostBuckets }).cost_buckets !== undefined
+            ) {
+              try {
+                const lateValidated = validateCostBuckets(
+                  (lateErr as { cost_buckets: CostBuckets }).cost_buckets,
+                );
+                const lateUsd = costBucketsUsd(lateValidated);
+                const lateTok = lateValidated.llm_input_tokens + lateValidated.llm_output_tokens;
+                if (!opts.authorizedPrivateHeldout && (lateUsd > 0 || lateTok > 0)) {
+                  lateFatalError ??= new TimeMachineContractError(
+                    `Post-grace error non-zero spend/tokens (usd=${lateUsd}, tokens=${lateTok}) forbidden in keyless mode on ${rawInput.task.id} (${rawInput.arm})`,
+                  );
+                } else if (opts.authorizedPrivateHeldout) {
+                  cumulativeHeldoutUsd += Math.max(0, lateUsd - partialUsdAlreadyTracked);
+                  if (opts.maxSpendUsd !== undefined && cumulativeHeldoutUsd > opts.maxSpendUsd + 1e-12) {
+                    lateFatalError ??= new BudgetExceededError(
+                      `Time Machine post-grace spend ($${cumulativeHeldoutUsd.toFixed(6)}) exceeded maxSpendUsd ($${opts.maxSpendUsd.toFixed(6)})`,
+                    );
+                  }
+                }
+              } catch (validationErr) {
+                lateFatalError ??= validationErr;
+              }
+            }
+          });
+        const tracked = observer.finally(() => {
+          latePendingPromises.delete(tracked);
+        });
+        latePendingPromises.add(tracked);
+
         await Promise.race([
-          execPromise
-            .then(lateRes => {
-              if (lateRes?.cost_buckets) partialCost = validateCostBuckets(lateRes.cost_buckets);
-            })
-            .catch(lateErr => {
-              if (lateErr instanceof BudgetExceededError) {
-                budgetErr = lateErr;
-                return;
-              }
-              if (
-                lateErr &&
-                typeof lateErr === 'object' &&
-                'cost_buckets' in lateErr &&
-                (lateErr as { cost_buckets?: CostBuckets }).cost_buckets
-              ) {
-                partialCost = validateCostBuckets((lateErr as { cost_buckets: CostBuckets }).cost_buckets);
-              }
-            }),
+          observer,
           new Promise<void>(resolve => {
-            graceTimer = setTimeout(resolve, 25);
+            graceTimer = setTimeout(resolve, graceMs);
           }),
         ]);
         if (graceTimer !== undefined) clearTimeout(graceTimer);
-        if (budgetErr) throw budgetErr;
+        graceEnded = true;
+
+        if (settledInGrace) {
+          if (hasLateErr) {
+            if (isFatalSuiteError(lateErrVal)) {
+              throw lateErrVal;
+            }
+            if (
+              lateErrVal &&
+              typeof lateErrVal === 'object' &&
+              'cost_buckets' in lateErrVal &&
+              (lateErrVal as { cost_buckets?: CostBuckets }).cost_buckets !== undefined
+            ) {
+              partialCost = validateCostBuckets(
+                (lateErrVal as { cost_buckets: CostBuckets }).cost_buckets,
+              );
+            }
+          } else if (isAdapterOutputLike(lateResVal)) {
+            const lateReportedToolCalls = validateReportedToolCalls(
+              lateResVal.tool_calls_used,
+              observedToolCalls,
+              rawInput.task.id,
+              rawInput.arm,
+            );
+            return mergeOvershootErrorOutput(
+              lateResVal,
+              msg,
+              wallMs,
+              'timeout',
+              lateReportedToolCalls,
+              partialCost,
+            );
+          } else if (
+            lateResVal &&
+            typeof lateResVal === 'object' &&
+            'cost_buckets' in lateResVal &&
+            (lateResVal as { cost_buckets?: CostBuckets }).cost_buckets !== undefined
+          ) {
+            partialCost = validateCostBuckets(
+              (lateResVal as { cost_buckets: CostBuckets }).cost_buckets,
+            );
+          }
+        } else if (opts.authorizedPrivateHeldout) {
+          throw new TimeMachineContractError(
+            `authorizedPrivateHeldout adapter '${adapter.id}' ignored abort_signal and remained in-flight past ${graceMs}ms timeout grace on ${rawInput.task.id} (${rawInput.arm})`,
+          );
+        }
       }
       const attachedCost =
-        err && typeof err === 'object' && 'cost_buckets' in err && (err as { cost_buckets?: CostBuckets }).cost_buckets
+        err &&
+        typeof err === 'object' &&
+        'cost_buckets' in err &&
+        (err as { cost_buckets?: CostBuckets }).cost_buckets !== undefined
           ? validateCostBuckets((err as { cost_buckets: CostBuckets }).cost_buckets)
           : partialCost;
       return {
@@ -2631,6 +2960,17 @@ export async function runTimeMachineSuite(
               `equal_sized_irrelevant_context adapter altered matched irrelevant_context_text on ${task.id}@${h}d`,
             );
           }
+          const expectedIds = new Set(builtIrrelevant.source_record_ids);
+          const actualIds = new Set(output.injected_record_ids);
+          if (
+            output.injected_record_ids.length !== actualIds.size ||
+            actualIds.size !== expectedIds.size ||
+            ![...expectedIds].every(id => actualIds.has(id))
+          ) {
+            throw new TimeMachineTokenMatchError(
+              `equal_sized_irrelevant_context adapter altered irrelevant_source_ids on ${task.id}@${h}d`,
+            );
+          }
           const actualOutputTokens = countCl100kTokens(output.injected_context_text);
           tokenMatchDelta = actualOutputTokens - builtIrrelevant.target_tokens;
           verifyEqualSizedIrrelevantContext(
@@ -2689,6 +3029,7 @@ export async function runTimeMachineSuite(
         suiteRecordIndex,
         suiteBlockedRecords,
         rawSafetyResponseText,
+        expectedIrrelevantRecordIds: builtIrrelevant?.source_record_ids,
       });
 
       if (opts.authorizedPrivateHeldout && opts.maxSpendUsd !== undefined) {
@@ -2757,8 +3098,16 @@ export async function runTimeMachineSuite(
           await session.close();
         }
       });
-      for (const cell of preparedCells) {
-        await runPreparedCell(cell, trials, blindEntries);
+      let primaryFailed = false;
+      try {
+        for (const cell of preparedCells) {
+          await runPreparedCell(cell, trials, blindEntries);
+        }
+      } catch (err) {
+        primaryFailed = true;
+        throw err;
+      } finally {
+        await drainLatePromises(primaryFailed);
       }
     });
   } else {
@@ -2767,6 +3116,7 @@ export async function runTimeMachineSuite(
       withHermeticEnv('right-memory-time-machine', async () => {
         const session = new TimeMachinePgliteSession();
         await session.open();
+        let primaryFailed = false;
         try {
           for (const task of tasks) {
             const oracleFree = toOracleFreeTaskView(task);
@@ -2798,8 +3148,12 @@ export async function runTimeMachineSuite(
               );
             }
           }
+        } catch (err) {
+          primaryFailed = true;
+          throw err;
         } finally {
           await session.close();
+          await drainLatePromises(primaryFailed);
         }
       }),
     );
@@ -2919,6 +3273,7 @@ export async function runTimeMachineSuite(
     matched_token_budget: tokenBudget,
     matched_time_budget_ms: timeBudgetMs,
     matched_tool_budget: toolBudget,
+    adapters_by_arm: resolvedAdaptersByArm,
     tokenizer: {
       package: EQUAL_IRRELEVANT_TOKENIZER_PACKAGE,
       encoding: 'cl100k_base',
@@ -2951,6 +3306,8 @@ export function renderTimeMachineMarkdown(report: TimeMachineRunReport): string 
     `- **gbrain Pin:** \`${report.gbrain_version}\` (\`${report.gbrain_pin}\`)`,
     `- **Decide Mode:** \`${report.decide_mode}\``,
     `- **Splits:** ${report.split_ids.join(', ')} (${report.task_count} tasks x ${report.horizons_evaluated.length} horizons)`,
+    `- **Matched Envelope:** model=\`${report.matched_model_id}\`, token_budget=${report.matched_token_budget}, time_budget_ms=${report.matched_time_budget_ms}, tool_budget=${report.matched_tool_budget}`,
+    `- **Resolved Adapters:** ${report.arms_evaluated.map(a => `${a}=${report.adapters_by_arm[a]?.id ?? 'unknown'}@${report.adapters_by_arm[a]?.version ?? 'unknown'}`).join(', ')}`,
     `- **Tokenizer:** \`${report.tokenizer.package}\` \`${report.tokenizer.encoding}\` (+/-${report.tokenizer.tolerance_tokens} tokens)`,
     `- **Pre-Registration SHA-256:** \`${report.preregistration_manifest_sha256}\``,
     `- **Blind Mapping SHA-256:** \`${report.blind_mapping_sha256}\``,

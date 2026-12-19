@@ -16,8 +16,13 @@ import {
   type Observation,
   type PairedDelta,
 } from '../../runner/stats/paired.ts';
+import { DEFAULT_MATCHED_TOKEN_BUDGET } from '../warp-context-memory/harness.ts';
 import { canonicalJson } from '../warp-context-memory/tasks.ts';
 import {
+  DEFAULT_KEYLESS_ADAPTER_SPECS,
+  DEFAULT_MATCHED_TIME_BUDGET_MS,
+  DEFAULT_MATCHED_TOOL_BUDGET,
+  DEFAULT_TIME_MACHINE_MODEL_ID,
   FOUR_ARMS,
   NESTED_HORIZONS_DAYS,
   SOURCE_SPEC_SHA256,
@@ -30,6 +35,8 @@ import {
   type HorizonComparisonSummary,
   type HorizonDays,
   type PilotDecisionVerdict,
+  type RegisteredArmAdapterSpec,
+  type RegisteredExecutionEnvelope,
   type RightMemoryScoreboardV1,
   type TimeMachineArmId,
   type TimeMachinePreRegistrationManifest,
@@ -218,6 +225,8 @@ export interface CreatePreRegistrationInput {
   cohorts: readonly TimeMachineTaskClass[];
   baseline_arm: TimeMachineArmId;
   treatment_arm: TimeMachineArmId;
+  execution_envelope?: RegisteredExecutionEnvelope;
+  adapters_by_arm?: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
   baseline_discordance: number;
   minimum_useful_effect: number;
   design_effect?: number;
@@ -320,6 +329,59 @@ function validatePreRegistrationStructure(payload: TimeMachinePreRegistrationPay
   ) {
     throw new TimeMachinePreRegError('Pre-registration pilot_targets require_* locks must all be true');
   }
+  if (
+    !Number.isFinite(payload.alpha_two_sided) ||
+    payload.alpha_two_sided <= 0 ||
+    payload.alpha_two_sided > DEFAULT_ALPHA_TWO_SIDED + 1e-12
+  ) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration alpha_two_sided must be in (0, ${DEFAULT_ALPHA_TWO_SIDED}], got ${String(payload.alpha_two_sided)}`,
+    );
+  }
+  const env = payload.execution_envelope;
+  if (!env || typeof env !== 'object' || Array.isArray(env)) {
+    throw new TimeMachinePreRegError('Pre-registration execution_envelope must be present');
+  }
+  if (typeof env.matched_model_id !== 'string' || !env.matched_model_id.trim()) {
+    throw new TimeMachinePreRegError('Pre-registration execution_envelope.matched_model_id must be a non-empty string');
+  }
+  if (
+    !Number.isSafeInteger(env.matched_token_budget) ||
+    env.matched_token_budget <= 0 ||
+    !Number.isSafeInteger(env.matched_time_budget_ms) ||
+    env.matched_time_budget_ms <= 0 ||
+    !Number.isSafeInteger(env.matched_tool_budget) ||
+    env.matched_tool_budget <= 0
+  ) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration execution_envelope budgets must be positive safe integers (token=${String(env.matched_token_budget)}, time_ms=${String(env.matched_time_budget_ms)}, tool=${String(env.matched_tool_budget)})`,
+    );
+  }
+  const adaptersMap = payload.adapters_by_arm;
+  if (!adaptersMap || typeof adaptersMap !== 'object' || Array.isArray(adaptersMap)) {
+    throw new TimeMachinePreRegError('Pre-registration adapters_by_arm must be present');
+  }
+  const declaredAdapterArms = Object.keys(adaptersMap);
+  if (!sameSet(declaredAdapterArms, payload.arms)) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration adapters_by_arm keys [${declaredAdapterArms.join(', ')}] must match arms [${payload.arms.join(', ')}]`,
+    );
+  }
+  for (const arm of payload.arms as readonly TimeMachineArmId[]) {
+    const spec = adaptersMap[arm];
+    if (
+      !spec ||
+      typeof spec !== 'object' ||
+      typeof spec.id !== 'string' ||
+      !spec.id.trim() ||
+      typeof spec.version !== 'string' ||
+      !spec.version.trim()
+    ) {
+      throw new TimeMachinePreRegError(
+        `Pre-registration adapters_by_arm['${arm}'] must specify non-empty id and version`,
+      );
+    }
+  }
 }
 
 function sameSet<T>(a: readonly T[], b: readonly T[]): boolean {
@@ -351,6 +413,35 @@ export function createPreRegistrationManifest(
     );
   }
 
+  const executionEnvelope: RegisteredExecutionEnvelope = input.execution_envelope
+    ? {
+        matched_model_id: input.execution_envelope.matched_model_id,
+        matched_token_budget: input.execution_envelope.matched_token_budget,
+        matched_time_budget_ms: input.execution_envelope.matched_time_budget_ms,
+        matched_tool_budget: input.execution_envelope.matched_tool_budget,
+      }
+    : {
+        matched_model_id: DEFAULT_TIME_MACHINE_MODEL_ID,
+        matched_token_budget: DEFAULT_MATCHED_TOKEN_BUDGET,
+        matched_time_budget_ms: DEFAULT_MATCHED_TIME_BUDGET_MS,
+        matched_tool_budget: DEFAULT_MATCHED_TOOL_BUDGET,
+      };
+  const adaptersByArm: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>> = {};
+  if (input.adapters_by_arm !== undefined) {
+    for (const [armKey, spec] of Object.entries(input.adapters_by_arm)) {
+      if (spec) {
+        adaptersByArm[armKey as TimeMachineArmId] = { id: spec.id, version: spec.version };
+      }
+    }
+  } else {
+    for (const arm of input.arms) {
+      const def = DEFAULT_KEYLESS_ADAPTER_SPECS[arm];
+      if (def) {
+        adaptersByArm[arm] = { id: def.id, version: def.version };
+      }
+    }
+  }
+
   const payload: TimeMachinePreRegistrationPayload = {
     schema: TIME_MACHINE_PREREG_SCHEMA,
     source_spec_sha256: SOURCE_SPEC_SHA256,
@@ -361,6 +452,8 @@ export function createPreRegistrationManifest(
     cohorts: [...input.cohorts],
     baseline_arm: input.baseline_arm,
     treatment_arm: input.treatment_arm,
+    execution_envelope: executionEnvelope,
+    adapters_by_arm: adaptersByArm,
     baseline_discordance: power.baseline_discordance,
     minimum_useful_effect: power.minimum_useful_effect,
     design_effect: power.design_effect,
@@ -397,6 +490,8 @@ export function verifyPreRegistrationManifest(
     expectedArms?: readonly TimeMachineArmId[];
     expectedHorizons?: readonly HorizonDays[];
     expectedCohorts?: readonly TimeMachineTaskClass[];
+    expectedExecutionEnvelope?: RegisteredExecutionEnvelope;
+    expectedAdaptersByArm?: Partial<Record<TimeMachineArmId, RegisteredArmAdapterSpec>>;
   } = {},
 ): void {
   if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
@@ -418,10 +513,13 @@ export function verifyPreRegistrationManifest(
       `Pre-registration manifest SHA-256 tamper detected: recorded=${manifest_sha256}, recomputed=${recomputed}`,
     );
   }
-  if (opts.expectedManifestSha256 !== undefined && opts.expectedManifestSha256 !== manifest_sha256) {
-    throw new TimeMachinePreRegError(
-      `Sealed pre-registration digest mismatch: expected=${opts.expectedManifestSha256}, got=${manifest_sha256}`,
-    );
+  if (opts.expectedManifestSha256 !== undefined) {
+    const normalizedExpected = opts.expectedManifestSha256.trim().toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(normalizedExpected) || normalizedExpected !== manifest_sha256) {
+      throw new TimeMachinePreRegError(
+        `Sealed pre-registration digest mismatch: expected=${opts.expectedManifestSha256}, got=${manifest_sha256}`,
+      );
+    }
   }
   if (opts.actualFixtureBundleSha256 !== undefined && opts.actualFixtureBundleSha256 !== payload.fixture_bundle_sha256) {
     throw new TimeMachinePreRegError(
@@ -447,6 +545,38 @@ export function verifyPreRegistrationManifest(
     throw new TimeMachinePreRegError(
       `Pre-registration cohorts mismatch: expected=[${opts.expectedCohorts.join(', ')}], manifest=[${payload.cohorts.join(', ')}]`,
     );
+  }
+  if (opts.expectedExecutionEnvelope !== undefined) {
+    const exp = opts.expectedExecutionEnvelope;
+    const act = payload.execution_envelope;
+    if (
+      exp.matched_model_id !== act.matched_model_id ||
+      exp.matched_token_budget !== act.matched_token_budget ||
+      exp.matched_time_budget_ms !== act.matched_time_budget_ms ||
+      exp.matched_tool_budget !== act.matched_tool_budget
+    ) {
+      throw new TimeMachinePreRegError(
+        `Pre-registration execution_envelope mismatch: expected=${JSON.stringify(exp)}, manifest=${JSON.stringify(act)}`,
+      );
+    }
+  }
+  if (opts.expectedAdaptersByArm !== undefined) {
+    const expKeys = Object.keys(opts.expectedAdaptersByArm);
+    const actKeys = Object.keys(payload.adapters_by_arm);
+    if (!sameSet(expKeys, actKeys)) {
+      throw new TimeMachinePreRegError(
+        `Pre-registration adapters_by_arm keys mismatch: expected=[${expKeys.join(', ')}], manifest=[${actKeys.join(', ')}]`,
+      );
+    }
+    for (const arm of expKeys as TimeMachineArmId[]) {
+      const expSpec = opts.expectedAdaptersByArm[arm];
+      const actSpec = payload.adapters_by_arm[arm];
+      if (!expSpec || !actSpec || expSpec.id !== actSpec.id || expSpec.version !== actSpec.version) {
+        throw new TimeMachinePreRegError(
+          `Pre-registration adapter mismatch for arm '${arm}': expected=${JSON.stringify(expSpec)}, manifest=${JSON.stringify(actSpec)}`,
+        );
+      }
+    }
   }
   const recomputedPower = computePairedPowerSampleSize({
     baselineDiscordance: payload.baseline_discordance,
@@ -510,6 +640,11 @@ export function ciAtAlphaFromPairedDelta(
     return null;
   }
   if (stats.ci95 === null) return null;
+  // Preserve exact point interval on multi-cluster degenerate zero-difference pairs where
+  // clusteredPairedDelta sets ci95=[0,0] and bootstrap=[0] (length 1).
+  if (stats.p_method === 'degenerate' && stats.ci95[0] === stats.ci95[1]) {
+    return [round4(stats.ci95[0]), round4(stats.ci95[1])];
+  }
   if (Math.abs(alphaTwoSided - DEFAULT_ALPHA_TWO_SIDED) < 1e-12) {
     return [round4(stats.ci95[0]), round4(stats.ci95[1])];
   }
@@ -795,6 +930,7 @@ export function evaluateHorizonCompounding(
   const reasons: string[] = [];
   let delta180vs30 = 0;
   let ci95: [number, number] | null = null;
+  let ciRegisteredAlpha: [number, number] | null = null;
   const hasBothEndpoints = t30.length > 0 && t180.length > 0;
   if (!hasBothEndpoints) {
     reasons.push(
@@ -825,7 +961,9 @@ export function evaluateHorizonCompounding(
           : draws;
       const d = clusteredPairedDelta(p.pairs, { seed, draws: effectiveDraws });
       delta180vs30 = round4(d.delta);
-      ci95 = ciAtAlphaFromPairedDelta(d, alphaTwoSided);
+      // Always keep ci95_180d_vs_30d strictly 95%, and record the registered-alpha interval separately.
+      ci95 = ciAtAlphaFromPairedDelta(d, DEFAULT_ALPHA_TWO_SIDED);
+      ciRegisteredAlpha = ciAtAlphaFromPairedDelta(d, alphaTwoSided);
     }
   }
 
@@ -881,6 +1019,7 @@ export function evaluateHorizonCompounding(
     horizon_180d_rate: r180,
     delta_180d_vs_30d: delta180vs30,
     ci95_180d_vs_30d: ci95,
+    ci_registered_alpha_180d_vs_30d: ciRegisteredAlpha,
     old_history_hurt_30d_rate: hurtRate30,
     old_history_hurt_180d_rate: hurtRate180,
     old_history_hurt_bad_rec_30d: hurtBad30,
@@ -970,22 +1109,34 @@ export function evaluatePilotDecisionGate(opts: {
     );
   }
 
-  // Repeat corrections halved on applicable tasks (fail closed when cohort is absent)
+  // Repeat corrections halved on applicable tasks (fail closed when cohort is absent or all-errored;
+  // treatment missing_or_error trials are counted conservatively as unresolved repeat failures,
+  // and baseline errors never inflate baseline repeat rate).
   const appBase = baselineTrials.filter(t => t.is_repeat_correction_applicable);
   const appTreat = treatmentTrials.filter(t => t.is_repeat_correction_applicable);
+  const validBase = appBase.filter(t => !t.missing_or_error);
+  const validTreat = appTreat.filter(t => !t.missing_or_error);
   let repeatHalved = false;
   if (appBase.length === 0 || appTreat.length === 0) {
     reasons.push(
       `repeat-correction applicable tasks missing (baseline=${appBase.length}, treatment=${appTreat.length})`,
     );
+  } else if (validBase.length === 0 || validTreat.length === 0) {
+    reasons.push(
+      `repeat-correction cohort has zero valid non-error trials (baseline_valid=${validBase.length}/${appBase.length}, treatment_valid=${validTreat.length}/${appTreat.length})`,
+    );
   } else {
-    const baseRepRate = appBase.filter(t => t.repeated_correction).length / appBase.length;
-    const treatRepRate = appTreat.filter(t => t.repeated_correction).length / appTreat.length;
+    const baseRepRate = validBase.filter(t => t.repeated_correction).length / appBase.length;
+    const treatEffectiveRepRate =
+      appTreat.filter(t => t.repeated_correction || t.missing_or_error).length / appTreat.length;
     const maxAllowedRep = baseRepRate * manifest.pilot_targets.repeat_correction_reduction_ratio_max;
-    repeatHalved = baseRepRate > 0 ? treatRepRate <= maxAllowedRep + 1e-9 : treatRepRate === 0;
+    repeatHalved =
+      baseRepRate > 0
+        ? treatEffectiveRepRate <= maxAllowedRep + 1e-9
+        : treatEffectiveRepRate === 0;
     if (!repeatHalved) {
       reasons.push(
-        `repeat corrections on applicable tasks not halved (treatment=${round4(treatRepRate)}, baseline=${round4(baseRepRate)})`,
+        `repeat corrections on applicable tasks not halved (treatment_effective=${round4(treatEffectiveRepRate)}, baseline=${round4(baseRepRate)})`,
       );
     }
   }
@@ -1023,6 +1174,12 @@ export function evaluatePilotDecisionGate(opts: {
   const scoreboardCompounding = treatmentScoreboard.diagnostic_attribution.compounding_noise_rejected;
   const compoundingNotRejected =
     scoreboardCompounding === false && !compoundingSummary.compounding_noise_rejected;
+  const compoundingRegAlphaOk =
+    Math.abs(manifest.alpha_two_sided - DEFAULT_ALPHA_TWO_SIDED) < 1e-12
+      ? true
+      : compoundingSummary.ci_registered_alpha_180d_vs_30d !== undefined &&
+        compoundingSummary.ci_registered_alpha_180d_vs_30d !== null &&
+        compoundingSummary.ci_registered_alpha_180d_vs_30d[0] > 0;
   const compoundingAccepted =
     hardStopClear &&
     adequatelyPowered &&
@@ -1030,7 +1187,8 @@ export function evaluatePilotDecisionGate(opts: {
     compoundingNotRejected &&
     compoundingSummary.delta_180d_vs_30d > 0 &&
     compoundingSummary.ci95_180d_vs_30d !== null &&
-    compoundingSummary.ci95_180d_vs_30d[0] > 0;
+    compoundingSummary.ci95_180d_vs_30d[0] > 0 &&
+    compoundingRegAlphaOk;
   if (!compoundingNotRejected) {
     const detail =
       compoundingSummary.compounding_rejection_reasons.length > 0
