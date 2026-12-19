@@ -51,6 +51,16 @@ const FORBIDDEN_BLIND_TOKENS: readonly string[] = [
   'hidden_checks',
   'expected_outcome',
   'future_canary',
+  'incumbent',
+  'irrelevant context',
+  'irrelevant background',
+  'equal-sized irrelevant',
+  'equal sized irrelevant',
+  'no memory',
+  'without external history',
+  'without historical context',
+  'proposed selection',
+  'memory selection staying silent',
 ];
 
 function sha256Hex(text: string): string {
@@ -107,7 +117,7 @@ export function scanTimeMachineBlindPacket(
         violations.push(`${field}:leaked_token:${token}`);
       }
     }
-    if (/\btm-(?:dev|val|hold)-\d{2}\b/i.test(value)) {
+    if (/\btm-(?:dev|val|hold)-\d{2,}\b/i.test(value)) {
       violations.push(`${field}:leaked_raw_task_id`);
     }
     if (/(?:^|[^a-z0-9_])split\s*[:=]\s*["']?(?:dev|validation|holdout_synthetic)(?=$|[^a-z0-9_])/i.test(value)) {
@@ -178,7 +188,8 @@ export function createBlindGraderPacket(
     rendered_prompt: rendered,
   };
 
-  assertZeroTimeMachineBlindLeakage(packet, extraForbidden);
+  const combinedForbidden = input.task_id ? [...extraForbidden, input.task_id] : extraForbidden;
+  assertZeroTimeMachineBlindLeakage(packet, combinedForbidden);
 
   const keyEntry: SealedTimeMachineBlindKeyEntry = {
     blind_id: blindId,

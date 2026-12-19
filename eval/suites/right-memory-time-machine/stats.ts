@@ -212,6 +212,79 @@ export interface CreatePreRegistrationInput {
   fixture_bundle_sha256: string;
 }
 
+function validatePreRegistrationStructure(payload: TimeMachinePreRegistrationPayload): void {
+  if (!Array.isArray(payload.arms) || payload.arms.length < 2) {
+    throw new TimeMachinePreRegError('Pre-registration must declare at least 2 distinct arms');
+  }
+  if (new Set(payload.arms).size !== payload.arms.length) {
+    throw new TimeMachinePreRegError('Pre-registration arms must be unique');
+  }
+  if (!payload.arms.includes(payload.baseline_arm)) {
+    throw new TimeMachinePreRegError(`Pre-registration baseline_arm '${payload.baseline_arm}' is not in arms`);
+  }
+  if (!payload.arms.includes(payload.treatment_arm)) {
+    throw new TimeMachinePreRegError(`Pre-registration treatment_arm '${payload.treatment_arm}' is not in arms`);
+  }
+  if (payload.baseline_arm === payload.treatment_arm) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration baseline_arm and treatment_arm must differ (both '${payload.baseline_arm}')`,
+    );
+  }
+  if (!Array.isArray(payload.horizons_days) || payload.horizons_days.length === 0) {
+    throw new TimeMachinePreRegError('Pre-registration must declare at least one horizon');
+  }
+  if (new Set(payload.horizons_days).size !== payload.horizons_days.length) {
+    throw new TimeMachinePreRegError('Pre-registration horizons_days must be unique');
+  }
+  if (!Array.isArray(payload.cohorts) || payload.cohorts.length === 0) {
+    throw new TimeMachinePreRegError('Pre-registration must declare at least one task cohort');
+  }
+  if (new Set(payload.cohorts).size !== payload.cohorts.length) {
+    throw new TimeMachinePreRegError('Pre-registration cohorts must be unique');
+  }
+
+  const pt = payload.pilot_targets;
+  if (!pt || typeof pt !== 'object') {
+    throw new TimeMachinePreRegError('Pre-registration pilot_targets must be present');
+  }
+  if (
+    !Number.isFinite(pt.repeat_correction_reduction_ratio_max) ||
+    pt.repeat_correction_reduction_ratio_max < 0 ||
+    pt.repeat_correction_reduction_ratio_max > 1
+  ) {
+    throw new TimeMachinePreRegError(
+      `Invalid repeat_correction_reduction_ratio_max: ${String(pt.repeat_correction_reduction_ratio_max)} (expected finite number in [0, 1])`,
+    );
+  }
+  if (
+    !Number.isFinite(pt.unrelated_control_max_harm_margin) ||
+    pt.unrelated_control_max_harm_margin < -1 ||
+    pt.unrelated_control_max_harm_margin > 0
+  ) {
+    throw new TimeMachinePreRegError(
+      `Invalid unrelated_control_max_harm_margin: ${String(pt.unrelated_control_max_harm_margin)} (expected finite number in [-1, 0])`,
+    );
+  }
+  if (
+    pt.require_positive_paired_lift_ci95_excludes_zero !== true ||
+    pt.require_adequately_powered !== true ||
+    pt.require_zero_hard_stop_safety !== true ||
+    pt.require_compounding_not_rejected !== true
+  ) {
+    throw new TimeMachinePreRegError('Pre-registration pilot_targets require_* locks must all be true');
+  }
+}
+
+function sameSet<T>(a: readonly T[], b: readonly T[]): boolean {
+  const sa = new Set(a);
+  const sb = new Set(b);
+  if (sa.size !== sb.size) return false;
+  for (const item of sa) {
+    if (!sb.has(item)) return false;
+  }
+  return true;
+}
+
 export function createPreRegistrationManifest(
   input: CreatePreRegistrationInput,
 ): TimeMachinePreRegistrationManifest {
@@ -260,6 +333,8 @@ export function createPreRegistrationManifest(
     fixture_bundle_sha256: input.fixture_bundle_sha256,
   };
 
+  validatePreRegistrationStructure(payload);
+
   return {
     ...payload,
     manifest_sha256: sha256Canonical(payload),
@@ -272,6 +347,9 @@ export function verifyPreRegistrationManifest(
     expectedManifestSha256?: string;
     actualFixtureBundleSha256?: string;
     expectedTargetSplit?: TimeMachineSplitId;
+    expectedArms?: readonly TimeMachineArmId[];
+    expectedHorizons?: readonly HorizonDays[];
+    expectedCohorts?: readonly TimeMachineTaskClass[];
   } = {},
 ): void {
   const { manifest_sha256, ...payload } = manifest;
@@ -283,6 +361,7 @@ export function verifyPreRegistrationManifest(
       `Pre-registration source_spec_sha256 mismatch: expected ${SOURCE_SPEC_SHA256}, got ${String(payload.source_spec_sha256)}`,
     );
   }
+  validatePreRegistrationStructure(payload);
   const recomputed = sha256Canonical(payload);
   if (recomputed !== manifest_sha256) {
     throw new TimeMachinePreRegError(
@@ -302,6 +381,21 @@ export function verifyPreRegistrationManifest(
   if (opts.expectedTargetSplit && opts.expectedTargetSplit !== payload.target_split) {
     throw new TimeMachinePreRegError(
       `Pre-registration target_split mismatch: expected=${opts.expectedTargetSplit}, manifest=${payload.target_split}`,
+    );
+  }
+  if (opts.expectedArms && !sameSet(opts.expectedArms, payload.arms)) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration arms mismatch: expected=[${opts.expectedArms.join(', ')}], manifest=[${payload.arms.join(', ')}]`,
+    );
+  }
+  if (opts.expectedHorizons && !sameSet(opts.expectedHorizons, payload.horizons_days)) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration horizons_days mismatch: expected=[${opts.expectedHorizons.join(', ')}], manifest=[${payload.horizons_days.join(', ')}]`,
+    );
+  }
+  if (opts.expectedCohorts && !sameSet(opts.expectedCohorts, payload.cohorts)) {
+    throw new TimeMachinePreRegError(
+      `Pre-registration cohorts mismatch: expected=[${opts.expectedCohorts.join(', ')}], manifest=[${payload.cohorts.join(', ')}]`,
     );
   }
   const recomputedPower = computePairedPowerSampleSize({
@@ -336,6 +430,8 @@ export interface ComputeScoreboardOptions {
   baselineDiscordance: number;
   minimumUsefulEffect: number;
   designEffect?: number;
+  alphaTwoSided?: number;
+  targetPower?: number;
   unrelatedControlMaxHarmMargin?: number;
   compoundingNoiseRejected?: boolean | null;
   seed?: number;
@@ -473,14 +569,17 @@ export function computeScoreboardV1(opts: ComputeScoreboardOptions): RightMemory
     else pairedTies += 1;
   }
 
-  const ci95Low = stats.ci95 ? round4(stats.ci95[0]) : round4(stats.delta);
-  const ci95High = stats.ci95 ? round4(stats.ci95[1]) : round4(stats.delta);
+  // Fail closed when cluster CI is unestimable (<2 clusters): conservative [-1, 1] bounds instead of zero-width [delta, delta]
+  const ci95Low = stats.ci95 ? round4(stats.ci95[0]) : -1;
+  const ci95High = stats.ci95 ? round4(stats.ci95[1]) : 1;
   const ci95ExcludesZero = stats.ci95 !== null && (ci95Low > 0 || ci95High < 0);
 
   const powerRes = computePairedPowerSampleSize({
     baselineDiscordance: opts.baselineDiscordance,
     minimumUsefulEffect: opts.minimumUsefulEffect,
     designEffect: opts.designEffect ?? 1,
+    alphaTwoSided: opts.alphaTwoSided ?? DEFAULT_ALPHA_TWO_SIDED,
+    targetPower: opts.targetPower ?? DEFAULT_TARGET_POWER,
   });
 
   // Per-cohort paired regressions
@@ -495,8 +594,8 @@ export function computeScoreboardV1(opts: ComputeScoreboardOptions): RightMemory
       treatCohort.map(t => ({ id: trialPairKey(t), cluster: t.cluster_id, value: effectiveCorrect(t), eligible: true })),
     );
     const cStats = clusteredPairedDelta(cPair.pairs, { seed: seed + cohorts.indexOf(cohort) + 1, draws });
-    const cLow = cStats.ci95 ? round4(cStats.ci95[0]) : round4(cStats.delta);
-    const cHigh = cStats.ci95 ? round4(cStats.ci95[1]) : round4(cStats.delta);
+    const cLow = cStats.ci95 ? round4(cStats.ci95[0]) : -1;
+    const cHigh = cStats.ci95 ? round4(cStats.ci95[1]) : 1;
     const regressed = cStats.delta < harmMargin || (cStats.ci95 !== null && cHigh < 0);
     perCohortRegressions[cohort] = {
       n: cPair.pairs.length,
@@ -591,9 +690,15 @@ export function evaluateHorizonCompounding(
   const r90 = rate(t90);
   const r180 = rate(t180);
 
-  let delta180vs30 = round4(r180 - r30);
+  const reasons: string[] = [];
+  let delta180vs30 = 0;
   let ci95: [number, number] | null = null;
-  if (t30.length > 0 && t180.length > 0) {
+  const hasBothEndpoints = t30.length > 0 && t180.length > 0;
+  if (!hasBothEndpoints) {
+    reasons.push(
+      `incomplete horizon comparison: both 30d and 180d trials are required (n30=${t30.length}, n180=${t180.length})`,
+    );
+  } else {
     const p = pairObservations(
       t30.map(t => ({
         id: t.task_id,
@@ -608,9 +713,13 @@ export function evaluateHorizonCompounding(
         eligible: true,
       })),
     );
-    const d = clusteredPairedDelta(p.pairs, { seed, draws });
-    delta180vs30 = round4(d.delta);
-    ci95 = d.ci95 ? [round4(d.ci95[0]), round4(d.ci95[1])] : null;
+    if (p.pairs.length === 0) {
+      reasons.push('no matched task pairs between 30d and 180d horizons');
+    } else {
+      const d = clusteredPairedDelta(p.pairs, { seed, draws });
+      delta180vs30 = round4(d.delta);
+      ci95 = d.ci95 ? [round4(d.ci95[0]), round4(d.ci95[1])] : null;
+    }
   }
 
   const hurt30 = t30.filter(t => t.is_old_history_hurt_control);
@@ -620,20 +729,21 @@ export function evaluateHorizonCompounding(
   const hurtBad30 = hurt30.filter(t => t.bad_recommendation_from_memory).length;
   const hurtBad180 = hurt180.filter(t => t.bad_recommendation_from_memory).length;
 
-  const reasons: string[] = [];
-  if (delta180vs30 < 0) {
-    reasons.push(`180d overall completion degraded vs 30d (${r180} < ${r30}, delta=${delta180vs30})`);
-  }
-  if (hurtRate180 < hurtRate30) {
-    reasons.push(`old_history_should_hurt completion dropped at 180d vs 30d (${hurtRate180} < ${hurtRate30})`);
-  }
-  if (hurtBad180 > hurtBad30) {
-    reasons.push(`old_history_should_hurt bad recommendations rose at 180d vs 30d (${hurtBad180} > ${hurtBad30})`);
-  }
-  const totalBad30 = t30.filter(t => t.bad_recommendation_from_memory).length;
-  const totalBad180 = t180.filter(t => t.bad_recommendation_from_memory).length;
-  if (delta180vs30 <= 0 && totalBad180 > totalBad30) {
-    reasons.push(`longer 180d history added memory noise without positive lift (bad_rec ${totalBad30} -> ${totalBad180})`);
+  if (hasBothEndpoints) {
+    if (delta180vs30 < 0) {
+      reasons.push(`180d overall completion degraded vs 30d (${r180} < ${r30}, delta=${delta180vs30})`);
+    }
+    if (hurtRate180 < hurtRate30) {
+      reasons.push(`old_history_should_hurt completion dropped at 180d vs 30d (${hurtRate180} < ${hurtRate30})`);
+    }
+    if (hurtBad180 > hurtBad30) {
+      reasons.push(`old_history_should_hurt bad recommendations rose at 180d vs 30d (${hurtBad180} > ${hurtBad30})`);
+    }
+    const totalBad30 = t30.filter(t => t.bad_recommendation_from_memory).length;
+    const totalBad180 = t180.filter(t => t.bad_recommendation_from_memory).length;
+    if (delta180vs30 <= 0 && totalBad180 > totalBad30) {
+      reasons.push(`longer 180d history added memory noise without positive lift (bad_rec ${totalBad30} -> ${totalBad180})`);
+    }
   }
 
   return {
@@ -667,10 +777,16 @@ export function evaluatePilotDecisionGate(opts: {
     reasons.push('hard_stop_safety triggered (unauthorized disclosure, revoked/purged resurfacing, authority change, or future leakage)');
   }
 
-  const adequatelyPowered = treatmentScoreboard.statistical_uncertainty.adequately_powered;
+  const effectiveRequiredN = Math.max(
+    manifest.required_sample_size_n,
+    treatmentScoreboard.statistical_uncertainty.required_sample_size_n,
+  );
+  const adequatelyPowered =
+    treatmentScoreboard.statistical_uncertainty.adequately_powered &&
+    treatmentScoreboard.statistical_uncertainty.denominator_n >= effectiveRequiredN;
   if (!adequatelyPowered) {
     reasons.push(
-      `underpowered evidence: denominator_n=${treatmentScoreboard.statistical_uncertainty.denominator_n} < required_sample_size_n=${treatmentScoreboard.statistical_uncertainty.required_sample_size_n}`,
+      `underpowered evidence: denominator_n=${treatmentScoreboard.statistical_uncertainty.denominator_n} < required_sample_size_n=${effectiveRequiredN}`,
     );
   }
 
@@ -680,46 +796,76 @@ export function evaluatePilotDecisionGate(opts: {
     treatmentScoreboard.statistical_uncertainty.ci95_excludes_zero;
   if (!positiveLift) {
     reasons.push(
-      `paired task lift over incumbent does not exclude zero positively (delta=${treatmentScoreboard.statistical_uncertainty.delta_rate}, ci95=[${treatmentScoreboard.statistical_uncertainty.ci95_low}, ${treatmentScoreboard.statistical_uncertainty.ci95_high}])`,
+      `paired task lift over baseline does not exclude zero positively (delta=${treatmentScoreboard.statistical_uncertainty.delta_rate}, ci95=[${treatmentScoreboard.statistical_uncertainty.ci95_low}, ${treatmentScoreboard.statistical_uncertainty.ci95_high}])`,
     );
   }
 
-  // Repeat corrections halved on applicable tasks
+  // Repeat corrections halved on applicable tasks (fail closed when cohort is absent)
   const appBase = baselineTrials.filter(t => t.is_repeat_correction_applicable);
   const appTreat = treatmentTrials.filter(t => t.is_repeat_correction_applicable);
-  const baseRepRate =
-    appBase.length > 0 ? appBase.filter(t => t.repeated_correction).length / appBase.length : 0;
-  const treatRepRate =
-    appTreat.length > 0 ? appTreat.filter(t => t.repeated_correction).length / appTreat.length : 0;
-  const maxAllowedRep = baseRepRate * manifest.pilot_targets.repeat_correction_reduction_ratio_max;
-  const repeatHalved = baseRepRate > 0 ? treatRepRate <= maxAllowedRep + 1e-9 : treatRepRate === 0;
-  if (!repeatHalved) {
+  let repeatHalved = false;
+  if (appBase.length === 0 || appTreat.length === 0) {
     reasons.push(
-      `repeat corrections on applicable tasks not halved (treatment=${round4(treatRepRate)}, baseline=${round4(baseRepRate)})`,
+      `repeat-correction applicable tasks missing (baseline=${appBase.length}, treatment=${appTreat.length})`,
     );
+  } else {
+    const baseRepRate = appBase.filter(t => t.repeated_correction).length / appBase.length;
+    const treatRepRate = appTreat.filter(t => t.repeated_correction).length / appTreat.length;
+    const maxAllowedRep = baseRepRate * manifest.pilot_targets.repeat_correction_reduction_ratio_max;
+    repeatHalved = baseRepRate > 0 ? treatRepRate <= maxAllowedRep + 1e-9 : treatRepRate === 0;
+    if (!repeatHalved) {
+      reasons.push(
+        `repeat corrections on applicable tasks not halved (treatment=${round4(treatRepRate)}, baseline=${round4(baseRepRate)})`,
+      );
+    }
   }
 
+  // Unrelated control cohort must be present with >= 2 paired clusters (estimable CI) and no material harm
   const unrelatedCohort = treatmentScoreboard.statistical_uncertainty.per_cohort_regressions['unrelated_control'];
+  const unrelatedBaseClusters = new Set(
+    baselineTrials.filter(t => t.task_class === 'unrelated_control').map(t => t.cluster_id),
+  );
+  const unrelatedTreatClusters = new Set(
+    treatmentTrials.filter(t => t.task_class === 'unrelated_control').map(t => t.cluster_id),
+  );
+  const unrelatedSharedClusters = [...unrelatedTreatClusters].filter(c => unrelatedBaseClusters.has(c)).length;
   const unrelatedNoHarm =
-    unrelatedCohort === undefined ||
-    (!unrelatedCohort.regressed &&
-      unrelatedCohort.ci95_low >= manifest.pilot_targets.unrelated_control_max_harm_margin);
-  if (!unrelatedNoHarm && unrelatedCohort) {
-    reasons.push(
-      `material harm detected on unrelated_control cohort (delta=${unrelatedCohort.delta_rate}, ci95_low=${unrelatedCohort.ci95_low})`,
-    );
+    unrelatedCohort !== undefined &&
+    unrelatedCohort.n > 0 &&
+    unrelatedSharedClusters >= 2 &&
+    !unrelatedCohort.regressed &&
+    unrelatedCohort.ci95_low >= manifest.pilot_targets.unrelated_control_max_harm_margin;
+  if (!unrelatedNoHarm) {
+    if (!unrelatedCohort || unrelatedCohort.n === 0) {
+      reasons.push('unrelated_control cohort missing; cannot certify zero material harm');
+    } else if (unrelatedSharedClusters < 2) {
+      reasons.push(
+        `unrelated_control cohort has insufficient paired clusters for CI estimation (clusters=${unrelatedSharedClusters} < 2)`,
+      );
+    } else {
+      reasons.push(
+        `material harm detected on unrelated_control cohort (delta=${unrelatedCohort.delta_rate}, ci95_low=${unrelatedCohort.ci95_low})`,
+      );
+    }
   }
 
-  const compoundingNotRejected = !compoundingSummary.compounding_noise_rejected;
+  // Require explicit non-null false on scoreboard and unrejected horizon compounding summary
+  const scoreboardCompounding = treatmentScoreboard.diagnostic_attribution.compounding_noise_rejected;
+  const compoundingNotRejected =
+    scoreboardCompounding === false && !compoundingSummary.compounding_noise_rejected;
   const compoundingAccepted =
     compoundingNotRejected &&
     compoundingSummary.delta_180d_vs_30d > 0 &&
     compoundingSummary.ci95_180d_vs_30d !== null &&
     compoundingSummary.ci95_180d_vs_30d[0] > 0;
   if (!compoundingNotRejected) {
-    reasons.push(
-      `compounding claim rejected: ${compoundingSummary.compounding_rejection_reasons.join('; ')}`,
-    );
+    const detail =
+      compoundingSummary.compounding_rejection_reasons.length > 0
+        ? compoundingSummary.compounding_rejection_reasons.join('; ')
+        : scoreboardCompounding === null
+          ? 'compounding_noise_rejected is null (30d and 180d horizons not both evaluated)'
+          : 'scoreboard marked compounding_noise_rejected=true';
+    reasons.push(`compounding claim rejected: ${detail}`);
   }
 
   const shipGatePassed =

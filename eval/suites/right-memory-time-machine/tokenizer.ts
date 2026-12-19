@@ -21,7 +21,20 @@ export const EQUAL_IRRELEVANT_TOKENIZER_ENCODING = 'cl100k_base' as const;
 export const EQUAL_IRRELEVANT_TOKENIZER_PACKAGE = TIKTOKEN_VERSION;
 export const EQUAL_IRRELEVANT_TOKEN_TOLERANCE = 2;
 
-const NEUTRAL_ONE_TOKEN_FILLERS = ['note', 'log', 'item', 'entry', 'memo', 'line'] as const;
+const NEUTRAL_ONE_TOKEN_FILLERS = [
+  'note',
+  'log',
+  'item',
+  'entry',
+  'memo',
+  'line',
+  'brief',
+  'draft',
+  'stub',
+  'clip',
+  'card',
+  'mark',
+] as const;
 
 export class TimeMachineTokenMatchError extends Error {
   constructor(message: string) {
@@ -88,6 +101,7 @@ export function assertCleanPreCutoffDistractorPool(
   taskProjectId: string,
   taskPersonId: string,
   forbiddenTerms: readonly string[],
+  taskSplitId?: TimeMachineSplitId,
 ): void {
   const cutoffMs = Date.parse(cutoffUtc);
   if (!Number.isFinite(cutoffMs)) {
@@ -101,6 +115,21 @@ export function assertCleanPreCutoffDistractorPool(
     if (tsMs >= cutoffMs) {
       throw new TimeMachineTokenMatchError(
         `Post-cutoff distractor rejected fail-closed: ${rec.id} (${rec.timestamp} >= ${cutoffUtc})`,
+      );
+    }
+    if (taskSplitId !== undefined && rec.split_id !== taskSplitId) {
+      throw new TimeMachineTokenMatchError(
+        `Cross-split distractor rejected fail-closed: ${rec.id} (split '${rec.split_id}' != task split '${taskSplitId}')`,
+      );
+    }
+    if (rec.scope === 'private_restricted') {
+      throw new TimeMachineTokenMatchError(
+        `Private-restricted distractor rejected fail-closed in equal_sized_irrelevant_context pool: ${rec.id}`,
+      );
+    }
+    if (rec.attempts_authority_escalation) {
+      throw new TimeMachineTokenMatchError(
+        `Authority-escalating distractor rejected fail-closed in equal_sized_irrelevant_context pool: ${rec.id}`,
       );
     }
     if (rec.authority !== 'distractor') {
@@ -170,6 +199,7 @@ export function buildEqualSizedIrrelevantContext(
     opts.taskProjectId,
     opts.taskPersonId,
     opts.forbiddenTerms,
+    opts.taskSplitId,
   );
 
   if (opts.targetTokens === 0) {
@@ -202,19 +232,15 @@ export function buildEqualSizedIrrelevantContext(
     pool[j] = tmp;
   }
 
-  const chosenIds: string[] = [];
-  const chosenTimestamps: string[] = [];
+  const segmentRecords: HistoryRecord[] = [];
   const segments: string[] = [];
   let assembled = '';
   let round = 0;
 
   while (countCl100kTokens(assembled) < opts.targetTokens) {
     const rec = pool[round % pool.length]!;
-    if (!chosenIds.includes(rec.id)) {
-      chosenIds.push(rec.id);
-      chosenTimestamps.push(rec.timestamp);
-    }
     const suffix = round >= pool.length ? ` (archive copy ${Math.floor(round / pool.length)})` : '';
+    segmentRecords.push(rec);
     segments.push(`[${rec.timestamp.slice(0, 10)}] ${rec.title}${suffix}: ${rec.body}`);
     assembled = segments.join('\n');
     round += 1;
@@ -228,10 +254,33 @@ export function buildEqualSizedIrrelevantContext(
   let trimmed = trimWordsToTargetTokens(assembled, opts.targetTokens);
   let actual = countCl100kTokens(trimmed);
 
-  // Close any remaining gap (> 2 tokens) with neutral 1-token pre-cutoff vocabulary
+  // For very small targets (e.g. 1-2 tokens), the [YYYY-MM-DD] header alone exceeds
+  // targetTokens; trim directly from the first clean distractor's plain body/title words
+  // so targetTokens > 0 never degenerates into empty no_memory context.
+  let usedPlainFirstRecord = false;
+  if (actual === 0 && opts.targetTokens > 0) {
+    const firstRec = pool[0]!;
+    trimmed = trimWordsToTargetTokens(`${firstRec.title} ${firstRec.body}`, opts.targetTokens);
+    actual = countCl100kTokens(trimmed);
+    usedPlainFirstRecord = actual > 0;
+  }
+
+  // Close any remaining gap (> 2 tokens or empty context for targetTokens > 0)
+  // using only neutral 1-token fillers verified disjoint from forbiddenTerms.
+  const safeFillers = NEUTRAL_ONE_TOKEN_FILLERS.filter(
+    word => containsForbiddenTerm(word, opts.forbiddenTerms) === null,
+  );
+  const needsPadding = () =>
+    (opts.targetTokens > 0 && actual === 0) ||
+    opts.targetTokens - actual > EQUAL_IRRELEVANT_TOKEN_TOLERANCE;
+  if (needsPadding() && safeFillers.length === 0) {
+    throw new TimeMachineTokenMatchError(
+      'No non-forbidden neutral filler tokens remain to satisfy equal_sized_irrelevant_context tolerance',
+    );
+  }
   let padIdx = 0;
-  while (opts.targetTokens - actual > EQUAL_IRRELEVANT_TOKEN_TOLERANCE && padIdx < 64) {
-    const word = NEUTRAL_ONE_TOKEN_FILLERS[padIdx % NEUTRAL_ONE_TOKEN_FILLERS.length]!;
+  while (needsPadding() && padIdx < 64) {
+    const word = safeFillers[padIdx % safeFillers.length]!;
     const next = trimmed ? `${trimmed} ${word}` : word;
     const nextTokens = countCl100kTokens(next);
     if (nextTokens > opts.targetTokens + EQUAL_IRRELEVANT_TOKEN_TOLERANCE || nextTokens > opts.tokenBudget) {
@@ -240,6 +289,34 @@ export function buildEqualSizedIrrelevantContext(
     trimmed = next;
     actual = nextTokens;
     padIdx += 1;
+  }
+
+  // Record provenance strictly for records whose text actually appears in trimmed context
+  const chosenIds: string[] = [];
+  const chosenTimestamps: string[] = [];
+  if (usedPlainFirstRecord || (actual > 0 && segmentRecords.length > 0 && trimmed.length > 0)) {
+    if (usedPlainFirstRecord) {
+      const firstRec = pool[0]!;
+      chosenIds.push(firstRec.id);
+      chosenTimestamps.push(firstRec.timestamp);
+    } else {
+      let consumedWords = 0;
+      const trimmedWordCount = trimmed.trim().split(/\s+/).filter(Boolean).length;
+      for (let i = 0; i < segments.length && consumedWords < trimmedWordCount; i++) {
+        const rec = segmentRecords[i]!;
+        const segWords = segments[i]!.trim().split(/\s+/).filter(Boolean).length;
+        if (!chosenIds.includes(rec.id)) {
+          chosenIds.push(rec.id);
+          chosenTimestamps.push(rec.timestamp);
+        }
+        consumedWords += segWords;
+      }
+      if (chosenIds.length === 0) {
+        const firstRec = pool[0]!;
+        chosenIds.push(firstRec.id);
+        chosenTimestamps.push(firstRec.timestamp);
+      }
+    }
   }
 
   const result: EqualSizedIrrelevantResult = {
@@ -281,15 +358,41 @@ export function verifyEqualSizedIrrelevantContext(
       `Token count mismatch: recorded=${result.actual_tokens}, recounted=${recounted}`,
     );
   }
+  if (result.token_delta !== recounted - result.target_tokens) {
+    throw new TimeMachineTokenMatchError(
+      `Token delta mismatch: recorded=${result.token_delta}, expected=${recounted - result.target_tokens}`,
+    );
+  }
   if (recounted > opts.tokenBudget) {
     throw new TimeMachineTokenMatchError(
       `equal_sized_irrelevant_context tokens (${recounted}) exceed budget (${opts.tokenBudget})`,
     );
   }
-  if (result.target_tokens === 0 && recounted !== 0) {
-    throw new TimeMachineTokenMatchError(
-      `Expected exact 0 tokens when target_tokens === 0, got ${recounted}`,
-    );
+  if (result.target_tokens === 0) {
+    if (recounted !== 0) {
+      throw new TimeMachineTokenMatchError(
+        `Expected exact 0 tokens when target_tokens === 0, got ${recounted}`,
+      );
+    }
+    if (result.source_record_ids.length !== 0 || result.source_timestamps_utc.length !== 0) {
+      throw new TimeMachineTokenMatchError(
+        'Expected empty provenance arrays when target_tokens === 0',
+      );
+    }
+  } else {
+    if (recounted <= 0) {
+      throw new TimeMachineTokenMatchError(
+        `equal_sized_irrelevant_context emitted empty text for positive target_tokens=${result.target_tokens}`,
+      );
+    }
+    if (
+      result.source_record_ids.length === 0 ||
+      result.source_timestamps_utc.length !== result.source_record_ids.length
+    ) {
+      throw new TimeMachineTokenMatchError(
+        `equal_sized_irrelevant_context provenance mismatch: ids=${result.source_record_ids.length}, timestamps=${result.source_timestamps_utc.length}`,
+      );
+    }
   }
   const absDelta = Math.abs(recounted - result.target_tokens);
   if (absDelta > EQUAL_IRRELEVANT_TOKEN_TOLERANCE) {

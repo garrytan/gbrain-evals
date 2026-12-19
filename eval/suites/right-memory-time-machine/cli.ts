@@ -6,12 +6,12 @@
  *   bun eval/suites/right-memory-time-machine/cli.ts --selftest
  *   bun eval/suites/right-memory-time-machine/cli.ts verify-fixtures
  *   bun eval/suites/right-memory-time-machine/cli.ts prereg --split holdout_synthetic --out-dir /tmp/tm-prereg
- *   bun eval/suites/right-memory-time-machine/cli.ts run [--splits dev,validation] [--out-dir /tmp/tm-out]
+ *   bun eval/suites/right-memory-time-machine/cli.ts run [--splits dev,validation] [--prereg /tmp/tm-prereg/preregistration-manifest.json] [--out-dir /tmp/tm-out]
  *
  * Strictly keyless zero-spend synthetic mechanics verification. Out-of-repo write
  * guard reused read-only from eval/suites/warp-context-memory/mine-candidates.ts.
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { assertOutDirOutsideRepo } from '../warp-context-memory/mine-candidates.ts';
 import {
@@ -23,26 +23,42 @@ import {
 import { renderTimeMachineMarkdown, runTimeMachineSuite } from './harness.ts';
 import { runTimeMachineSelftest } from './selftest.ts';
 import { createPreRegistrationManifest } from './stats.ts';
-import { FOUR_ARMS, NESTED_HORIZONS_DAYS, TIME_MACHINE_SPLITS, type TimeMachineSplitId } from './types.ts';
+import {
+  FOUR_ARMS,
+  NESTED_HORIZONS_DAYS,
+  TIME_MACHINE_SPLITS,
+  type TimeMachinePreRegistrationManifest,
+  type TimeMachineSplitId,
+} from './types.ts';
 
 function argValue(flag: string): string | undefined {
   const idx = process.argv.indexOf(flag);
-  return idx >= 0 ? process.argv[idx + 1] : undefined;
+  if (idx < 0) return undefined;
+  const val = process.argv[idx + 1];
+  if (val === undefined || val.startsWith('--')) {
+    throw new Error(`Flag ${flag} requires a value`);
+  }
+  return val;
 }
 
 function parseSplits(raw?: string): TimeMachineSplitId[] {
-  if (!raw) return ['dev', 'validation'];
+  if (raw === undefined) return ['dev', 'validation'];
   const allowed = new Set<string>(TIME_MACHINE_SPLITS);
-  const parsed = raw
-    .split(',')
-    .map(s => s.trim())
-    .filter(Boolean);
-  for (const s of parsed) {
+  const parts = raw.split(',').map(s => s.trim());
+  if (parts.length === 0 || parts.some(p => p.length === 0)) {
+    throw new Error(`Invalid --splits value '${raw}'; expected non-empty comma-separated splits`);
+  }
+  const seen = new Set<string>();
+  for (const s of parts) {
     if (!allowed.has(s)) {
       throw new Error(`Unknown split '${s}'; expected one of ${TIME_MACHINE_SPLITS.join(', ')}`);
     }
+    if (seen.has(s)) {
+      throw new Error(`Duplicate split '${s}' in --splits`);
+    }
+    seen.add(s);
   }
-  return parsed as TimeMachineSplitId[];
+  return parts as TimeMachineSplitId[];
 }
 
 async function main(): Promise<void> {
@@ -79,6 +95,9 @@ async function main(): Promise<void> {
 
   if (cmd === 'prereg') {
     const splits = parseSplits(argValue('--split') ?? 'holdout_synthetic');
+    if (splits.length !== 1) {
+      throw new Error(`prereg --split expects a single target split, got ${splits.join(', ')}`);
+    }
     const targetSplit = splits[0]!;
     const tasks = generateTimeMachineFixtures({ splits: [targetSplit] });
     for (const t of tasks) verifyNestedHorizons(t);
@@ -108,19 +127,15 @@ async function main(): Promise<void> {
   if (cmd === 'run') {
     const splits = parseSplits(argValue('--splits'));
     const tasks = generateTimeMachineFixtures({ splits });
-    const manifest = splits.includes('holdout_synthetic')
-      ? createPreRegistrationManifest({
-          target_split: 'holdout_synthetic',
-          arms: FOUR_ARMS,
-          horizons_days: NESTED_HORIZONS_DAYS,
-          cohorts: [...new Set(tasks.map(t => t.task_class))],
-          baseline_arm: 'incumbent_production_retrieval',
-          treatment_arm: 'proposed_selection',
-          baseline_discordance: 0.35,
-          minimum_useful_effect: 0.2,
-          fixture_bundle_sha256: computeFixtureBundleSha256(tasks),
-        })
-      : undefined;
+    const preregPath = argValue('--prereg');
+    let manifest: TimeMachinePreRegistrationManifest | undefined;
+    if (preregPath) {
+      manifest = JSON.parse(readFileSync(preregPath, 'utf8')) as TimeMachinePreRegistrationManifest;
+    } else if (splits.includes('holdout_synthetic')) {
+      throw new Error(
+        'Cannot run holdout_synthetic without an externally sealed --prereg <manifest.json> file',
+      );
+    }
 
     const report = await runTimeMachineSuite({
       splits,

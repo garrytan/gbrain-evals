@@ -23,7 +23,10 @@ bun eval/suites/right-memory-time-machine/cli.ts --selftest
 # Verify nested 30/90/180d and project/person/time split invariants
 bun eval/suites/right-memory-time-machine/cli.ts verify-fixtures
 
-# Run keyless dry run on dev and validation splits
+# Seal pre-registration manifest before opening holdout_synthetic
+bun eval/suites/right-memory-time-machine/cli.ts prereg --split holdout_synthetic --out-dir /tmp/right-memory-prereg
+
+# Run keyless dry run on dev and validation splits (pass --prereg <manifest.json> for holdout_synthetic)
 bun eval/suites/right-memory-time-machine/cli.ts run --splits dev,validation --out-dir /tmp/right-memory-tm
 
 # Run unit and PGLite integration tests
