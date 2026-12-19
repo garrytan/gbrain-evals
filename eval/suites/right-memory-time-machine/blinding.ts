@@ -111,16 +111,16 @@ export function scanTimeMachineBlindPacket(
   for (const [field, value] of fields) {
     for (const token of allForbidden) {
       if (!token) continue;
-      const escaped = token.replace(/[.*+?^$()|[\]\\]/g, '\\$&');
-      const re = new RegExp(`(?:^|[^a-z0-9_])${escaped}(?=$|[^a-z0-9_])`, 'i');
+      const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'i');
       if (re.test(value)) {
         violations.push(`${field}:leaked_token:${token}`);
       }
     }
-    if (/\btm-(?:dev|val|hold)-\d{2,}\b/i.test(value)) {
+    if (/(?:^|[^a-z0-9])tm-(?:dev|val|hold)-\d{2,}(?=$|[^a-z0-9])/i.test(value)) {
       violations.push(`${field}:leaked_raw_task_id`);
     }
-    if (/(?:^|[^a-z0-9_])split\s*[:=]\s*["']?(?:dev|validation|holdout_synthetic)(?=$|[^a-z0-9_])/i.test(value)) {
+    if (/(?:^|[^a-z0-9])split\s*[:=]\s*["']?(?:dev|validation|holdout_synthetic)(?=$|[^a-z0-9])/i.test(value)) {
       violations.push(`${field}:leaked_split_label`);
     }
   }

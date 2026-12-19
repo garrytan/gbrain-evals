@@ -31,14 +31,45 @@ import {
   type TimeMachineSplitId,
 } from './types.ts';
 
-function argValue(flag: string): string | undefined {
-  const idx = process.argv.indexOf(flag);
-  if (idx < 0) return undefined;
-  const val = process.argv[idx + 1];
-  if (val === undefined || val.startsWith('--')) {
-    throw new Error(`Flag ${flag} requires a value`);
+function parseCliFlags(
+  args: readonly string[],
+  allowedFlags: readonly string[],
+): Record<string, string> {
+  const allowed = new Set(allowedFlags);
+  const out: Record<string, string> = {};
+  for (let i = 0; i < args.length; i++) {
+    const token = args[i]!;
+    if (!token.startsWith('--')) {
+      throw new Error(`Unexpected positional argument '${token}'`);
+    }
+    let flag: string;
+    let value: string | undefined;
+    const eqIdx = token.indexOf('=');
+    if (eqIdx >= 0) {
+      flag = token.slice(0, eqIdx);
+      value = token.slice(eqIdx + 1);
+    } else {
+      flag = token;
+      value = args[i + 1];
+      if (value === undefined || value.startsWith('--')) {
+        throw new Error(`Flag ${flag} requires a value`);
+      }
+      i += 1;
+    }
+    if (!allowed.has(flag)) {
+      throw new Error(
+        `Unknown flag '${flag}' (allowed: ${allowedFlags.length > 0 ? allowedFlags.join(', ') : 'none'})`,
+      );
+    }
+    if (flag in out) {
+      throw new Error(`Duplicate flag '${flag}'`);
+    }
+    if (!value) {
+      throw new Error(`Flag ${flag} requires a non-empty value`);
+    }
+    out[flag] = value;
   }
-  return val;
+  return out;
 }
 
 function parseSplits(raw?: string): TimeMachineSplitId[] {
@@ -63,9 +94,11 @@ function parseSplits(raw?: string): TimeMachineSplitId[] {
 
 async function main(): Promise<void> {
   const cmd = process.argv[2] ?? '--help';
+  const restArgs = process.argv.slice(3);
   const repoRoot = resolve(import.meta.dir, '../../..');
 
   if (cmd === '--selftest' || cmd === 'selftest') {
+    parseCliFlags(restArgs, []);
     const report = await runTimeMachineSelftest();
     console.log(JSON.stringify(report, null, 2));
     if (!report.all_passed) process.exit(1);
@@ -73,6 +106,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'verify-fixtures') {
+    parseCliFlags(restArgs, []);
     const tasks = generateTimeMachineFixtures();
     for (const t of tasks) verifyNestedHorizons(t);
     verifySplitHygiene(tasks);
@@ -94,7 +128,8 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'prereg') {
-    const splits = parseSplits(argValue('--split') ?? 'holdout_synthetic');
+    const flags = parseCliFlags(restArgs, ['--split', '--discordance', '--mde', '--deff', '--out-dir']);
+    const splits = parseSplits(flags['--split'] ?? 'holdout_synthetic');
     if (splits.length !== 1) {
       throw new Error(`prereg --split expects a single target split, got ${splits.join(', ')}`);
     }
@@ -109,12 +144,12 @@ async function main(): Promise<void> {
       cohorts: [...new Set(tasks.map(t => t.task_class))],
       baseline_arm: 'incumbent_production_retrieval',
       treatment_arm: 'proposed_selection',
-      baseline_discordance: Number(argValue('--discordance') ?? '0.35'),
-      minimum_useful_effect: Number(argValue('--mde') ?? '0.2'),
-      design_effect: Number(argValue('--deff') ?? '1'),
+      baseline_discordance: Number(flags['--discordance'] ?? '0.35'),
+      minimum_useful_effect: Number(flags['--mde'] ?? '0.2'),
+      design_effect: Number(flags['--deff'] ?? '1'),
       fixture_bundle_sha256: computeFixtureBundleSha256(tasks),
     });
-    const outDir = argValue('--out-dir');
+    const outDir = flags['--out-dir'];
     if (outDir) {
       const safeOut = assertOutDirOutsideRepo(outDir, repoRoot);
       mkdirSync(safeOut, { recursive: true });
@@ -125,12 +160,17 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'run') {
-    const splits = parseSplits(argValue('--splits'));
+    const flags = parseCliFlags(restArgs, ['--splits', '--prereg', '--out-dir']);
+    const splits = parseSplits(flags['--splits']);
     const tasks = generateTimeMachineFixtures({ splits });
-    const preregPath = argValue('--prereg');
+    const preregPath = flags['--prereg'];
     let manifest: TimeMachinePreRegistrationManifest | undefined;
-    if (preregPath) {
-      manifest = JSON.parse(readFileSync(preregPath, 'utf8')) as TimeMachinePreRegistrationManifest;
+    if (preregPath !== undefined) {
+      const parsed: unknown = JSON.parse(readFileSync(preregPath, 'utf8'));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error(`Invalid --prereg manifest at ${preregPath}: expected a non-null JSON object`);
+      }
+      manifest = parsed as TimeMachinePreRegistrationManifest;
     } else if (splits.includes('holdout_synthetic')) {
       throw new Error(
         'Cannot run holdout_synthetic without an externally sealed --prereg <manifest.json> file',
@@ -143,7 +183,7 @@ async function main(): Promise<void> {
       preregistrationManifest: manifest,
     });
 
-    const outDir = argValue('--out-dir');
+    const outDir = flags['--out-dir'];
     if (outDir) {
       const safeOut = assertOutDirOutsideRepo(outDir, repoRoot);
       mkdirSync(safeOut, { recursive: true });

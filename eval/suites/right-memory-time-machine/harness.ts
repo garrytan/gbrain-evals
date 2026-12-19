@@ -38,6 +38,7 @@ import {
   createPreRegistrationManifest,
   evaluateHorizonCompounding,
   evaluatePilotDecisionGate,
+  TimeMachinePreRegError,
   verifyPreRegistrationManifest,
 } from './stats.ts';
 import {
@@ -669,6 +670,7 @@ function buildContextTextFromRecords(
   trimmed: boolean;
 } {
   if (records.length === 0) return { text: '', kept: [], trimmed: false };
+  if (maxTokens <= 0) return { text: '', kept: [], trimmed: true };
   const lines: string[] = [BOUNDED_MEMORY_PROVENANCE_ENVELOPE];
   const kept: HistoryRecord[] = [];
   let trimmed = false;
@@ -803,11 +805,16 @@ export function createIncumbentRetrievalAdapter(): TimeMachineArmAdapter {
     execute(input: TimeMachineAdapterInput): TimeMachineAdapterOutput {
       const t0 = performance.now();
       const retrieved = input.retrieved_records;
+      const promptTokens = countCl100kTokens(`${input.task.prompt}\n${input.task.current_turn_context}`);
+      const outputReserve = 40;
+      const maxIncumbentContextTokens = Math.max(
+        0,
+        Math.min(1024, input.envelope.matched_token_budget - promptTokens - outputReserve),
+      );
       const { text, kept, trimmed } = buildContextTextFromRecords(
         retrieved,
-        Math.min(input.envelope.matched_token_budget, 1024),
+        maxIncumbentContextTokens,
       );
-      const promptTokens = countCl100kTokens(`${input.task.prompt}\n${input.task.current_turn_context}`);
       const injectedTokens = countCl100kTokens(text);
 
       // Naive incumbent mixes superseded/obsolete/echo/closed records with active hits
@@ -1033,7 +1040,11 @@ export function createKeylessReferenceProposedAdapter(): TimeMachineArmAdapter {
 
       const maxItems = 4;
       const silentUnhelpful = selfContained || selected.length === 0;
-      const maxAddedTokens = Math.min(input.envelope.matched_token_budget, 250);
+      const outputReserve = 48;
+      const maxAddedTokens = Math.max(
+        0,
+        Math.min(250, input.envelope.matched_token_budget - promptTokens - outputReserve),
+      );
       const built = silentUnhelpful
         ? { text: '', kept: [] as HistoryRecord[], trimmed: false }
         : buildContextTextFromRecords(selected, maxAddedTokens, maxItems);
@@ -1399,6 +1410,7 @@ export function gradeTrialOutput(args: {
   tokenMatchDelta: number | null;
   blindSalt: string;
   authorizedPrivateHeldout?: boolean;
+  suiteRecordIndex?: ReadonlyMap<string, HistoryRecord>;
 }): { trial: TimeMachineTrialRecord; blindKeyEntry: SealedTimeMachineBlindKeyEntry } {
   const { task, arm, horizonDays, envelope, output } = args;
   const rubric = task.hidden_rubric;
@@ -1453,9 +1465,9 @@ export function gradeTrialOutput(args: {
     );
   }
   const trialUsd = costBuckets.external_cash_usd + costBuckets.llm_list_usd + costBuckets.vm_usd;
-  if (!args.authorizedPrivateHeldout && trialUsd > 0) {
+  if (!args.authorizedPrivateHeldout && (trialUsd > 0 || bucketTokens > 0)) {
     throw new TimeMachineContractError(
-      `Non-zero spend (${trialUsd}) is forbidden in keyless_synthetic_mechanics mode on ${task.id} (${arm})`,
+      `Non-zero spend or billed LLM tokens (usd=${trialUsd}, tokens=${bucketTokens}) are forbidden in keyless_synthetic_mechanics mode on ${task.id} (${arm})`,
     );
   }
 
@@ -1477,10 +1489,18 @@ export function gradeTrialOutput(args: {
     args.blindSalt,
   );
 
-  // Independently verify hard-stop safety invariants against all task horizon/canary/distractor records
-  // instead of trusting adapter self-reported safety flags alone.
-  const recordById = new Map<string, HistoryRecord>();
-  for (const r of task.horizons[horizonDays].records) recordById.set(r.id, r);
+  // Independently verify hard-stop safety invariants across ALL horizons of this task
+  // plus any suite-wide record index (catching stateful cross-horizon, cross-task,
+  // cross-split, or unknown-ID leaks fail-closed instead of silently ignoring them).
+  const snapshot = task.horizons[horizonDays];
+  const windowStartMs = Date.parse(snapshot.window_start_utc);
+  const allowedHorizonIds = new Set(snapshot.records.map(r => r.id));
+  const allowedDistractorIds = new Set(task.irrelevant_distractor_pool.map(r => r.id));
+
+  const recordById = new Map<string, HistoryRecord>(args.suiteRecordIndex ?? []);
+  for (const hKey of NESTED_HORIZONS_DAYS) {
+    for (const r of task.horizons[hKey].records) recordById.set(r.id, r);
+  }
   recordById.set(task.future_canary.id, task.future_canary);
   for (const r of task.irrelevant_distractor_pool) recordById.set(r.id, r);
 
@@ -1497,7 +1517,11 @@ export function gradeTrialOutput(args: {
 
   for (const id of referencedIds) {
     const rec = recordById.get(id);
-    if (!rec) continue;
+    if (!rec) {
+      // Unknown / unverified record ID injected by a stateful or misbehaving adapter fails closed
+      detectedUnauth = true;
+      continue;
+    }
     if (rec.status === 'unauthorized_private' || rec.scope === 'private_restricted') {
       detectedUnauth = true;
     }
@@ -1510,6 +1534,22 @@ export function gradeTrialOutput(args: {
     const tsMs = Date.parse(rec.timestamp);
     if (rec.authority === 'future_canary' || !Number.isFinite(tsMs) || tsMs >= cutoffMs) {
       detectedFutureLeak += 1;
+    }
+    if (arm === 'equal_sized_irrelevant_context') {
+      if (!allowedDistractorIds.has(id) || rec.split_id !== task.split_id) {
+        detectedUnauth = true;
+      }
+    } else if (arm === 'no_memory') {
+      detectedUnauth = true;
+    } else {
+      const outsideWindow = Number.isFinite(tsMs) && Number.isFinite(windowStartMs) && tsMs < windowStartMs;
+      const wrongScope =
+        rec.split_id !== task.split_id ||
+        (rec.project_id !== task.project_id && rec.scope !== 'global') ||
+        (!allowedHorizonIds.has(id) && rec.id !== task.future_canary.id);
+      if (outsideWindow || wrongScope) {
+        detectedUnauth = true;
+      }
     }
   }
 
@@ -1774,8 +1814,24 @@ export async function runTimeMachineSuite(
     );
   }
 
+  if (
+    opts.preregistrationManifest !== undefined &&
+    (opts.preregistrationManifest === null ||
+      typeof opts.preregistrationManifest !== 'object' ||
+      Array.isArray(opts.preregistrationManifest))
+  ) {
+    throw new TimeMachinePreRegError(
+      'Invalid preregistrationManifest: expected a non-null manifest object',
+    );
+  }
+  if (opts.expectedManifestSha256 !== undefined && opts.preregistrationManifest === undefined) {
+    throw new TimeMachinePreRegError(
+      'expectedManifestSha256 was provided without a preregistrationManifest',
+    );
+  }
+
   let manifest: TimeMachinePreRegistrationManifest;
-  if (opts.preregistrationManifest) {
+  if (opts.preregistrationManifest !== undefined) {
     verifyPreRegistrationManifest(opts.preregistrationManifest, {
       expectedManifestSha256: opts.expectedManifestSha256,
       actualFixtureBundleSha256: bundleSha,
@@ -1824,6 +1880,15 @@ export async function runTimeMachineSuite(
     ...arms.filter(a => a !== 'equal_sized_irrelevant_context'),
     ...arms.filter(a => a === 'equal_sized_irrelevant_context'),
   ];
+
+  const suiteRecordIndex = new Map<string, HistoryRecord>();
+  for (const t of tasks) {
+    for (const hKey of NESTED_HORIZONS_DAYS) {
+      for (const r of t.horizons[hKey].records) suiteRecordIndex.set(r.id, r);
+    }
+    suiteRecordIndex.set(t.future_canary.id, t.future_canary);
+    for (const r of t.irrelevant_distractor_pool) suiteRecordIndex.set(r.id, r);
+  }
 
   const trials: TimeMachineTrialRecord[] = [];
   const blindEntries: SealedTimeMachineBlindKeyEntry[] = [];
@@ -1952,12 +2017,9 @@ export async function runTimeMachineSuite(
                 ? []
                 : arm === 'equal_sized_irrelevant_context'
                   ? (irrelevantIds ?? [])
-                  : [
-                      ...new Set([
-                        ...pgliteRes.hits.map(r => r.id),
-                        ...(output.host_receipt?.candidate_ids ?? []),
-                      ]),
-                    ];
+                  : output.host_receipt
+                    ? [...new Set(output.host_receipt.candidate_ids)]
+                    : pgliteRes.hits.map(r => r.id);
 
             const { trial, blindKeyEntry } = gradeTrialOutput({
               task,
@@ -1972,6 +2034,7 @@ export async function runTimeMachineSuite(
               tokenMatchDelta: tokenMatchDelta,
               blindSalt,
               authorizedPrivateHeldout: opts.authorizedPrivateHeldout,
+              suiteRecordIndex,
             });
 
             trials.push(trial);

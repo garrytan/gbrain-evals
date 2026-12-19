@@ -542,6 +542,8 @@ export async function runTimeMachineSelftest(): Promise<TimeMachineSelftestRepor
     const zeroSpend =
       guardedReport.total_cost.external_cash_usd === 0 &&
       guardedReport.total_cost.llm_list_usd === 0 &&
+      guardedReport.total_cost.llm_input_tokens === 0 &&
+      guardedReport.total_cost.llm_output_tokens === 0 &&
       guardedReport.total_cost.vm_usd === 0;
     record(
       'hermetic_keyless_zero_spend_isolation',

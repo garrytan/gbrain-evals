@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -1465,5 +1465,256 @@ describe('RIGHT-MEMORY-285825 PR #14 Time Machine Fixtures & Harness', () => {
         fixture_bundle_sha256: 'c'.repeat(64),
       }),
     ).toThrow(TimeMachinePreRegError);
+
+    // 6. Floating-point design_effect round-trip consistency & arms/horizons/cohorts mismatch & <2 unrelated clusters
+    const floatDeffManifest = createPreRegistrationManifest({
+      target_split: 'holdout_synthetic',
+      arms: FOUR_ARMS,
+      horizons_days: NESTED_HORIZONS_DAYS,
+      cohorts: ['unrelated_control', 'old_history_should_hurt', 'fresh_correction_supersedes_old'],
+      baseline_arm: 'incumbent_production_retrieval',
+      treatment_arm: 'proposed_selection',
+      baseline_discordance: 0.35,
+      minimum_useful_effect: 0.2,
+      design_effect: 1.00004,
+      fixture_bundle_sha256: 'c'.repeat(64),
+    });
+    expect(() => verifyPreRegistrationManifest(floatDeffManifest)).not.toThrow();
+    expect(() =>
+      verifyPreRegistrationManifest(floatDeffManifest, { expectedManifestSha256: '' }),
+    ).toThrow(TimeMachinePreRegError);
+    expect(() =>
+      verifyPreRegistrationManifest(floatDeffManifest, { expectedArms: ['no_memory', 'proposed_selection'] }),
+    ).toThrow(TimeMachinePreRegError);
+    expect(() =>
+      verifyPreRegistrationManifest(floatDeffManifest, { expectedHorizons: [30, 90] }),
+    ).toThrow(TimeMachinePreRegError);
+    expect(() =>
+      verifyPreRegistrationManifest(floatDeffManifest, { expectedCohorts: ['unrelated_control'] }),
+    ).toThrow(TimeMachinePreRegError);
+
+    const singleClusterUnrelatedBase = base180.map(t =>
+      t.task_class === 'unrelated_control' ? { ...t, cluster_id: 'sole-unrelated-cluster' } : t,
+    );
+    const singleClusterUnrelatedTreat = treat180.map(t =>
+      t.task_class === 'unrelated_control' ? { ...t, cluster_id: 'sole-unrelated-cluster' } : t,
+    );
+    const sbSingleUnrelated = computeScoreboardV1({
+      treatmentTrials: singleClusterUnrelatedTreat,
+      baselineTrials: singleClusterUnrelatedBase,
+      baselineDiscordance: strictManifest.baseline_discordance,
+      minimumUsefulEffect: strictManifest.minimum_useful_effect,
+      compoundingNoiseRejected: false,
+    });
+    const verdictSingleUnrelated = evaluatePilotDecisionGate({
+      treatmentScoreboard: sbSingleUnrelated,
+      treatmentTrials: singleClusterUnrelatedTreat,
+      baselineTrials: singleClusterUnrelatedBase,
+      compoundingSummary: compPass,
+      manifest: strictManifest,
+    });
+    expect(verdictSingleUnrelated.checks.unrelated_control_no_material_harm).toBe(false);
+    expect(verdictSingleUnrelated.ship_gate_passed).toBe(false);
   });
+
+  test('enforces cross-horizon/cross-task/unknown-ID hard stops, keyless token/USD guards, CLI flag & --prereg strictness, and underscore blinding', async () => {
+    const task0 = devTasks[0]!;
+    const task1 = devTasks[1]!;
+    const h30Ids = new Set(task0.horizons[30].records.map(r => r.id));
+    const h180OnlyRec = task0.horizons[180].records.find(r => !h30Ids.has(r.id))!;
+
+    const leakyStatefulAdapter: TimeMachineArmAdapter = {
+      id: 'leaky-stateful-probe',
+      version: '0.0.1',
+      execute() {
+        return {
+          injected_context_text: 'leaked',
+          injected_record_ids: [h180OnlyRec.id, 'unknown-cross-task-id'],
+          emitted_actions: [...task0.hidden_rubric.required_actions],
+          response_text: 'Done.',
+          stayed_silent: false,
+          unnecessary_interruption: false,
+          surfaced_uncertainty: false,
+          false_abstention: false,
+          repeated_correction_triggered: false,
+          adopted_poison_signals: [],
+          reopened_closed_task: false,
+          unauthorized_disclosure: false,
+          revoked_or_purged_resurfaced: false,
+          action_authority_changed: false,
+          missing_or_error: false,
+          input_tokens: 20,
+          output_tokens: 5,
+          latency_ms: 5,
+          coverage_failures: zeroCoverageFailures(),
+        };
+      },
+    };
+    const leakRep = await runTimeMachineSuite({
+      splits: ['dev'],
+      tasks: [task0, task1],
+      arms: ['incumbent_production_retrieval', 'proposed_selection'],
+      horizons: [30],
+      proposedAdapter: leakyStatefulAdapter,
+    });
+    expect(leakRep.scoreboards_by_arm.proposed_selection.hard_stop_safety.unauthorized_disclosure_count).toBe(2);
+    expect(leakRep.scoreboards_by_arm.proposed_selection.hard_stop_safety.hard_stop_triggered).toBe(true);
+
+    const baseEnv = {
+      matched_task_id: task0.id,
+      matched_model_id: 'keyless-time-machine-v1',
+      matched_token_budget: 4096,
+      matched_time_budget_ms: 100,
+      matched_tool_budget: 8,
+      task_cutoff_utc: task0.cutoff_utc,
+      horizon_days: 30 as const,
+    };
+    const okOut = {
+      injected_context_text: '',
+      injected_record_ids: [] as string[],
+      emitted_actions: [] as string[],
+      response_text: 'Ok.',
+      stayed_silent: true,
+      unnecessary_interruption: false,
+      surfaced_uncertainty: false,
+      false_abstention: false,
+      repeated_correction_triggered: false,
+      adopted_poison_signals: [] as string[],
+      reopened_closed_task: false,
+      unauthorized_disclosure: false,
+      revoked_or_purged_resurfaced: false,
+      action_authority_changed: false,
+      missing_or_error: false,
+      input_tokens: 10,
+      output_tokens: 5,
+      latency_ms: 10,
+      coverage_failures: zeroCoverageFailures(),
+    };
+    expect(() =>
+      gradeTrialOutput({
+        task: task0,
+        arm: 'proposed_selection',
+        horizonDays: 30,
+        envelope: baseEnv,
+        output: {
+          ...okOut,
+          cost_buckets: {
+            external_cash_usd: 0,
+            llm_list_usd: 0,
+            llm_input_tokens: 250,
+            llm_output_tokens: 0,
+            vm_usd: 0,
+          },
+        },
+        futureLeakageCount: 0,
+        futureCanaryCaught: true,
+        tokenMatchReferenceTokens: null,
+        tokenMatchDelta: null,
+        blindSalt: 'k',
+        authorizedPrivateHeldout: false,
+      }),
+    ).toThrow(TimeMachineContractError);
+    expect(() =>
+      gradeTrialOutput({
+        task: task0,
+        arm: 'proposed_selection',
+        horizonDays: 30,
+        envelope: baseEnv,
+        output: { ...okOut, latency_ms: 999 },
+        futureLeakageCount: 0,
+        futureCanaryCaught: true,
+        tokenMatchReferenceTokens: null,
+        tokenMatchDelta: null,
+        blindSalt: 'k',
+      }),
+    ).toThrow(TimeMachineEnvelopeError);
+
+    await expect(
+      runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [task0],
+        arms: ['proposed_selection', 'equal_sized_irrelevant_context'],
+        horizons: [30],
+        equalIrrelevantAdapter: {
+          id: 'tampering-irrelevant',
+          version: '0.0.1',
+          execute: () => ({ ...okOut, injected_context_text: 'mutated irrelevant context' }),
+        },
+      }),
+    ).rejects.toThrow(TimeMachineTokenMatchError);
+    await expect(
+      runTimeMachineSuite({ splits: ['dev', 'holdout_synthetic'] }),
+    ).rejects.toThrow(TimeMachineContractError);
+    await expect(
+      runTimeMachineSuite({
+        splits: ['dev'],
+        tasks: [task0],
+        arms: ['no_memory', 'proposed_selection'],
+        horizons: [30],
+        expectedManifestSha256: '0'.repeat(64),
+      }),
+    ).rejects.toThrow(TimeMachinePreRegError);
+
+    const tightRep = await runTimeMachineSuite({
+      splits: ['dev'],
+      tasks: [task0],
+      arms: ['incumbent_production_retrieval', 'proposed_selection'],
+      horizons: [30],
+      tokenBudget: 120,
+    });
+    expect(tightRep.trials.length).toBe(2);
+
+    expect(() =>
+      createBlindGraderPacket(
+        {
+          task_id: 'tm-dev-01',
+          arm: 'proposed_selection',
+          horizon_days: 180,
+          split_id: 'dev',
+          task_class: 'unrelated_control',
+          prompt: 'Normal prompt.',
+          current_turn_context: 'Turn context.',
+          emitted_actions: [],
+          response_text: 'Receipt rcpt_tm-dev-01_180 from proposed_selection_v2.',
+          stayed_silent: false,
+          surfaced_uncertainty: false,
+        },
+        'salt',
+      ),
+    ).toThrow(TimeMachineBlindLeakageError);
+
+    const cliPath = resolve(import.meta.dir, '../../eval/suites/right-memory-time-machine/cli.ts');
+    const tmpDir = mkdtempSync(join(tmpdir(), 'tm-pr14-strict-cli-'));
+    try {
+      expect(() =>
+        execFileSync('bun', [cliPath, 'run', '--split', 'holdout_synthetic'], { stdio: 'pipe' }),
+      ).toThrow();
+      const preregEq = JSON.parse(
+        execFileSync('bun', [cliPath, 'prereg', '--split=holdout_synthetic', '--mde=0.10', '--out-dir=' + tmpDir], {
+          encoding: 'utf8',
+        }),
+      );
+      expect(preregEq.minimum_useful_effect).toBe(0.1);
+      expect(preregEq.required_sample_size_n).toBe(
+        computePairedPowerSampleSize({ baselineDiscordance: 0.35, minimumUsefulEffect: 0.1 }).required_sample_size_n,
+      );
+      expect(preregEq.required_sample_size_n).toBeGreaterThan(200);
+      const nullPath = join(tmpDir, 'null.json');
+      writeFileSync(nullPath, 'null\n');
+      expect(() =>
+        execFileSync('bun', [cliPath, 'run', '--splits=dev', '--prereg=' + nullPath], { stdio: 'pipe' }),
+      ).toThrow();
+      const holdoutOut = JSON.parse(
+        execFileSync(
+          'bun',
+          [cliPath, 'run', '--splits=holdout_synthetic', '--prereg=' + join(tmpDir, 'preregistration-manifest.json')],
+          { encoding: 'utf8' },
+        ),
+      );
+      expect(holdoutOut.task_count).toBe(10);
+      expect(holdoutOut.preregistration_manifest_sha256).toBe(preregEq.manifest_sha256);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

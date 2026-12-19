@@ -158,19 +158,30 @@ export function computePairedPowerSampleSize(input: PairedPowerInput): PairedPow
     return invalid(`minimumUsefulEffect (${String(mde)}) must be in (0, baselineDiscordance=${String(d)}]`);
   }
 
+  // Canonicalize persisted parameter precision before computing ceil() sample size so
+  // createPreRegistrationManifest -> verifyPreRegistrationManifest is always round-trip exact.
+  const dCanon = Number(d.toFixed(6));
+  const mdeCanon = Number(mde.toFixed(6));
+  const deffCanon = Number(deff.toFixed(4));
+  if (dCanon <= 0 || dCanon > 1 || mdeCanon <= 0 || mdeCanon > dCanon || deffCanon < 1) {
+    return invalid(
+      `Canonicalized power inputs out of range (d=${dCanon}, mde=${mdeCanon}, deff=${deffCanon})`,
+    );
+  }
+
   const zAlpha = inverseNormalCdf(1 - alpha / 2);
   const zBeta = inverseNormalCdf(power);
-  const v0 = d;
-  const v1 = Math.max(0, d - mde * mde);
+  const v0 = dCanon;
+  const v1 = Math.max(0, dCanon - mdeCanon * mdeCanon);
   const numerator = zAlpha * Math.sqrt(v0) + zBeta * Math.sqrt(v1);
-  const nIid = Math.ceil((numerator / mde) ** 2);
-  const required = Math.ceil(nIid * deff);
+  const nIid = Math.ceil((numerator / mdeCanon) ** 2);
+  const required = Math.ceil(nIid * deffCanon);
 
   return {
     valid: true,
-    baseline_discordance: Number(d.toFixed(6)),
-    minimum_useful_effect: Number(mde.toFixed(6)),
-    design_effect: Number(deff.toFixed(4)),
+    baseline_discordance: dCanon,
+    minimum_useful_effect: mdeCanon,
+    design_effect: deffCanon,
     alpha_two_sided: alpha,
     target_power: power,
     z_alpha: Number(zAlpha.toFixed(6)),
@@ -352,6 +363,9 @@ export function verifyPreRegistrationManifest(
     expectedCohorts?: readonly TimeMachineTaskClass[];
   } = {},
 ): void {
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new TimeMachinePreRegError('Pre-registration manifest must be a non-null JSON object');
+  }
   const { manifest_sha256, ...payload } = manifest;
   if (payload.schema !== TIME_MACHINE_PREREG_SCHEMA) {
     throw new TimeMachinePreRegError(`Unexpected pre-registration schema: ${String(payload.schema)}`);
@@ -368,32 +382,32 @@ export function verifyPreRegistrationManifest(
       `Pre-registration manifest SHA-256 tamper detected: recorded=${manifest_sha256}, recomputed=${recomputed}`,
     );
   }
-  if (opts.expectedManifestSha256 && opts.expectedManifestSha256 !== manifest_sha256) {
+  if (opts.expectedManifestSha256 !== undefined && opts.expectedManifestSha256 !== manifest_sha256) {
     throw new TimeMachinePreRegError(
       `Sealed pre-registration digest mismatch: expected=${opts.expectedManifestSha256}, got=${manifest_sha256}`,
     );
   }
-  if (opts.actualFixtureBundleSha256 && opts.actualFixtureBundleSha256 !== payload.fixture_bundle_sha256) {
+  if (opts.actualFixtureBundleSha256 !== undefined && opts.actualFixtureBundleSha256 !== payload.fixture_bundle_sha256) {
     throw new TimeMachinePreRegError(
       `Holdout fixture bundle SHA-256 mismatch vs pre-registration: prereg=${payload.fixture_bundle_sha256}, actual=${opts.actualFixtureBundleSha256}`,
     );
   }
-  if (opts.expectedTargetSplit && opts.expectedTargetSplit !== payload.target_split) {
+  if (opts.expectedTargetSplit !== undefined && opts.expectedTargetSplit !== payload.target_split) {
     throw new TimeMachinePreRegError(
       `Pre-registration target_split mismatch: expected=${opts.expectedTargetSplit}, manifest=${payload.target_split}`,
     );
   }
-  if (opts.expectedArms && !sameSet(opts.expectedArms, payload.arms)) {
+  if (opts.expectedArms !== undefined && !sameSet(opts.expectedArms, payload.arms)) {
     throw new TimeMachinePreRegError(
       `Pre-registration arms mismatch: expected=[${opts.expectedArms.join(', ')}], manifest=[${payload.arms.join(', ')}]`,
     );
   }
-  if (opts.expectedHorizons && !sameSet(opts.expectedHorizons, payload.horizons_days)) {
+  if (opts.expectedHorizons !== undefined && !sameSet(opts.expectedHorizons, payload.horizons_days)) {
     throw new TimeMachinePreRegError(
       `Pre-registration horizons_days mismatch: expected=[${opts.expectedHorizons.join(', ')}], manifest=[${payload.horizons_days.join(', ')}]`,
     );
   }
-  if (opts.expectedCohorts && !sameSet(opts.expectedCohorts, payload.cohorts)) {
+  if (opts.expectedCohorts !== undefined && !sameSet(opts.expectedCohorts, payload.cohorts)) {
     throw new TimeMachinePreRegError(
       `Pre-registration cohorts mismatch: expected=[${opts.expectedCohorts.join(', ')}], manifest=[${payload.cohorts.join(', ')}]`,
     );

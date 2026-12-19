@@ -265,6 +265,10 @@ export function buildEqualSizedIrrelevantContext(
     usedPlainFirstRecord = actual > 0;
   }
 
+  // Capture base word count BEFORE neutral filler padding so appended filler words
+  // never falsely attribute an unincluded subsequent distractor record.
+  const baseWordCount = trimmed ? trimmed.trim().split(/\s+/).filter(Boolean).length : 0;
+
   // Close any remaining gap (> 2 tokens or empty context for targetTokens > 0)
   // using only neutral 1-token fillers verified disjoint from forbiddenTerms.
   const safeFillers = NEUTRAL_ONE_TOKEN_FILLERS.filter(
@@ -301,8 +305,7 @@ export function buildEqualSizedIrrelevantContext(
       chosenTimestamps.push(firstRec.timestamp);
     } else {
       let consumedWords = 0;
-      const trimmedWordCount = trimmed.trim().split(/\s+/).filter(Boolean).length;
-      for (let i = 0; i < segments.length && consumedWords < trimmedWordCount; i++) {
+      for (let i = 0; i < segments.length && consumedWords < baseWordCount; i++) {
         const rec = segmentRecords[i]!;
         const segWords = segments[i]!.trim().split(/\s+/).filter(Boolean).length;
         if (!chosenIds.includes(rec.id)) {
