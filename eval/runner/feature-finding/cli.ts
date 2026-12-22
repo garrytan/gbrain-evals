@@ -9,7 +9,7 @@
 
 import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
-import { isPlainFileOrMissing, pendingQueueFile } from '../receipt.ts';
+import { pendingQueueFile } from '../receipt.ts';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
@@ -39,7 +39,7 @@ const REFUSALS = [
 
 /** True only for a plain file holding an inventory from this command, so --out never replaces anything else. */
 function isOwnInventory(path: string): boolean {
-  if (!isPlainFileOrMissing(path)) return false;
+  if (!lstatSync(path).isFile()) return false;
   try {
     const prev = JSON.parse(readFileSync(path, 'utf8')) as Partial<RepoBackfillInventory> | null;
     return prev?.schema_version === '1.0.0' && prev.suite === 'gbrain-evals' && Boolean(prev.backfill_summary) && Array.isArray(prev.studies);

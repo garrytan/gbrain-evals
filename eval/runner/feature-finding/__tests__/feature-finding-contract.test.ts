@@ -3718,6 +3718,30 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         expect(readFileSync(out, 'utf8')).toBe('{"receipt":true}');
         expect(readdirSync(tmp).filter((f) => f.includes('.tmp-'))).toEqual([]);
       }
+
+      // The last moment: the file appears after the final check, as the inventory is put in place.
+      const out = join(tmp, 'late.json');
+      const worker = join(tmp, 'worker.ts');
+      writeFileSync(worker, `
+        import { mock } from 'bun:test';
+        import * as realFs from 'node:fs';
+        const fs = { ...realFs };
+        const afterReceipt = (place: (a: any, b: any) => void) => (a: any, b: any) => { if (b === ${JSON.stringify(out)}) fs.writeFileSync(b, '{"receipt":true}'); place(a, b); };
+        const patched = { ...fs, linkSync: afterReceipt(fs.linkSync), renameSync: afterReceipt(fs.renameSync) };
+        mock.module('fs', () => patched);
+        mock.module('node:fs', () => patched);
+        const { main } = await import(${JSON.stringify(join(import.meta.dir, '../cli.ts'))});
+        process.exit(main(['inventory', '--out', ${JSON.stringify(out)}, '--repo-root', ${JSON.stringify(tmp)}]));
+      `);
+      const run = Bun.spawnSync([process.execPath, worker]);
+      expect([run.exitCode, run.stderr.toString()]).toEqual([1, expect.stringContaining('invalid_inventory_file')]);
+      expect(readFileSync(out, 'utf8')).toBe('{"receipt":true}');
+
+      // A second name for the inventory, left by a process killed as it wrote one, does not lock the command out.
+      const twice = join(tmp, 'twice.json');
+      expect(cli('inventory', '--out', twice, '--repo-root', tmp).exit).toBe(0);
+      linkSync(twice, `${twice}.tmp-1`);
+      expect(cli('inventory', '--out', twice, '--repo-root', tmp).exit).toBe(0);
     });
   });
 
