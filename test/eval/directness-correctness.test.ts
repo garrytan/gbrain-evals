@@ -1183,6 +1183,64 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
     expect(() => composeAnswerFromRetrievedHits([], { allowPostHocSneak: true as never })).toThrow(GoldInjectionViolationError);
   });
 
+  test('answer builder skips the [observed DATE] line gbrain puts first in a result, and nothing else', async () => {
+    const compose = (chunk_text: string) => composeAnswerFromRetrievedHits([{
+      rank: 1,
+      slug: 'runbooks/cobalt-nebula-01',
+      title: 'Cobalt Nebula Release Checklist',
+      source_id: 'primary-ops',
+      type: 'runbook',
+      effective_date: '2026-06-12',
+      chunk_text,
+      score: 1,
+    }]);
+    const cite = '[runbooks/cobalt-nebula-01 @ 2026-06-12]';
+    const fact = 'Stage four signoff token is SIG-4021.';
+
+    for (const line of ['[observed 2026-06-12]', '[observed unknown]']) {
+      expect(compose(`${line}\n## Section 2: Deployment Gate\n${fact}`)).toBe(`Section 2: Deployment Gate: ${fact} ${cite}`);
+      expect(compose(`${line}\n${fact}`)).toBe(`${fact} ${cite}`);
+      for (const only of [line, `${line}\n`]) expect(compose(only)).toBe(`No text content returned. ${cite}`);
+      // Only the first line of the result, and only once
+      expect(compose(`## Section 2: Deployment Gate\n${line}\n${fact}`)).toBe(`Section 2: Deployment Gate: ${line} ${cite}`);
+      expect(compose(`${line}\n${line}\n${fact}`)).toBe(`${line} ${cite}`);
+    }
+    for (const kept of [
+      '[observed 2026-06-12] smoke latency held at 118ms.',
+      '[observed on 2026-06-12]',
+      '[observed 2026-06]',
+      '[Observed 2026-06-12]',
+      '[2026-06-12]',
+      '[SIG-4021] is the signoff token.',
+      '2026-06-12 signoff token is SIG-4021.',
+    ]) {
+      expect(compose(`${kept}\nSecond line.`)).toBe(`${kept} ${cite}`);
+    }
+
+    // Whole suite: a dated result passes strict; a result that is only the date line answers nothing
+    const fixture = buildKeywordControlFixture();
+    const stub = createInMemoryKeywordStub(fixture, { enableTitlePrefixArm: true });
+    const runWith = (chunkText: (h: { effective_date: string | null; chunk_text: string }) => string) => runKeywordControlSuite({
+      retriever: {
+        ...stub,
+        async search(req: Parameters<typeof stub.search>[0]) {
+          const res = await stub.search(req);
+          return { ...res, hits: res.hits.map(h => ({ ...h, chunk_text: chunkText(h) })) };
+        },
+      },
+      fixture,
+      strict: true,
+      skipCliParity: true,
+    });
+    const dated = await runWith(h => `[observed ${h.effective_date ?? 'unknown'}]\n${h.chunk_text}`);
+    expect(dated.axes.answer_correctness.joint_passed).toBe(11);
+    expect(dated.strict_gate_passed).toBe(true);
+    const dateOnly = await runWith(h => `[observed ${h.effective_date ?? 'unknown'}]\n`);
+    expect(dateOnly.candidate_retrieval_metrics.candidate_recall_rate).toBe(1);
+    expect(dateOnly.axes.answer_correctness.joint_passed).toBe(0);
+    expect(dateOnly.strict_gate_passed).toBe(false);
+  });
+
   test('strict separation lock: never merged into genuine 100-question answer eval; CLI --mode keyword-control, --strict, and --selftest contracts', () => {
     // Genuine 100-question dataset digest & synthetic run remain untouched
     expect(loadDirectnessCorrectnessPack().digest).toBe(COMMITTED_DATASET_SHA256);
