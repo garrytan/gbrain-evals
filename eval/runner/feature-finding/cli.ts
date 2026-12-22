@@ -1,0 +1,146 @@
+#!/usr/bin/env bun
+/**
+ * CLI for garrytan/gbrain-evals eval-feature-finding workflow:
+ *   bun eval/runner/feature-finding/cli.ts inventory [--out <path>]
+ *   bun eval/runner/feature-finding/cli.ts analyze --study <path> [--state-file <path>] [--scope <scope>]
+ *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>] [--queue-file <path>]
+ *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
+ */
+
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import {
+  DEFAULT_AUDIENCES,
+  DEFAULT_SCOPE,
+  commitQueueDrain,
+  defaultAuthPolicy,
+  discoverTerminalReceiptPaths,
+  reconcileNightlyMissingResults,
+  runAdapterOnStudy,
+  runWeeklyCrossSuiteSynthesis,
+} from './adapter.ts';
+import { isValidScope } from './contract.ts';
+import { GBrainFeatureFindingCoordinator } from './coordinator.ts';
+import { buildRepoBackfillInventory } from './inventory.ts';
+
+function flag(argv: readonly string[], name: string): string | undefined {
+  const idx = argv.lastIndexOf(name);
+  return idx >= 0 ? argv[idx + 1] : undefined;
+}
+
+export function main(argv: readonly string[] = process.argv.slice(2)): number {
+  try {
+    return run(argv);
+  } catch (err) {
+    if (!(err instanceof Error) || !err.message.startsWith('invalid_state_file:')) throw err;
+    console.error(`${err.message} (not a feature-finding state file; left unchanged)`);
+    return 1;
+  }
+}
+
+function run(argv: readonly string[]): number {
+  const [cmd, ...rest] = argv;
+  if (cmd === 'inventory') {
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const inv = buildRepoBackfillInventory(repoRoot);
+    const out = flag(rest, '--out');
+    const json = JSON.stringify(inv, null, 2) + '\n';
+    if (out) {
+      const abs = resolve(out);
+      mkdirSync(dirname(abs), { recursive: true });
+      writeFileSync(abs, json);
+      console.log(`wrote inventory (${inv.backfill_summary.total_benchmark_dirs} dirs) to ${out}`);
+    } else {
+      console.log(json);
+    }
+    return 0;
+  }
+
+  if (cmd === 'analyze') {
+    const study = flag(rest, '--study');
+    if (!study) {
+      console.error('usage: analyze --study <path> [--state-file <path>] [--scope <scope>] [--repo-root <dir>]');
+      return 2;
+    }
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
+    const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const quarantineBefore = coord.quarantine.length;
+      const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope });
+      return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
+    });
+    console.log(JSON.stringify(res, null, 2));
+    return res.ok ? 0 : 1;
+  }
+
+  if (cmd === 'nightly-reconcile') {
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
+    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const queueFile = flag(rest, '--queue-file') ?? join(dirname(stateFile), 'pending-queue.jsonl');
+    const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
+    const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
+    const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const quarantineBefore = coord.quarantine.length;
+      const consumerBefore = coord.consumerEnabled;
+      const gapsBefore = coord.localGaps.length;
+      const r = reconcileNightlyMissingResults({
+        manifestPaths: paths,
+        coordinator: coord,
+        repoRoot,
+        scope,
+        queueFile,
+        deferQueueCommit: true,
+      });
+      return {
+        result: r,
+        persist:
+          r.newly_reconciled > 0 ||
+          r.outbox_replayed > 0 ||
+          coord.quarantine.length > quarantineBefore ||
+          coord.localGaps.length > gapsBefore ||
+          coord.consumerEnabled !== consumerBefore,
+      };
+    });
+    // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
+    out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
+    console.log(JSON.stringify(out, null, 2));
+    return out.failed === 0 ? 0 : 1;
+  }
+
+  if (cmd === 'weekly-synthesis') {
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
+    const audience = flag(rest, '--audience') ?? DEFAULT_AUDIENCES[0];
+    if (!isValidScope(scope)) {
+      console.error(`invalid_scope:${scope}`);
+      return 1;
+    }
+    const auth = defaultAuthPolicy(scope, DEFAULT_AUDIENCES);
+    const allowed = Object.prototype.hasOwnProperty.call(auth.allowedAudiencesByScope, scope)
+      ? auth.allowedAudiencesByScope[scope]
+      : undefined;
+    if (!allowed || !allowed.has(audience)) {
+      console.error(`unauthorized_audience:${audience}`);
+      return 1;
+    }
+    const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
+    const out = runWeeklyCrossSuiteSynthesis({
+      coordinator: coord,
+      scope,
+      requiredCommonAudience: audience,
+      auth,
+    });
+    console.log(JSON.stringify(out, null, 2));
+    return 0;
+  }
+
+  console.error('usage: bun eval/runner/feature-finding/cli.ts <inventory|analyze|nightly-reconcile|weekly-synthesis>');
+  return 2;
+}
+
+if (import.meta.main) {
+  process.exit(main());
+}
