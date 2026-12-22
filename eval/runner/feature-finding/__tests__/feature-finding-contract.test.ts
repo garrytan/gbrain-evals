@@ -3766,6 +3766,26 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     }));
   });
 
+  test('40. a queue file that reconcile is replacing at that moment is not mistaken for an unsafe path', async () => {
+    const { isPlainFileOrMissing } = await import('../../receipt.ts');
+    const dir = mkdtempSync(join(tmpdir(), 'ff-replace-'));
+    const file = join(dir, 'pending-queue.jsonl');
+    writeFileSync(file, '');
+    const replacer = Bun.spawn([process.execPath, '-e',
+      `const fs = require('fs'); for (;;) { fs.writeFileSync(${JSON.stringify(`${file}.tmp`)}, ''); fs.renameSync(${JSON.stringify(`${file}.tmp`)}, ${JSON.stringify(file)}); }`]);
+    try {
+      const { ino } = statSync(file);
+      while (statSync(file).ino === ino) await Bun.sleep(5);
+      let refused = 0;
+      for (const end = Date.now() + 500; Date.now() < end; ) if (!isPlainFileOrMissing(file)) refused += 1;
+      expect(refused).toBe(0);
+    } finally {
+      replacer.kill();
+      await replacer.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('32. inventory prints and never writes a file', () => {
     withTempRepo('ff-inventory-', (tmp) => {
       const receipt = putReceipt(tmp, 'cat-out', { run_id: 'run-out', data: { rows: [{ id: 'a', pass: true }] } });

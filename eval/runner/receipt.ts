@@ -934,7 +934,8 @@ export function checkoutId(repoRoot: string): string {
 /** False for a symlink, hard link, pipe or directory: writing through one could change a receipt or block forever. */
 export function isPlainFileOrMissing(path: string): boolean {
   const st = lstatSync(path, { throwIfNoEntry: false });
-  return st === undefined || (st.isFile() && st.nlink === 1);
+  // A count of 0 is a plain file that another process replaced or removed during this call.
+  return st === undefined || (st.isFile() && st.nlink <= 1);
 }
 
 /** The first of the queue file and its two lock files that is not a plain file. */
