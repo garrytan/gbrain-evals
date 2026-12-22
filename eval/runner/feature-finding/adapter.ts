@@ -1082,7 +1082,8 @@ export function narrowToCurrentReaders(options: {
     try {
       const p = known.get(pointer) ?? parseRepoStudyArtifact(pointer, options.repoRoot);
       known.set(pointer, p);
-      return (p.audience_labelled ? p.audiences : (options.audiences ?? p.audiences)) ?? [];
+      // A label nobody knows is for no one. A queued result without a label was recorded for maintainers, wherever it is.
+      return p.audience_labelled ? (p.audiences ?? []) : (options.audiences ?? p.audiences ?? [DEFAULT_AUDIENCES[0]]);
     } catch {
       return [DEFAULT_AUDIENCES[0]];
     }

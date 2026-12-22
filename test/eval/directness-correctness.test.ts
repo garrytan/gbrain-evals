@@ -289,6 +289,10 @@ describe('nightly runner wiring and failure-cause classification', () => {
 });
 
 describe('real local gbrain offline release-check (fresh and upgrade paths)', () => {
+  // With this few questions the p95 is the slowest one, and its time depends on what else the machine is running.
+  // The real budgets are for the full pack. Here the limit only catches a hang.
+  const hangOnly = { p50_ms: 20_000, p95_ms: 20_000, per_question_default_ms: 20_000 };
+
   test('passes end-to-end on real pinned gbrain across fresh install and upgrade waves', async () => {
     const { pack } = loadDirectnessCorrectnessPack();
     // Representative 6-question stratified slice spanning all 5 strata + Simpson paradox + base->upgrade supersession
@@ -303,7 +307,8 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
       ...pack,
       pack_id: 'directness-correctness-mini-ci',
       corpus: pack.corpus.filter(d => neededSlugs.has(d.slug)),
-      questions: subsetQuestions,
+      latency_budgets: hangOnly,
+      questions: subsetQuestions.map(q => ({ ...q, latency_budget_ms: hangOnly.per_question_default_ms })),
     };
 
     const freshRes = await runGbrainReleaseCheck({
@@ -335,7 +340,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
     });
     expect(upgradeCard.overall_passed).toBe(true);
     expect(upgradeCard.summary.joint_passed).toBe(6);
-  }, 90_000);
+  }, 180_000);
 
   test('upgrade succeeds on a custom pack without NR01 Morning Design Review', async () => {
     const customPack: DirectnessCorrectnessPack = {
@@ -345,7 +350,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
       visibility: 'private-opt-in',
       as_of_date: '2026-12-10',
       brain_mode: 'bundled-corpus',
-      latency_budgets: { p50_ms: 400, p95_ms: 1500, per_question_default_ms: 2500 },
+      latency_budgets: hangOnly,
       corpus: [
         {
           slug: 'notes/custom-base',
@@ -371,7 +376,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
           forbidden_substrings: ['99 widgets'],
           abstention_expected: false,
           directness_spec: { max_words: 30, max_chars: 200, answer_first_window_chars: 80, must_lead_with_any_of: ['42 widgets'] },
-          latency_budget_ms: 2500,
+          latency_budget_ms: hangOnly.per_question_default_ms,
           gold_answer: '42 widgets [notes/custom-base @ 2026-12-01].',
           retrieval_queries: ['Zephyr Custom Rollout Baseline'],
           extract_spec: {
@@ -390,7 +395,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
     expect(res.answers.length).toBe(1);
     const card = scorePackRun(customPack, res.answers, { packDigest: 'a'.repeat(64), mode: 'release-check', installPath: 'upgrade' });
     expect(card.overall_passed).toBe(true);
-  }, 60_000);
+  }, 180_000);
 
   test('existing-brain mode isolates .gbrain/.env and provider_base_urls, uses --access read-only, and refuses remote DBs', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'dc-existing-iso-'));

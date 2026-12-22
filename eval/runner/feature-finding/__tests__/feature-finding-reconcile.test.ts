@@ -354,6 +354,21 @@ describe('feature-finding reconcile', () => {
     }
   });
 
+  test('a finding from a queued night in another folder stays with maintainers on every later run', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'nights/n/night.json'), night());
+      put(join(tmp, 'nights/n/outcomes.jsonl'), lines(['1', '2'].map((item) => outcome(item, { pass: false, retrieved: 'all', delivered: 'partial' }))));
+      enqueue(tmp, path, { sourceHook: 'nightly', queueDir: home(tmp) });
+      const audiences = () => [...stateOf(tmp).findings.values()].flatMap((f) => f.audiences);
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['committed'], out: { queue_drained: 1 } });
+      expect(audiences()).toEqual(['eval-maintainers']);
+      reconcile(tmp);
+      reconcile(tmp, '--reports-dir', 'nights');
+      expect(audiences()).toEqual(['eval-maintainers']);
+      expect([...stateOf(tmp).consumerState.values()].map((d) => d.kind)).toEqual(['upsert']);
+    });
+  });
+
   test('weekly-synthesis prints nothing for a reader the source no longer allows', () => {
     withRepo((tmp) => {
       const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking, audience_scopes: ['gbrain-evals-leads'] }));
