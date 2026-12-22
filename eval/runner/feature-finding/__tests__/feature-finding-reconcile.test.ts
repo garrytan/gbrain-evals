@@ -1038,11 +1038,12 @@ describe('feature-finding reconcile', () => {
       expect(unreadable).toMatchObject({ exit: 0, statuses: [], out: { failed: 0, queued_for_other_scopes: 1 } });
       expect(unreadable.text).not.toContain('secret-name');
       put(path, bytes);
-      put(join(tmp, 'eval/reports/unqueued/receipt.json'), receipt({ run_id: 'run-unqueued' }));
+      const mine = put(join(tmp, 'eval/reports/mine/receipt.json'), receipt({ run_id: 'run-mine' }));
       // Its result stays that scope's once its queue entry is gone, and what it still had to deliver is left alone.
       rmSync(home(tmp), { recursive: true });
       enqueue(tmp, path);
       heldBack(() => handleForOtherScope(tmp));
+      enqueue(tmp, mine);
       const later = reconcile(tmp);
       expect(later).toMatchObject({ exit: 0, statuses: [CLEAN] });
       expect(later.text).not.toContain('secret-name');
@@ -1054,7 +1055,7 @@ describe('feature-finding reconcile', () => {
       const auth = defaultAuthPolicy();
       const both = { ...auth, allowedAudiencesByScope: { ...auth.allowedAudiencesByScope, 'other-scope': new Set(['eval-maintainers']) } };
       // A default-scope finding of its own: a result the other scope holds is refused here.
-      put(join(tmp, 'eval/reports/own/receipt.json'), receipt({ run_id: 'run-own', verdict: 'fail', data: leaking }));
+      enqueue(tmp, put(join(tmp, 'eval/reports/own/receipt.json'), receipt({ run_id: 'run-own', verdict: 'fail', data: leaking })));
       expect(runAdapterOnStudy({ ...other, scope: DEFAULT_SCOPE, auth: both }).status).toBe('held_by_another_scope_or_suite');
       runAdapterOnStudy({ ...other, studyPath: 'eval/reports/own/receipt.json', scope: DEFAULT_SCOPE, auth: both });
       expect([...coordinator.consumerState.values()].map((d) => d.finding_id.split('::')[0])).toEqual([DEFAULT_SCOPE]);
@@ -1481,7 +1482,7 @@ test('probe', () => {
       const path = put(join(tmp, study), failing({ audience_scopes: BOTH }));
       put(join(tmp, other), receipt({ run_id: 'run-other' }));
       const coordinator = new GBrainFeatureFindingCoordinator();
-      heldBack(() => analyze(tmp, study, coordinator));
+      heldBack(() => (analyze(tmp, study, coordinator), analyze(tmp, other, coordinator)));
       const peer = 'eval/reports/peer/receipt.json';
       put(join(tmp, peer), failing({ run_id: 'run-peer', audience_scopes: BOTH }));
       addAsPeer(tmp, peer, coordinator);
@@ -1521,6 +1522,12 @@ test('probe', () => {
           return 'eval/reports/study';
         },
       ]),
+      ['a study folder that holds the receipts', failing(), (tmp) => {
+        put(join(tmp, publicCopy), redacted);
+        put(join(tmp, dirname(study), 'report.json'), { experiment_id: 'run-1' });
+        put(join(tmp, dirname(study), 'records/results.jsonl'), lines([{ arm: 'gbrain', score: { success: false, output_leak: true }, run: { stop: 'submitted', tool_calls: [] } }]));
+        return dirname(study);
+      }],
       ['a later attempt somewhere else', failing(), (tmp) => (rmSync(join(tmp, study)), put(join(tmp, moved), failing({ revision: 'rev-0002' })), moved)],
     ];
     for (const holder of [{ scope: 'other-scope' }, { suite: 'gstack-evals', producer_id: 'gstack-evals-runner' }]) {
@@ -1541,13 +1548,13 @@ test('probe', () => {
         }
       }
     }
-    // Reconcile says how many it left alone for that reason, and a result that names its own run is still analyzed.
+    // Reconcile says how many it left alone for that reason, and a result that was queued for us is still analyzed.
     withRepo((tmp) => {
       put(join(tmp, study), failing());
       giveTo(tmp, { scope: 'other-scope' });
       put(join(tmp, moved), receipt());
-      put(join(tmp, 'eval/reports/own/receipt.json'), receipt({ run_id: 'run-own' }));
-      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { may_belong_to_others: 1, newly_reconciled: 1 } });
+      enqueue(tmp, put(join(tmp, 'eval/reports/own/receipt.json'), receipt({ run_id: 'run-own' })));
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { may_belong_to_others: 2, newly_reconciled: 1, others_may_hold_results: true } });
     });
   });
 
@@ -1567,7 +1574,7 @@ test('probe', () => {
       const theirs = { manifestPaths: [study], repoRoot: tmp, coordinator: new GBrainFeatureFindingCoordinator(), scope: 'other-scope', queueFile: queueOf(tmp) };
       expect(() => reconcileNightlyMissingResults(theirs)).toThrow('scope_not_supported:other-scope');
       expect(readFileSync(queueOf(tmp), 'utf8')).toBe(before);
-      put(join(tmp, 'eval/reports/own/receipt.json'), failing({ run_id: 'run-own' }));
+      enqueue(tmp, put(join(tmp, 'eval/reports/own/receipt.json'), failing({ run_id: 'run-own' })));
       const own = { studyPath: 'eval/reports/own/receipt.json', repoRoot: tmp, coordinator: new GBrainFeatureFindingCoordinator() };
       expect([runAdapterOnStudy({ ...own, scope: 'other-scope' }).status, runAdapterOnStudy(own).status]).toEqual(['held_by_another_scope_or_suite', 'committed']);
     });
@@ -1596,6 +1603,15 @@ test('probe', () => {
       expect(upserts(deliveries(() => reconcile(tmp)).sent)).toEqual([]);
       renameSync(join(tmp, 'eval/reports/moved'), join(tmp, 'eval/reports/n'));
       expect(upserts(deliveries(() => reconcile(tmp)).sent)).toEqual([]);
+    });
+    // A label beside it counts too, also once the result itself is a link that is not followed.
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), failing());
+      heldBack(() => command(tmp, 'analyze', '--study', 'eval/reports/cat/receipt.json'));
+      renameSync(path, `${path}.txt`);
+      symlinkSync('receipt.json.txt', path);
+      put(path.replace('receipt.json', 'receipt-public.json'), failing({ run_id: 'run-1-public', redacted: true, audience_scopes: ['nobody-knows-this'] }));
+      expect(upserts(deliveries(() => reconcile(tmp, '--reports-dir', 'nothing-here')).sent)).toEqual([]);
     });
     // Two copies of one run, read together the first time, restrict each other.
     withRepo((tmp) => {
@@ -1734,7 +1750,7 @@ test('probe', () => {
       ['reconcile', (tmp) => reconcile(tmp, '--state-file', join(tmp, 'trial/state.json')).out.newly_reconciled],
       ['the adapter', (tmp) => analyze(tmp, study).status],
     ];
-    for (const [name, read] of reads) {
+    for (const [name, read, elsewhere] of reads.flatMap(([n, r]) => [[n, r, false], [n, r, true]] as const)) {
       withRepo((tmp) => {
         enqueue(tmp, put(join(tmp, study), failing()));
         const mine = readFileSync(queueOf(tmp), 'utf8');
@@ -1744,6 +1760,13 @@ test('probe', () => {
         renameSync(state, handled);
         put(queueOf(tmp), mine);
         queueForOtherScope(tmp);
+        // With the queue in a folder of its own, the state's folder may not exist yet.
+        const queue = elsewhere ? join(tmp, 'shared/pending-queue.jsonl') : queueOf(tmp);
+        if (elsewhere) {
+          put(queue, readFileSync(queueOf(tmp), 'utf8'));
+          rmSync(home(tmp), { recursive: true });
+          process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = dirname(queue);
+        }
         const load = GBrainFeatureFindingCoordinator.loadFromFile;
         let handledNow = false;
         const spy = spyOn(GBrainFeatureFindingCoordinator, 'loadFromFile').mockImplementation((file: string) => {
@@ -1757,7 +1780,7 @@ test('probe', () => {
             try {
               withFileLock(${JSON.stringify(`${state}.lock`)}, () => {
                 copyFileSync(${JSON.stringify(handled)}, ${JSON.stringify(state)});
-                writeFileSync(${JSON.stringify(queueOf(tmp))}, '');
+                writeFileSync(${JSON.stringify(queue)}, '');
               }, 200);
             } catch {}
           `]);
@@ -1765,9 +1788,10 @@ test('probe', () => {
         });
         try {
           const { out, sent } = deliveries(() => read(tmp));
-          expect([name, handledNow, out, sent]).toEqual([name, true, { analyze: 1, reconcile: 0, 'the adapter': 'held_by_another_scope_or_suite' }[name], []]);
+          expect([name, elsewhere, handledNow, out, sent]).toEqual([name, elsewhere, true, { analyze: 1, reconcile: 0, 'the adapter': 'held_by_another_scope_or_suite' }[name], []]);
         } finally {
           spy.mockRestore();
+          delete process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
         }
       });
     }
@@ -1775,14 +1799,24 @@ test('probe', () => {
 
   test('while a queue line is damaged, a result is used only when a claim or an entry says it is ours', () => {
     const study = 'eval/reports/cat/receipt.json';
-    for (const file of ['pending-queue.jsonl', 'damaged-queue.jsonl']) {
+    const cutShort = (line: string) => line.slice(0, -60);
+    const without = (field: string) => (line: string) => {
+      const entry = JSON.parse(line) as { envelope: Json };
+      delete entry.envelope[field];
+      return JSON.stringify(entry);
+    };
+    const damages: Array<[string, (line: string) => string]> = [
+      ['pending-queue.jsonl', cutShort], ['damaged-queue.jsonl', cutShort],
+      ...['scope', 'suite', 'run_id', 'authoritative_revision', 'evidence_digest', 'manifest_digest', 'verdict_digest'].map((f): [string, (line: string) => string] => ['pending-queue.jsonl', without(f)]),
+    ];
+    for (const [file, damage] of damages) {
       withRepo((tmp) => {
         const damaged = join(home(tmp), file);
         put(join(tmp, 'eval/reports/claimed/receipt.json'), failing({ run_id: 'run-claimed' }));
         expect(reconcile(tmp).statuses).toEqual(['committed']);
         enqueue(tmp, put(join(tmp, study), failing()));
         queueForOtherScope(tmp);
-        const cut = readFileSync(queueOf(tmp), 'utf8').slice(0, -60);
+        const cut = damage(readFileSync(queueOf(tmp), 'utf8').trim());
         rmSync(queueOf(tmp));
         put(damaged, `${cut}\n`);
         for (const flags of [[], ['--state-file', join(tmp, 'trial/state.json')]]) {
@@ -1804,6 +1838,64 @@ test('probe', () => {
         writeFileSync(damaged, '');
         expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { newly_reconciled: 1, may_belong_to_others: 0, damaged_queue_entries: 0 } });
       });
+      // Equal bytes don't make a run that doesn't name itself ours, also when our own copy is gone.
+      for (const gone of [false, true]) {
+        withRepo((tmp) => {
+          const [theirs, mine] = ['theirs', 'mine'].map((dir) => put(join(tmp, 'eval/reports', dir, 'receipt.json'), failing({ run_id: undefined })));
+          enqueue(tmp, theirs!);
+          queueForOtherScope(tmp);
+          const cut = damage(readFileSync(queueOf(tmp), 'utf8').trim());
+          rmSync(queueOf(tmp));
+          enqueue(tmp, mine!);
+          put(join(home(tmp), file), `${file === 'pending-queue.jsonl' ? readFileSync(queueOf(tmp), 'utf8') : ''}${cut}\n`);
+          if (gone) rmSync(mine!);
+          const run = reconcile(tmp);
+          expect([run.exit, run.out.newly_reconciled, run.text.includes('theirs')]).toEqual([1, gone ? 0 : 1, false]);
+          expect(command(tmp, 'analyze', '--study', 'eval/reports/theirs/receipt.json')).toMatchObject({ exit: 1, text: expect.stringContaining('held_by_another_scope_or_suite') });
+        });
+      }
+    }
+  });
+
+  test('a result queued for us and for another suite is handled for us, and the other entry stays', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), failing());
+      enqueue(tmp, path);
+      const [entry] = queued(queueOf(tmp));
+      const theirs = { ...entry, envelope: { ...entry.envelope, suite: 'gstack-evals', producer_id: 'gstack-evals-runner' } };
+      put(queueOf(tmp), lines([theirs]));
+      expect(enqueue(tmp, path).reason).toBe('enqueued');
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+      expect(queued(queueOf(tmp))).toEqual([theirs]);
+    });
+  });
+
+  test('the output names no result that may be another scope\'s', () => {
+    const study = 'eval/reports/private-study/receipt.json';
+    const holders: Array<[string, (tmp: string) => void]> = [
+      ['queued', (tmp) => void queueForOtherScope(tmp)],
+      ['handled', handleForOtherScope],
+      ['queued on a damaged line', (tmp) => (queueForOtherScope(tmp), void put(queueOf(tmp), readFileSync(queueOf(tmp), 'utf8').replace(/"study_rel_path".*/, '')))],
+    ];
+    const changes: Array<[string, (path: string) => void]> = [
+      ['unchanged', () => {}],
+      ['unreadable', (path) => void put(path, '{broken')],
+      ['a link to nothing', (path) => (rmSync(path), symlinkSync('nothing', path))],
+      ['a link to another file', (path) => (renameSync(path, `${path}.txt`), symlinkSync('receipt.json.txt', path))],
+      ['a study folder', (path) => (put(join(dirname(path), 'report.json'), {}), void put(join(dirname(path), 'records/results.jsonl'), ''))],
+      ['a night that never ended', (path) => (rmSync(path), void put(join(dirname(path), 'night.json'), { schema: 'nightly-night/1' }))],
+    ];
+    for (const [holder, hold] of holders) {
+      for (const [change, apply] of changes) {
+        withRepo((tmp) => {
+          const path = put(join(tmp, study), failing());
+          enqueue(tmp, path);
+          hold(tmp);
+          apply(path);
+          const { out, sent } = deliveries(() => reconcile(tmp));
+          expect([holder, change, out.text.includes('private-study'), out.out.others_may_hold_results, sent]).toEqual([holder, change, false, true, []]);
+        });
+      }
     }
   });
 
@@ -1881,12 +1973,22 @@ test('probe', () => {
       const outside = put(join(tmp, 'elsewhere.json'), failing({ audience_scopes: [] }));
       mkdirSync(join(repo, 'eval/reports/link'));
       symlinkSync(outside, join(repo, 'eval/reports/link/receipt.json'));
+      // Inside the repository a link would hide the label that lies beside it.
+      put(join(repo, 'eval/reports/linked/receipt-public.json'), failing({ run_id: 'run-linked', redacted: true, audience_scopes: ['nobody-knows-this'] }));
+      symlinkSync('../cat/receipt.json', join(repo, 'eval/reports/linked/receipt.json'));
+      for (const path of ['eval/reports/linked', 'eval/reports/linked/receipt.json', 'eval/reports/linked/receipt-public.json']) {
+        const { out, sent } = deliveries(() => command(repo, 'analyze', '--study', path, '--state-file', join(tmp, 'trial/state.json')));
+        expect([path, out.text.includes('privacy'), sent]).toEqual([path, false, []]);
+      }
+      put(join(repo, 'eval/reports/beside/receipt-public.json'), failing({ run_id: 'run-beside', redacted: true, audience_scopes: BOTH }));
+      execFileSync('mkfifo', [join(repo, 'eval/reports/beside/receipt.json')]);
       mkdirSync(join(repo, 'eval/reports/pipe'));
       execFileSync('mkfifo', [join(repo, 'eval/reports/pipe/receipt.json')]);
       // A child with a time limit, because opening a pipe can block forever.
       const child = Bun.spawnSync([process.execPath, join(HERE, '../cli.ts'), 'nightly-reconcile', '--repo-root', repo], { timeout: 20_000, env: { ...process.env, EVAL_FEATURE_FINDING_DISABLED: '' } });
       const out = JSON.parse(child.stdout.toString()) as { newly_reconciled: number; results: Array<{ path: string; status: string }> };
-      expect(out.newly_reconciled).toBe(1);
+      expect(out.newly_reconciled).toBe(3);
+      expect([...stateOf(repo).claims.values()].map((c) => c.run_id).sort()).toEqual(['run-1', 'run-beside', 'run-linked']);
       expect([...stateOf(repo).findings.values()].flatMap((f) => f.audiences)).toEqual(MAINTAINERS_ONLY);
     });
     for (const suffix of ['.lock', '.lock.guard']) {
@@ -1895,7 +1997,7 @@ test('probe', () => {
         const victim = put(join(tmp, 'victim'), 'kept');
         mkdirSync(home(tmp), { recursive: true });
         symlinkSync(victim, join(home(tmp), `state.json${suffix}`));
-        for (const argv of [['nightly-reconcile'], ['analyze', '--study', 'eval/reports/cat/receipt.json', '--state-file', join(tmp, 'trial/state.json')]]) {
+        for (const argv of [['nightly-reconcile'], ['analyze', '--study', 'eval/reports/cat/receipt.json']]) {
           expect(command(tmp, ...argv)).toMatchObject({ exit: 1, text: expect.stringContaining('state_path_not_a_regular_file') });
         }
         expect(readFileSync(victim, 'utf8')).toBe('kept');

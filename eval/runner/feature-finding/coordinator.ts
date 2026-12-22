@@ -9,6 +9,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
@@ -118,6 +119,8 @@ const SNAPSHOT_ARRAY_KEYS = [
 
 /** Reads an existing state file, refusing any file this coordinator did not write so a receipt is never replaced. */
 function readStateSnapshot(filePath: string): CoordinatorSnapshot {
+  // Reading a pipe could block forever.
+  if (!statSync(filePath).isFile()) throw new Error(`state_path_not_a_regular_file:${filePath}`);
   let snap: Record<string, unknown> | null = null;
   try {
     snap = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown> | null;

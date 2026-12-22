@@ -3698,10 +3698,11 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
   test('36. a queue write cut off while reconcile runs stays in the queue and is reported by every later run', () => {
     withTempRepo('ff-late-cutoff-', (tmp) => {
       const queueFile = queueRun(tmp, 'early').queue_file!;
+      const cut = '{"study_rel_path":"eval/repo';
       const withStateLock = GBrainFeatureFindingCoordinator.withStateLock;
       const spy = spyOn(GBrainFeatureFindingCoordinator, 'withStateLock').mockImplementation(((...args: Parameters<typeof withStateLock>) => {
         const out = withStateLock.apply(GBrainFeatureFindingCoordinator, args);
-        appendFileSync(queueFile, '{"study_rel_path":"eval/repo');
+        appendFileSync(queueFile, cut);
         return out;
       }) as typeof withStateLock);
       try {
@@ -3712,6 +3713,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       }
       for (let i = 0; i < 2; i += 1) {
         expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { failed: 1, damaged_queue_entries: 1, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] } });
+        expect(readFileSync(queueFile, 'utf8').trim()).toBe(cut);
       }
     });
   });
@@ -3772,12 +3774,15 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(sweepA()).toMatchObject({ exit: 0, out: { queue_drained: 0 } });
       expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(legacy)}\n`);
 
-      // B's entry for another scope does not hide A's own receipt at the same path.
+      // B's entry for another scope does not hide A's own receipt at the same path, once A has queued it.
       const otherScope = JSON.parse(fromB!);
       otherScope.envelope.scope = 'other-scope';
       writeFileSync(queueFile, `${JSON.stringify(otherScope)}\n`);
       receiptOf(a, 'run-new');
-      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
+      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 0, may_belong_to_others: 1 } });
+      expect(enqueue(a)).toBe('enqueued');
+      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(otherScope)}\n`);
     }));
   });
 

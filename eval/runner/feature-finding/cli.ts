@@ -58,6 +58,8 @@ const REFUSALS = [
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
   [`${HELD_BY_OTHERS}:`, 'another scope or suite queued or handled it, or may have; nothing from it is shown'],
   ['state_path_not_a_regular_file:', 'a link, pipe or directory'],
+  ['link_not_followed:', 'name the result file itself'],
+  ['not_a_regular_file:', 'a pipe or directory'],
   ['unknown_option:', 'this command has no such option'],
   ['repeated_option:', 'give each option once'],
   ['option_takes_no_value:', 'give it alone'],
@@ -160,7 +162,8 @@ function run(argv: readonly string[]): number {
       out.failed += 1;
       out.results.push({ path: queueFile, status: `error:queue_not_updated:${err instanceof Error ? err.message : String(err)}` });
     }
-    console.log(JSON.stringify({ ...out, not_scanned: scan.not_scanned }, null, 2));
+    const not_scanned = scan.not_scanned.map((s) => (out.others_may_hold_results ? { ...s, path: 'not_shown: it may belong to another scope or suite' } : s));
+    console.log(JSON.stringify({ ...out, not_scanned }, null, 2));
     return out.failed === 0 ? 0 : 1;
   }
 

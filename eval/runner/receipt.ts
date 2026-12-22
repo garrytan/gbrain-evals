@@ -866,24 +866,15 @@ function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   }
 }
 
-/** Locks this process holds now. All work under a lock is synchronous, so a second request comes from inside the first. */
-const heldLocks = new Set<string>();
-
 /** Waits up to timeoutMs for the lock shared by queue appends, queue drains and state saves, then runs fn. */
 export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
-  if (heldLocks.has(resolve(lockPath))) return fn();
   const deadline = Date.now() + timeoutMs;
   while (true) {
     let acquired = false;
     try {
       return withLockGuard(lockPath, deadline - Date.now(), () => {
         acquired = true;
-        heldLocks.add(resolve(lockPath));
-        try {
-          return fn();
-        } finally {
-          heldLocks.delete(resolve(lockPath));
-        }
+        return fn();
       });
     } catch (err) {
       if (acquired || !(err instanceof LockBusyError) || Date.now() >= deadline) throw err;
@@ -952,7 +943,7 @@ export function readTerminalArtifact(realPath: string, realRoot: string): Termin
     if (!existsSync(path)) return false;
     const real = isRealPathWithinRoot(path, realRoot);
     if (!real) throw new Error(`unsafe_study_symlink_outside_repo:${path}`);
-    if (!statSync(real).isFile()) throw new Error(`not_a_regular_file:${path}`);
+    if (!lstatSync(path).isFile()) throw new Error(`not_a_regular_file:${path}`);
     const rowBytes = readFileSync(real);
     rows.push({ file, real_path: real, bytes: rowBytes, text: (file.endsWith('.gz') ? gunzipSync(rowBytes) : rowBytes).toString('utf8') });
     return true;
@@ -1084,7 +1075,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
 
   // Runs inside timed eval processes, so a busy queue skips this entry instead of waiting for it.
   const outcome = tryWithFileLock<PostResultHookOutcome>(`${queueFile}.lock`, () => {
-    // Deduplicate identical (checkout, scope, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
+    // Deduplicate identical (checkout, scope, suite, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
     const queued = existsSync(queueFile) ? readFileSync(queueFile, 'utf8') : '';
     for (const line of queued.split('\n').filter(Boolean)) {
       try {
@@ -1093,6 +1084,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
           prev.study_rel_path === studyRef &&
           prev.checkout === checkout &&
           prev.envelope?.scope === envelope.scope &&
+          prev.envelope?.suite === envelope.suite &&
           prev.envelope?.evidence_digest === envelope.evidence_digest &&
           prev.envelope?.run_id === envelope.run_id
         ) {
