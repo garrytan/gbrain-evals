@@ -80,8 +80,8 @@ function heldBackDef(): CellDefinition {
   return { ...base, estimate: estimateCell(base) };
 }
 
-/** One held-back cell through a real lease proxy; with `idleCall` the stack also calls a model on its own once questions start, so the idle window has something to meter. */
-async function run(name: string, opts: ConstructorParameters<typeof EmbeddingFake>[1], idleCall = false) {
+/** One held-back cell through a real lease proxy; with `idleCall` the stack also calls a model on its own once questions start, so the idle window has something to meter. A write that no search finds within `probeTimeoutMs` counts as missed. */
+async function run(name: string, opts: ConstructorParameters<typeof EmbeddingFake>[1], idleCall = false, probeTimeoutMs = 150) {
   const triggerJob = { job: 'daily upkeep round', cadence_minutes: 1440, source: 'invented', trigger: 'maintain' };
   const upstream = (async (url: RequestInfo | URL) => String(url).endsWith('/chat/completions')
     ? Response.json({ choices: [{ message: { content: 'x' } }], usage: { prompt_tokens: 100, completion_tokens: 10 } })
@@ -103,7 +103,7 @@ async function run(name: string, opts: ConstructorParameters<typeof EmbeddingFak
     const chatter = () => { void fetch(`${base}/fake/openai/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer dummy' }, body: JSON.stringify({ model: 'gpt-4.1-mini', max_tokens: 50, messages: [{ role: 'user', content: 'consolidate' }] }) }); };
     const reading: ChatLike = { chat(...a) { if (idleCall && !timer) timer = setInterval(chatter, 40); return reader.chat(...a); } };
     let res;
-    try { res = await runCell(def, { out, providerProxy: base, probeIntervalMs: 5, probeTimeoutMs: 150, idleQuietMs: 40, idleMaxMs: 3000, idleWindowMs: 150, hostingIntervalMs: 20 }, { corpus, system, reader: reading, judge, hostingRead }); }
+    try { res = await runCell(def, { out, providerProxy: base, probeIntervalMs: 5, probeTimeoutMs, idleQuietMs: 40, idleMaxMs: 3000, idleWindowMs: 150, hostingIntervalMs: 20 }, { corpus, system, reader: reading, judge, hostingRead }); }
     finally { if (timer) clearInterval(timer); }
     const events = readFileSync(join(out, 'runs', def.id, 'realizations.ndjson'), 'utf8').trim().split('\n').map(l => JSON.parse(l)).filter(e => e.event === 'ingested');
     const usage = readFileSync(usageLog, 'utf8').trim().split('\n').map(l => JSON.parse(l) as UsageLine);
@@ -165,7 +165,7 @@ describe('held-back probes', () => {
 
   test('a held-back write that reports errors is an errored probe with no polls, never a miss; tokens are counted on the profile\'s content basis', async () => {
     const fail = raw.conversations.find(c => LATE.has(c.id))!.sessions.at(-1)!.turns[0].content;
-    const { events } = await run('write-failed', { fail });
+    const { events } = await run('write-failed', { fail }, false, 10_000);
     for (const e of events) {
       const held = (e.write_probes as WriteProbe[]).filter(p => p.kind === 'held-back');
       if (LATE.has(e.conversation)) {

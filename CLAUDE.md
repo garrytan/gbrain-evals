@@ -120,6 +120,16 @@ layout, and lists that only describe something. A list that decides what runs st
 Tests check wording through [test/support/wording.ts](test/support/wording.ts), and check spending, private names and
 evidence with `expect()`, so those still fail.
 
+A new check may block only when a comment beside it names the permanent harm it prevents. Otherwise it warns, with an
+entry in that file. Tests of what the code does, type checks and builds always block. Existing required checks stay as
+they are. A check on security, data or permissions keeps blocking until someone has read it in full. Fix titles, wording
+and formatting once, before the pull request opens; after that they don't hold it.
+
+A serious review finding stays open in the pull request, and its author can't delete, leave out or downgrade it. It
+closes on a test that failed with the bug and passes with the fix at the exact commit, on a run that shows it doesn't
+happen, or when Garry Tan accepts the risk in his own words. A reviewer confirms a fix only when no test can, in a
+review that is already running.
+
 ### Versions and the changelog
 
 A pull request never edits `VERSION`, the `version` in `package.json` or a released section of CHANGELOG.md. It adds its changelog entry as `changelog.d/<branch-slug>.md`: the entry text only, with no `## [x]` heading, opened with `bump: minor` or `bump: major` front matter only when the change warrants more than a patch. [changelog.d/README.md](changelog.d/README.md) has the format, and /ship writes the file in its changelog step. Write a fragment's links from the repository root, as in CHANGELOG.md, because the release copies its text into CHANGELOG.md unchanged and `scripts/check-links.py` checks fragment links from the root. `.gstack/ship-policy.json` sets `merge: direct`, `changelog_fragments`, `bump: patch` and `land.merged_checks`.
@@ -281,7 +291,9 @@ When a claim changes, keep the old result identifiable and explain the new evide
 
 "Test lanes and CI" says which kinds of check `docs/warn-only-checks.json` holds instead of naming each one. The file
 gains four: descriptions of runner files and categories, the list a suite sits in, a page that repeats the installed
-gbrain correctly, and the wording of `CITATION.cff`. Before, each failed CI.
+gbrain correctly, and the wording of `CITATION.cff`. Before, each failed CI. The section also gains Garry Tan's rule of
+2026-12-22: a new check blocks only when it names the permanent harm it prevents, and a serious finding closes on a test,
+a run that disproves it, or his own words.
 
 ### 2026-12-22: Dashes, rule codes and reworded guide sentences warn (GST-7173)
 
