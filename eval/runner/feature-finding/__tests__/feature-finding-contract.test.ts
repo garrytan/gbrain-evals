@@ -49,7 +49,7 @@ import {
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
 import { enqueueRunResults, type CategoryRun } from '../../all.ts';
-import { BENCHMARK_VERSION, isPlainFileOrMissing, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
+import { BENCHMARK_VERSION, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -3768,6 +3768,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
   });
 
   test('40. a queue file that reconcile is replacing at that moment is not mistaken for an unsafe path', async () => {
+    const { isPlainFileOrMissing } = await import('../../receipt.ts');
     const dir = mkdtempSync(join(tmpdir(), 'ff-replace-'));
     const file = join(dir, 'pending-queue.jsonl');
     writeFileSync(file, '');
