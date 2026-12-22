@@ -15,6 +15,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
+import type { Coverage, ToolCall } from '../failure-causes/types.ts';
 import {
   computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
@@ -36,6 +37,7 @@ import {
   CONTRACT_VERSION,
   GBRAIN_EVALS_ADAPTER_VERSION,
   GBRAIN_EVALS_SUITE,
+  buildClaimKey,
   formatAnalysisGeneration,
   hasPathTraversalOrUnsafePointer,
   sha256File,
@@ -228,6 +230,27 @@ const TRUNCATED_FINISH_REASONS: ReadonlySet<string> = new Set([
   'MAX_TOKENS',
 ]);
 
+const COVERAGE_RANK: Readonly<Record<Coverage, number>> = { none: 0, partial: 1, all: 2 };
+const UNMEASURED_CHARS = Number.POSITIVE_INFINITY;
+
+function nightlyLifecycleFields(
+  row: Record<string, unknown>,
+): Pick<GBrainLifecycleTrial, 'retrieved' | 'delivered' | 'invoked_tools'> {
+  const rank = (v: unknown): number | null =>
+    v === 'none' || v === 'partial' || v === 'all' ? COVERAGE_RANK[v] : null;
+  const retrieved = rank(row.retrieved);
+  const delivered = rank(row.delivered);
+  const calls = Array.isArray(row.calls) ? (row.calls as Array<Partial<ToolCall> | null>) : [];
+  const named = calls.filter((c): c is Partial<ToolCall> & { name: string } => typeof c?.name === 'string');
+  return {
+    ...(retrieved !== null ? { retrieved: retrieved > 0 } : {}),
+    ...(retrieved !== null && delivered !== null ? { delivered: delivered >= retrieved } : {}),
+    ...(named.length > 0
+      ? { invoked_tools: named.map((c) => ({ name: c.name, chars: c.error ? 0 : UNMEASURED_CHARS })) }
+      : {}),
+  };
+}
+
 function assertRealPathInsideRoot(filePath: string, realRoot: string): string {
   const realPath = realpathSync(filePath);
   const rel = relative(realRoot, realPath);
@@ -332,6 +355,7 @@ function parseDirectArtifactFile(
           stop,
           trace_present: tracePresent,
           verdict_label: !tracePresent ? 'unknown' : passed ? 'pass' : 'fail',
+          ...(tracePresent ? nightlyLifecycleFields(row) : {}),
         });
       }
     } else if (Array.isArray(json.suites)) {
@@ -587,6 +611,10 @@ function parseDirectArtifactFile(
   const inspectableRows = extractInspectableReceiptRows(json.data);
 
   if (inspectableRows && inspectableRows.length > 0) {
+    const errorIds = new Set(
+      errorsArr.map((e) => e?.probe_id).filter((id): id is string => typeof id === 'string'),
+    );
+    const unmatchedErrorIds = new Set(errorIds);
     // Real per-trial observations exist inside receipt.data (e.g. data.rows / data.probes).
     for (let i = 0; i < inspectableRows.length; i++) {
       const row = inspectableRows[i]!;
@@ -604,22 +632,38 @@ function parseDirectArtifactFile(
         !undoOk ||
         !restoredOk ||
         leaks > 0;
+      const trialId = String(row.id ?? row.scenario ?? `${category}#${i}`);
+      const errored = errorIds.has(trialId) || Boolean(row.error);
+      unmatchedErrorIds.delete(trialId);
+      const lifecycleObserved = leaks > 0 || !undoOk || !restoredOk;
+      const inspected = !errored || lifecycleObserved;
       trials.push({
-        trial_id: String(row.id ?? row.scenario ?? `${category}#${i}`),
+        trial_id: trialId,
         task_id: String(row.scenario ?? row.kind ?? row.task_id ?? `${category}-case-${i}`),
         arm: String(row.arm ?? 'gbrain'),
         model: String(row.model ?? 'keyless-deterministic'),
-        stop: runStatus === 'completed' ? 'submitted' : runStatus,
-        trace_present: true,
-        verdict_label: explicitFail ? 'fail' : 'pass',
+        stop: errored ? 'error' : runStatus === 'completed' ? 'submitted' : runStatus,
+        trace_present: inspected,
+        verdict_label: !inspected ? 'unknown' : explicitFail ? 'fail' : 'pass',
         permission_revoked: leaks > 0,
         output_leak: leaks > 0,
         source_corrected_or_deleted: row.undo_ok === false || row.candidate_restored === false,
         answer_stale: row.undo_ok === false || row.candidate_restored === false,
       });
     }
-    // Preserve denominator if n_total exceeds the inspected row array length.
-    for (let i = inspectableRows.length; i < nTotal; i++) {
+    for (const probeId of unmatchedErrorIds) {
+      trials.push({
+        trial_id: probeId,
+        task_id: probeId,
+        arm: 'gbrain',
+        model: 'unknown',
+        stop: 'error',
+        trace_present: false,
+        verdict_label: 'unknown',
+      });
+    }
+    // Preserve denominator if n_total exceeds the recorded rows and errors.
+    for (let i = trials.length; i < nTotal; i++) {
       trials.push({
         trial_id: `${category}#missing-${i}`,
         task_id: `${category}-case-${i}`,
@@ -1108,7 +1152,9 @@ export function runAdapterOnStudy(options: {
   // Partial runs (stopped/censored or missing_evidence > 0) NEVER retract prior support:
   // with 0 findings they preserve prior support as unknown; with >=1 findings they commit
   // positive findings additively (partial_evidence: true) without superseding prior revisions.
+  // Failures with no observed mechanism are unknown too, never a verified zero.
   const partialEvidence =
+    analysis.record.coverage.status === 'partial_unknown' ||
     analysis.record.coverage.stopped_or_censored === true ||
     analysis.record.coverage.missing_evidence > 0;
   const traceAvailable =
@@ -1244,7 +1290,10 @@ export function reconcileNightlyMissingResults(options: {
   const repoRoot = options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
   const scope = options.scope ?? DEFAULT_SCOPE;
   const queuedPathSet = new Set<string>();
-  const snapshottedByPath = new Map<string, Array<{ key: DrainedQueueKey; enqueued_at_utc?: string }>>();
+  const snapshottedByPath = new Map<
+    string,
+    Array<{ key: DrainedQueueKey; authoritative_revision: string; enqueued_at_utc?: string }>
+  >();
   const results: Array<{ path: string; status: string; claim_key?: string }> = [];
   let failed = 0;
 
@@ -1267,6 +1316,7 @@ export function reconcileNightlyMissingResults(options: {
                 run_id: entry.envelope.run_id,
                 evidence_digest: entry.envelope.evidence_digest,
               },
+              authoritative_revision: entry.envelope.authoritative_revision ?? 'unknown',
               enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
             });
           }
@@ -1336,15 +1386,38 @@ export function reconcileNightlyMissingResults(options: {
     drainedEntries.push({ study_rel_path: p, run_id: runId, evidence_digest: evidenceDigest });
     // Also drain any pre-read snapshotted superseded queue entries for this same path
     // (e.g. attempt-1 before --resume overwrote night.json with attempt-2), while leaving
-    // post-read concurrent appends untouched in commitQueueDrain.
+    // post-read concurrent appends untouched in commitQueueDrain. A different run whose bytes were
+    // overwritten at this path before analysis leaves a durable gap instead of vanishing with its entry.
     for (const snap of snapshottedByPath.get(p) ?? []) {
       drainedEntries.push(snap.key);
+      if (snap.key.run_id === runId) continue;
+      const lostClaimKey = buildClaimKey(scope, GBRAIN_EVALS_SUITE, snap.key.run_id, snap.authoritative_revision);
+      if (options.coordinator.claims.get(lostClaimKey)?.evidence_digest === snap.key.evidence_digest) continue;
+      options.coordinator.recordLocalGap({
+        claim_key: lostClaimKey,
+        scope,
+        reason: `evidence_overwritten_before_analysis:${snap.key.evidence_digest}`,
+        at_utc: isoUtcNow(options.nowUtc),
+      });
+      results.push({ path: p, status: 'gap:evidence_overwritten_before_analysis', claim_key: lostClaimKey });
     }
   };
 
   for (const p of allPaths) {
     try {
       const parsed = parseRepoStudyArtifact(p, repoRoot);
+      const rawSibling = join(dirname(p), 'receipt.json');
+      if (basename(p) === 'receipt-public.json' && allPaths.includes(rawSibling)) {
+        const rawParsed = parseRepoStudyArtifact(rawSibling, repoRoot);
+        if (
+          rawParsed.run_id === parsed.run_id &&
+          rawParsed.authoritative_revision === parsed.authoritative_revision
+        ) {
+          recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+          results.push({ path: p, status: 'public_copy_skipped' });
+          continue;
+        }
+      }
       const claimKey = `${scope}::claim::${GBRAIN_EVALS_SUITE}::${parsed.run_id}::${parsed.authoritative_revision}`;
       const existing = options.coordinator.claims.get(claimKey);
       const digestsMatch =

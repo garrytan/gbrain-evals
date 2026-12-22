@@ -716,6 +716,11 @@ export class GBrainFeatureFindingCoordinator {
     return { ok: true, status: contributions.length === 0 ? 'committed_true_zero' : 'committed' };
   }
 
+  recordLocalGap(gap: LocalGapRecord): void {
+    if (this.localGaps.some((g) => g.claim_key === gap.claim_key && g.reason === gap.reason)) return;
+    this.localGaps.push(gap);
+  }
+
   invalidateSource(
     claimKey: string,
     reason: string,

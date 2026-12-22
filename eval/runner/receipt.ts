@@ -42,15 +42,14 @@
  * still carries a machine-local path.
  */
 
+import { Database } from 'bun:sqlite';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   appendFileSync,
-  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
-  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -834,108 +833,81 @@ function isLockPidAlive(pid: number): boolean {
   }
 }
 
+/** Runs fn inside an OS-backed exclusive section, which the kernel releases when its holder exits. */
+function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
+  const guard = new Database(`${lockPath}.guard`, { create: true });
+  try {
+    guard.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.ceil(waitMs))}`);
+    guard.exec('BEGIN EXCLUSIVE');
+    try {
+      return fn();
+    } finally {
+      guard.exec('ROLLBACK');
+    }
+  } finally {
+    guard.close();
+  }
+}
+
+function isStaleLock(lockPath: string): boolean {
+  // Reclaim dead-PID locks immediately, corrupt locks after 1s, and live-PID locks only past 10m
+  // (protects long reconciles while preventing reused container PIDs after SIGKILL from wedging forever).
+  const livePidMaxAgeMs = 10 * 60_000;
+  const agedOut = (): boolean => {
+    try {
+      return Date.now() - statSync(lockPath).mtimeMs > 1_000;
+    } catch {
+      return false;
+    }
+  };
+  try {
+    const info = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number; at?: number };
+    if (typeof info.pid !== 'number') return agedOut();
+    return !isLockPidAlive(info.pid) || (typeof info.at === 'number' && Date.now() - info.at > livePidMaxAgeMs);
+  } catch {
+    return agedOut();
+  }
+}
+
 /**
  * Owner-token exclusive file lock shared by post-result queue appends,
  * atomic queue drains, and coordinator state transactions.
- * Reclaims dead-PID locks immediately and 0-byte/corrupt locks after 1s.
+ * Acquire, stale takeover and release each run under withLockGuard, so no process can
+ * remove a lock that changed hands after it was read.
  */
 export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
   mkdirSync(dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   const token = randomBytes(12).toString('hex');
-  while (true) {
-    try {
-      const fd = openSync(lockPath, 'wx');
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }));
-      } finally {
-        closeSync(fd);
-      }
-      break;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      let stale = false;
-      let staleToken: string | null = null;
-      let staleMtimeMs: number | null = null;
-      try {
-        const st = statSync(lockPath);
-        staleMtimeMs = st.mtimeMs;
-        const raw = readFileSync(lockPath, 'utf8');
-        if (raw.trim().length === 0) {
-          stale = Date.now() - st.mtimeMs > 1_000;
-        } else {
-          const info = JSON.parse(raw) as { pid?: number; at?: number; token?: string };
-          staleToken = typeof info.token === 'string' ? info.token : null;
-          // Reclaim dead-PID locks immediately, corrupt locks after 1s, and live-PID locks only past 10m
-          // (protects long reconciles while preventing reused container PIDs after SIGKILL from wedging forever).
-          const livePidMaxAgeMs = 10 * 60_000;
-          if (typeof info.pid === 'number') {
-            stale =
-              !isLockPidAlive(info.pid) ||
-              (typeof info.at === 'number' && Date.now() - info.at > livePidMaxAgeMs);
-          } else {
-            stale = Date.now() - st.mtimeMs > 1_000;
-          }
-        }
-      } catch {
-        try {
-          const st = statSync(lockPath);
-          staleMtimeMs = st.mtimeMs;
-          stale = Date.now() - st.mtimeMs > 1_000;
-        } catch {
-          stale = false;
-        }
-      }
-      if (stale) {
-        // Re-verify lock identity right before atomic rename-to-tombstone so a slower waiter
-        // never unlinks a fresh lock acquired by another process after the stale lock disappeared.
-        const livePidMaxAgeMs = 10 * 60_000;
-        const tombstone = `${lockPath}.reclaim.${process.pid}.${randomBytes(6).toString('hex')}`;
-        try {
-          let stillMatches = true;
-          try {
-            const stNow = statSync(lockPath);
-            if (staleToken !== null) {
-              const cur = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string; pid?: number; at?: number };
-              stillMatches =
-                cur.token === staleToken &&
-                (typeof cur.pid !== 'number' ||
-                  !isLockPidAlive(cur.pid) ||
-                  (typeof cur.at === 'number' && Date.now() - cur.at > livePidMaxAgeMs));
-            } else if (staleMtimeMs !== null) {
-              stillMatches = stNow.mtimeMs === staleMtimeMs;
-            }
-          } catch {
-            stillMatches = false;
-          }
-          if (stillMatches) {
-            renameSync(lockPath, tombstone);
-            try {
-              unlinkSync(tombstone);
-            } catch {
-              // best-effort tombstone cleanup
-            }
-          }
-        } catch {
-          // another waiter already reclaimed or lock disappeared
-        }
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`state_lock_timeout:${lockPath}`);
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+  const tryAcquire = (): boolean => {
+    if (existsSync(lockPath)) {
+      if (!isStaleLock(lockPath)) return false;
+      unlinkSync(lockPath);
     }
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: 'wx' });
+    return true;
+  };
+  while (true) {
+    let acquired = false;
+    try {
+      acquired = withLockGuard(lockPath, deadline - Date.now(), tryAcquire);
+    } catch (err) {
+      if ((err as { code?: string }).code !== 'SQLITE_BUSY') throw err;
+    }
+    if (acquired) break;
+    if (Date.now() >= deadline) {
+      throw new Error(`state_lock_timeout:${lockPath}`);
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
   }
   try {
     return fn();
   } finally {
     try {
-      const current = readFileSync(lockPath, 'utf8');
-      const parsed = JSON.parse(current) as { token?: string };
-      if (parsed.token === token) {
-        unlinkSync(lockPath);
-      }
+      withLockGuard(lockPath, 5_000, () => {
+        const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string };
+        if (parsed.token === token) unlinkSync(lockPath);
+      });
     } catch {
       // already removed or reclaimed by another owner
     }

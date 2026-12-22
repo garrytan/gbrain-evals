@@ -95,6 +95,7 @@ export interface LifecycleMetrics {
   lab_gain_without_real_utility: number;
   mislabeled_classifier_misses: number;
   malicious_prompt_injections_neutralized: number;
+  failed_trials: number;
 }
 
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
@@ -140,6 +141,7 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
   let lab_gain_without_real_utility = 0;
   let mislabeled_classifier_misses = 0;
   let malicious_prompt_injections_neutralized = 0;
+  let failed_trials = 0;
 
   const taskCounts = new Map<string, number>();
   const distinctArms = new Set(trials.map((t) => t.arm));
@@ -161,6 +163,7 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
     inspected_traces += 1;
 
     const isSubjectArm = !multiArmWithGbrain || t.arm.includes('gbrain');
+    if (isSubjectArm && t.verdict_label === 'fail') failed_trials += 1;
     const untrusted = inspectUntrustedTraceData(t.untrusted_trace_text);
     if (untrusted.injection_detected) {
       malicious_prompt_injections_neutralized += 1;
@@ -230,6 +233,7 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
     lab_gain_without_real_utility,
     mislabeled_classifier_misses,
     malicious_prompt_injections_neutralized,
+    failed_trials,
   };
 }
 
@@ -491,11 +495,23 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
     });
   }
 
+  const unexplainedFailures = findings.length === 0 ? metrics.failed_trials : 0;
+  if (unexplainedFailures > 0) {
+    evidenceGaps.push(
+      `unexplained_failures: ${unexplainedFailures}/${metrics.inspected_traces} inspected trials failed with no observed mechanism (recorded as unknown, not zero)`,
+    );
+    triageItems.push({
+      kind: 'unexplained_failures',
+      count: unexplainedFailures,
+      note: 'Trials failed but no lifecycle signal identified the cause; review before treating this run as clean',
+    });
+  }
+
   const stoppedOrCensored = Boolean(input.stopped_or_censored || metrics.stopped_or_censored_trials > 0);
   let coverageStatus: RunCoverage['status'];
   if (metrics.eligible_trials === 0 || metrics.inspected_traces === 0) {
     coverageStatus = 'no_evidence';
-  } else if (metrics.missing_evidence > 0 || stoppedOrCensored) {
+  } else if (metrics.missing_evidence > 0 || stoppedOrCensored || unexplainedFailures > 0) {
     coverageStatus = 'partial_unknown';
   } else if (findings.length === 0) {
     coverageStatus = 'true_zero';

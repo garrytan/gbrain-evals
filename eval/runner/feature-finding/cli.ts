@@ -74,6 +74,7 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
       const consumerBefore = coord.consumerEnabled;
+      const gapsBefore = coord.localGaps.length;
       const r = reconcileNightlyMissingResults({
         manifestPaths: paths,
         coordinator: coord,
@@ -88,6 +89,7 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
           r.newly_reconciled > 0 ||
           r.outbox_replayed > 0 ||
           coord.quarantine.length > quarantineBefore ||
+          coord.localGaps.length > gapsBefore ||
           coord.consumerEnabled !== consumerBefore,
       };
     });
