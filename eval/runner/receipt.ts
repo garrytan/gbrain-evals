@@ -713,6 +713,8 @@ export interface PendingQueueEnvelope {
 export interface PendingQueueEntry {
   envelope: PendingQueueEnvelope;
   study_rel_path: string;
+  /** checkoutId of the checkout study_rel_path is relative to; absent on entries queued before it was recorded. */
+  checkout?: string;
   queued_by: string;
   enqueued_at_utc: string;
 }
@@ -1014,6 +1016,11 @@ export function pendingQueueFile(repoRoot: string, queueDir = process.env.EVAL_F
   return resolve(repoRoot, queueDir || 'eval/reports/.feature-finding', PENDING_QUEUE_NAME);
 }
 
+/** Tells checkouts that share one queue folder apart without writing a machine path into the queue. */
+export function checkoutId(repoRoot: string): string {
+  return createHash('sha256').update(realpathSync(repoRoot)).digest('hex').slice(0, 16);
+}
+
 /** False for a symlink, hard link, pipe or directory: writing through one could change a receipt or block forever. */
 export function isPlainFileOrMissing(path: string): boolean {
   const st = lstatSync(path, { throwIfNoEntry: false });
@@ -1152,6 +1159,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     const entry: PendingQueueEntry = {
       envelope,
       study_rel_path: studyRef,
+      checkout: checkoutId(realRoot),
       queued_by: input.sourceHook,
       enqueued_at_utc: nowUtc,
     };

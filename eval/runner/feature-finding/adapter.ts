@@ -17,6 +17,7 @@ import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSy
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { Coverage, ToolCall } from '../failure-causes/types.ts';
 import {
+  checkoutId,
   computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
@@ -1354,6 +1355,7 @@ export function reconcileNightlyMissingResults(options: {
   const results: Array<{ path: string; status: string; claim_key?: string }> = [];
   let failed = 0;
 
+  const thisCheckout = checkoutId(repoRoot);
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
     const entry = parseQueueLine(line);
     if (!entry) {
@@ -1364,6 +1366,10 @@ export function reconcileNightlyMissingResults(options: {
     if (entry.envelope.scope !== scope) {
       otherScopePaths.add(entry.study_rel_path);
       results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
+      continue;
+    }
+    if (entry.checkout && entry.checkout !== thisCheckout) {
+      results.push({ path: entry.study_rel_path, status: 'skipped:queued_by_another_checkout' });
       continue;
     }
     queuedPathSet.add(entry.study_rel_path);

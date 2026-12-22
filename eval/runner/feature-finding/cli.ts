@@ -7,7 +7,7 @@
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
-import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pendingQueueFile } from '../receipt.ts';
 import {
@@ -23,7 +23,7 @@ import {
 } from './adapter.ts';
 import { isValidScope } from './contract.ts';
 import { GBrainFeatureFindingCoordinator } from './coordinator.ts';
-import { buildRepoBackfillInventory, type RepoBackfillInventory } from './inventory.ts';
+import { buildRepoBackfillInventory } from './inventory.ts';
 
 function flag(argv: readonly string[], name: string): string | undefined {
   const idx = argv.lastIndexOf(name);
@@ -32,20 +32,16 @@ function flag(argv: readonly string[], name: string): string | undefined {
 
 const REFUSALS = [
   ['invalid_state_file:', 'not a feature-finding state file'],
-  ['invalid_inventory_file:', 'not an inventory this command wrote'],
+  ['output_file_exists:', 'inventory --out only writes a new file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
 ] as const;
 
-/** True only for a plain file holding an inventory from this command, so --out never replaces anything else. */
-function isOwnInventory(path: string): boolean {
-  if (!lstatSync(path).isFile()) return false;
-  try {
-    const prev = JSON.parse(readFileSync(path, 'utf8')) as Partial<RepoBackfillInventory> | null;
-    return prev?.schema_version === '1.0.0' && prev.suite === 'gbrain-evals' && Boolean(prev.backfill_summary) && Array.isArray(prev.studies);
-  } catch {
-    return false;
-  }
+/** The state file to use. Refuses the queue's own file names, where saving state would replace the queue. */
+function stateFileFor(argv: readonly string[], repoRoot: string): string {
+  const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+  if (stateFile.endsWith('.jsonl')) throw new Error(`invalid_state_file:${stateFile}`);
+  return stateFile;
 }
 
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
@@ -64,27 +60,14 @@ function run(argv: readonly string[]): number {
   if (cmd === 'inventory') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const out = flag(rest, '--out');
-    const abs = out && resolve(out);
-    const replacing = () => {
-      if (!abs || !lstatSync(abs, { throwIfNoEntry: false })) return false;
-      if (!isOwnInventory(abs)) throw new Error(`invalid_inventory_file:${out}`);
-      return true;
-    };
-    replacing();
     const inv = buildRepoBackfillInventory(repoRoot);
     const json = JSON.stringify(inv, null, 2) + '\n';
-    if (abs) {
-      mkdirSync(dirname(abs), { recursive: true });
-      const tmp = `${abs}.tmp-${process.pid}`;
-      writeFileSync(tmp, json);
+    if (out) {
+      mkdirSync(dirname(resolve(out)), { recursive: true });
       try {
-        // The scan takes a while, so the destination is checked again. A link, unlike a rename, never replaces a file.
-        if (replacing()) renameSync(tmp, abs);
-        else linkSync(tmp, abs);
+        writeFileSync(out, json, { flag: 'wx' });
       } catch (err) {
-        throw (err as NodeJS.ErrnoException).code === 'EEXIST' ? new Error(`invalid_inventory_file:${out}`) : err;
-      } finally {
-        rmSync(tmp, { force: true });
+        throw (err as NodeJS.ErrnoException).code === 'EEXIST' ? new Error(`output_file_exists:${out}`) : err;
       }
       console.log(`wrote inventory (${inv.backfill_summary.total_benchmark_dirs} dirs) to ${out}`);
     } else {
@@ -100,7 +83,7 @@ function run(argv: readonly string[]): number {
       return 2;
     }
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const stateFile = stateFileFor(rest, repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
@@ -115,7 +98,7 @@ function run(argv: readonly string[]): number {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
     const trialState = flag(rest, '--state-file');
-    const stateFile = trialState ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const stateFile = stateFileFor(rest, repoRoot);
     // A trial state file in its own folder reads the queue there, so it never drains the hook's queue into a state nobody else reads.
     const queueFile = flag(rest, '--queue-file') ?? (trialState ? pendingQueueFile(repoRoot, dirname(resolve(trialState))) : pendingQueueFile(repoRoot));
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
@@ -156,7 +139,7 @@ function run(argv: readonly string[]): number {
 
   if (cmd === 'weekly-synthesis') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const stateFile = stateFileFor(rest, repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const audience = flag(rest, '--audience') ?? DEFAULT_AUDIENCES[0];
     if (!isValidScope(scope)) {
