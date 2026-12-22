@@ -1302,7 +1302,8 @@ export function reconcileNightlyMissingResults(options: {
       const claim = coordinator.claimRun({ ...envelope, trigger_kind: 'nightly_reconcile' }, effectiveAuth, nowUtc);
       if (claim.status === 'claimed') {
         coordinator.commitAnalysis({
-          claim_key: claim.claim_key!, analysis_generation: generation, skill_sha256: pin.skill_sha256, verdict_digest_after: envelope.verdict_digest,
+          claim_key: claim.claim_key!,
+          analysis_generation: generation, skill_sha256: pin.skill_sha256, verdict_digest_after: envelope.verdict_digest,
           trace_available: false, contributions: [], auth: effectiveAuth, nowUtc,
         });
         gap('evidence_rewritten_before_analysis');
