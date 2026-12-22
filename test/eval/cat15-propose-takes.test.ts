@@ -582,7 +582,7 @@ describe('cat15 extraction temperature (audit A-03)', () => {
     } as any;
     const out = await extractClaims('A page body.', client);
     expect(out.parse_failed).toBe(false);
-    expect(seen[0].model).toBe('claude-opus-5-5');
+    expect(seen[0].model).toBe('claude-opus-5-6');
     expect('temperature' in seen[0]).toBe(false);
     expect(EXTRACT_TEMPERATURE).toBe(0);
   });

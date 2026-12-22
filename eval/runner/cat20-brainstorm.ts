@@ -97,7 +97,7 @@ export const DEFAULT_MIN_IDEAS = 3;
 export const DEFAULT_MIN_JUDGE_SCORE = 2.5;
 export const EMBED_MODEL = 'openai:text-embedding-3-large';
 /** Brainstorm generation (and gbrain's internal judge) model under test. */
-export const DEFAULT_CHAT_MODEL = 'anthropic:claude-opus-5-5';
+export const DEFAULT_CHAT_MODEL = 'anthropic:claude-opus-5-6';
 export const EMBED_DIM = 1536;
 
 /** WS5: pin the retrieval knobs runBrainstorm's close-set hybridSearch reads.

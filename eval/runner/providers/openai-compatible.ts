@@ -175,7 +175,7 @@ export function compatModelRow(providerName: string, modelName: string): { provi
 }
 
 /** The models every model-comparison run includes (plan GST-605, decision B). A runner lists any it cannot route under `models_not_run`. */
-export const PRIMARY_MODELS = ['anthropic:claude-opus-5-5', 'particle:particle-1'] as const;
+export const PRIMARY_MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1'] as const;
 
 export interface ModelNotRun { model: string; reason: string }
 

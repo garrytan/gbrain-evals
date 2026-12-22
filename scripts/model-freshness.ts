@@ -32,7 +32,7 @@ import { chatPrice } from '../eval/runner/budget-ledger.ts';
 import { assertMetered, compatBaseUrl, compatRequest } from '../eval/runner/providers/openai-compatible.ts';
 
 export const ROUND_MODELS = [
-  'anthropic:claude-opus-5-5', 'anthropic:claude-sonnet-5-5', 'anthropic:claude-fable-5-1',
+  'anthropic:claude-opus-5-6', 'anthropic:claude-sonnet-5-5', 'anthropic:claude-fable-5-1',
   'openai:gpt-6.1-sol', 'openai:gpt-6-luna', 'openai:gpt-5.4', 'openai:gpt-4o-2024-08-06',
   'gemini:gemini-4-neon', 'particle:particle-1',
 ];

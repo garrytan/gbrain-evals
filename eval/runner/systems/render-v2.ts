@@ -143,6 +143,7 @@ const PARTICLE_CALIBRATION = 'docs/benchmarks/2026-11-01-particle-1-calibration/
  * gpt-6.2-sol before this entry existed recorded the fallback (factor 1.0).
  */
 export const READER_TOKENIZERS: Record<string, ReaderTokenizer> = {
+  'anthropic:claude-opus-5-6': { encoding: 'cl100k_base', calibration: 1.4708, calibrated: false },
   'anthropic:claude-opus-5-5': { encoding: 'cl100k_base', calibration: 1.4708, calibrated: true, measured: { on: '2026-10-07', samples: 199, max_error: 0.101, source: SMOKES } },
   'anthropic:claude-sonnet-5-5': { encoding: 'cl100k_base', calibration: 1.4524, calibrated: true, measured: { on: '2026-10-07', samples: 317, max_error: 0.0983, source: SMOKES } },
   'anthropic:claude-fable-5-1': { encoding: 'cl100k_base', calibration: 1.0, calibrated: false },

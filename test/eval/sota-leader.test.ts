@@ -30,7 +30,7 @@ const network: string[] = [];
 beforeAll(() => { globalThis.fetch = (async (input: string | URL | Request) => { network.push(String(input instanceof Request ? input.url : input)); throw new Error('no network in keyless tests'); }) as unknown as typeof fetch; });
 afterAll(() => { globalThis.fetch = realFetch; rmSync(tmp, { recursive: true, force: true }); });
 
-const OPUS = 'anthropic:claude-opus-5-5', SOL = 'openai:gpt-6.2-sol', NEON = 'gemini:gemini-4-neon', PARTICLE = 'particle:particle-1';
+const OPUS = 'anthropic:claude-opus-5-6', Q1_FROZEN_OPUS = 'anthropic:claude-opus-5-5', SOL = 'openai:gpt-6.2-sol', NEON = 'gemini:gemini-4-neon', PARTICLE = 'particle:particle-1';
 /** The BEAM judges rule's judge of Claude rows (q1 frontierJudgeOf), which the q1 leader cells keep (R116). */
 const CLAUDE_ROW_JUDGE = 'openai:gpt-6.1-sol';
 /** The nightly's QA judge of Claude rows (nightly/adapters.ts judgeFor), which leader rows are judged by. */
@@ -90,11 +90,11 @@ describe('leader cells in the q1 manifest', () => {
     expect(lme.only_conversations).toBeUndefined();
     expect(beam.arms.map(a => [a.id, a.mode, a.readers, a.frontier?.judges, a.frontier?.per_reader])).toEqual([
       ['whole-agent-opus', 'agent', [OPUS], [CLAUDE_ROW_JUDGE], true],
-      ['whole-agent-neon', 'agent', [NEON], [OPUS], true],
+      ['whole-agent-neon', 'agent', [NEON], [Q1_FROZEN_OPUS], true],
     ]);
     expect(lme.arms.map(a => [a.id, a.mode, a.readers, a.frontier?.judges])).toEqual([
       ['whole-full-context-opus', 'full-context', [OPUS], [CLAUDE_ROW_JUDGE]],
-      ['whole-full-context-neon', 'full-context', [NEON], [OPUS]],
+      ['whole-full-context-neon', 'full-context', [NEON], [Q1_FROZEN_OPUS]],
     ]);
     const pool = poolItems('beam-1m');
     expect(SOTA_LEADER_BEAM_IDS).toHaveLength(60);
@@ -122,7 +122,7 @@ describe('leaderSpec', () => {
 
   test('the leader judge is the nightly\'s QA judge for the reader\'s family, and q1\'s frontier judge stays as the frozen cells name it', () => {
     expect([leaderJudge(OPUS), leaderJudge(SOL), leaderJudge(NEON)]).toEqual([NIGHTLY_CLAUDE_JUDGE, OPUS, NIGHTLY_CLAUDE_JUDGE]);
-    expect(frontierJudgeOf(NEON)).toBe(OPUS);
+    expect(frontierJudgeOf(NEON)).toBe(Q1_FROZEN_OPUS);
     for (const r of [OPUS, SOL]) expect(leaderJudge(r)).toBe(judgeFor(r));
     expect(leaderSpec('lme-s', OPUS)!.judge).toBe(NIGHTLY_CLAUDE_JUDGE);
     expect(frontierJudgeOf(OPUS)).toBe(CLAUDE_ROW_JUDGE);
@@ -323,7 +323,7 @@ describe('the command line', () => {
     const lines: string[] = [];
     expect(await main(['plan', '--cache', cacheDir], s => lines.push(s))).toBe(0);
     expect(lines).toHaveLength(4);
-    expect(lines[0]).toMatch(/^beam-1m grep-agent anthropic:claude-opus-5-5: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: /);
+    expect(lines[0]).toMatch(/^beam-1m grep-agent anthropic:claude-opus-5-6: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: /);
     expect(existsSync(join(cacheDir, 'plan', 'leader-lme-s-openai_gpt-6.2-sol.txt'))).toBe(false);
     expect(readFileSync(join(cacheDir, 'plan', 'leader-lme-s-gemini_gemini-4-neon.txt'), 'utf8').trim().split('\n')).toEqual([...poolItems('lme-s')].sort());
 

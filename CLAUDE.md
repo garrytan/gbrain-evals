@@ -159,13 +159,15 @@ the weekly `stable` tag, the `latest-stable` alias or this repository's `package
 
 gbrain and gstack are built for frontier models, so every new model-comparison run (Cat 40 Model Ladder, answer-model
 benchmarks and any paid agent-task eval) tests them on the newest frontier Opus and Gemini Neon, today
-`claude-opus-5-5` and `gemini-4-neon` (replacing `gpt-6.2-sol` for new and upcoming evals), plus `particle-1` as the
-primary low-cost model. These rules follow the gbrain project rule of 2026-10-07, Garry's decision of 2026-10-31 that
-`claude-opus-5-5` and `particle-1` are the primary models, his rule of 2026-11-01 that evals test gbrain and gstack on
-frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 direction replacing `gpt-6.2-sol` with
-`gemini-4-neon`. Frozen or in-flight preregistrations and published rows keep their original models.
+`claude-opus-5-6` and `gemini-4-neon` (replacing `claude-opus-5-5` as active frontier Opus on 2026-12-22 and
+`gpt-6.2-sol` on 2026-12-06 for new and upcoming evals), plus `particle-1` as the primary low-cost model. These rules
+follow the gbrain project rule of 2026-10-07, Garry's decision of 2026-10-31 that the newest frontier Opus and
+`particle-1` are the primary models, his rule of 2026-11-01 that evals test gbrain and gstack on frontier models, his
+2026-12-01 addition of `gemini-4-neon`, his 2026-12-06 direction replacing `gpt-6.2-sol` with `gemini-4-neon`, and his
+2026-12-22 upgrade to `claude-opus-5-6`. Frozen or in-flight preregistrations, explicit 5.5 controls, and published
+rows keep their original models.
 
-- **Run the primary models: `claude-opus-5-5` and the newest Particle model, today `particle-1` (Garry, 2026-10-31).**
+- **Run the primary models: `claude-opus-5-6` and the newest Particle model, today `particle-1` (Garry, 2026-10-31; upgraded to Opus 5.6 on 2026-12-22).**
   Every model-comparison run includes both as readers or agents, and its first table shows both with cost per correct
   answer. A campaign already preregistered adds particle-1 at its next amendment. particle-1 is Particle AI's low-cost
   model, called as `particle:particle-1` through `https://api.particle.ai/v1` with `PARTICLE_API_KEY` (Chat Completions
@@ -175,10 +177,10 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
   lists particle-1 under `models_not_run` with the reason. First paired numbers:
   [particle replay](docs/benchmarks/2026-11-01-longmemeval-particle-replay/REPORT.md).
 - **Always run the newest frontier Opus and Gemini Neon (replacing `gpt-6.2-sol`).** Today's counted frontier readers
-  for new and upcoming evals are `claude-opus-5-5` and `gemini-4-neon`, as `FRONTIER_READERS` in
-  `eval/runner/systems/baselines.ts` names them, and the ledger prices both. `openai:gpt-6.2-sol` stays priced and
-  routable in the ledger and runner tables only for frozen or in-flight campaigns, historical recounts, and explicit
-  OpenAI/Codex harness tests. `gemini:gemini-4-neon` runs through Google's OpenAI-compatible Chat Completions endpoint
+  for new and upcoming evals are `claude-opus-5-6` and `gemini-4-neon`, as `FRONTIER_READERS` in
+  `eval/runner/systems/baselines.ts` names them, and the ledger prices both. `anthropic:claude-opus-5-5` and
+  `openai:gpt-6.2-sol` stay priced and routable in the ledger and runner tables for frozen or in-flight campaigns,
+  historical recounts, explicit 5.5 control comparisons, and explicit OpenAI/Codex harness tests. `gemini:gemini-4-neon` runs through Google's OpenAI-compatible Chat Completions endpoint
   (`https://generativelanguage.googleapis.com/v1beta/openai` with `GEMINI_API_KEY`), with a 32,768-token output floor
   for thinking and `high` default effort (`medium` on full-context and agent baselines). The workload sweep's model check
   requires every model in `FRONTIER_READERS`. Before a run, check which models are newest (`bun scripts/model-freshness.ts`
@@ -187,7 +189,7 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
 - **particle-1 never judges a counted cell.** Counted judges stay protocol-matched (for example `gpt-6.1-sol` for Cat 40
   Hard), within the gpt-4o suspension below. particle-1 becomes the default reader and agent for a development loop
   once it passes that loop's preregistered agreement test; development judges are the ones the dataset's harness fixes,
-  else a cross-family frontier judge (such as `gpt-6.3-astra` or `claude-opus-5-5`).
+  else a cross-family frontier judge (such as `gpt-6.3-astra` or `claude-opus-5-6`).
 - **Sonnet and Haiku are not models under test (Garry, 2026-11-01).** A comparison run no longer needs them. Never run
   one as an agent, reader, answer model, optimizer or optimization target, never use one as a stand-in for a frontier
   model, and never spend a run on transfer between them. The exception is a run that asks a question about that tier
@@ -196,9 +198,9 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
   open, a cheaper judge is fine, Sonnet and Haiku included, as long as no model judges its own family's rows: a Claude
   judge never grades a Claude model's answers, a GPT judge never grades a GPT model's, and a Google/Gemini judge never
   grades `gemini-4-neon`'s counted rows (use a non-Google judge such as `openai:gpt-6.3-astra` or
-  `anthropic:claude-opus-5-5`). R138 blind three-family model panels exclude the judge's provider family and keep Google
+  `anthropic:claude-opus-5-6`). R138 blind three-family model panels exclude the judge's provider family and keep Google
   voters off `gemini-4-neon` sensitivity checks.
-- **Fable is for smoke tests only (Garry, 2026-10-07).** Opus 5.5 is the top Anthropic model in counted runs. Run
+- **Fable is for smoke tests only (Garry, 2026-10-07).** Opus 5.6 is the top Anthropic model in counted runs. Run
   Fable only in small smoke tests (for example a pre-merge agent smoke), never in paid counted cells, practice
   rounds or held-out runs. A run already preregistered with Fable records the change and its reason in the
   preregistration before any new cell runs.
@@ -232,7 +234,7 @@ frontier models, his 2026-12-01 addition of `gemini-4-neon`, and his 2026-12-06 
 - **Preregistered gates keep their model list.** Frozen or in-flight preregistrations and published rows keep the
   models they named. To change the models of an existing preregistered gate, record the change and its reason in the
   preregistration before any new cell runs. A new or amended preregistered program moving off Sonnet or Haiku tests
-  Opus 5.5, Gemini 4 Neon and, where the runner has a route, particle-1.
+  Opus 5.6, Gemini 4 Neon and, where the runner has a route, particle-1.
 - **Defaults follow the same rules.** A live category's default models are current-generation models, and its default
   models under test are frontier models, never Sonnet or Haiku. `test/eval/model-defaults.test.ts` holds both, for
   single defaults and for comparison sets. A default that keeps an older model, or a Sonnet or Haiku model under test,
@@ -266,6 +268,14 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-22: Wire anthropic:claude-opus-5-6 as the active frontier Opus model
+
+"Choose models" updates the active frontier Opus model from `claude-opus-5-5` to `claude-opus-5-6` for new runs
+(pricing at $4/$20/$0.20 per MTok with $5 cache write, frontier reasoning defaults, `FRONTIER_READERS`,
+`PRIMARY_MODELS`, active nightly/SOTA/workload/category defaults, and `ACTIVE_PANEL` in `eval/runner/stats/panel.ts`).
+All `claude-opus-5-5` pricing, routing, frozen panels (`R131_PANEL`, `R160_PANEL`), frozen preregistrations, explicit
+5.5 controls, and published receipts stay unchanged.
 
 ### 2026-12-11: Wire openai:gpt-6.3-astra for active cross-family OpenAI frontier judging (R160)
 

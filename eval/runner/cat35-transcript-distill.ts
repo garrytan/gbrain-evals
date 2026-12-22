@@ -483,7 +483,7 @@ const HARD_STOP_USD = (() => {
 })();
 const DREAM_CONCURRENCY = 2;
 /** Dream synthesis, dream triage and facts extraction in both modes: gbrain's distill pipeline on the newest frontier Opus. */
-export const DISTILL_MODEL = 'anthropic:claude-opus-5-5';
+export const DISTILL_MODEL = 'anthropic:claude-opus-5-6';
 // Worst-case pre-flight cost model (per-call bounds; deliberately pessimistic).
 const EST = {
   dreamPerTranscriptFull: 1.2, // Opus 5.5 subagent, ≤16 turns, 600s cap

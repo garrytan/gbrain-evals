@@ -4,7 +4,7 @@
  * whole-history reader (every session in the prompt); on BEAM-1M it is the grep agent (the file agent: 40 turns,
  * list_dir, grep and read_file over the sessions as files). Both run as q1 cells (definitions.ts
  * generateSotaLeaderCells), judged by the nightly's QA judge for the reader (nightly/adapters.ts judgeFor: gpt-6.3-astra
- * grades Claude rows, claude-opus-5-5 grades GPT rows, so a leader row and the nightly row it explains share a judge),
+ * grades Claude rows, claude-opus-5-6 grades GPT rows, so a leader row and the nightly row it explains share a judge),
  * and are written to the outcome cache, which attribution reads. The q1 leader cells keep q1's frontierJudgeOf; a run
  * swaps in the leader judge (leaderRunCell).
  *

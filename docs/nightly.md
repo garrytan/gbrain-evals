@@ -68,7 +68,7 @@ the commit the night started on, even if the tag has moved since.
 
 ## Readers and k
 
-A reader is the model that answers or acts in a suite. The matrix and smoke tiers read with `claude-opus-5-5` and
+A reader is the model that answers or acts in a suite. The matrix and smoke tiers read with `claude-opus-5-6` and
 `gemini-4-neon`, the nightly tier defaults to `gemini-4-neon` when a paid suite is selected, and keyless suites have no
 reader. The dev set file still names `claude-opus-5-5` and `gpt-6.1-sol`, the readers its items were selected from,
 and a run with no tier readers (a bisect without `--reader`) falls back to them.
@@ -77,10 +77,10 @@ k is the number of trials per item. Agent suites run each item 3 times; QA suite
 smokes and `directness-correctness` run once, and the smoke tier runs everything once. One exception: Cat 40 world M's stable leg runs each item
 once (`stable_trials` in its suite config) while master keeps 3, so master and stable are compared at pass^1 over all
 trials and no strong flip is filed between them. The QA suites are judged across model families, so no judge
-grades its own family: GPT-6.3 Astra judges every family's answers except OpenAI's, which Claude Opus 5.5 judges (so
-Google never judges `gemini-4-neon`). Thus `claude-opus-5-5`, `gemini-4-neon` and `particle-1` share a cross-family
+grades its own family: GPT-6.3 Astra judges every family's answers except OpenAI's, which Claude Opus 5.6 judges (so
+Google never judges `gemini-4-neon`). Thus `claude-opus-5-6`, `gemini-4-neon` and `particle-1` share a cross-family
 judge. Cat 40 world M follows the same rule with one cells run per reader: `gpt-6.3-astra` grades the claims of Claude's,
-Gemini's and `particle-1`'s rows, and Claude Opus 5.5 grades OpenAI rows, so no family judges itself. QA judgments and
+Gemini's and `particle-1`'s rows, and Claude Opus 5.6 grades OpenAI rows, so no family judges itself. QA judgments and
 provider calls are cached by content, so a resumed night repeats none of them.
 
 The QA reader may write up to 8,192 output tokens per answer. The limit is `qa_max_tokens` in each QA suite's config,
@@ -413,6 +413,13 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-22: Move nightly/matrix frontier Opus reader and OpenAI-row judge to claude-opus-5-6
+
+Updates the matrix and smoke frontier Opus reader, particle-1 agreement reference (`AGREEMENT.reference`), nightly QA
+and Cat 40 world M OpenAI-row judge (`judgeFor`, `cat40JudgeFor`), and SOTA scorecard/leader/oracle active frontier
+Opus reader from `claude-opus-5-5` to `claude-opus-5-6`. Historical nights, cached 5.5 outcomes, and RS1 frozen
+readers stay unchanged; `compareNights` starts a new baseline automatically for `claude-opus-5-6`.
 
 ### 2026-12-15: Add keyless directness-correctness suite to the nightly tier
 
