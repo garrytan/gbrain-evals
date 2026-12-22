@@ -145,11 +145,13 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
   const distinctArms = new Set(trials.map((t) => t.arm));
   const multiArmWithGbrain = distinctArms.size > 1 && [...distinctArms].some((a) => a.includes('gbrain'));
 
-  // Normal per-trial agent/product stops are real observed behavior (not run-level censorship).
-  const PRODUCT_STOP_REASONS = new Set(['submitted', 'completed', 'turn_cap', 'no_tool_call', 'context_overflow']);
+  // Only clean completion stops count as non-censored; turn_cap/context_overflow/no_tool_call/error/timeout
+  // count as stopped_or_censored so zero-finding incomplete runs never retract prior findings as true_zero
+  // (while positive observed findings from partial runs still commit additively via partial_evidence).
+  const COMPLETED_STOP_REASONS = new Set(['submitted', 'completed', 'ok', 'pass', 'answered', 'replayed', 'done']);
   for (const t of trials) {
     taskCounts.set(t.task_id, (taskCounts.get(t.task_id) ?? 0) + 1);
-    if (!PRODUCT_STOP_REASONS.has(t.stop)) {
+    if (!COMPLETED_STOP_REASONS.has(t.stop)) {
       stopped_or_censored_trials += 1;
     }
     if (!t.trace_present) {

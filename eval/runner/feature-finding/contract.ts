@@ -699,6 +699,32 @@ export function validateContractRecord(
   if (schema?.$defs?.[defName]) {
     const errors: string[] = [];
     validateNode(value, schema.$defs[defName]!, schema, defName, errors);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const rec = value as Record<string, unknown>;
+      if (typeof rec.scope === 'string' && !isValidScope(rec.scope)) {
+        errors.push(`${defName}.scope: forbidden or invalid scope "${rec.scope}"`);
+      }
+      if (
+        rec.stable_id_components &&
+        typeof rec.stable_id_components === 'object' &&
+        !Array.isArray(rec.stable_id_components)
+      ) {
+        const sScope = (rec.stable_id_components as Record<string, unknown>).scope;
+        if (typeof sScope === 'string' && !isValidScope(sScope)) {
+          errors.push(`${defName}.stable_id_components.scope: forbidden or invalid scope "${sScope}"`);
+        }
+      }
+      if (Array.isArray(rec.findings)) {
+        rec.findings.forEach((f, idx) => {
+          if (f && typeof f === 'object' && !Array.isArray(f)) {
+            const fRec = f as Record<string, unknown>;
+            if (typeof fRec.scope === 'string' && !isValidScope(fRec.scope)) {
+              errors.push(`${defName}.findings[${idx}].scope: forbidden or invalid scope "${fRec.scope}"`);
+            }
+          }
+        });
+      }
+    }
     return { valid: errors.length === 0, errors, validated_against_canonical_schema: true };
   }
 

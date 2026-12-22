@@ -45,7 +45,7 @@ import {
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
-import { BENCHMARK_VERSION, receiptPath, writeReceipt, type Receipt } from '../../receipt.ts';
+import { BENCHMARK_VERSION, receiptPath, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -262,9 +262,11 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     const queueDir = join(tmp, 'queue');
     const receiptFile = join(tmp, 'receipt.json');
     const prevQueueEnv = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
+    const prevRepoEnv = process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
     const prevDisableEnv = process.env.EVAL_FEATURE_FINDING_DISABLED;
     try {
       process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = queueDir;
+      process.env.EVAL_FEATURE_FINDING_REPO_ROOT = tmp;
       delete process.env.EVAL_FEATURE_FINDING_DISABLED;
 
       const sampleReceipt: Receipt = {
@@ -324,6 +326,8 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     } finally {
       if (prevQueueEnv === undefined) delete process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
       else process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = prevQueueEnv;
+      if (prevRepoEnv === undefined) delete process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
+      else process.env.EVAL_FEATURE_FINDING_REPO_ROOT = prevRepoEnv;
       if (prevDisableEnv === undefined) delete process.env.EVAL_FEATURE_FINDING_DISABLED;
       else process.env.EVAL_FEATURE_FINDING_DISABLED = prevDisableEnv;
       rmSync(tmp, { recursive: true, force: true });
@@ -2168,7 +2172,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       });
       expect(catRes.ok).toBe(true);
       expect(catRes.status).toBe('committed');
-      expect(catRes.record!.coverage.stopped_or_censored).toBe(false);
+      expect(catRes.record!.coverage.stopped_or_censored).toBe(true);
       expect(coordCat.findings.size).toBeGreaterThanOrEqual(1);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -2368,24 +2372,59 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(rTamper.already_claimed).toBe(0);
       expect(coordRec.quarantine.length).toBeGreaterThan(qBefore);
 
-      // CLI persists quarantine record across withStateLock on rejected/conflicting claims
+      // Direct cliMain calls verifying quarantine persistence, post-save queue drain, and scope rejection
       const cliState2 = join(tmp, 'cli-q2.json');
-      const coordC2 = new GBrainFeatureFindingCoordinator();
-      const firstInRepo = runAdapterOnStudy({
-        studyPath: 'eval/reports/tamper-run/receipt.json',
-        coordinator: coordC2,
-        repoRoot: tmp,
-        allowOfflinePinFallback: true,
-      });
-      expect(firstInRepo.ok).toBe(true);
-      coordC2.saveToFile(cliState2);
-      const qCount = GBrainFeatureFindingCoordinator.withStateLock(cliState2, (c) => {
-        const before = c.quarantine.length;
-        const bad = c.claimRun(makeEnv({ scope: 'constructor' }), authBoth, '2026-12-22T04:04:00Z');
-        return { result: bad.status, persist: c.quarantine.length > before };
-      });
-      expect(qCount).toBe('rejected');
+      const cliQueue2 = join(tmp, 'cli-q2-queue.jsonl');
+      expect(cliMain(['weekly-synthesis', '--state-file', cliState2, '--scope', 'constructor'])).toBe(1);
+      expect(cliMain(['analyze', '--study', 'eval/reports/tamper-run/receipt.json', '--state-file', cliState2, '--repo-root', tmp])).toBe(0);
+      // Tamper receipt again and invoke cliMain(['analyze', ...]) -> exit 1 AND quarantine persisted to cliState2!
+      writeFileSync(recPath, JSON.stringify({
+        schema_version: 2,
+        category: 'tamper-run',
+        run_status: 'completed',
+        verdict: 'fail',
+        n_total: 1,
+        n_scored: 1,
+        started_at: '2026-12-22T04:03:00Z',
+        data: { rows: [{ id: 't1', pass: false }] },
+      }));
+      expect(cliMain(['analyze', '--study', 'eval/reports/tamper-run/receipt.json', '--state-file', cliState2, '--repo-root', tmp])).toBe(1);
       expect(GBrainFeatureFindingCoordinator.loadFromFile(cliState2).quarantine.length).toBe(1);
+      // Clean receipt through cliMain(['nightly-reconcile', ...]) drains queue after saving state
+      const cliCleanDir = join(tmp, 'eval/reports/cli-clean-rec');
+      mkdirSync(cliCleanDir, { recursive: true });
+      const cliCleanPath = join(cliCleanDir, 'receipt.json');
+      writeFileSync(cliCleanPath, JSON.stringify({
+        schema_version: 2,
+        category: 'cli-clean-rec',
+        run_status: 'completed',
+        verdict: 'pass',
+        n_total: 1,
+        n_scored: 1,
+        started_at: '2026-12-22T04:04:00Z',
+        data: { rows: [{ id: 'ok1', pass: true }] },
+      }));
+      const cliHook = enqueuePostResultHook({
+        receiptPath: cliCleanPath,
+        category: 'cli-clean-rec',
+        runStatus: 'completed',
+        sourceHook: 'receipt',
+        repoRoot: tmp,
+        queueDir: tmp,
+      });
+      expect(cliHook.enqueued).toBe(true);
+      const cliState3 = join(tmp, 'cli-rec-state.json');
+      const cliRecExit = cliMain([
+        'nightly-reconcile',
+        '--reports-dir', 'eval/reports/cli-clean-rec',
+        '--state-file', cliState3,
+        '--queue-file', join(tmp, 'pending-queue.jsonl'),
+        '--repo-root', tmp,
+      ]);
+      expect(cliRecExit).toBe(0);
+      expect(GBrainFeatureFindingCoordinator.loadFromFile(cliState3).claims.size).toBe(1);
+      expect(readFileSync(join(tmp, 'pending-queue.jsonl'), 'utf8').trim()).toBe('');
+      expect(cliQueue2.endsWith('cli-q2-queue.jsonl')).toBe(true);
 
       // 8. withStateLock recovers from 0-byte stale lockfile and releases lock on throw
       const staleState = join(tmp, 'stale-lock-state.json');
@@ -2410,6 +2449,378 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       if (prevSkillEnv === undefined) delete process.env[SKILL_DIR_ENV_VAR];
       else process.env[SKILL_DIR_ENV_VAR] = prevSkillEnv;
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('18. Numbered stale-revision ordering (equal & delayed timestamps), additive partial-evidence commits without false retraction, real nightly/weekly adapter formats, lock EEXIST propagation, resume queue draining, and containment', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-p3-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'ff-p3-out-'));
+    try {
+      const auth = makeAuth();
+
+      // 1. Numbered revisions rejected on equal AND delayed wall-clock timestamps (rev-0001 after rev-0002, attempt-1 after attempt-2, week-2026-W50 after week-2026-W51)
+      const coordRev = new GBrainFeatureFindingCoordinator();
+      const cNew = coordRev.claimRun(
+        makeEnv({ run_id: 'num-run', authoritative_revision: 'rev-0002', enqueued_at_utc: '2026-12-22T04:00:00Z' }),
+        auth,
+        '2026-12-22T04:00:00Z',
+      );
+      expect(cNew.status).toBe('claimed');
+      coordRev.commitAnalysis({
+        claim_key: cNew.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [makeContrib({ run_id: 'num-run', authoritative_revision: 'rev-0002' })],
+        auth,
+        nowUtc: '2026-12-22T04:00:00Z',
+      });
+      // Equal timestamp stale numbered revision
+      expect(
+        coordRev.claimRun(
+          makeEnv({ run_id: 'num-run', authoritative_revision: 'rev-0001', enqueued_at_utc: '2026-12-22T04:00:00Z' }),
+          auth,
+          '2026-12-22T04:00:00Z',
+        ).status,
+      ).toBe('stale_revision');
+      // Later wall-clock timestamp delayed stale numbered revision
+      expect(
+        coordRev.claimRun(
+          makeEnv({ run_id: 'num-run', authoritative_revision: 'rev-0001', enqueued_at_utc: '2026-12-22T04:05:00Z' }),
+          auth,
+          '2026-12-22T04:05:00Z',
+        ).status,
+      ).toBe('stale_revision');
+      // Week-numbered stale revision
+      const cW51 = coordRev.claimRun(
+        makeEnv({ run_id: 'wl-num', authoritative_revision: 'week-2026-W51', enqueued_at_utc: '2026-12-22T04:00:00Z' }),
+        auth,
+        '2026-12-22T04:00:00Z',
+      );
+      expect(cW51.status).toBe('claimed');
+      expect(
+        coordRev.claimRun(
+          makeEnv({ run_id: 'wl-num', authoritative_revision: 'week-2026-W50', enqueued_at_utc: '2026-12-22T04:10:00Z' }),
+          auth,
+          '2026-12-22T04:10:00Z',
+        ).status,
+      ).toBe('stale_revision');
+
+      // 2. Additive partial-evidence commit: early-stopped rev-0002 observing urgent_harm preserves rev-0001 defect active with zero double-counting
+      const partDir1 = join(tmp, 'eval/reports/part-rev1');
+      const partDir2 = join(tmp, 'eval/reports/part-rev2');
+      mkdirSync(partDir1, { recursive: true });
+      mkdirSync(partDir2, { recursive: true });
+      writeFileSync(join(partDir1, 'receipt.json'), JSON.stringify({
+        schema_version: 2,
+        run_id: 'shared-part-run',
+        revision: 'rev-0001',
+        category: 'part-cat',
+        run_status: 'completed',
+        verdict: 'fail',
+        n_total: 2,
+        n_scored: 2,
+        data: {
+          rows: [
+            { id: 'r1', scenario: 'acl', privacy_leaks: ['secret-doc'], pass: false },
+            { id: 'r2', scenario: 'undo', undo_ok: false, candidate_restored: false, pass: false },
+          ],
+        },
+      }));
+      writeFileSync(join(partDir2, 'receipt.json'), JSON.stringify({
+        schema_version: 2,
+        run_id: 'shared-part-run',
+        revision: 'rev-0002',
+        category: 'part-cat',
+        run_status: 'error',
+        verdict: 'fail',
+        n_total: 2,
+        n_scored: 1,
+        data: {
+          rows: [{ id: 'r1', scenario: 'acl', privacy_leaks: ['secret-doc'], pass: false }],
+        },
+      }));
+      const coordPart = new GBrainFeatureFindingCoordinator();
+      const pr1 = runAdapterOnStudy({
+        studyPath: 'eval/reports/part-rev1/receipt.json',
+        coordinator: coordPart,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(pr1.ok).toBe(true);
+      expect(coordPart.findings.size).toBe(2);
+      const pr2 = runAdapterOnStudy({
+        studyPath: 'eval/reports/part-rev2/receipt.json',
+        coordinator: coordPart,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(pr2.ok).toBe(true);
+      expect(pr2.status).toBe('committed');
+      for (const f of coordPart.findings.values()) {
+        expect(f.state).toBe('active'); // defect from rev-0001 NOT retracted!
+        expect(f.support_count).toBe(1); // urgent_harm NOT double-counted!
+      }
+
+      // 3. Partial WS0 receipt (data.rows.length < n_total) with 0 findings preserves prior support as unknown
+      const partZeroDir = join(tmp, 'eval/reports/part-zero');
+      mkdirSync(partZeroDir, { recursive: true });
+      writeFileSync(join(partZeroDir, 'receipt.json'), JSON.stringify({
+        schema_version: 2,
+        run_id: 'shared-part-run',
+        revision: 'rev-0003',
+        category: 'part-cat',
+        run_status: 'completed',
+        verdict: 'pass',
+        n_total: 4,
+        n_scored: 1,
+        data: { rows: [{ id: 'r1', pass: true }] },
+      }));
+      const pr3 = runAdapterOnStudy({
+        studyPath: 'eval/reports/part-zero/receipt.json',
+        coordinator: coordPart,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(pr3.ok).toBe(true);
+      expect(pr3.status).toBe('unknown_trace_preserved_prior_support');
+      for (const f of coordPart.findings.values()) {
+        expect(f.state).toBe('active');
+      }
+
+      // 4. Clean nightly outcomes.jsonl with real adapter stops ('replayed','ok','pass','answered') commits cleanly with zero reconcile churn;
+      //    finish_reason='max_output_tokens' counts as harness truncation, and corrupt JSONL line counts as missing_evidence
+      const cleanNight = join(tmp, 'eval/reports/nightly/real-stops');
+      mkdirSync(cleanNight, { recursive: true });
+      writeFileSync(join(cleanNight, 'night.json'), JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        version: '0.60.841.0',
+        attempts: 1,
+        exit: null,
+      }));
+      writeFileSync(join(cleanNight, 'outcomes.jsonl'), [
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'tool-contract-replay', item: 'i1', reader: null, trial: 1, pass: true, score: null, stop: 'replayed', harness: null }),
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'concurrent-writers', item: 'i2', reader: null, trial: 1, pass: true, score: null, stop: 'ok', harness: null }),
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'system-smokes', item: 'i3', reader: null, trial: 1, pass: true, score: null, stop: 'pass', harness: null }),
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'memory-qa', item: 'i4', reader: 'particle-1', trial: 1, pass: true, score: 1, stop: 'answered', harness: null }),
+      ].join('\n') + '\n');
+      const coordN = new GBrainFeatureFindingCoordinator();
+      const recN1 = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/nightly/real-stops/night.json'],
+        coordinator: coordN,
+        repoRoot: tmp,
+      });
+      expect(recN1.newly_reconciled).toBe(1);
+      expect(recN1.results[0]!.status).toBe('committed_true_zero');
+      const recN2 = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/nightly/real-stops/night.json'],
+        coordinator: coordN,
+        repoRoot: tmp,
+      });
+      expect(recN2.newly_reconciled).toBe(0);
+      expect(recN2.already_claimed).toBe(1);
+
+      const truncNight = join(tmp, 'eval/reports/nightly/trunc-corrupt');
+      mkdirSync(truncNight, { recursive: true });
+      writeFileSync(join(truncNight, 'night.json'), JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: null,
+      }));
+      writeFileSync(join(truncNight, 'outcomes.jsonl'), [
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'memory-qa', item: 't1', reader: 'gpt-6.3-astra', trial: 1, pass: false, score: 0, stop: 'answered', finish_reason: 'max_output_tokens', harness: null }),
+        '{broken-jsonl-line',
+      ].join('\n') + '\n');
+      const parsedTrunc = parseRepoStudyArtifact('eval/reports/nightly/trunc-corrupt/night.json', tmp);
+      expect(parsedTrunc.trials.length).toBe(2);
+      expect(parsedTrunc.trials.every((t) => t.trace_present === false)).toBe(true);
+
+      // 5. Weekly settled.json iterates answers.ndjson (preserving unjudged product/harness failures, gbrain-defaults arm, and steps.harness_failures > 0)
+      const wlMixDir = join(tmp, 'eval/reports/weekly-line/w52');
+      mkdirSync(join(wlMixDir, 'cells/c1'), { recursive: true });
+      writeFileSync(join(wlMixDir, 'settled.json'), JSON.stringify({
+        schema: 'gbrain-evals/weekly-line-settled/v1',
+        run_id: 'wl-2026-w52',
+        week: '2026-W52',
+        no_point: null,
+        gbrain: { release: '0.60.841.0', commit: '1798513af32df6ea' },
+        worlds: ['w1'],
+        steps: { cells: 1, rereads: 0, judgments: 1, harness_failures: 1 },
+        records: [],
+      }));
+      writeFileSync(join(wlMixDir, 'cells/c1/answers.ndjson'), [
+        JSON.stringify({ answer_id: 'a1', question_id: 'q1', reader: 'claude-opus-5-5', system: 'gbrain-defaults', arm: 'whole-system', outcome: 'scored', replicate: 0 }),
+        JSON.stringify({ answer_id: 'a2', question_id: 'q2', reader: 'claude-opus-5-5', system: 'gbrain-defaults', arm: 'whole-system', outcome: 'turn_cap', replicate: 0 }),
+        JSON.stringify({ answer_id: 'a3', question_id: 'q3', reader: 'claude-opus-5-5', system: 'gbrain-defaults', arm: 'whole-system', outcome: 'reader_error', replicate: 0 }),
+        JSON.stringify({ answer_id: 'a4', question_id: 'q4', reader: 'claude-opus-5-5', system: 'gbrain-defaults', arm: 'whole-system', outcome: 'scored', replicate: 0 }),
+      ].join('\n') + '\n');
+      writeFileSync(join(wlMixDir, 'cells/c1/judgments.ndjson'), JSON.stringify({
+        answer_id: 'a1', judge_replicate: 0, view: 'gating', outcome: 'scored', score: 1,
+      }) + '\n');
+      const parsedW52 = parseRepoStudyArtifact('eval/reports/weekly-line/w52/settled.json', tmp);
+      expect(parsedW52.stopped_or_censored).toBe(true);
+      expect(parsedW52.trials.length).toBe(4);
+      expect(parsedW52.trials[0]!.arm).toBe('gbrain-defaults');
+      expect(parsedW52.trials.find((t) => t.trial_id === 'a2')!.verdict_label).toBe('fail');
+      expect(parsedW52.trials.find((t) => t.trial_id === 'a3')!.trace_present).toBe(false);
+      expect(parsedW52.trials.find((t) => t.trial_id === 'a4')!.stop).toBe('missing_judgment');
+      const w52Res = runAdapterOnStudy({
+        studyPath: 'eval/reports/weekly-line/w52/settled.json',
+        coordinator: new GBrainFeatureFindingCoordinator(),
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(w52Res.status).toBe('unknown_trace_preserved_prior_support');
+
+      // 6. withFileLock propagates EEXIST thrown by fn after 1 invocation (never loops to timeout)
+      let lockCalls = 0;
+      expect(() =>
+        withFileLock(
+          join(tmp, 'eexist-cb.lock'),
+          () => {
+            lockCalls += 1;
+            throw Object.assign(new Error('cb_file_exists'), { code: 'EEXIST' });
+          },
+          200,
+        ),
+      ).toThrow(/cb_file_exists/);
+      expect(lockCalls).toBe(1);
+
+      // 7. Reconcile drains superseded attempt-1 queue entry after --resume overwrites night.json with attempt-2,
+      //    and preserves original queued enqueued_at_utc for out-of-order SHA revisions
+      const resumeDir = join(tmp, 'eval/reports/nightly/resume-drain');
+      mkdirSync(resumeDir, { recursive: true });
+      const resumeNight = join(resumeDir, 'night.json');
+      writeFileSync(resumeNight, JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: 1,
+      }));
+      const qResume = join(tmp, 'resume-q');
+      const h1 = enqueuePostResultHook({
+        receiptPath: resumeNight,
+        category: 'nightly',
+        runStatus: 'error',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+        queueDir: qResume,
+        nowUtc: '2026-12-22T03:00:00Z',
+      });
+      expect(h1.enqueued).toBe(true);
+      writeFileSync(resumeNight, JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 2,
+        exit: null,
+      }));
+      writeFileSync(join(resumeDir, 'outcomes.jsonl'), JSON.stringify({
+        schema: 'nightly-outcome/1', suite: 'smoke', item: 's1', reader: null, trial: 1, pass: true, score: null, stop: 'pass', harness: null,
+      }) + '\n');
+      const h2 = enqueuePostResultHook({
+        receiptPath: resumeNight,
+        category: 'nightly',
+        runStatus: 'completed',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+        queueDir: qResume,
+        nowUtc: '2026-12-22T03:10:00Z',
+      });
+      expect(h2.enqueued).toBe(true);
+      const qFileResume = join(qResume, 'pending-queue.jsonl');
+      const recResume = reconcileNightlyMissingResults({
+        manifestPaths: [],
+        coordinator: new GBrainFeatureFindingCoordinator(),
+        repoRoot: tmp,
+        queueFile: qFileResume,
+      });
+      expect(recResume.failed).toBe(0);
+      expect(recResume.queue_drained).toBe(2);
+      expect(readFileSync(qFileResume, 'utf8').trim()).toBe('');
+
+      // 8. Sibling outcomes.jsonl symlink outside repoRoot is refused at enqueuePostResultHook;
+      //    external queueDir never widens containment to outsideDir
+      const extSecret = join(outsideDir, 'secret-outcomes.jsonl');
+      writeFileSync(extSecret, '{"suite":"s","item":"x","pass":false}\n');
+      const symNightDir = join(tmp, 'eval/reports/nightly/sym-hook');
+      mkdirSync(symNightDir, { recursive: true });
+      const symNightPath = join(symNightDir, 'night.json');
+      writeFileSync(symNightPath, JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: null,
+      }));
+      symlinkSync(extSecret, join(symNightDir, 'outcomes.jsonl'));
+      const symHookRes = enqueuePostResultHook({
+        receiptPath: symNightPath,
+        category: 'nightly',
+        runStatus: 'completed',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+      });
+      expect(symHookRes.enqueued).toBe(false);
+      expect(symHookRes.reason).toBe('external_study_symlink_outside_repo_skipped');
+
+      const extQueueBypass = enqueuePostResultHook({
+        receiptPath: extSecret,
+        category: 'nightly',
+        runStatus: 'completed',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+        queueDir: join(outsideDir, 'isolated-q'),
+      });
+      expect(extQueueBypass.enqueued).toBe(false);
+      expect(extQueueBypass.reason).toBe('external_study_path_outside_repo_skipped');
+
+      // 9. Cat 40 output_leak sets permission_revoked=true and produces urgent_harm finding
+      const catLeakDir = join(tmp, 'docs/benchmarks/cat40-leak');
+      mkdirSync(join(catLeakDir, 'records'), { recursive: true });
+      writeFileSync(join(catLeakDir, 'report.json'), JSON.stringify({
+        experiment_id: 'cat40-leak',
+        gbrain_build: { version: '0.60.841.0', commit: '1798513af32df6ea' },
+      }));
+      writeFileSync(join(catLeakDir, 'records/results.jsonl'), JSON.stringify({
+        key: 'l1',
+        arm: 'gbrain',
+        model: 'claude-opus-5-5',
+        task: 't-acl',
+        score: { success: false, output_leak: true, context_exposure: true, missed_evidence: [] },
+        run: { stop: 'submitted', turns: 2, tool_calls: [{ name: 'search', chars: 120 }] },
+      }) + '\n');
+      const catLeakRes = runAdapterOnStudy({
+        studyPath: 'docs/benchmarks/cat40-leak',
+        coordinator: new GBrainFeatureFindingCoordinator(),
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(catLeakRes.ok).toBe(true);
+      expect(catLeakRes.record!.findings.some((f) => f.kind === 'urgent_harm')).toBe(true);
+
+      // 10. validateContractRecord rejects scope='constructor' on BOTH offline and canonical schema paths
+      const badScopeCheck = validateContractRecord('TriggerEnvelope', makeEnv({ scope: 'constructor' }));
+      expect(badScopeCheck.valid).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 });

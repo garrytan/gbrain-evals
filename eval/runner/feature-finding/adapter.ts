@@ -190,14 +190,40 @@ export interface ParsedStudyArtifact {
     | 'generic_report';
 }
 
-const PRODUCT_STOP_REASONS: ReadonlySet<string> = new Set([
+const COMPLETED_STOP_REASONS: ReadonlySet<string> = new Set([
   'submitted',
   'completed',
-  'turn_cap',
-  'no_tool_call',
-  'context_overflow',
+  'ok',
+  'pass',
+  'answered',
+  'replayed',
+  'done',
 ]);
-const TRUNCATED_FINISH_REASONS: ReadonlySet<string> = new Set(['length', 'max_tokens', 'MAX_TOKENS']);
+const NIGHTLY_INCOMPLETE_STOPS: ReadonlySet<string> = new Set([
+  'turn_cap',
+  'context_overflow',
+  'no_tool_call',
+  'error',
+  'timeout',
+  'harness_error',
+  'skipped',
+  'early_stop',
+  'aborted',
+  'killed',
+]);
+const WEEKLY_PRODUCT_FAILURE_OUTCOMES: ReadonlySet<string> = new Set([
+  'turn_cap',
+  'context_overflow',
+  'retrieval_error',
+  'unsupported',
+]);
+const WEEKLY_JUDGED_ANSWER_OUTCOMES: ReadonlySet<string> = new Set(['scored', 'ingest_degraded']);
+const TRUNCATED_FINISH_REASONS: ReadonlySet<string> = new Set([
+  'length',
+  'max_tokens',
+  'max_output_tokens',
+  'MAX_TOKENS',
+]);
 
 function assertRealPathInsideRoot(filePath: string, realRoot: string): string {
   const realPath = realpathSync(filePath);
@@ -254,7 +280,16 @@ function parseDirectArtifactFile(
           const key = `${suite}\u0000${item}\u0000${reader}\u0000${trialNum}`;
           deduped.set(key, { row, idx: i });
         } catch {
-          // keep unparseable line out of inspected count
+          // Count unreadable lines as missing evidence so corrupt rows never collapse into true_zero.
+          trials.push({
+            trial_id: `nightly-corrupt-${i}`,
+            task_id: `nightly-corrupt-${i}`,
+            arm: 'gbrain',
+            model: 'unknown',
+            stop: 'parse_error',
+            trace_present: false,
+            verdict_label: 'unknown',
+          });
         }
       }
       for (const { row, idx } of deduped.values()) {
@@ -272,10 +307,12 @@ function parseDirectArtifactFile(
         const stop = isSkipped
           ? 'skipped'
           : isHarness
-            ? rawStop && !PRODUCT_STOP_REASONS.has(rawStop)
+            ? rawStop && !COMPLETED_STOP_REASONS.has(rawStop)
               ? rawStop
               : 'harness_error'
-            : rawStop ?? 'submitted';
+            : rawStop && NIGHTLY_INCOMPLETE_STOPS.has(rawStop)
+              ? rawStop
+              : 'completed';
         const tracePresent = !isSkipped && !isHarness;
         const passed =
           row.pass === true ||
@@ -354,52 +391,137 @@ function parseDirectArtifactFile(
         for (const cell of cellNames) {
           const cellDir = join(realCellsDir, cell);
           const realCellDir = assertRealPathInsideRoot(cellDir, realRoot);
-          const answersById = new Map<string, Record<string, unknown>>();
+          const answersList: Array<Record<string, unknown>> = [];
           const answersPath = join(realCellDir, 'answers.ndjson');
-          if (existsSync(answersPath)) {
+          const hasAnswers = existsSync(answersPath);
+          if (hasAnswers) {
             const realAnswers = assertRealPathInsideRoot(answersPath, realRoot);
-            const ansRaw = readFileSync(realAnswers, 'utf8');
-            for (const line of ansRaw.split('\n')) {
-              if (!line.trim()) continue;
+            pointers.push(relative(realRoot, realAnswers));
+            const ansLines = readFileSync(realAnswers, 'utf8').split('\n').filter((l) => l.trim().length > 0);
+            for (const [idx, line] of ansLines.entries()) {
               try {
                 const a = JSON.parse(line) as Record<string, unknown>;
-                if (typeof a.answer_id === 'string' && a.answer_id.length > 0) {
-                  answersById.set(a.answer_id, a);
-                }
+                if (typeof a.replicate === 'number' && a.replicate > 0) continue;
+                answersList.push(a);
               } catch {
-                // ignore malformed answer line
+                trials.push({
+                  trial_id: `${cell}#ans-corrupt-${idx}`,
+                  task_id: `${cell}-corrupt-${idx}`,
+                  arm: cell,
+                  model: 'unknown',
+                  stop: 'parse_error',
+                  trace_present: false,
+                  verdict_label: 'unknown',
+                });
               }
             }
           }
+
+          const gatingJudByAnswer = new Map<string, Record<string, unknown>>();
+          const judOnlyRows: Array<{ j: Record<string, unknown>; idx: number }> = [];
           const judPath = join(realCellDir, 'judgments.ndjson');
-          if (!existsSync(judPath)) continue;
-          const realJudPath = assertRealPathInsideRoot(judPath, realRoot);
-          const judRaw = readFileSync(realJudPath, 'utf8');
-          pointers.push(relative(realRoot, realJudPath));
-          for (const [idx, line] of judRaw.split('\n').filter((l) => l.trim().length > 0).entries()) {
-            try {
-              const j = JSON.parse(line) as Record<string, unknown>;
-              // Only canonical gating judgments count as trials (skip descriptive views and repeat replicates).
-              if (j.view === 'descriptive') continue;
-              if (typeof j.judge_replicate === 'number' && j.judge_replicate > 0) continue;
-              const ans = typeof j.answer_id === 'string' ? answersById.get(j.answer_id) : undefined;
+          if (existsSync(judPath)) {
+            const realJudPath = assertRealPathInsideRoot(judPath, realRoot);
+            pointers.push(relative(realRoot, realJudPath));
+            const judLines = readFileSync(realJudPath, 'utf8').split('\n').filter((l) => l.trim().length > 0);
+            for (const [idx, line] of judLines.entries()) {
+              try {
+                const j = JSON.parse(line) as Record<string, unknown>;
+                // Only canonical gating judgments count as trials (skip descriptive views and repeat replicates).
+                if (j.view === 'descriptive') continue;
+                if (typeof j.judge_replicate === 'number' && j.judge_replicate > 0) continue;
+                if (typeof j.answer_id === 'string' && j.answer_id.length > 0) {
+                  gatingJudByAnswer.set(j.answer_id, j);
+                }
+                judOnlyRows.push({ j, idx });
+              } catch {
+                trials.push({
+                  trial_id: `${cell}#jud-corrupt-${idx}`,
+                  task_id: `${cell}-corrupt-${idx}`,
+                  arm: cell,
+                  model: 'unknown',
+                  stop: 'parse_error',
+                  trace_present: false,
+                  verdict_label: 'unknown',
+                });
+              }
+            }
+          }
+
+          if (hasAnswers) {
+            // Iterate answers.ndjson as denominator so unjudged product failures and harness failures
+            // are NEVER silently dropped into a false true_zero.
+            for (const [idx, ans] of answersList.entries()) {
+              const ansId = typeof ans.answer_id === 'string' ? ans.answer_id : `${cell}#${idx}`;
+              const ansOutcome = typeof ans.outcome === 'string' ? ans.outcome : 'scored';
+              const armLabel = String(ans.system ?? ans.arm ?? ans.realization_id ?? cell);
+              const taskLabel = String(ans.question_id ?? ansId);
+              const modelLabel = String(ans.reader ?? 'unknown');
+              if (WEEKLY_PRODUCT_FAILURE_OUTCOMES.has(ansOutcome)) {
+                trials.push({
+                  trial_id: ansId,
+                  task_id: taskLabel,
+                  arm: armLabel,
+                  model: modelLabel,
+                  stop: ansOutcome,
+                  trace_present: true,
+                  verdict_label: 'fail',
+                });
+              } else if (WEEKLY_JUDGED_ANSWER_OUTCOMES.has(ansOutcome)) {
+                const j = gatingJudByAnswer.get(ansId);
+                if (!j) {
+                  trials.push({
+                    trial_id: ansId,
+                    task_id: taskLabel,
+                    arm: armLabel,
+                    model: modelLabel,
+                    stop: 'missing_judgment',
+                    trace_present: false,
+                    verdict_label: 'unknown',
+                  });
+                } else {
+                  const isScored = j.outcome === undefined ? true : j.outcome === 'scored';
+                  const passed = j.score === 1 || j.correct === true || j.pass === true;
+                  const ansStop =
+                    typeof ans.stop_reason === 'string' && ans.stop_reason.trim().length > 0
+                      ? ans.stop_reason.trim()
+                      : 'submitted';
+                  trials.push({
+                    trial_id: ansId,
+                    task_id: taskLabel,
+                    arm: armLabel,
+                    model: modelLabel,
+                    stop: isScored ? ansStop : String(j.outcome ?? 'judge_error'),
+                    trace_present: isScored,
+                    verdict_label: !isScored ? 'unknown' : passed ? 'pass' : 'fail',
+                  });
+                }
+              } else {
+                // Harness failure (reader_error, harness_invalid, budget_not_run, etc.)
+                trials.push({
+                  trial_id: ansId,
+                  task_id: taskLabel,
+                  arm: armLabel,
+                  model: modelLabel,
+                  stop: ansOutcome,
+                  trace_present: false,
+                  verdict_label: 'unknown',
+                });
+              }
+            }
+          } else {
+            for (const { j, idx } of judOnlyRows) {
               const isScored = j.outcome === undefined ? true : j.outcome === 'scored';
               const passed = j.score === 1 || j.correct === true || j.pass === true;
-              const ansStop =
-                typeof ans?.stop_reason === 'string' && ans.stop_reason.trim().length > 0
-                  ? ans.stop_reason.trim()
-                  : 'submitted';
               trials.push({
                 trial_id: String(j.answer_id ?? `${cell}#${idx}`),
-                task_id: String(ans?.question_id ?? j.question_id ?? j.answer_id ?? j.world ?? `${cell}-${idx}`),
-                arm: String(ans?.arm ?? ans?.realization_id ?? j.row ?? j.arm ?? cell),
-                model: String(ans?.reader ?? j.reader ?? 'unknown'),
-                stop: isScored ? ansStop : String(j.outcome ?? 'error'),
+                task_id: String(j.question_id ?? j.answer_id ?? j.world ?? `${cell}-${idx}`),
+                arm: String(j.system ?? j.row ?? j.arm ?? cell),
+                model: String(j.reader ?? 'unknown'),
+                stop: isScored ? 'submitted' : String(j.outcome ?? 'judge_error'),
                 trace_present: isScored,
                 verdict_label: !isScored ? 'unknown' : passed ? 'pass' : 'fail',
               });
-            } catch {
-              // ignore malformed judgment line
             }
           }
         }
@@ -637,6 +759,7 @@ export function parseRepoStudyArtifact(
         invoked_tools: isGbrain ? toolCalls : undefined,
         turns: isGbrain ? row.run?.turns : undefined,
         usd: row.run?.usd,
+        permission_revoked: Boolean(row.score?.output_leak || row.score?.context_exposure),
         context_exposure: row.score?.context_exposure ?? false,
         output_leak: row.score?.output_leak ?? false,
         retrieved: (row.score?.missed_evidence?.length ?? 0) === 0,
@@ -654,7 +777,7 @@ export function parseRepoStudyArtifact(
       verdict_digest: verdictDigest,
       safe_source_pointers: [relative(realRoot, realReportPath), relative(realRoot, realResultsPath)],
       affected_pins: [pin],
-      stopped_or_censored: trials.some((t) => !PRODUCT_STOP_REASONS.has(t.stop)),
+      stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -817,6 +940,7 @@ export function runAdapterOnStudy(options: {
   trackerAvailable?: boolean;
   revisionSeq?: number;
   triggerKindOverride?: TriggerKind;
+  enqueuedAtUtcOverride?: string;
 }): AdapterAnalyzeResult {
   const repoRoot = options.repoRoot ?? process.cwd();
   const scope = options.scope ?? DEFAULT_SCOPE;
@@ -860,8 +984,8 @@ export function runAdapterOnStudy(options: {
     evidence_digest: parsed.evidence_digest,
     verdict_digest: verdictDigestBefore,
     producer_id: options.producerId ?? DEFAULT_PRODUCER_ID,
-    enqueued_at_utc: nowUtc,
-    retention_expires_at_utc: addDaysUtc(nowUtc, 7),
+    enqueued_at_utc: options.enqueuedAtUtcOverride ?? nowUtc,
+    retention_expires_at_utc: addDaysUtc(options.enqueuedAtUtcOverride ?? nowUtc, 7),
     is_discovery_output: false,
   };
 
@@ -975,18 +1099,22 @@ export function runAdapterOnStudy(options: {
   }
 
   const outboxBefore = options.coordinator.outbox.length;
-  // Preserve prior support as unknown when no traces were inspected OR when a stopped/censored
-  // run observed zero findings (preventing false true_zero retraction), while still committing
-  // concrete positive findings (e.g. urgent_harm / defects) observed in inspected traces.
+  // Partial runs (stopped/censored or missing_evidence > 0) NEVER retract prior support:
+  // with 0 findings they preserve prior support as unknown; with >=1 findings they commit
+  // positive findings additively (partial_evidence: true) without superseding prior revisions.
+  const partialEvidence =
+    analysis.record.coverage.stopped_or_censored === true ||
+    analysis.record.coverage.missing_evidence > 0;
   const traceAvailable =
     analysis.record.coverage.inspected_traces > 0 &&
-    (!analysis.record.coverage.stopped_or_censored || analysis.record.findings.length > 0);
+    (!partialEvidence || analysis.record.findings.length > 0);
   const commitRes = options.coordinator.commitAnalysis({
     claim_key: claimRes.claim_key!,
     analysis_generation: generation,
     skill_sha256: pinVerification.skill_sha256,
     verdict_digest_after: verdictDigestAfter,
     trace_available: traceAvailable,
+    partial_evidence: partialEvidence,
     contributions: analysis.record.findings,
     auth,
     nowUtc,
@@ -1107,9 +1235,10 @@ export function reconcileNightlyMissingResults(options: {
   drained_entries: DrainedQueueKey[];
   results: Array<{ path: string; status: string; claim_key?: string }>;
 } {
-  const repoRoot = options.repoRoot ?? process.cwd();
+  const repoRoot = options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
   const scope = options.scope ?? DEFAULT_SCOPE;
   const queuedPathSet = new Set<string>();
+  const snapshottedByPath = new Map<string, Array<{ key: DrainedQueueKey; enqueued_at_utc?: string }>>();
   const results: Array<{ path: string; status: string; claim_key?: string }> = [];
   let failed = 0;
 
@@ -1124,6 +1253,18 @@ export function reconcileNightlyMissingResults(options: {
         const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
         if (entry && typeof entry.study_rel_path === 'string' && entry.study_rel_path.length > 0) {
           queuedPathSet.add(entry.study_rel_path);
+          const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
+          if (entry.envelope?.run_id && entry.envelope?.evidence_digest) {
+            list.push({
+              key: {
+                study_rel_path: entry.study_rel_path,
+                run_id: entry.envelope.run_id,
+                evidence_digest: entry.envelope.evidence_digest,
+              },
+              enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
+            });
+          }
+          snapshottedByPath.set(entry.study_rel_path, list);
         } else {
           failed += 1;
           results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
@@ -1135,19 +1276,42 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
+  const pinForGen = verifyCanonicalSkillPin({
+    canonicalDir: options.canonicalDir,
+    allowOfflinePinFallback: options.allowOfflinePinFallback ?? true,
+  });
+  const currentGeneration =
+    pinForGen.ok && pinForGen.skill_sha256
+      ? formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pinForGen.skill_sha256)
+      : null;
+
   const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])].sort();
   const drainedEntries: DrainedQueueKey[] = [];
   let newlyReconciled = 0;
   let alreadyClaimed = 0;
+
+  const recordDrainedForPath = (p: string, runId: string, evidenceDigest: string) => {
+    drainedEntries.push({ study_rel_path: p, run_id: runId, evidence_digest: evidenceDigest });
+    // Also drain any pre-read snapshotted superseded queue entries for this same path
+    // (e.g. attempt-1 before --resume overwrote night.json with attempt-2), while leaving
+    // post-read concurrent appends untouched in commitQueueDrain.
+    for (const snap of snapshottedByPath.get(p) ?? []) {
+      drainedEntries.push(snap.key);
+    }
+  };
 
   for (const p of allPaths) {
     try {
       const parsed = parseRepoStudyArtifact(p, repoRoot);
       const claimKey = `${scope}::claim::${GBRAIN_EVALS_SUITE}::${parsed.run_id}::${parsed.authoritative_revision}`;
       const existing = options.coordinator.claims.get(claimKey);
+      const alreadyProcessedAtGen =
+        existing &&
+        (existing.active_generation !== null ||
+          (currentGeneration !== null && existing.unknown_generations.includes(currentGeneration)));
       if (
         existing &&
-        existing.active_generation !== null &&
+        alreadyProcessedAtGen &&
         !existing.invalidated &&
         existing.superseded_by_revision === null &&
         existing.evidence_digest === parsed.evidence_digest &&
@@ -1155,14 +1319,14 @@ export function reconcileNightlyMissingResults(options: {
         existing.manifest_digest === parsed.manifest_digest
       ) {
         alreadyClaimed += 1;
-        drainedEntries.push({
-          study_rel_path: p,
-          run_id: parsed.run_id,
-          evidence_digest: parsed.evidence_digest,
-        });
+        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
         results.push({ path: p, status: 'already_claimed', claim_key: claimKey });
         continue;
       }
+      const queuedForPath = snapshottedByPath.get(p) ?? [];
+      const matchingQueued =
+        [...queuedForPath].reverse().find((s) => s.key.evidence_digest === parsed.evidence_digest) ??
+        queuedForPath[queuedForPath.length - 1];
       const res = runAdapterOnStudy({
         studyPath: p,
         coordinator: options.coordinator,
@@ -1172,17 +1336,14 @@ export function reconcileNightlyMissingResults(options: {
         audiences: options.audiences,
         auth: options.auth,
         nowUtc: options.nowUtc,
+        enqueuedAtUtcOverride: matchingQueued?.enqueued_at_utc,
         canonicalDir: options.canonicalDir,
         allowOfflinePinFallback: options.allowOfflinePinFallback ?? true,
         triggerKindOverride: 'nightly_reconcile',
       });
       if (res.ok) {
         newlyReconciled += 1;
-        drainedEntries.push({
-          study_rel_path: p,
-          run_id: parsed.run_id,
-          evidence_digest: parsed.evidence_digest,
-        });
+        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
         results.push({ path: p, status: res.status, claim_key: res.claim_key });
       } else {
         failed += 1;

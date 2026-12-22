@@ -771,7 +771,9 @@ export function deriveTerminalArtifactIdentity(
   if (json.schema === 'gbrain-evals/weekly-line-settled/v1') {
     const runId = String(json.run_id ?? `weekly-${String(json.week ?? 'unknown')}`);
     const week = String(json.week ?? 'unknown');
-    const stopped = json.no_point !== null && json.no_point !== undefined;
+    const steps = json.steps as { harness_failures?: number } | undefined;
+    const hasHarnessFailures = typeof steps?.harness_failures === 'number' && steps.harness_failures > 0;
+    const stopped = (json.no_point !== null && json.no_point !== undefined) || hasHarnessFailures;
     return {
       run_id: hookSanitizeSafeId(runId),
       authoritative_revision: hookSanitizeRevision(`week-${week}`),
@@ -831,19 +833,7 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
       } finally {
         closeSync(fd);
       }
-      try {
-        return fn();
-      } finally {
-        try {
-          const current = readFileSync(lockPath, 'utf8');
-          const parsed = JSON.parse(current) as { token?: string };
-          if (parsed.token === token) {
-            unlinkSync(lockPath);
-          }
-        } catch {
-          // already removed or reclaimed by another owner
-        }
-      }
+      break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       let stale = false;
@@ -880,6 +870,19 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
     }
   }
+  try {
+    return fn();
+  } finally {
+    try {
+      const current = readFileSync(lockPath, 'utf8');
+      const parsed = JSON.parse(current) as { token?: string };
+      if (parsed.token === token) {
+        unlinkSync(lockPath);
+      }
+    } catch {
+      // already removed or reclaimed by another owner
+    }
+  }
 }
 
 function isRealPathWithinRoot(filePath: string, realRoot: string): string | null {
@@ -911,28 +914,43 @@ export function computeTerminalArtifactEvidenceDigest(
     const outcomesPath = join(dir, 'outcomes.jsonl');
     if (existsSync(outcomesPath)) {
       const realOutcomes = isRealPathWithinRoot(outcomesPath, realRoot);
-      if (realOutcomes) {
-        const outcomesRaw = readFileSync(realOutcomes, 'utf8');
-        return createHash('sha256').update(raw + '\n' + outcomesRaw).digest('hex');
+      if (!realOutcomes) {
+        throw new Error(`unsafe_study_symlink_outside_repo:${outcomesPath}`);
       }
+      const outcomesRaw = readFileSync(realOutcomes, 'utf8');
+      return createHash('sha256').update(raw + '\n' + outcomesRaw).digest('hex');
     }
     return baseDigest;
   }
   if (artifactKind === 'weekly_settled') {
     const cellsDir = join(dir, 'cells');
-    const realCells = existsSync(cellsDir) ? isRealPathWithinRoot(cellsDir, realRoot) : null;
-    if (realCells && statSync(realCells).isDirectory()) {
-      const cellNames = readdirSync(realCells).sort();
-      const judParts: string[] = [];
-      for (const cell of cellNames) {
-        const judPath = join(realCells, cell, 'judgments.ndjson');
-        if (!existsSync(judPath)) continue;
-        const realJud = isRealPathWithinRoot(judPath, realRoot);
-        if (!realJud) continue;
-        judParts.push(readFileSync(realJud, 'utf8'));
+    if (existsSync(cellsDir)) {
+      const realCells = isRealPathWithinRoot(cellsDir, realRoot);
+      if (!realCells) {
+        throw new Error(`unsafe_study_symlink_outside_repo:${cellsDir}`);
       }
-      if (judParts.length > 0) {
-        return createHash('sha256').update(raw + '\n' + judParts.join('\n')).digest('hex');
+      if (statSync(realCells).isDirectory()) {
+        const cellNames = readdirSync(realCells).sort();
+        const parts: string[] = [];
+        for (const cell of cellNames) {
+          const cellDir = join(realCells, cell);
+          const realCellDir = isRealPathWithinRoot(cellDir, realRoot);
+          if (!realCellDir) {
+            throw new Error(`unsafe_study_symlink_outside_repo:${cellDir}`);
+          }
+          for (const fname of ['answers.ndjson', 'judgments.ndjson']) {
+            const p = join(realCellDir, fname);
+            if (!existsSync(p)) continue;
+            const realP = isRealPathWithinRoot(p, realRoot);
+            if (!realP) {
+              throw new Error(`unsafe_study_symlink_outside_repo:${p}`);
+            }
+            parts.push(`${cell}/${fname}\n${readFileSync(realP, 'utf8')}`);
+          }
+        }
+        if (parts.length > 0) {
+          return createHash('sha256').update(raw + '\n' + parts.join('\n')).digest('hex');
+        }
       }
     }
     return baseDigest;
@@ -947,28 +965,32 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   if (process.env.EVAL_FEATURE_FINDING_DISABLED === '1') {
     return { enqueued: false, reason: 'disabled_by_env_flag' };
   }
-  const repoRoot = resolve(input.repoRoot ?? process.cwd());
+  const rawRepoRoot = input.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
+  const repoRoot = resolve(rawRepoRoot);
+  const sysTmp = resolve(tmpdir());
+  const realSysTmp = existsSync(sysTmp) ? realpathSync(sysTmp) : sysTmp;
+  if (repoRoot === '/' || repoRoot === sysTmp || (existsSync(repoRoot) && realpathSync(repoRoot) === realSysTmp)) {
+    return { enqueued: false, reason: 'unsafe_containment_root_rejected' };
+  }
   const absReceipt = resolve(repoRoot, input.receiptPath);
   const relReceipt = relative(repoRoot, absReceipt);
-  const isRelContained = (rel: string): boolean =>
-    rel.length > 0 && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
-  const insideRepo = isRelContained(relReceipt);
+  const insideRepo =
+    relReceipt.length > 0 &&
+    !isAbsolute(relReceipt) &&
+    relReceipt !== '..' &&
+    !relReceipt.startsWith('../') &&
+    !relReceipt.startsWith('..\\');
 
-  const explicitQueueDir = input.queueDir ?? process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
-  const explicitQueueRoot = explicitQueueDir ? dirname(resolve(repoRoot, explicitQueueDir)) : null;
-  const insideExplicitQueueRoot =
-    explicitQueueRoot !== null && isRelContained(relative(explicitQueueRoot, absReceipt));
-
-  if (!insideRepo && !insideExplicitQueueRoot) {
+  if (!insideRepo) {
     return { enqueued: false, reason: 'external_study_path_outside_repo_skipped' };
   }
 
-  const inEvalReports = insideRepo && relReceipt.startsWith('eval/reports/');
-  const inBenchmarks = insideRepo && relReceipt.startsWith('docs/benchmarks/');
-  const sysTmp = resolve(tmpdir());
+  const explicitQueueDir = input.queueDir ?? process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
+  const inEvalReports = relReceipt.startsWith('eval/reports/');
+  const inBenchmarks = relReceipt.startsWith('docs/benchmarks/');
   const underTmp = absReceipt === sysTmp || absReceipt.startsWith(`${sysTmp}/`);
   const inRepoRunnerOut =
-    insideRepo && (input.sourceHook === 'nightly' || input.sourceHook === 'weekly-line') && !underTmp;
+    (input.sourceHook === 'nightly' || input.sourceHook === 'weekly-line') && !underTmp;
 
   if (!explicitQueueDir && !inEvalReports && !inBenchmarks && !inRepoRunnerOut) {
     return { enqueued: false, reason: 'non_report_scratch_path_skipped' };
@@ -977,8 +999,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     return { enqueued: false, reason: 'receipt_not_found' };
   }
 
-  const containmentRoot = insideRepo ? repoRoot : explicitQueueRoot!;
-  const realRoot = realpathSync(containmentRoot);
+  const realRoot = realpathSync(repoRoot);
   const realReceipt = isRealPathWithinRoot(absReceipt, realRoot);
   if (!realReceipt) {
     return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
@@ -999,12 +1020,20 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const nowUtc = input.nowUtc ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
   const retentionUtc = new Date(Date.parse(nowUtc) + 7 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
   const verdictDigest = createHash('sha256').update(raw).digest('hex');
-  const evidenceDigest = computeTerminalArtifactEvidenceDigest(
-    realReceipt,
-    raw,
-    identity.artifact_kind,
-    realRoot,
-  );
+  let evidenceDigest: string;
+  try {
+    evidenceDigest = computeTerminalArtifactEvidenceDigest(
+      realReceipt,
+      raw,
+      identity.artifact_kind,
+      realRoot,
+    );
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('unsafe_study_symlink_outside_repo:')) {
+      return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
+    }
+    throw err;
+  }
 
   const envelope: PendingQueueEnvelope = {
     contract_version: '1.0.0',

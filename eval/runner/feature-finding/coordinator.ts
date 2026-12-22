@@ -123,9 +123,11 @@ function getScopeAllowedAudiences(auth: AuthPolicy, scope: string): ReadonlySet<
 }
 
 function parseNumberedRevision(rev: string): { prefix: string; num: number } | null {
-  const m = /^([a-zA-Z_-]+?)(d+)$/.exec(rev);
+  const m = /^([a-zA-Z0-9._:-]*?[a-zA-Z_-])(\d+)$/.exec(rev);
   if (!m) return null;
-  return { prefix: m[1]!, num: Number(m[2]!) };
+  const num = Number(m[2]!);
+  if (!Number.isFinite(num)) return null;
+  return { prefix: m[1]!, num };
 }
 
 export class GBrainFeatureFindingCoordinator {
@@ -268,19 +270,32 @@ export class GBrainFeatureFindingCoordinator {
       return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
     }
 
-    // When revisionSeq is omitted, reject out-of-order older revisions by enqueued_at_utc
-    // (or matching numbered revision prefix when timestamps are equal) so stale revisions
-    // cannot receive maxSiblingSeq + 1 and supersede newer committed claims.
-    if (!existing && revisionSeq === undefined && (latestForRun || maxSiblingEnqueuedMs > 0)) {
+    // When revisionSeq is omitted, reject out-of-order older revisions unconditionally
+    // by numbered revision identity (attempt-N, rev-NNNN, week-YYYY-WNN) AND by
+    // enqueued_at_utc timestamp so delayed stale revisions can never supersede newer claims.
+    if (!existing && revisionSeq === undefined && (latestForRun || maxSiblingSeq > 0)) {
       const envEnqueuedMs = Date.parse(env.enqueued_at_utc);
       const olderByTimestamp =
         maxSiblingEnqueuedMs > 0 && Number.isFinite(envEnqueuedMs) && envEnqueuedMs < maxSiblingEnqueuedMs;
       let olderByNumberedRev = false;
-      if (latestForRun && (!Number.isFinite(envEnqueuedMs) || envEnqueuedMs === maxSiblingEnqueuedMs)) {
-        const curNum = parseNumberedRevision(env.authoritative_revision);
-        const latNum = parseNumberedRevision(latestForRun.revision);
-        if (curNum && latNum && curNum.prefix === latNum.prefix && curNum.num <= latNum.num) {
-          olderByNumberedRev = true;
+      const curNum = parseNumberedRevision(env.authoritative_revision);
+      if (curNum) {
+        if (latestForRun) {
+          const latNum = parseNumberedRevision(latestForRun.revision);
+          if (latNum && curNum.prefix === latNum.prefix && curNum.num <= latNum.num) {
+            olderByNumberedRev = true;
+          }
+        }
+        if (!olderByNumberedRev) {
+          for (const c of this.claims.values()) {
+            if (c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id) {
+              const sibNum = parseNumberedRevision(c.authoritative_revision);
+              if (sibNum && curNum.prefix === sibNum.prefix && curNum.num <= sibNum.num) {
+                olderByNumberedRev = true;
+                break;
+              }
+            }
+          }
         }
       }
       if (olderByTimestamp || olderByNumberedRev) {
@@ -458,6 +473,7 @@ export class GBrainFeatureFindingCoordinator {
     skill_sha256: string;
     verdict_digest_after: string;
     trace_available: boolean;
+    partial_evidence?: boolean;
     contributions: FindingContribution[];
     auth: AuthPolicy;
     nowUtc: string;
@@ -471,6 +487,7 @@ export class GBrainFeatureFindingCoordinator {
       skill_sha256,
       verdict_digest_after,
       trace_available,
+      partial_evidence = false,
       contributions,
       auth,
       nowUtc,
@@ -551,8 +568,10 @@ export class GBrainFeatureFindingCoordinator {
       }
     }
 
-    if (!trace_available) {
-      claim.unknown_generations.push(analysis_generation);
+    if (!trace_available || (partial_evidence && contributions.length === 0)) {
+      if (!claim.unknown_generations.includes(analysis_generation)) {
+        claim.unknown_generations.push(analysis_generation);
+      }
       return { ok: true, status: 'unknown_trace_preserved_prior_support' };
     }
 
@@ -600,8 +619,10 @@ export class GBrainFeatureFindingCoordinator {
     }
 
     // Supersede strictly older prior revisions of the same (scope, suite, run_id)
-    // so corrected revisions r1 -> r2 NEVER double-count support and cannot later clobber r2.
-    const supersededPriorClaims: ClaimRecord[] = [];
+    // when this commit has complete evidence. For partial_evidence runs (stopped/censored
+    // or missing_evidence > 0), commit positive findings additively: replace matching
+    // finding IDs without double-counting and preserve prior unobserved findings untouched.
+    const priorClaims: ClaimRecord[] = [];
     for (const prior of this.claims.values()) {
       if (
         prior.claim_key !== claim_key &&
@@ -610,38 +631,64 @@ export class GBrainFeatureFindingCoordinator {
         prior.run_id === claim.run_id &&
         prior.revision_seq < claim.revision_seq
       ) {
-        supersededPriorClaims.push(prior);
+        priorClaims.push(prior);
       }
     }
 
-    const affectedIds = new Set<string>();
-    for (const prior of supersededPriorClaims) {
-      for (const prevKey of prior.active_contribution_keys) {
-        const prev = this.contributions.get(prevKey);
+    const newFindingIds = new Set(contributions.map((c) => c.canonical_finding_id));
+    const affectedIds = new Set<string>(newFindingIds);
+    if (!partial_evidence) {
+      for (const prior of priorClaims) {
+        for (const prevKey of prior.active_contribution_keys) {
+          const prev = this.contributions.get(prevKey);
+          if (prev) affectedIds.add(prev.canonical_finding_id);
+        }
+      }
+      for (const oldKey of claim.active_contribution_keys) {
+        const prev = this.contributions.get(oldKey);
         if (prev) affectedIds.add(prev.canonical_finding_id);
       }
     }
-    for (const oldKey of claim.active_contribution_keys) {
-      const prev = this.contributions.get(oldKey);
-      if (prev) affectedIds.add(prev.canonical_finding_id);
-    }
-    for (const c of contributions) affectedIds.add(c.canonical_finding_id);
 
     const locks = canonicalLockOrder([...affectedIds]);
     this.lockHistory.push(locks);
 
-    for (const prior of supersededPriorClaims) {
-      for (const prevKey of prior.active_contribution_keys) {
-        this.contributions.delete(prevKey);
+    const preservedClaimKeys: string[] = [];
+    if (partial_evidence) {
+      for (const prior of priorClaims) {
+        const kept: string[] = [];
+        for (const prevKey of prior.active_contribution_keys) {
+          const prev = this.contributions.get(prevKey);
+          if (prev && newFindingIds.has(prev.canonical_finding_id)) {
+            this.contributions.delete(prevKey);
+          } else {
+            kept.push(prevKey);
+          }
+        }
+        prior.active_contribution_keys = kept;
       }
-      prior.active_contribution_keys = [];
-      prior.superseded_by_revision = claim.authoritative_revision;
-    }
-    for (const oldKey of claim.active_contribution_keys) {
-      this.contributions.delete(oldKey);
+      for (const oldKey of claim.active_contribution_keys) {
+        const prev = this.contributions.get(oldKey);
+        if (prev && newFindingIds.has(prev.canonical_finding_id)) {
+          this.contributions.delete(oldKey);
+        } else {
+          preservedClaimKeys.push(oldKey);
+        }
+      }
+    } else {
+      for (const prior of priorClaims) {
+        for (const prevKey of prior.active_contribution_keys) {
+          this.contributions.delete(prevKey);
+        }
+        prior.active_contribution_keys = [];
+        prior.superseded_by_revision = claim.authoritative_revision;
+      }
+      for (const oldKey of claim.active_contribution_keys) {
+        this.contributions.delete(oldKey);
+      }
     }
 
-    const newKeys: string[] = [];
+    const newKeys: string[] = [...preservedClaimKeys];
     for (const c of contributions) {
       const k = buildContributionKey(claim_key, analysis_generation, c.canonical_finding_id);
       this.contributions.set(k, {

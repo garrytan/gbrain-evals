@@ -48,14 +48,15 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   if (cmd === 'analyze') {
     const study = flag(rest, '--study');
     if (!study) {
-      console.error('usage: analyze --study <path> [--state-file <path>] [--scope <scope>]');
+      console.error('usage: analyze --study <path> [--state-file <path>] [--scope <scope>] [--repo-root <dir>]');
       return 2;
     }
+    const repoRoot = flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
-      const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, scope });
+      const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope });
       return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
     });
     console.log(JSON.stringify(res, null, 2));
@@ -63,17 +64,19 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   }
 
   if (cmd === 'nightly-reconcile') {
+    const repoRoot = flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
     const queueFile = flag(rest, '--queue-file') ?? join(dirname(stateFile), 'pending-queue.jsonl');
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
-    const paths = discoverTerminalReceiptPaths(reportsDir, process.cwd());
+    const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
       const consumerBefore = coord.consumerEnabled;
       const r = reconcileNightlyMissingResults({
         manifestPaths: paths,
         coordinator: coord,
+        repoRoot,
         scope,
         queueFile,
         deferQueueCommit: true,
