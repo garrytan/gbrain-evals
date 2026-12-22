@@ -1,4 +1,4 @@
-import { describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -82,6 +82,9 @@ const analyze = (tmp: string, studyPath: string, coordinator: State = new GBrain
   runAdapterOnStudy({ studyPath, coordinator, repoRoot: tmp });
 
 describe('feature-finding reconcile', () => {
+  beforeAll(() => { process.env.EVAL_FEATURE_FINDING_DISABLED = ''; });
+  afterAll(() => { process.env.EVAL_FEATURE_FINDING_DISABLED = '1'; });
+
   test('a run is clean only when it says so: unknown rows, missing rows and unexplained failures are unknown', () => {
     withRepo((tmp) => {
       const receipts: Array<[string, Json, string]> = [
@@ -521,6 +524,35 @@ describe('feature-finding reconcile', () => {
       expect(reconcileNightlyMissingResults({ manifestPaths: ['eval/reports/n/night.json'], coordinator: state, repoRoot: tmp })).toMatchObject({ already_claimed: 1 });
     });
   });
+
+  test('a state file named like one of the queue\'s own files is refused before anything is written', () => {
+    withRepo((tmp) => {
+      enqueue(tmp, put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' })));
+      const before = readFileSync(queueOf(tmp), 'utf8');
+      for (const suffix of ['', '.lock', '.lock.guard']) {
+        const alias = `${queueOf(tmp)}${suffix}`;
+        const run = reconcile(tmp, '--state-file', alias, '--queue-file', queueOf(tmp));
+        expect([suffix, run.exit, run.text.startsWith('invalid_state_file:')]).toEqual([suffix, 1, true]);
+        expect(readFileSync(queueOf(tmp), 'utf8')).toBe(before);
+      }
+    });
+  });
+
+  test('a test that does not turn the hook on queues nothing, even for a result in the default queue\'s own repository', () => {
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/cat/receipt.json'), receipt());
+      const probe = put(join(tmp, 'probe.test.ts'), `import { expect, test } from 'bun:test';
+import { enqueuePostResultHook } from ${JSON.stringify(join(HERE, '../../receipt.ts'))};
+test('probe', () => {
+  expect(enqueuePostResultHook({ receiptPath: 'eval/reports/cat/receipt.json', category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} }).enqueued).toBe(false);
+});
+`);
+      const { EVAL_FEATURE_FINDING_DISABLED: _, ...env } = process.env;
+      const run = Bun.spawnSync([process.execPath, 'test', probe], { cwd: join(HERE, '../../../..'), env });
+      expect(run.stderr.toString()).toContain('1 pass');
+      expect(existsSync(queueOf(tmp))).toBe(false);
+    });
+  }, 30_000);
 
   test('reconcile changes no result file', () => {
     withRepo((tmp) => {

@@ -30,16 +30,16 @@ function flag(argv: readonly string[], name: string): string | undefined {
 }
 
 const REFUSALS = [
-  ['invalid_state_file:', 'not a feature-finding state file'],
+  ['invalid_state_file:', 'not a feature-finding state file, which is always a .json file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
   ['state_lock_timeout:', 'another process holds it; run again when that finishes'],
 ] as const;
 
-/** The state file to use. Refuses the queue's own file names, where saving state would replace the queue. */
+/** The state file to use: a .json file, so it can never be the queue, a lock or another file beside them. */
 function stateFileFor(argv: readonly string[], repoRoot: string): string {
   const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
-  if (stateFile.endsWith('.jsonl')) throw new Error(`invalid_state_file:${stateFile}`);
+  if (!stateFile.endsWith('.json')) throw new Error(`invalid_state_file:${stateFile}`);
   return stateFile;
 }
 

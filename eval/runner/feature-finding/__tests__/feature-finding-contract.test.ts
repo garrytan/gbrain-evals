@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,6 +132,9 @@ function makeContrib(overrides: Partial<FindingContribution> = {}): FindingContr
 }
 
 describe('gbrain-evals eval-feature-finding contract & E2E verification', () => {
+  beforeAll(() => { process.env.EVAL_FEATURE_FINDING_DISABLED = ''; });
+  afterAll(() => { process.env.EVAL_FEATURE_FINDING_DISABLED = '1'; });
+
   test('1. Canonical skill pin & schema verification (zero local fork; dynamic contract-pin.json; fails closed on tamper)', () => {
     const configuredDir = resolveCanonicalSkillDir();
     const mounted = configuredDir !== null && existsSync(join(configuredDir, 'SKILL.md'));
