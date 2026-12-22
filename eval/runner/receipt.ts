@@ -914,6 +914,26 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
   }
 }
 
+/**
+ * Runs fn only if the lock is free right now, else returns null. Holds the guard until fn returns
+ * instead of writing a lock file, so neither acquire nor release can wait on another process.
+ */
+export function tryWithFileLock<T>(lockPath: string, fn: () => T): T | null {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  try {
+    return withLockGuard(lockPath, 0, () => {
+      if (existsSync(lockPath)) {
+        if (!isStaleLock(lockPath)) return null;
+        unlinkSync(lockPath);
+      }
+      return fn();
+    });
+  } catch (err) {
+    if ((err as { code?: string }).code === 'SQLITE_BUSY') return null;
+    throw err;
+  }
+}
+
 function isRealPathWithinRoot(filePath: string, realRoot: string): string | null {
   try {
     const rp = realpathSync(filePath);
@@ -1089,7 +1109,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const queueFile = join(queueDir, 'pending-queue.jsonl');
   const studyRef = relative(realRoot, realReceipt);
 
-  return withFileLock(`${queueFile}.lock`, () => {
+  // Runs inside timed eval processes, so a busy queue skips this entry instead of waiting for it.
+  const outcome = tryWithFileLock<PostResultHookOutcome>(`${queueFile}.lock`, () => {
     // Deduplicate identical (study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
     if (existsSync(queueFile)) {
       const existingLines = readFileSync(queueFile, 'utf8').split('\n').filter(Boolean);
@@ -1118,6 +1139,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     appendFileSync(queueFile, JSON.stringify(entry) + '\n');
     return { enqueued: true, reason: 'enqueued', queue_file: queueFile, envelope };
   });
+  return outcome ?? { enqueued: false, reason: 'queue_busy_skipped', queue_file: queueFile, envelope };
 }
 
 if (import.meta.main) {

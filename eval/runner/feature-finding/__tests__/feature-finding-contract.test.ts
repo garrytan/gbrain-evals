@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -47,7 +47,8 @@ import {
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
-import { BENCHMARK_VERSION, receiptPath, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
+import { enqueueRunResults, type CategoryRun } from '../../all.ts';
+import { BENCHMARK_VERSION, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -3393,6 +3394,157 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
       expect(readFileSync(queueFile, 'utf8').trim()).toBe('');
       expect(claimScopes().sort()).toEqual([DEFAULT_SCOPE, 'other-scope']);
+    });
+  });
+
+  // A live process that keeps the queue lock (or its SQLite guard) until it is killed.
+  const holdQueueLock = async (tmp: string, queueFile: string, kind: 'lock' | 'guard') => {
+    const holder = join(tmp, `hold-${kind}.ts`);
+    const ready = join(tmp, `ready-${kind}`);
+    mkdirSync(join(queueFile, '..'), { recursive: true });
+    writeFileSync(holder, `
+      import { Database } from 'bun:sqlite';
+      import { writeFileSync } from 'node:fs';
+      import { withFileLock } from ${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))};
+      const [kind, lock, ready] = process.argv.slice(2);
+      const hold = () => { writeFileSync(ready!, 'held'); Bun.sleepSync(120_000); };
+      if (kind === 'lock') withFileLock(lock!, hold);
+      else { const db = new Database(lock + '.guard', { create: true }); db.exec('BEGIN EXCLUSIVE'); hold(); }
+    `);
+    const proc = Bun.spawn([process.execPath, holder, kind, `${queueFile}.lock`, ready]);
+    for (let i = 0; i < 1_000 && !existsSync(ready); i += 1) await Bun.sleep(10);
+    expect(existsSync(ready)).toBe(true);
+    return { release: async () => { proc.kill('SIGKILL'); await proc.exited; } };
+  };
+
+  test('27. a queue lock held by another live process is skipped at once by every hook site, and the entry queues once it is free', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-busy-'));
+    try {
+      const receipt = putReceipt(tmp, 'cat-busy', { run_id: 'run-busy', data: { rows: [{ id: 'a', pass: true }] } });
+      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+      const enqueue = (sourceHook: 'receipt' | 'all' | 'nightly' | 'weekly-line') =>
+        enqueuePostResultHook({ receiptPath: receipt, category: 'cat-busy', runStatus: 'completed', sourceHook, repoRoot: tmp });
+      for (const kind of ['lock', 'guard'] as const) {
+        const held = await holdQueueLock(tmp, queueFile, kind);
+        try {
+          for (const site of ['receipt', 'all', 'nightly', 'weekly-line'] as const) {
+            const started = performance.now();
+            expect(enqueue(site).reason).toBe('queue_busy_skipped');
+            expect(performance.now() - started).toBeLessThan(2_000);
+          }
+        } finally {
+          await held.release();
+        }
+        expect(existsSync(queueFile)).toBe(false);
+      }
+      expect(enqueue('all').reason).toBe('enqueued');
+
+      // While the hook holds the queue nobody else gets it, and release leaves nothing behind.
+      const lock = join(tmp, 'exclusive.lock');
+      expect(tryWithFileLock(lock, () => {
+        expect(() => withFileLock(lock, () => 'shared', 80)).toThrow(/state_lock_timeout/);
+        expect(tryWithFileLock(lock, () => 'shared')).toBeNull();
+        return 'ran';
+      })).toBe('ran');
+      expect(withFileLock(lock, () => 'free', 80)).toBe('free');
+      expect(existsSync(lock)).toBe(false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test('28. receipt bytes, status and exit code match a disabled hook when the hook succeeds, throws or finds the queue locked', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-parity-'));
+    try {
+      const runner = join(import.meta.dir, '../..');
+      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+      const receipt = join(tmp, 'eval/reports/before-after/receipt.json');
+      const bin = join(tmp, 'bin');
+      const child = join(tmp, 'child.ts');
+      const timed = join(tmp, 'timed.ts');
+      mkdirSync(bin);
+      writeFileSync(join(tmp, 'not-a-dir'), '');
+      writeFileSync(join(bin, 'bun'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(child)} "$@"\n`);
+      chmodSync(join(bin, 'bun'), 0o755);
+      writeFileSync(child, `
+        const { BENCHMARK_VERSION, receiptPath, writeReceipt } = await import(${JSON.stringify(join(runner, 'receipt.ts'))});
+        const at = '2026-12-22T00:00:00Z';
+        writeReceipt(receiptPath('before-after'), {
+          schema_version: 2, benchmark_version: BENCHMARK_VERSION, category: 'before-after', run_status: 'completed', verdict: process.env.VERDICT,
+          n_total: 1, n_scored: 1, completion_rate: 1, errors: [], publishable: false, gbrain_version: '0.60.841.0', gbrain_pin: 'github:garrytan/gbrain#' + 'a'.repeat(40),
+          started_at: at, finished_at: at, data: { note: 'RAW-RECEIPT-MARKER', rows: [{ id: 'a', pass: true }] },
+          runtime_env: { cpu_count: 1, total_mem_mb: 512, free_mem_mb: 256, loadavg_1m: 0, platform: 'linux', arch: 'x64', utc_iso: at, resource_isolation: 'shared_host' },
+          execution: { source_tree: { sha256: null, files: 0, git_head: null, dirty: null }, product: { package: 'gbrain', declared_pin: null, declared_sha: null, version: null, package_sha256: null, loaded_git_head: null } },
+        });
+      `);
+      writeFileSync(timed, `
+        const { runCatSubprocess } = await import(${JSON.stringify(join(runner, 'all.ts'))});
+        const r = await runCatSubprocess({ id: '1', name: 'fixture', tier: 'H', gate: 'gate', script: 'eval/runner/before-after.ts', args: [], timeoutMs: 4_000 });
+        console.log(JSON.stringify({ status: r.status, source: r.statusSource, code: r.exitCode }));
+      `);
+      const run = async (args: string[], extra: Record<string, string>) => {
+        const env: Record<string, string | undefined> = { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...extra };
+        for (const k of ['EVAL_FEATURE_FINDING_DISABLED', 'EVAL_FEATURE_FINDING_QUEUE_DIR', 'EVAL_FEATURE_FINDING_REPO_ROOT', 'BRAINBENCH_BOUND_S', 'BRAINBENCH_CONCURRENCY']) if (!(k in extra)) delete env[k];
+        const proc = Bun.spawn([process.execPath, ...args], { cwd: tmp, env, stdout: 'pipe', stderr: 'pipe' });
+        const stdout = await new Response(proc.stdout).text();
+        return { exit: await proc.exited, stdout: stdout.replace(/\(\d+s\)/g, '(Ns)'), receipt: readFileSync(receipt, 'utf8') };
+      };
+      const off = { EVAL_FEATURE_FINDING_DISABLED: '1' };
+      const throws = { EVAL_FEATURE_FINDING_QUEUE_DIR: join(tmp, 'not-a-dir/queue') };
+      const all = [join(runner, 'all.ts'), '--only', '1'];
+
+      for (const VERDICT of ['pass', 'fail']) {
+        const disabled = await run(all, { VERDICT, ...off });
+        expect(disabled.exit).toBe(VERDICT === 'pass' ? 0 : 1);
+        expect(existsSync(queueFile)).toBe(false);
+        expect(await run(all, { VERDICT, ...throws })).toEqual(disabled);
+        expect(await run(all, { VERDICT })).toEqual(disabled);
+
+        const queued = readFileSync(queueFile, 'utf8');
+        const entries = queued.trim().split('\n').map((l) => JSON.parse(l));
+        expect(entries.length).toBe(1);
+        expect(Object.keys(entries[0]).sort()).toEqual(['enqueued_at_utc', 'envelope', 'queued_by', 'study_rel_path']);
+        expect(validateContractRecord('TriggerEnvelope', entries[0].envelope).valid).toBe(true);
+        expect(queued).not.toContain('RAW-RECEIPT-MARKER');
+        rmSync(join(queueFile, '..'), { recursive: true });
+      }
+
+      // With the queue locked for the whole run, a category close to its time limit still passes.
+      const disabled = await run([timed], { VERDICT: 'pass', ...off });
+      expect(disabled.stdout).toContain('{"status":"pass","source":"receipt","code":0}');
+      for (const kind of ['lock', 'guard'] as const) {
+        const held = await holdQueueLock(tmp, queueFile, kind);
+        try {
+          expect(await run([timed], { VERDICT: 'pass' })).toEqual(disabled);
+        } finally {
+          await held.release();
+        }
+        expect(existsSync(queueFile)).toBe(false);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test('29. one failed enqueue in all.ts does not drop the runs after it', () => {
+    withTempRepo('ff-each-', (tmp) => {
+      const body = { run_id: 'run-each', data: { rows: [{ id: 'a', pass: true }] } };
+      const unreadable = join(tmp, 'eval/reports/cat-broken/receipt.json');
+      mkdirSync(unreadable, { recursive: true });
+      const run = (id: string, receiptFile: string): CategoryRun => ({
+        id, name: id, tier: 'offline', script: `${id}.ts`, status: 'pass', statusSource: 'receipt', output: '', exitCode: 0, elapsedMs: 1, receiptFile, receiptValid: true, receiptCategory: id,
+      });
+      const prev = process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
+      try {
+        process.env.EVAL_FEATURE_FINDING_REPO_ROOT = tmp;
+        expect(() => enqueuePostResultHook({ receiptPath: unreadable, category: 'cat-broken', runStatus: 'completed', sourceHook: 'all' })).toThrow();
+        enqueueRunResults([run('cat-broken', unreadable), run('cat-after', putReceipt(tmp, 'cat-after', body))]);
+      } finally {
+        if (prev === undefined) delete process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
+        else process.env.EVAL_FEATURE_FINDING_REPO_ROOT = prev;
+      }
+      const queued = readFileSync(join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl'), 'utf8').trim().split('\n');
+      expect(queued.map((l) => JSON.parse(l).study_rel_path)).toEqual(['eval/reports/cat-after/receipt.json']);
     });
   });
 });

@@ -546,6 +546,25 @@ export function paidGuard(argv: readonly string[], dispatch: readonly Dispatched
   return { BRAINBENCH_BUDGET_RUN_ID: budgetRunId, BRAINBENCH_BUDGET_LEDGER: ledgerPath };
 }
 
+/** Queues each run's receipt for feature finding. One failed entry never drops the ones after it. */
+export function enqueueRunResults(runs: readonly CategoryRun[]): void {
+  for (const r of runs) {
+    if (r.statusSource !== 'receipt' || !r.receiptValid || !r.receiptFile) continue;
+    try {
+      enqueuePostResultHook({
+        receiptPath: r.receiptFile,
+        category: r.receiptCategory ?? r.id,
+        runStatus: r.status === 'skipped' ? 'skipped' : 'completed',
+        verdict: r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'fail' : 'partial',
+        sourceHook: 'all',
+        isDiscoveryOutput: false,
+      });
+    } catch {
+      // Discovery hook runs strictly outside scoring and never alters exit codes or receipts.
+    }
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const started = Date.now();
@@ -573,22 +592,7 @@ async function main() {
   if (!existsSync(reportDir)) mkdirSync(reportDir, { recursive: true });
   const reportPath = join(reportDir, `${new Date().toISOString().slice(0, 10)}-brainbench.md`);
   writeFileSync(reportPath, buildReport(tier, runs, notRun));
-  try {
-    for (const r of runs) {
-      if (r.statusSource === 'receipt' && r.receiptValid && r.receiptFile) {
-        enqueuePostResultHook({
-          receiptPath: r.receiptFile,
-          category: r.receiptCategory ?? r.id,
-          runStatus: r.status === 'skipped' ? 'skipped' : 'completed',
-          verdict: r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'fail' : 'partial',
-          sourceHook: 'all',
-          isDiscoveryOutput: false,
-        });
-      }
-    }
-  } catch {
-    // Discovery hook runs strictly outside scoring and never alters exit codes or receipts.
-  }
+  enqueueRunResults(runs);
 
   const skippedRuns = runs.filter(r => r.status === 'skipped');
   // eslint-disable-next-line no-console
