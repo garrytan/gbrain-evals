@@ -1,0 +1,537 @@
+import { describe, expect, spyOn, test } from 'bun:test';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+import {
+  DEFAULT_SCOPE,
+  defaultAuthPolicy,
+  discoverTerminalReceiptPaths,
+  reconcileNightlyMissingResults,
+  runAdapterOnStudy,
+  runWeeklyCrossSuiteSynthesis,
+} from '../adapter.ts';
+import { main as cliMain } from '../cli.ts';
+import { GBrainFeatureFindingCoordinator } from '../coordinator.ts';
+import { enqueuePostResultHook, type PostResultHookInput } from '../../receipt.ts';
+
+type Json = Record<string, unknown>;
+type State = GBrainFeatureFindingCoordinator;
+const HERE = import.meta.dir;
+const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+const CLEAN = 'committed_true_zero';
+const UNKNOWN = 'unknown_trace_preserved_prior_support';
+
+function withRepo<T>(fn: (tmp: string) => T): T {
+  const tmp = mkdtempSync(join(tmpdir(), 'ff-reconcile-'));
+  const cleanUp = () => rmSync(tmp, { recursive: true, force: true });
+  try {
+    const out = fn(tmp);
+    if (out instanceof Promise) return out.finally(cleanUp) as T;
+    cleanUp();
+    return out;
+  } catch (err) {
+    cleanUp();
+    throw err;
+  }
+}
+
+function put(path: string, body: unknown): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, typeof body === 'string' ? body : JSON.stringify(body));
+  return path;
+}
+
+const lines = (rows: Json[]) => rows.map((r) => `${JSON.stringify(r)}\n`).join('');
+const passing = { rows: [{ id: 'a', pass: true }] };
+const leaking = { rows: [{ id: 'a', pass: false, privacy_leaks: ['doc'] }] };
+const receipt = (over: Json = {}): Json => ({ category: 'cat', run_status: 'completed', verdict: 'pass', errors: [], data: passing, ...over });
+const night = (over: Json = {}): Json => ({
+  schema: 'nightly-night/1', night: '2026-12-22', tier: 'nightly', ref: 'master', sha: '9da4261fde5d7480', version: '0.60.881.0', attempts: 1,
+  finished_at: '2026-12-22T09:25:48.578Z', exit: null, suites: [{ id: 'writers', items: 2, status: 'ran' }], ...over,
+});
+const outcome = (item: string, over: Json = {}): Json => ({
+  schema: 'nightly-outcome/1', suite: 'writers', item, reader: null, trial: 1, pass: true, score: null, stop: 'ok', harness: null, ...over,
+});
+
+function enqueue(tmp: string, path: string, extra: Partial<PostResultHookInput> = {}) {
+  return enqueuePostResultHook({ receiptPath: path, category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp, ...extra });
+}
+
+function reconcile(tmp: string, ...argv: string[]) {
+  const printed: string[] = [];
+  const { log, error } = console;
+  console.log = console.error = (...a: unknown[]) => void printed.push(a.join(' '));
+  let exit: number;
+  try {
+    exit = cliMain(['nightly-reconcile', '--repo-root', tmp, ...argv]);
+  } finally {
+    Object.assign(console, { log, error });
+  }
+  const text = printed.join('\n');
+  const out = text.startsWith('{') ? JSON.parse(text) : null;
+  return { exit, text, out, statuses: (out?.results ?? []).map((r: { status: string }) => r.status) as string[] };
+}
+
+const home = (tmp: string) => join(tmp, 'eval/reports/.feature-finding');
+const queueOf = (tmp: string) => join(home(tmp), 'pending-queue.jsonl');
+const queued = (file: string) => readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const stateOf = (tmp: string) => GBrainFeatureFindingCoordinator.loadFromFile(join(home(tmp), 'state.json'));
+const analyze = (tmp: string, studyPath: string, coordinator: State = new GBrainFeatureFindingCoordinator()) =>
+  runAdapterOnStudy({ studyPath, coordinator, repoRoot: tmp });
+
+describe('feature-finding reconcile', () => {
+  test('a run is clean only when it says so: unknown rows, missing rows and unexplained failures are unknown', () => {
+    withRepo((tmp) => {
+      const receipts: Array<[string, Json, string]> = [
+        ['every row passed', receipt(), CLEAN],
+        ['a row format nobody knows', receipt({ data: { rows: [{ id: 'a', recall: 0.2 }] } }), UNKNOWN],
+        ['one unknown row among passing ones', receipt({ data: { rows: [{ id: 'a', pass: true }, { id: 'b', grade: 'D' }] } }), UNKNOWN],
+        ['a failed verdict no row explains', receipt({ verdict: 'fail' }), UNKNOWN],
+        ['a verdict that is not a pass', receipt({ verdict: 'partial' }), UNKNOWN],
+        ['no verdict', receipt({ verdict: undefined }), UNKNOWN],
+        ['a planned trial with no row', receipt({ n_total: 2 }), UNKNOWN],
+      ];
+      for (const [name, body, status] of receipts) {
+        put(join(tmp, 'eval/reports/cat/receipt.json'), body);
+        expect([name, analyze(tmp, 'eval/reports/cat/receipt.json').status]).toEqual([name, status]);
+      }
+
+      const nights: Array<[string, Json, Json[], string]> = [
+        ['every planned item passed', night(), [outcome('1'), outcome('2')], CLEAN],
+        ['an item with no row', night(), [outcome('1')], UNKNOWN],
+        ['a suite with no rows', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }, { id: 'smokes', items: 7, status: 'ran' }] }), [outcome('1')], UNKNOWN],
+        ['a row with no result', night(), [outcome('1'), outcome('2', { pass: undefined })], UNKNOWN],
+        ['a night that ended with harness errors', night({ exit: 'NIGHTLY_HARNESS' }), [outcome('1'), outcome('2')], UNKNOWN],
+      ];
+      for (const [name, manifest, rows, status] of nights) {
+        put(join(tmp, 'eval/reports/n/night.json'), manifest);
+        put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines(rows));
+        expect([name, analyze(tmp, 'eval/reports/n/night.json').status]).toEqual([name, status]);
+      }
+      // One unreadable line does not hide the suite that produced nothing.
+      put(join(tmp, 'eval/reports/n/night.json'), night({ suites: [{ id: 'writers', items: 3, status: 'error' }] }));
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), '{broken\n');
+      expect(analyze(tmp, 'eval/reports/n/night.json').record!.coverage).toMatchObject({ missing_evidence: 4, stopped_or_censored: true });
+    });
+  });
+
+  test('a copied week counts as clean only with exactly the record files it settled', () => {
+    withRepo((tmp) => {
+      const week = join(tmp, 'eval/reports/weekly/w1');
+      const files = Object.fromEntries(['c1', 'c2'].flatMap((c) => [
+        [`cells/${c}/answers.ndjson`, lines([{ answer_id: `${c}-a`, question_id: 'q', reader: 'r', system: 'gbrain', outcome: 'scored', stop_reason: 'submitted' }])],
+        [`cells/${c}/judgments.ndjson`, lines([{ answer_id: `${c}-a`, view: 'gating', judge_replicate: 0, outcome: 'scored', score: 1 }])],
+      ]));
+      for (const [file, text] of Object.entries(files)) put(join(week, file), text);
+      put(join(week, 'settled.json'), {
+        schema: 'gbrain-evals/weekly-line-settled/v1', run_id: 'wl-1', week: '2026-W52', no_point: null, gbrain: { release: '0.60', commit: '1234567' },
+        worlds: ['w'], steps: { cells: 2, rereads: 0, judgments: 2, harness_failures: 0 },
+        records: Object.entries(files).map(([file, text]) => ({ file, sha256: sha(text) })),
+      });
+      const status = () => analyze(tmp, 'eval/reports/weekly/w1/settled.json').status;
+      expect(status()).toBe(CLEAN);
+      renameSync(join(week, 'cells/c2'), join(tmp, 'c2-away'));
+      expect(status()).toBe(UNKNOWN);
+      renameSync(join(tmp, 'c2-away'), join(week, 'cells/c2'));
+      put(join(week, 'cells/c2/answers.ndjson'), files['cells/c2/answers.ndjson']!.replace('submitted', 'answered'));
+      expect(status()).toBe(UNKNOWN);
+    });
+  });
+
+  test('a queue and result copied from a nightly\'s machine reconcile only when taken over, and the night is neither clean nor cut short', () => {
+    withRepo((tmp) => {
+      // The shape of the 2026-12-22 nightly: 219 rows, one harness error, results kept only as .gz, paths from a machine that is gone.
+      const suites = [{ id: 'writers', items: 100, status: 'ran' }, { id: 'smokes', items: 19, status: 'ran' }];
+      const rows = [
+        ...Array.from({ length: 199 }, (_, i) => outcome(`w${i}`)),
+        outcome('w199', { pass: false, stop: 'harness_error', harness: { error: 'connection closed' } }),
+        ...Array.from({ length: 19 }, (_, i) => outcome(`s${i}`, { suite: 'smokes' })),
+      ];
+      const manifest = JSON.stringify(night({ exit: 'NIGHTLY_HARNESS', suites }), null, 2) + '\n';
+      const copy = join(tmp, 'drive/2026-12-22/master');
+      const repo = join(tmp, 'repo');
+      put(join(copy, 'night.json'), manifest);
+      writeFileSync(join(copy, 'outcomes.jsonl.gz'), gzipSync(lines(rows)));
+      const digest = sha(manifest);
+      const line = JSON.stringify({
+        envelope: {
+          contract_version: '1.0.0', suite: 'gbrain-evals', scope: DEFAULT_SCOPE, run_id: 'nightly-2026-12-22-nightly-master-9da4261f',
+          authoritative_revision: 'attempt-1', trigger_kind: 'early_stop', manifest_digest: digest, evidence_digest: sha(`${manifest}\n${lines(rows)}`),
+          verdict_digest: digest, producer_id: 'gbrain-evals-nightly', enqueued_at_utc: '2026-12-22T09:25:48Z', retention_expires_at_utc: '2999-12-29T09:25:48Z', is_discovery_output: false,
+        },
+        study_rel_path: 'vout/nights/2026-12-22/master/night.json', queued_by: 'nightly', enqueued_at_utc: '2026-12-22T09:25:48Z',
+      });
+      const withCheckout = JSON.stringify({ ...JSON.parse(line), checkout: '0123456789abcdef' });
+      for (const [i, entry] of [line, withCheckout].entries()) {
+        const root = `${repo}${i}`;
+        mkdirSync(root);
+        const queueFile = put(join(copy, 'feature-finding/pending-queue.jsonl'), `${entry}\n`);
+        const argv = ['--reports-dir', copy, '--queue-file', queueFile];
+
+        // Without its result file it stays queued, and the run says so with exit 1.
+        const lost = reconcile(root, '--reports-dir', join(tmp, 'elsewhere'), '--queue-file', queueFile, '--take-over-queue');
+        expect(lost).toMatchObject({ exit: 1, statuses: ['error:evidence_not_found'] });
+        expect(readFileSync(queueFile, 'utf8')).toBe(`${entry}\n`);
+
+        const taken = reconcile(root, ...argv, '--take-over-queue');
+        expect(taken).toMatchObject({ exit: 0, statuses: [UNKNOWN], out: { newly_reconciled: 1, queue_drained: 1 } });
+        expect(taken.out.results[0].path).toBe('night.json');
+        expect(taken.out.results[0].why.join('\n')).toContain('missing_evidence: 1/219');
+        expect([...stateOf(root).claims.values()].map((c) => [c.run_id, c.evidence_digest, c.enqueued_at_utc])).toEqual([
+          ['nightly-2026-12-22-nightly-master-9da4261f', sha(`${manifest}\n${lines(rows)}`), '2026-12-22T09:25:48Z'],
+        ]);
+        expect(readFileSync(queueFile, 'utf8')).toBe('');
+        expect(reconcile(root, ...argv, '--take-over-queue')).toMatchObject({ exit: 0, statuses: ['already_claimed'] });
+
+        // Unasked, another machine's entry is left alone and named.
+        put(queueFile, `${entry}\n`);
+        expect(reconcile(root, ...argv).statuses).toContain('skipped:queued_by_another_checkout');
+        expect(readFileSync(queueFile, 'utf8')).toBe(`${entry}\n`);
+      }
+      const direct = runAdapterOnStudy({ studyPath: 'night.json', repoRoot: copy, coordinator: new GBrainFeatureFindingCoordinator() });
+      expect(direct.envelope!.trigger_kind).toBe('durable_completion');
+      expect(direct.record!.coverage).toMatchObject({ eligible_trials: 219, inspected_traces: 218, missing_evidence: 1, status: 'partial_unknown' });
+    });
+  });
+
+  test('a receipt rewritten at any point is reported once as a conflict, and what was queued stays on record', () => {
+    const rewritten = receipt({ run_id: 'run-1', verdict: 'fail', data: { rows: [{ id: 'a', pass: false }] } });
+    const setUp = (tmp: string) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' }));
+      return { path, queuedDigest: enqueue(tmp, path).envelope!.evidence_digest };
+    };
+    const settle = (tmp: string, queuedDigest: string) => {
+      const state = stateOf(tmp);
+      expect([...state.claims.values()].map((c) => c.evidence_digest)).toEqual([queuedDigest]);
+      expect(state.quarantine.map((q) => [q.reason, q.existing_digest, q.conflicting_digest])).toEqual([['conflicting_evidence_digest', queuedDigest, sha(JSON.stringify(rewritten))]]);
+      expect(state.findings.size).toBe(0);
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe('');
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['conflict_already_reported'] });
+      expect(stateOf(tmp).quarantine.length).toBe(1);
+    };
+    // After it was queued, with and without a second queue entry for the new bytes.
+    for (const requeue of [false, true]) {
+      withRepo((tmp) => {
+        const { path, queuedDigest } = setUp(tmp);
+        put(path, rewritten);
+        if (requeue) expect(enqueue(tmp, path).enqueued).toBe(true);
+        expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['gap:evidence_rewritten_before_analysis', 'failed:conflicting_evidence_digest'] });
+        expect(stateOf(tmp).localGaps.map((g) => g.reason)).toEqual([`evidence_rewritten_before_analysis:${queuedDigest}`]);
+        settle(tmp, queuedDigest);
+      });
+    }
+    // While reconcile runs, after it read the file: the bytes it read are the ones recorded.
+    withRepo((tmp) => {
+      const { path, queuedDigest } = setUp(tmp);
+      const claimRun = GBrainFeatureFindingCoordinator.prototype.claimRun;
+      const spy = spyOn(GBrainFeatureFindingCoordinator.prototype, 'claimRun').mockImplementation(function (this: State, ...args) {
+        put(path, rewritten);
+        return claimRun.apply(this, args);
+      });
+      try {
+        expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: [CLEAN] });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['failed:conflicting_evidence_digest'] });
+      settle(tmp, queuedDigest);
+    });
+    // After it was analyzed.
+    withRepo((tmp) => {
+      const { path, queuedDigest } = setUp(tmp);
+      expect(reconcile(tmp).exit).toBe(0);
+      put(path, rewritten);
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['failed:conflicting_evidence_digest'] });
+      settle(tmp, queuedDigest);
+    });
+  });
+
+  test('a queued result that moved is found by its bytes, and one that is gone stays queued until it expires', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ data: leaking, verdict: 'fail' }));
+      const queuedRun = enqueue(tmp, path).envelope!.run_id;
+      const moved = put(join(tmp, 'eval/reports/archive/2026/12/22/cat/receipt.json'), readFileSync(path, 'utf8'));
+      unlinkSync(path);
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['committed'], out: { queue_drained: 1 } });
+      expect([...stateOf(tmp).claims.values()].map((c) => c.run_id)).toEqual([queuedRun]);
+      unlinkSync(moved);
+
+      const gone = put(join(tmp, 'eval/reports/gone/receipt.json'), receipt({ run_id: 'run-gone' }));
+      enqueue(tmp, gone);
+      unlinkSync(gone);
+      for (let i = 0; i < 2; i++) expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:evidence_not_found'] });
+      const [entry] = queued(queueOf(tmp));
+      entry.envelope.retention_expires_at_utc = '2026-01-01T00:00:00Z';
+      put(queueOf(tmp), `${JSON.stringify(entry)}\n`);
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['gap:evidence_not_found_before_expiry'] });
+      expect(stateOf(tmp).localGaps.map((g) => g.reason)).toEqual([`evidence_not_found_before_expiry:${entry.envelope.evidence_digest}`]);
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe('');
+    });
+  });
+
+  test('a reconcile that runs for longer than 10 minutes keeps its lock, so a second one cannot overwrite its state', async () => {
+    await withRepo(async (tmp) => {
+      const slow = put(join(tmp, 'eval/reports/slow/receipt.json'), receipt({ run_id: 'run-slow' }));
+      enqueue(tmp, slow);
+      const [ready, go] = [join(tmp, 'ready'), join(tmp, 'go')];
+      const child = Bun.spawn([process.execPath, '-e', `
+        const { existsSync, writeFileSync } = require('node:fs');
+        const { GBrainFeatureFindingCoordinator: C } = await import(${JSON.stringify(join(HERE, '../coordinator.ts'))});
+        const { main } = await import(${JSON.stringify(join(HERE, '../cli.ts'))});
+        const save = C.prototype.saveToFile;
+        C.prototype.saveToFile = function (file) {
+          writeFileSync(${JSON.stringify(ready)}, '');
+          while (!existsSync(${JSON.stringify(go)})) Bun.sleepSync(10);
+          save.call(this, file);
+        };
+        process.exit(main(['nightly-reconcile', '--repo-root', ${JSON.stringify(tmp)}]));
+      `], { stdout: 'ignore', stderr: 'inherit' });
+      try {
+        while (!existsSync(ready)) await Bun.sleep(10);
+        // Make the holder look 11 minutes old to anything that judges a lock by its age.
+        const lockFile = join(home(tmp), 'state.json.lock');
+        if (existsSync(lockFile)) put(lockFile, { ...JSON.parse(readFileSync(lockFile, 'utf8')), at: Date.now() - 660_000 });
+        enqueue(tmp, put(join(tmp, 'eval/reports/second/receipt.json'), receipt({ run_id: 'run-second' })));
+        const second = reconcile(tmp);
+        expect(second.exit).toBe(1);
+        expect(second.text).toContain('state_lock_timeout');
+      } finally {
+        put(go, '');
+        expect(await child.exited).toBe(0);
+      }
+      expect(reconcile(tmp).exit).toBe(0);
+      expect([...stateOf(tmp).claims.values()].map((c) => c.run_id).sort()).toEqual(['run-second', 'run-slow']);
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe('');
+    });
+  }, 30_000);
+
+  test('a reconcile killed at any step loses nothing and counts nothing twice', async () => {
+    const steps = {
+      'before the state is saved': `C.prototype.saveToFile = die;`,
+      'after the state is written, before it replaces the old one': `patchRename('state.json');`,
+      'after the state is saved, before the queue drains': `const save = C.prototype.saveToFile; C.prototype.saveToFile = function (f) { save.call(this, f); die(); };`,
+      'while the queue is being replaced': `patchRename('pending-queue.jsonl');`,
+    };
+    for (const [step, patch] of Object.entries(steps)) {
+      await withRepo(async (tmp) => {
+        const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking }));
+        enqueue(tmp, path);
+        const bytes = readFileSync(path, 'utf8');
+        const child = Bun.spawn([process.execPath, '-e', `
+          const { mock } = require('bun:test');
+          const fs = require('node:fs');
+          const rename = fs.renameSync;
+          const die = () => { process.kill(process.pid, 'SIGKILL'); Bun.sleepSync(5000); };
+          const patchRename = (name) => mock.module('node:fs', () => ({ ...fs, renameSync: (from, to) => (to.endsWith(name) ? die() : rename(from, to)) }));
+          const { GBrainFeatureFindingCoordinator: C } = await import(${JSON.stringify(join(HERE, '../coordinator.ts'))});
+          ${patch}
+          const { main } = await import(${JSON.stringify(join(HERE, '../cli.ts'))});
+          main(['nightly-reconcile', '--repo-root', ${JSON.stringify(tmp)}]);
+        `], { stdout: 'ignore', stderr: 'pipe' });
+        await child.exited;
+        expect([step, child.signalCode]).toEqual([step, 'SIGKILL']);
+        expect([step, queued(queueOf(tmp)).length]).toEqual([step, 1]);
+        expect([step, reconcile(tmp).exit]).toEqual([step, 0]);
+        const state = stateOf(tmp);
+        expect([step, state.claims.size, [...state.findings.values()].map((f) => f.support_count), state.outbox.length, state.quarantine.length]).toEqual([step, 1, [1], 1, 0]);
+        expect(readFileSync(queueOf(tmp), 'utf8')).toBe('');
+        expect(readFileSync(path, 'utf8')).toBe(bytes);
+      });
+    }
+  }, 60_000);
+
+  test('only a complete later result withdraws an earlier finding', () => {
+    withRepo((tmp) => {
+      const path = 'eval/reports/cat/receipt.json';
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      const attempt = (revision: number, over: Json) => {
+        put(join(tmp, path), receipt({ run_id: 'run-1', revision: `rev-000${revision}`, ...over }));
+        const { status } = analyze(tmp, path, coordinator);
+        return [status, [...coordinator.findings.values()].find((f) => f.summary_fields.kind === 'urgent_harm')!.state];
+      };
+      expect(attempt(1, { verdict: 'fail', data: leaking })).toEqual(['committed', 'active']);
+      expect(attempt(2, { run_status: 'error', verdict: 'fail', data: { rows: [] } })).toEqual([UNKNOWN, 'active']);
+      // Another problem in the same run, with one failure nothing explains.
+      expect(attempt(3, { verdict: 'fail', data: { rows: [{ id: 'a', undo_ok: false }, { id: 'b', pass: false }] } })).toEqual(['committed', 'active']);
+      expect(attempt(4, {})).toEqual([CLEAN, 'retracted']);
+    });
+    // A peer suite's empty result withdraws only when it says its coverage was complete.
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking }));
+      const own = analyze(tmp, 'eval/reports/cat/receipt.json');
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      const peer = (revision: string, extra: Json) => {
+        const envelope = { ...own.envelope!, suite: 'gstack-evals' as const, producer_id: 'gstack-evals-runner', authoritative_revision: revision };
+        const contributions = extra.empty ? [] : own.record!.findings.map((f) => ({ ...f, suite: envelope.suite, authoritative_revision: revision }));
+        const out = runWeeklyCrossSuiteSynthesis({
+          coordinator, scope: DEFAULT_SCOPE, requiredCommonAudience: 'eval-maintainers', auth: defaultAuthPolicy(),
+          peerClearedContributions: [{ envelope, contributions, nowUtc: '2026-12-22T00:00:00Z', ...(extra.coverage ? { coverage: 'true_zero' as const } : {}) }],
+        });
+        expect(out.peer_claims_rejected).toEqual([]);
+        return [...coordinator.findings.values()].map((f) => f.state);
+      };
+      expect(peer('rev-0001', {})).toEqual(['active']);
+      expect(peer('rev-0002', { empty: true })).toEqual(['active']);
+      expect(peer('rev-0003', { empty: true, coverage: true })).toEqual(['retracted']);
+    });
+  });
+
+  test('receipts that record no category, no time or the same start time are different runs', () => {
+    withRepo((tmp) => {
+      const bodies: Array<[string, Json]> = [
+        ['a', { arm: 1 }], ['b', { arm: 2 }], ['b/deeper', { arm: 3 }],
+        ['shard-0', { started_at: '2026-12-22T00:00:00Z', arm: 4 }], ['shard-1', { started_at: '2026-12-22T00:00:00Z', arm: 5 }],
+        ['opus', { category: 'c', started_at: '2026-12-22T00:00:00Z', finished_at: '2026-12-22T00:01:00Z' }],
+        ['sonnet', { category: 'c', started_at: '2026-12-22T00:00:00Z', finished_at: '2026-12-22T00:02:00Z' }],
+        ['long-1', { run_id: `${'x'.repeat(130)}1` }], ['long-2', { run_id: `${'x'.repeat(130)}2` }],
+        ['short-1', { run_id: 'r', revision: '1' }], ['short-2', { run_id: 'r', revision: '10' }],
+      ];
+      for (const [dir, body] of bodies) put(join(tmp, 'eval/reports', dir, 'receipt.json'), body);
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { scanned: bodies.length, newly_reconciled: bodies.length } });
+      expect(stateOf(tmp).claims.size).toBe(bodies.length);
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { already_claimed: bodies.length } });
+    });
+  });
+
+  test('every committed receipt is recorded, and none that failed is recorded as clean', () => {
+    const paths = discoverTerminalReceiptPaths('docs/benchmarks');
+    const coordinator = new GBrainFeatureFindingCoordinator();
+    const out = reconcileNightlyMissingResults({ manifestPaths: paths, coordinator });
+    expect(out.results.filter((r) => /^(failed|error|gap)/.test(r.status))).toEqual([]);
+    expect(out.newly_reconciled + out.already_claimed + out.results.filter((r) => r.status === 'public_copy_skipped').length).toBe(paths.length);
+    const clean = out.results.filter((r) => r.status === CLEAN).map((r) => JSON.parse(readFileSync(r.path, 'utf8')) as Json);
+    expect(clean.length).toBeGreaterThan(0);
+    expect(clean.filter((r) => r.verdict !== 'pass' || r.run_status !== 'completed' || (r.errors as unknown[]).length > 0)).toEqual([]);
+  }, 60_000);
+
+  test('a cause nobody measured is written as a guess', () => {
+    const study = 'docs/benchmarks/2026-12-09-locomo10-date-repack-v060829';
+    const inferred = analyze(process.cwd(), study).record!.findings.find((f) => f.stable_id_components.boundary === 'gbrain-retrieval-to-delivery-boundary')!;
+    expect(inferred.status).toBe('suspected');
+    expect(inferred.observed).toStartWith('Guess, delivery was not measured');
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/n/night.json'), night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }));
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines([outcome('1', { pass: false, retrieved: 'all', delivered: 'partial' })]));
+      const [measured] = analyze(tmp, 'eval/reports/n/night.json').record!.findings;
+      expect(measured!.status).not.toBe('suspected');
+      expect(measured!.observed).toContain('Suspected cause, not measured');
+      // The build that was loaded decides whether a finding is about the current one.
+      put(join(tmp, 'package.json'), { dependencies: { gbrain: 'github:garrytan/gbrain#1111111111111111111111111111111111111111' } });
+      put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({
+        verdict: 'fail', data: leaking, gbrain_pin: 'github:garrytan/gbrain#1111111111111111111111111111111111111111', execution: { product: { loaded_git_head: '2222222222222222222222222222222222222222' } },
+      }));
+      expect(analyze(tmp, 'eval/reports/cat/receipt.json').record!.findings[0]!.status).toBe('historical');
+    });
+  });
+
+  test('the source says who may read a finding, and an unknown audience gets nothing', () => {
+    withRepo((tmp) => {
+      const audiences = (dir: string, over: Json, file = 'receipt.json') => {
+        put(join(tmp, dir, file), receipt({ verdict: 'fail', data: leaking, ...over }));
+        const coordinator = new GBrainFeatureFindingCoordinator();
+        const { status, record } = analyze(tmp, `${dir}/${file}`, coordinator);
+        expect(record!.findings.length + coordinator.findings.size).toBe(status === 'committed' ? 2 : 0);
+        return [status, coordinator.outbox.map((o) => o.audience).sort(), coordinator.localGaps.map((g) => g.reason)];
+      };
+      const withheld = ['findings_withheld_audience_unknown', [], ['findings_withheld:audience_unknown']];
+      expect(audiences('eval/reports/a', { audience_scopes: ['gbrain-evals-leads'] })).toEqual(['committed', ['gbrain-evals-leads'], []]);
+      for (const label of [['strangers'], ['gbrain-evals-leads', 'strangers'], [], 'gbrain-evals-leads', null]) {
+        expect(audiences('eval/reports/b', { audience_scopes: label })).toEqual(withheld);
+      }
+      expect(audiences('elsewhere/c', {})).toEqual(withheld);
+      expect(audiences('eval/reports/d', {})).toEqual(['committed', ['eval-maintainers'], []]);
+      expect(audiences('docs/benchmarks/e', {})).toEqual(['committed', ['eval-maintainers', 'gbrain-evals-leads'], []]);
+      put(join(tmp, 'docs/benchmarks/f/receipt-public.json'), receipt());
+      expect(audiences('docs/benchmarks/f', {})).toEqual(['committed', ['eval-maintainers'], []]);
+    });
+  });
+
+  test('another scope\'s queue entries are only counted, and its deliveries wait for its own run', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/secret-name/receipt.json'), receipt({ run_id: 'run-other', verdict: 'fail', data: leaking }));
+      enqueue(tmp, path);
+      const [entry] = queued(queueOf(tmp));
+      entry.envelope.scope = 'other-scope';
+      put(queueOf(tmp), `${JSON.stringify(entry)}\n`);
+      const own = reconcile(tmp);
+      expect(own).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
+      expect(own.text).not.toContain('secret-name');
+      // Unqueued files belong to the default scope, so another scope's run claims only what was queued for it.
+      put(join(tmp, 'eval/reports/unqueued/receipt.json'), receipt({ run_id: 'run-unqueued' }));
+      expect(reconcile(tmp, '--scope', 'other-scope')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      coordinator.consumerEnabled = false;
+      const other = { studyPath: 'eval/reports/secret-name/receipt.json', coordinator, repoRoot: tmp, scope: 'other-scope' };
+      process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+      try {
+        runAdapterOnStudy(other);
+      } finally {
+        delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+      }
+      const auth = defaultAuthPolicy();
+      const both = { ...auth, allowedAudiencesByScope: { ...auth.allowedAudiencesByScope, 'other-scope': new Set(['eval-maintainers']) } };
+      runAdapterOnStudy({ ...other, scope: DEFAULT_SCOPE, auth: both });
+      expect([...coordinator.consumerState.values()].map((d) => d.finding_id.split('::')[0])).toEqual([DEFAULT_SCOPE]);
+    });
+  });
+
+  test('results are found at any depth, and the output lists what was not read', () => {
+    withRepo((tmp) => {
+      const at = (path: string) => join(tmp, 'eval/reports', path);
+      put(at('a/b/c/d/e/f/receipt.json'), receipt({ run_id: 'deep' }));
+      put(at('g/people.receipt.json'), receipt({ run_id: 'named' }));
+      put(at('.hidden/receipt.json'), receipt({ run_id: 'hidden' }));
+      put(at('live/night.json'), night({ finished_at: undefined }));
+      put(at('study/report.json'), {});
+      put(at('study/records/results.jsonl'), '');
+      symlinkSync(at('a'), at('linked'));
+      const run = reconcile(tmp);
+      expect(run).toMatchObject({ exit: 0, out: { newly_reconciled: 2 } });
+      expect(run.out.not_scanned).toEqual([
+        { path: 'eval/reports/.hidden', reason: 'hidden_folder' },
+        { path: 'eval/reports/linked', reason: 'link_not_followed' },
+        { path: 'eval/reports/live/night.json', reason: 'night_not_finished_or_unreadable' },
+        { path: 'eval/reports/study/report.json', reason: 'study_folder_needs_analyze' },
+      ]);
+      expect(reconcile(tmp, '--reports-dir', 'missing').out.not_scanned).toEqual([{ path: 'missing', reason: 'folder_not_found' }]);
+    });
+  });
+
+  test('a later attempt keeps its own time, and a new adapter version analyzes old results again', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/n/night.json'), night());
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines([outcome('1'), outcome('2')]));
+      enqueue(tmp, path, { nowUtc: '2026-12-22T01:00:00Z' });
+      expect(reconcile(tmp).exit).toBe(0);
+      // Attempt 2 replaced attempt 1's file, its own hook was skipped, and an old entry for the path is still queued.
+      put(path, night({ sha: 'aaaaaaaaaaaaaaaa' }));
+      enqueue(tmp, path, { nowUtc: '2026-12-22T00:30:00Z' });
+      put(path, night({ attempts: 2 }));
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
+
+      const state = stateOf(tmp);
+      for (const claim of state.claims.values()) {
+        if (claim.active_generation) claim.active_generation = claim.active_generation.replace(/\d+$/, '0');
+      }
+      const again = reconcileNightlyMissingResults({ manifestPaths: ['eval/reports/n/night.json'], coordinator: state, repoRoot: tmp });
+      expect(again).toMatchObject({ newly_reconciled: 1, failed: 0 });
+      expect(reconcileNightlyMissingResults({ manifestPaths: ['eval/reports/n/night.json'], coordinator: state, repoRoot: tmp })).toMatchObject({ already_claimed: 1 });
+    });
+  });
+
+  test('reconcile changes no result file', () => {
+    withRepo((tmp) => {
+      const source = 'docs/benchmarks/2026-12-01-keyless-blind-spots-v060791';
+      cpSync(source, join(tmp, 'eval/reports/study'), { recursive: true });
+      const paths = discoverTerminalReceiptPaths('eval/reports', tmp);
+      const snapshot = () => paths.map((p) => [p, sha(readFileSync(join(tmp, p), 'utf8')), statSync(join(tmp, p)).mtimeMs]);
+      const before = snapshot();
+      expect(before.length).toBeGreaterThan(0);
+      expect(reconcile(tmp).exit).toBe(0);
+      expect(snapshot()).toEqual(before);
+    });
+  });
+});

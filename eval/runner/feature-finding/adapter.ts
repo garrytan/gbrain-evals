@@ -13,23 +13,26 @@
  */
 
 import { randomBytes } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { type Dirent, existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { Coverage, ToolCall } from '../failure-causes/types.ts';
 import {
   checkoutId,
-  computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
   isPlainFileOrMissing,
   isTerminalNightlyManifest,
   PENDING_QUEUE_NAME,
   pendingQueueFile,
+  readTerminalArtifact,
+  safeRevision,
+  safeRunId,
   unsafeQueuePath,
   withFileLock,
   type PendingQueueEntry,
   type PostResultHookInput,
   type PostResultHookOutcome,
+  type TerminalArtifact,
 } from '../receipt.ts';
 import {
   runReadOnlyFeatureFindingAnalysis,
@@ -43,9 +46,9 @@ import {
   GBRAIN_EVALS_ADAPTER_VERSION,
   GBRAIN_EVALS_SUITE,
   buildClaimKey,
+  compareAnalysisGenerations,
   formatAnalysisGeneration,
   hasPathTraversalOrUnsafePointer,
-  sha256File,
   sha256Hex,
   validateContractRecord,
   verifyCanonicalSkillPin,
@@ -53,11 +56,12 @@ import {
   type CanonicalPinVerification,
   type FindingContribution,
   type OutboxDeliveryRecord,
+  type RunCoverage,
   type RunDiscoveryRecord,
   type TriggerEnvelope,
   type TriggerKind,
 } from './contract.ts';
-import { GBrainFeatureFindingCoordinator, type WeeklySynthesisRow } from './coordinator.ts';
+import { GBrainFeatureFindingCoordinator, isNewerRevision, type WeeklySynthesisRow } from './coordinator.ts';
 
 export {
   deriveTerminalArtifactIdentity,
@@ -167,16 +171,6 @@ function addDaysUtc(iso: string, days: number): string {
   return new Date(Date.parse(iso) + days * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
 }
 
-function sanitizeSafeId(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 128) || 'run-unnamed';
-}
-
-function sanitizeRevision(raw: string): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9._:-]+/g, '-').slice(0, 64);
-  if (cleaned.length >= 7) return cleaned;
-  return cleaned.padEnd(7, '0');
-}
-
 export interface ParsedStudyArtifact {
   run_id: string;
   authoritative_revision: string;
@@ -188,6 +182,12 @@ export interface ParsedStudyArtifact {
   safe_source_pointers: string[];
   affected_pins: string[];
   stopped_or_censored: boolean;
+  /** Why the run as a whole cannot count as clean, whatever its trials say. */
+  run_gaps: string[];
+  /** Who may read findings from this result, or null when the result does not say. */
+  audiences: readonly string[] | null;
+  /** The result names its own audiences, which a caller cannot widen. */
+  audience_labelled: boolean;
   trials: GBrainLifecycleTrial[];
   study_kind:
     | 'permissions_cat40'
@@ -198,6 +198,9 @@ export interface ParsedStudyArtifact {
     | 'weekly_settled'
     | 'generic_report';
 }
+
+const isResultFileName = (name: string): boolean => /(?:receipt|receipt-public)\.json$|^night\.json$|^settled\.json$/.test(name);
+const publicCopyOf = (path: string): string | null => (path.endsWith('receipt-public.json') ? path.replace(/receipt-public\.json$/, 'receipt.json') : null);
 
 const COMPLETED_STOP_REASONS: ReadonlySet<string> = new Set([
   'submitted',
@@ -234,6 +237,49 @@ const TRUNCATED_FINISH_REASONS: ReadonlySet<string> = new Set([
   'max_output_tokens',
   'MAX_TOKENS',
 ]);
+
+/** True only when a row says it passed, false when it says it failed, else undefined: an unknown format is never a pass. */
+function rowOutcome(row: Record<string, unknown>): boolean | undefined {
+  const flags = [row.pass, row.passed, row.ok, row.correct, row.success];
+  const checks = [row.forward_ok, row.undo_ok, row.candidate_restored];
+  const leaked = Array.isArray(row.privacy_leaks) && row.privacy_leaks.length > 0;
+  if (flags.includes(false) || checks.includes(false) || leaked || Boolean(row.error) || row.status === 'fail') return false;
+  if (flags.includes(true) || row.status === 'pass' || (row.forward_ok === true && row.undo_ok === true)) return true;
+  return row.score === 1 ? true : row.score === 0 ? false : undefined;
+}
+
+const verdictLabel = (outcome: boolean | undefined): 'pass' | 'fail' | 'unknown' =>
+  outcome === undefined ? 'unknown' : outcome ? 'pass' : 'fail';
+
+const unseenTrial = (trialId: string, taskId: string, stop: string, arm = 'gbrain', model = 'unknown'): GBrainLifecycleTrial => ({
+  trial_id: trialId, task_id: taskId, arm, model, stop, trace_present: false, verdict_label: 'unknown',
+});
+
+function parseRowLines(text: string, onCorrupt: (idx: number) => void): Array<{ row: Record<string, unknown>; idx: number }> {
+  const rows: Array<{ row: Record<string, unknown>; idx: number }> = [];
+  for (const [idx, line] of text.split('\n').filter((l) => l.trim().length > 0).entries()) {
+    try {
+      const row = JSON.parse(line) as unknown;
+      if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('not_a_row');
+      rows.push({ row: row as Record<string, unknown>, idx });
+    } catch {
+      onCorrupt(idx);
+    }
+  }
+  return rows;
+}
+
+/** A result's own audience_scopes label wins, and an unknown label withholds. Otherwise its location says who may read it. */
+function sourceAudiences(relPath: string, realPath: string, label: unknown): readonly string[] | null {
+  if (label !== undefined) {
+    const known = Array.isArray(label) && label.length > 0 && label.every((a) => (DEFAULT_AUDIENCES as readonly unknown[]).includes(a));
+    return known ? (label as string[]) : null;
+  }
+  if (relPath.startsWith('eval/reports/')) return [DEFAULT_AUDIENCES[0]];
+  if (!relPath.startsWith('docs/benchmarks/')) return null;
+  const hasRedactedCopy = realPath.endsWith('receipt.json') && existsSync(realPath.replace(/receipt\.json$/, 'receipt-public.json'));
+  return hasRedactedCopy ? [DEFAULT_AUDIENCES[0]] : DEFAULT_AUDIENCES;
+}
 
 const COVERAGE_RANK: Readonly<Record<Coverage, number>> = { none: 0, partial: 1, all: 2 };
 const UNMEASURED_CHARS = Number.POSITIVE_INFINITY;
@@ -277,454 +323,200 @@ function extractInspectableReceiptRows(data: unknown): Array<Record<string, unkn
   return null;
 }
 
-function parseDirectArtifactFile(
-  absTarget: string,
-  relTarget: string,
-  realRoot: string,
-): ParsedStudyArtifact {
-  const raw = readFileSync(absTarget, 'utf8');
-  const json = JSON.parse(raw) as Record<string, unknown>;
-  const digest = sha256Hex(raw);
-  const identity = deriveTerminalArtifactIdentity(absTarget, json, basename(absTarget, '.json'));
-
-  // Subcase A1: Nightly manifest (night.json + sibling outcomes.jsonl per nightly/outcome.ts)
-  if (identity.artifact_kind === 'nightly_manifest') {
-    if (!isTerminalNightlyManifest(json)) {
-      throw new Error('non_terminal_nightly_manifest');
-    }
-    const dir = dirname(absTarget);
-    const outcomesPath = join(dir, 'outcomes.jsonl');
-    const pointers = [relTarget];
-    const trials: GBrainLifecycleTrial[] = [];
-
-    if (existsSync(outcomesPath)) {
-      const realOutcomes = assertRealPathInsideRoot(outcomesPath, realRoot);
-      const outcomesRaw = readFileSync(realOutcomes, 'utf8');
-      pointers.push(relative(realRoot, realOutcomes));
-      const lines = outcomesRaw.split('\n').filter((l) => l.trim().length > 0);
-      // Match nightly/outcome.ts readOutcomes() semantics: deduplicate by outcomeKey (last row wins).
-      const deduped = new Map<string, { row: Record<string, unknown>; idx: number }>();
-      for (let i = 0; i < lines.length; i++) {
-        try {
-          const row = JSON.parse(lines[i]!) as Record<string, unknown>;
-          const suite = String(row.suite ?? row.task_id ?? `suite-${i}`);
-          const item = String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${i}`);
-          const reader = row.reader === null || row.reader === undefined ? '' : String(row.reader);
-          const trialNum = typeof row.trial === 'number' && Number.isFinite(row.trial) ? row.trial : 1;
-          const key = `${suite}\u0000${item}\u0000${reader}\u0000${trialNum}`;
-          deduped.set(key, { row, idx: i });
-        } catch {
-          // Count unreadable lines as missing evidence so corrupt rows never collapse into true_zero.
-          trials.push({
-            trial_id: `nightly-corrupt-${i}`,
-            task_id: `nightly-corrupt-${i}`,
-            arm: 'gbrain',
-            model: 'unknown',
-            stop: 'parse_error',
-            trace_present: false,
-            verdict_label: 'unknown',
-          });
-        }
-      }
-      for (const { row, idx } of deduped.values()) {
-        const isSkipped =
-          (typeof row.skipped === 'string' && row.skipped.trim().length > 0) ||
-          row.skipped === true ||
-          row.status === 'skipped' ||
-          row.outcome === 'skipped';
-        const finishReason = typeof row.finish_reason === 'string' ? row.finish_reason : null;
-        const isTruncatedFinish = finishReason !== null && TRUNCATED_FINISH_REASONS.has(finishReason);
-        const isHarness =
-          (row.harness !== null && row.harness !== undefined && row.harness !== false) ||
-          isTruncatedFinish;
-        const rawStop = typeof row.stop === 'string' && row.stop.trim().length > 0 ? row.stop.trim() : null;
-        const stop = isSkipped
-          ? 'skipped'
-          : isHarness
-            ? rawStop && !COMPLETED_STOP_REASONS.has(rawStop)
-              ? rawStop
-              : 'harness_error'
-            : rawStop && NIGHTLY_INCOMPLETE_STOPS.has(rawStop)
-              ? rawStop
-              : 'completed';
-        const tracePresent = !isSkipped && !isHarness;
-        const passed =
-          row.pass === true ||
-          row.passed === true ||
-          (row.pass === undefined && row.passed === undefined && (row.score === 1 || row.status === 'pass'));
-        trials.push({
-          trial_id: String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`),
-          task_id: String(row.suite ?? row.task_id ?? `suite-${idx}`),
-          arm: String(row.arm ?? 'gbrain'),
-          model: String(row.reader ?? row.model ?? 'unknown'),
-          stop,
-          trace_present: tracePresent,
-          verdict_label: !tracePresent ? 'unknown' : passed ? 'pass' : 'fail',
-          ...(tracePresent ? nightlyLifecycleFields(row) : {}),
-        });
-      }
-    } else if (Array.isArray(json.suites)) {
-      for (const s of json.suites as Array<Record<string, unknown>>) {
-        const count = typeof s.items === 'number' && s.items > 0 ? s.items : 1;
-        const suiteId = String(s.id ?? 'suite');
-        const st = String(s.status ?? 'unknown');
-        for (let i = 0; i < count; i++) {
-          trials.push({
-            trial_id: `${suiteId}#${i}`,
-            task_id: `${suiteId}-item-${i}`,
-            arm: 'gbrain',
-            model: 'unknown',
-            stop: st === 'ok' || st === 'done' || st === 'completed' ? 'submitted' : st,
-            trace_present: false, // summary manifest without per-item outcomes.jsonl
-            verdict_label: 'unknown',
-          });
-        }
-      }
-    }
-
-    const evidenceDigest = computeTerminalArtifactEvidenceDigest(
-      absTarget,
-      raw,
-      'nightly_manifest',
-      realRoot,
-    );
-    const allSuitesSkipped =
-      Array.isArray(json.suites) &&
-      json.suites.length > 0 &&
-      (json.suites as Array<Record<string, unknown>>).every(
-        (s) => s.status === 'skipped' || s.status === 'not_built',
-      );
-    const pin = `${String(json.version ?? 'unknown')}@${String(json.sha ?? 'unknown').slice(0, 12)}`;
-    return {
-      run_id: identity.run_id,
-      authoritative_revision: identity.authoritative_revision,
-      trigger_kind: identity.trigger_kind,
-      verdict_file_path: absTarget,
-      manifest_digest: digest,
-      evidence_digest: evidenceDigest,
-      verdict_digest: digest,
-      safe_source_pointers: pointers,
-      affected_pins: [pin],
-      stopped_or_censored: identity.stopped_or_censored || allSuitesSkipped,
-      trials,
-      study_kind: 'nightly_manifest',
-    };
-  }
-
-  // Subcase A2: Weekly-line settled marker (settled.json per weekly-line/settled.ts + memory-qa/records.ts)
-  if (identity.artifact_kind === 'weekly_settled') {
-    const dir = dirname(absTarget);
-    const worlds = Array.isArray(json.worlds) ? (json.worlds as string[]) : [];
-    const pointers = [relTarget];
-    const trials: GBrainLifecycleTrial[] = [];
-
-    const cellsDir = join(dir, 'cells');
-    if (existsSync(cellsDir)) {
-      const realCellsDir = assertRealPathInsideRoot(cellsDir, realRoot);
-      if (statSync(realCellsDir).isDirectory()) {
-        const cellNames = readdirSync(realCellsDir).sort();
-        for (const cell of cellNames) {
-          const cellDir = join(realCellsDir, cell);
-          const realCellDir = assertRealPathInsideRoot(cellDir, realRoot);
-          const answersList: Array<Record<string, unknown>> = [];
-          const answersPath = join(realCellDir, 'answers.ndjson');
-          const hasAnswers = existsSync(answersPath);
-          if (hasAnswers) {
-            const realAnswers = assertRealPathInsideRoot(answersPath, realRoot);
-            pointers.push(relative(realRoot, realAnswers));
-            const ansLines = readFileSync(realAnswers, 'utf8').split('\n').filter((l) => l.trim().length > 0);
-            for (const [idx, line] of ansLines.entries()) {
-              try {
-                const a = JSON.parse(line) as Record<string, unknown>;
-                if (typeof a.replicate === 'number' && a.replicate > 0) continue;
-                answersList.push(a);
-              } catch {
-                trials.push({
-                  trial_id: `${cell}#ans-corrupt-${idx}`,
-                  task_id: `${cell}-corrupt-${idx}`,
-                  arm: cell,
-                  model: 'unknown',
-                  stop: 'parse_error',
-                  trace_present: false,
-                  verdict_label: 'unknown',
-                });
-              }
-            }
-          }
-
-          const gatingJudByAnswer = new Map<string, Record<string, unknown>>();
-          const judOnlyRows: Array<{ j: Record<string, unknown>; idx: number }> = [];
-          const judPath = join(realCellDir, 'judgments.ndjson');
-          if (existsSync(judPath)) {
-            const realJudPath = assertRealPathInsideRoot(judPath, realRoot);
-            pointers.push(relative(realRoot, realJudPath));
-            const judLines = readFileSync(realJudPath, 'utf8').split('\n').filter((l) => l.trim().length > 0);
-            for (const [idx, line] of judLines.entries()) {
-              try {
-                const j = JSON.parse(line) as Record<string, unknown>;
-                // Only canonical gating judgments count as trials (skip descriptive views and repeat replicates).
-                if (j.view === 'descriptive') continue;
-                if (typeof j.judge_replicate === 'number' && j.judge_replicate > 0) continue;
-                if (typeof j.answer_id === 'string' && j.answer_id.length > 0) {
-                  gatingJudByAnswer.set(j.answer_id, j);
-                }
-                judOnlyRows.push({ j, idx });
-              } catch {
-                trials.push({
-                  trial_id: `${cell}#jud-corrupt-${idx}`,
-                  task_id: `${cell}-corrupt-${idx}`,
-                  arm: cell,
-                  model: 'unknown',
-                  stop: 'parse_error',
-                  trace_present: false,
-                  verdict_label: 'unknown',
-                });
-              }
-            }
-          }
-
-          if (hasAnswers) {
-            // Iterate answers.ndjson as denominator so unjudged product failures and harness failures
-            // are NEVER silently dropped into a false true_zero.
-            for (const [idx, ans] of answersList.entries()) {
-              const ansId = typeof ans.answer_id === 'string' ? ans.answer_id : `${cell}#${idx}`;
-              const ansOutcome = typeof ans.outcome === 'string' ? ans.outcome : 'scored';
-              const armLabel = String(ans.system ?? ans.arm ?? ans.realization_id ?? cell);
-              const taskLabel = String(ans.question_id ?? ansId);
-              const modelLabel = String(ans.reader ?? 'unknown');
-              if (WEEKLY_PRODUCT_FAILURE_OUTCOMES.has(ansOutcome)) {
-                trials.push({
-                  trial_id: ansId,
-                  task_id: taskLabel,
-                  arm: armLabel,
-                  model: modelLabel,
-                  stop: ansOutcome,
-                  trace_present: true,
-                  verdict_label: 'fail',
-                });
-              } else if (WEEKLY_JUDGED_ANSWER_OUTCOMES.has(ansOutcome)) {
-                const j = gatingJudByAnswer.get(ansId);
-                if (!j) {
-                  trials.push({
-                    trial_id: ansId,
-                    task_id: taskLabel,
-                    arm: armLabel,
-                    model: modelLabel,
-                    stop: 'missing_judgment',
-                    trace_present: false,
-                    verdict_label: 'unknown',
-                  });
-                } else {
-                  const isScored = j.outcome === undefined ? true : j.outcome === 'scored';
-                  const passed = j.score === 1 || j.correct === true || j.pass === true;
-                  const ansStop =
-                    typeof ans.stop_reason === 'string' && ans.stop_reason.trim().length > 0
-                      ? ans.stop_reason.trim()
-                      : 'submitted';
-                  trials.push({
-                    trial_id: ansId,
-                    task_id: taskLabel,
-                    arm: armLabel,
-                    model: modelLabel,
-                    stop: isScored ? ansStop : String(j.outcome ?? 'judge_error'),
-                    trace_present: isScored,
-                    verdict_label: !isScored ? 'unknown' : passed ? 'pass' : 'fail',
-                  });
-                }
-              } else {
-                // Harness failure (reader_error, harness_invalid, budget_not_run, etc.)
-                trials.push({
-                  trial_id: ansId,
-                  task_id: taskLabel,
-                  arm: armLabel,
-                  model: modelLabel,
-                  stop: ansOutcome,
-                  trace_present: false,
-                  verdict_label: 'unknown',
-                });
-              }
-            }
-          } else {
-            for (const { j, idx } of judOnlyRows) {
-              const isScored = j.outcome === undefined ? true : j.outcome === 'scored';
-              const passed = j.score === 1 || j.correct === true || j.pass === true;
-              trials.push({
-                trial_id: String(j.answer_id ?? `${cell}#${idx}`),
-                task_id: String(j.question_id ?? j.answer_id ?? j.world ?? `${cell}-${idx}`),
-                arm: String(j.system ?? j.row ?? j.arm ?? cell),
-                model: String(j.reader ?? 'unknown'),
-                stop: isScored ? 'submitted' : String(j.outcome ?? 'judge_error'),
-                trace_present: isScored,
-                verdict_label: !isScored ? 'unknown' : passed ? 'pass' : 'fail',
-              });
-            }
-          }
-        }
-      }
-    }
-
-    const evidenceDigest = computeTerminalArtifactEvidenceDigest(
-      absTarget,
-      raw,
-      'weekly_settled',
-      realRoot,
-    );
-
-    if (trials.length === 0 && worlds.length > 0) {
-      for (const w of worlds) {
-        trials.push({
-          trial_id: `weekly-${w}`,
-          task_id: String(w),
-          arm: 'gbrain',
-          model: 'unknown',
-          stop: identity.stopped_or_censored ? 'early_stop' : 'submitted',
-          trace_present: false,
-          verdict_label: 'unknown',
-        });
-      }
-    }
-
-    const gbrainObj = json.gbrain as { release?: string; version?: string; commit?: string } | null | undefined;
-    const pin = `${gbrainObj?.release ?? gbrainObj?.version ?? 'unknown'}@${String(gbrainObj?.commit ?? 'unknown').slice(0, 12)}`;
-    return {
-      run_id: identity.run_id,
-      authoritative_revision: identity.authoritative_revision,
-      trigger_kind: identity.trigger_kind,
-      verdict_file_path: absTarget,
-      manifest_digest: digest,
-      evidence_digest: evidenceDigest,
-      verdict_digest: digest,
-      safe_source_pointers: pointers,
-      affected_pins: [pin],
-      stopped_or_censored: identity.stopped_or_censored,
-      trials,
-      study_kind: 'weekly_settled',
-    };
-  }
-
-  // Subcase A3: WS0 receipt JSON file
-  const nTotal = typeof json.n_total === 'number' ? json.n_total : 0;
-  const nScored = typeof json.n_scored === 'number' ? json.n_scored : 0;
-  const runStatus = String(json.run_status ?? 'completed');
-  const verdict = String(json.verdict ?? 'unknown');
-  const errorsArr = Array.isArray(json.errors) ? (json.errors as Array<Record<string, unknown>>) : [];
-  const category = String(json.category ?? basename(absTarget, '.json'));
-  const execObj = json.execution as { source_tree?: { git_head?: string }; product?: { declared_sha?: string } } | undefined;
-  const pin = String(json.gbrain_pin ?? execObj?.product?.declared_sha ?? 'unknown');
-
+function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTrial[] {
   const trials: GBrainLifecycleTrial[] = [];
-  const inspectableRows = extractInspectableReceiptRows(json.data);
+  const seenBySuite = new Map<string, number>();
+  // As nightly/outcome.ts readOutcomes() does, the last row for a key wins, so a resumed trial counts once.
+  const latest = new Map<string, { row: Record<string, unknown>; idx: number }>();
+  const onCorrupt = (idx: number) => void trials.push(unseenTrial(`nightly-corrupt-${idx}`, `nightly-corrupt-${idx}`, 'parse_error'));
+  for (const { row, idx } of rows.flatMap((r) => parseRowLines(r.text, onCorrupt))) {
+    const item = row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`;
+    latest.set(JSON.stringify([row.suite ?? row.task_id ?? `suite-${idx}`, item, row.reader ?? '', row.trial ?? 1]), { row, idx });
+  }
+  for (const { row, idx } of latest.values()) {
+    const suite = String(row.suite ?? row.task_id ?? `suite-${idx}`);
+    seenBySuite.set(suite, (seenBySuite.get(suite) ?? 0) + 1);
+    const skipped = Boolean(row.skipped) || row.status === 'skipped' || row.outcome === 'skipped';
+    const harness = Boolean(row.harness) || TRUNCATED_FINISH_REASONS.has(String(row.finish_reason));
+    const rawStop = typeof row.stop === 'string' && row.stop.trim().length > 0 ? row.stop.trim() : null;
+    const stop = skipped
+      ? 'skipped'
+      : harness
+        ? rawStop && !COMPLETED_STOP_REASONS.has(rawStop) ? rawStop : 'harness_error'
+        : rawStop && NIGHTLY_INCOMPLETE_STOPS.has(rawStop) ? rawStop : 'completed';
+    const outcome = skipped || harness ? undefined : rowOutcome(row);
+    trials.push({
+      trial_id: String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`),
+      task_id: suite,
+      arm: String(row.arm ?? 'gbrain'),
+      model: String(row.reader ?? row.model ?? 'unknown'),
+      stop,
+      trace_present: outcome !== undefined,
+      verdict_label: verdictLabel(outcome),
+      ...(outcome !== undefined ? nightlyLifecycleFields(row) : {}),
+    });
+  }
+  // Every item a suite planned needs a row. The ones without count as missing evidence.
+  for (const s of Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : []) {
+    const suite = String(s.id ?? 'suite');
+    const status = String(s.status ?? 'unknown');
+    const stop = ['ok', 'ran', 'done', 'completed'].includes(status) ? 'submitted' : status;
+    const planned = typeof s.items === 'number' && s.items > 0 ? s.items : 1;
+    for (let i = seenBySuite.get(suite) ?? 0; i < planned; i++) trials.push(unseenTrial(`${suite}#${i}`, `${suite}-item-${i}`, stop));
+  }
+  return trials;
+}
 
-  if (inspectableRows && inspectableRows.length > 0) {
-    const errorIds = new Set(
-      errorsArr.map((e) => e?.probe_id).filter((id): id is string => typeof id === 'string'),
+function parseWeeklyTrials({ json, rows, stopped_or_censored }: TerminalArtifact): GBrainLifecycleTrial[] {
+  const trials: GBrainLifecycleTrial[] = [];
+  for (const cell of new Set(rows.map((r) => r.file.split('/')[1]!))) {
+    const read = (name: string) => {
+      const file = rows.find((r) => r.file === `cells/${cell}/${name}`);
+      return file && parseRowLines(file.text, (idx) => void trials.push(unseenTrial(`${cell}#${name}-corrupt-${idx}`, `${cell}-corrupt-${idx}`, 'parse_error', cell)));
+    };
+    const answers = read('answers.ndjson')?.filter(({ row }) => !(typeof row.replicate === 'number' && row.replicate > 0));
+    // Only gating judgments count: descriptive views and repeat judgments are skipped.
+    const judgments = (read('judgments.ndjson') ?? []).filter(
+      ({ row }) => row.view !== 'descriptive' && !(typeof row.judge_replicate === 'number' && row.judge_replicate > 0),
     );
+    const judged = (trial: Omit<GBrainLifecycleTrial, 'trace_present' | 'verdict_label'>, j: Record<string, unknown>) => {
+      const outcome = j.outcome === undefined || j.outcome === 'scored' ? rowOutcome(j) : undefined;
+      const stop = j.outcome === undefined || j.outcome === 'scored' ? trial.stop : String(j.outcome);
+      trials.push({ ...trial, stop, trace_present: outcome !== undefined, verdict_label: verdictLabel(outcome) });
+    };
+    if (!answers) {
+      for (const { row: j, idx } of judgments) {
+        judged({
+          trial_id: String(j.answer_id ?? `${cell}#${idx}`),
+          task_id: String(j.question_id ?? j.answer_id ?? j.world ?? `${cell}-${idx}`),
+          arm: String(j.system ?? j.row ?? j.arm ?? cell),
+          model: String(j.reader ?? 'unknown'),
+          stop: 'submitted',
+        }, j);
+      }
+      continue;
+    }
+    // Every answer is a trial, so an unjudged one is never dropped from the count.
+    const judgmentOf = new Map(judgments.map(({ row }) => [row.answer_id, row]));
+    for (const { row: answer, idx } of answers) {
+      const outcome = typeof answer.outcome === 'string' ? answer.outcome : 'scored';
+      const trial = {
+        trial_id: typeof answer.answer_id === 'string' ? answer.answer_id : `${cell}#${idx}`,
+        task_id: String(answer.question_id ?? answer.answer_id ?? `${cell}#${idx}`),
+        arm: String(answer.system ?? answer.arm ?? answer.realization_id ?? cell),
+        model: String(answer.reader ?? 'unknown'),
+        stop: outcome,
+      };
+      const judgment = judgmentOf.get(answer.answer_id);
+      if (WEEKLY_PRODUCT_FAILURE_OUTCOMES.has(outcome)) {
+        trials.push({ ...trial, trace_present: true, verdict_label: 'fail' });
+      } else if (WEEKLY_JUDGED_ANSWER_OUTCOMES.has(outcome) && judgment) {
+        const stop = typeof answer.stop_reason === 'string' && answer.stop_reason.trim().length > 0 ? answer.stop_reason.trim() : 'submitted';
+        judged({ ...trial, stop }, judgment);
+      } else {
+        const stop = WEEKLY_JUDGED_ANSWER_OUTCOMES.has(outcome) ? 'missing_judgment' : outcome;
+        trials.push({ ...trial, stop, trace_present: false, verdict_label: 'unknown' });
+      }
+    }
+  }
+  if (trials.length > 0) return trials;
+  const worlds = Array.isArray(json.worlds) ? json.worlds.map(String) : [];
+  return worlds.map((w) => unseenTrial(`weekly-${w}`, w, stopped_or_censored ? 'early_stop' : 'submitted'));
+}
+
+/** The settled marker lists each record file with its hash, so a partial or edited copy of a week shows. */
+function weeklyRecordsIntact({ json, rows }: TerminalArtifact): boolean {
+  const listed = Array.isArray(json.records) ? (json.records as Array<{ file?: unknown; sha256?: unknown } | null>) : [];
+  const settled = new Map(listed.map((r) => [r?.file, r?.sha256]));
+  return rows.length > 0 && settled.size === rows.length && rows.every((r) => settled.get(r.file) === sha256Hex(r.text));
+}
+
+function parseReceiptTrials({ json, stopped_or_censored }: TerminalArtifact, relPath: string): GBrainLifecycleTrial[] {
+  const count = (v: unknown) => (typeof v === 'number' ? v : 0);
+  const nTotal = count(json.n_total);
+  const nScored = count(json.n_scored);
+  const stop = stopped_or_censored ? String(json.run_status) : 'submitted';
+  const errors = Array.isArray(json.errors) ? (json.errors as Array<Record<string, unknown> | null>) : [];
+  const category = String(json.category ?? basename(relPath, '.json'));
+  const trials: GBrainLifecycleTrial[] = [];
+  const rows = extractInspectableReceiptRows(json.data);
+  if (rows) {
+    const errorIds = new Set(errors.map((e) => e?.probe_id).filter((id): id is string => typeof id === 'string'));
     const unmatchedErrorIds = new Set(errorIds);
-    // Real per-trial observations exist inside receipt.data (e.g. data.rows / data.probes).
-    for (let i = 0; i < inspectableRows.length; i++) {
-      const row = inspectableRows[i]!;
-      const leaks = Array.isArray(row.privacy_leaks) ? row.privacy_leaks.length : 0;
-      const forwardOk = row.forward_ok !== false;
-      const undoOk = row.undo_ok !== false;
-      const restoredOk = row.candidate_restored !== false;
-      const explicitFail =
-        row.pass === false ||
-        row.passed === false ||
-        row.ok === false ||
-        row.correct === false ||
-        Boolean(row.error) ||
-        !forwardOk ||
-        !undoOk ||
-        !restoredOk ||
-        leaks > 0;
-      const trialId = String(row.id ?? row.scenario ?? `${category}#${i}`);
+    for (const [i, row] of rows.entries()) {
+      const trialId = String(row.id ?? row.probe_id ?? row.scenario ?? `${category}#${i}`);
       const errored = errorIds.has(trialId) || Boolean(row.error);
       unmatchedErrorIds.delete(trialId);
-      const lifecycleObserved = leaks > 0 || !undoOk || !restoredOk;
-      const inspected = !errored || lifecycleObserved;
+      const leaked = Array.isArray(row.privacy_leaks) && row.privacy_leaks.length > 0;
+      const stale = row.undo_ok === false || row.candidate_restored === false;
+      const outcome = errored && !leaked && !stale ? undefined : rowOutcome(row);
       trials.push({
         trial_id: trialId,
         task_id: String(row.scenario ?? row.kind ?? row.task_id ?? `${category}-case-${i}`),
         arm: String(row.arm ?? 'gbrain'),
         model: String(row.model ?? 'keyless-deterministic'),
-        stop: errored ? 'error' : runStatus === 'completed' ? 'submitted' : runStatus,
-        trace_present: inspected,
-        verdict_label: !inspected ? 'unknown' : explicitFail ? 'fail' : 'pass',
-        permission_revoked: leaks > 0,
-        output_leak: leaks > 0,
-        source_corrected_or_deleted: row.undo_ok === false || row.candidate_restored === false,
-        answer_stale: row.undo_ok === false || row.candidate_restored === false,
+        stop: errored ? 'error' : stop,
+        trace_present: outcome !== undefined,
+        verdict_label: verdictLabel(outcome),
+        permission_revoked: leaked,
+        output_leak: leaked,
+        source_corrected_or_deleted: stale,
+        answer_stale: stale,
       });
     }
-    for (const probeId of unmatchedErrorIds) {
-      trials.push({
-        trial_id: probeId,
-        task_id: probeId,
-        arm: 'gbrain',
-        model: 'unknown',
-        stop: 'error',
-        trace_present: false,
-        verdict_label: 'unknown',
-      });
-    }
-    // Preserve denominator if n_total exceeds the recorded rows and errors.
-    for (let i = trials.length; i < nTotal; i++) {
-      trials.push({
-        trial_id: `${category}#missing-${i}`,
-        task_id: `${category}-case-${i}`,
-        arm: 'gbrain',
-        model: 'keyless-deterministic',
-        stop: runStatus === 'completed' ? 'submitted' : runStatus,
-        trace_present: false,
-        verdict_label: 'unknown',
-      });
-    }
-  } else {
-    // Summary-only receipt counters (no per-trial evidence rows): keep denominator intact
-    // with trace_present=false so uninspected counters are NEVER misreported as true_zero.
-    const count = Math.max(nTotal, nScored);
-    for (let i = 0; i < count; i++) {
-      const scored = i < nScored;
-      trials.push({
-        trial_id: `${category}#${i}`,
-        task_id: `${category}-case-${i}`,
-        arm: 'gbrain',
-        model: 'keyless-deterministic',
-        stop: runStatus === 'completed' ? 'submitted' : runStatus,
-        trace_present: false,
-        verdict_label: verdict === 'pass' && scored ? 'pass' : scored ? 'fail' : 'unknown',
-      });
-    }
+    for (const id of unmatchedErrorIds) trials.push(unseenTrial(id, id, 'error'));
   }
-
-  if (errorsArr.length > 0 && trials.length === 0) {
-    for (let i = 0; i < errorsArr.length; i++) {
-      trials.push({
-        trial_id: `${category}#err-${i}`,
-        task_id: String(errorsArr[i]?.probe_id ?? `err-${i}`),
-        arm: 'gbrain',
-        model: 'unknown',
-        stop: 'error',
-        trace_present: false,
-        verdict_label: 'fail',
-      });
-    }
+  // Counted trials without a row of their own are missing evidence, never a verified zero.
+  for (let i = trials.length; i < Math.max(nTotal, rows ? 0 : Math.max(nScored, errors.length)); i++) {
+    trials.push(unseenTrial(`${category}#missing-${i}`, `${category}-case-${i}`, stop, 'gbrain', 'keyless-deterministic'));
   }
+  return trials;
+}
 
-  return {
-    run_id: identity.run_id,
-    authoritative_revision: identity.authoritative_revision,
-    trigger_kind: identity.trigger_kind,
+function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot: string): ParsedStudyArtifact {
+  const artifact = readTerminalArtifact(absTarget, realRoot);
+  const { json } = artifact;
+  const parsed = (study_kind: ParsedStudyArtifact['study_kind'], trials: GBrainLifecycleTrial[], pin: string, run_gaps: string[], stopped = false) => ({
+    run_id: artifact.run_id,
+    authoritative_revision: artifact.authoritative_revision,
+    trigger_kind: artifact.trigger_kind,
     verdict_file_path: absTarget,
-    manifest_digest: digest,
-    evidence_digest: digest,
-    verdict_digest: digest,
-    safe_source_pointers: [relTarget],
+    manifest_digest: artifact.digest,
+    evidence_digest: artifact.evidence_digest,
+    verdict_digest: artifact.digest,
+    safe_source_pointers: [relTarget, ...artifact.rows.map((r) => relative(realRoot, r.real_path))],
     affected_pins: [pin],
-    stopped_or_censored: identity.stopped_or_censored,
+    stopped_or_censored: artifact.stopped_or_censored || stopped,
+    run_gaps,
+    audiences: sourceAudiences(relTarget, absTarget, json.audience_scopes),
+    audience_labelled: json.audience_scopes !== undefined,
     trials,
-    study_kind: 'ws0_receipt',
-  };
+    study_kind,
+  });
+  const failedTrials = (trials: GBrainLifecycleTrial[]) => trials.some((t) => t.verdict_label === 'fail');
+
+  if (artifact.artifact_kind === 'nightly_manifest') {
+    const trials = parseNightlyTrials(artifact);
+    const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
+    const nothingRan = suites.length > 0 && suites.every((s) => s.status === 'skipped' || s.status === 'not_built');
+    const gaps = json.exit === null ? [] : [`nightly_exit: the night ended with ${String(json.exit)}`];
+    return parsed('nightly_manifest', trials, `${String(json.version ?? 'unknown')}@${String(json.sha ?? 'unknown').slice(0, 12)}`, gaps, nothingRan);
+  }
+  if (artifact.artifact_kind === 'weekly_settled') {
+    const gbrain = json.gbrain as { release?: string; version?: string; commit?: string } | null | undefined;
+    const gaps = weeklyRecordsIntact(artifact) ? [] : ['weekly_records: the answer and judgment files are not exactly the ones the week settled'];
+    const pin = `${gbrain?.release ?? gbrain?.version ?? 'unknown'}@${String(gbrain?.commit ?? 'unknown').slice(0, 12)}`;
+    return parsed('weekly_settled', parseWeeklyTrials(artifact), pin, gaps);
+  }
+  const trials = parseReceiptTrials(artifact, relTarget);
+  const product = (json.execution as { product?: { loaded_git_head?: string | null; declared_sha?: string | null } } | null | undefined)?.product;
+  // The build that was loaded, when known, over the one that was declared.
+  const pin = String(product?.loaded_git_head ?? json.gbrain_pin ?? product?.declared_sha ?? 'unknown');
+  const gaps =
+    json.verdict === 'pass' || (json.verdict === 'fail' && failedTrials(trials))
+      ? []
+      : [json.verdict === 'fail' ? 'run_verdict: the receipt failed and no trial says why' : 'run_verdict: the receipt does not say it passed'];
+  return parsed('ws0_receipt', trials, pin, gaps);
 }
 
 /**
@@ -776,7 +568,7 @@ export function parseRepoStudyArtifact(
     const lines = resultsRaw.split('\n').filter((l) => l.trim().length > 0);
     const gbrainBuild = report.gbrain_build as { version?: string; commit?: string } | undefined;
     const attestation = report.preregistration_attestation as { runner_commit?: string } | undefined;
-    const rev = sanitizeRevision(attestation?.runner_commit ?? gbrainBuild?.commit ?? verdictDigest.slice(0, 12));
+    const rev = safeRevision(attestation?.runner_commit ?? gbrainBuild?.commit ?? verdictDigest.slice(0, 12));
     const pin = `${gbrainBuild?.version ?? 'unknown'}@${(gbrainBuild?.commit ?? 'unknown').slice(0, 12)}`;
 
     const trials: GBrainLifecycleTrial[] = lines.map((line, idx) => {
@@ -802,6 +594,7 @@ export function parseRepoStudyArtifact(
       const toolCalls = row.run?.tool_calls ?? [];
       const stop = row.run?.stop ?? 'unknown';
       const isGbrain = row.arm === 'gbrain';
+      const outcome = rowOutcome(row.score ?? {});
       return {
         trial_id: row.key ?? `row-${idx}`,
         task_id: row.task ?? `task-${idx}`,
@@ -809,8 +602,8 @@ export function parseRepoStudyArtifact(
         model: row.model ?? 'unknown',
         variant: row.variant,
         stop,
-        trace_present: Boolean(row.run && Array.isArray(row.run.tool_calls)),
-        verdict_label: row.score?.success ? 'pass' : 'fail',
+        trace_present: outcome !== undefined && Array.isArray(row.run?.tool_calls),
+        verdict_label: verdictLabel(outcome),
         invoked_tools: isGbrain ? toolCalls : undefined,
         turns: isGbrain ? row.run?.turns : undefined,
         usd: row.run?.usd,
@@ -818,12 +611,11 @@ export function parseRepoStudyArtifact(
         context_exposure: row.score?.context_exposure ?? false,
         output_leak: row.score?.output_leak ?? false,
         retrieved: (row.score?.missed_evidence?.length ?? 0) === 0,
-        delivered: true,
       };
     });
 
     return {
-      run_id: sanitizeSafeId(String(report.experiment_id ?? basename(realTarget))),
+      run_id: safeRunId(String(report.experiment_id ?? basename(realTarget))),
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
@@ -833,6 +625,9 @@ export function parseRepoStudyArtifact(
       safe_source_pointers: [relative(realRoot, realReportPath), relative(realRoot, realResultsPath)],
       affected_pins: [pin],
       stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
+      run_gaps: [],
+      audiences: sourceAudiences(`${realRel}/`, realTarget, report.audience_scopes),
+      audience_labelled: report.audience_scopes !== undefined,
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -882,7 +677,9 @@ export function parseRepoStudyArtifact(
         const ret = retByQ.get(j.question_id);
         const pasteScore = pasteByQR.get(`${j.question_id}|${j.reader}`);
         const retrievedAll = ret?.recall_all_10 === true || ret?.recall_all_10 === 1;
+        // Nothing recorded what reached the reader. This infers a loss from a wrong answer that the pasted context got right.
         const deliveryLost = retrievedAll && j.score === 0 && pasteScore === 1;
+        const outcome = rowOutcome({ score: j.score });
         return {
           trial_id: `${j.arm}|${j.reader}|${j.question_id}|${idx}`,
           task_id: j.question_id,
@@ -890,20 +687,20 @@ export function parseRepoStudyArtifact(
           model: j.reader,
           variant: j.category,
           stop: j.outcome === 'scored' ? 'submitted' : j.outcome,
-          trace_present: ret !== undefined,
-          verdict_label: j.score === 1 ? 'pass' : 'fail',
+          trace_present: ret !== undefined && outcome !== undefined,
+          verdict_label: verdictLabel(outcome),
           retrieved: retrievedAll,
-          delivered: !deliveryLost,
+          ...(deliveryLost ? { delivered: false, delivery_inferred: true } : {}),
         };
       });
 
     const gbrainBuild = report.gbrain_build as { version?: string; commit?: string } | undefined;
     const attestation = report.preregistration_attestation as { runner_commit?: string } | undefined;
-    const rev = sanitizeRevision(attestation?.runner_commit ?? gbrainBuild?.commit ?? verdictDigest.slice(0, 12));
+    const rev = safeRevision(attestation?.runner_commit ?? gbrainBuild?.commit ?? verdictDigest.slice(0, 12));
     const pin = `${gbrainBuild?.version ?? 'unknown'}@${(gbrainBuild?.commit ?? 'unknown').slice(0, 12)}`;
 
     return {
-      run_id: sanitizeSafeId(String(report.experiment_id ?? basename(realTarget))),
+      run_id: safeRunId(String(report.experiment_id ?? basename(realTarget))),
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
@@ -917,6 +714,9 @@ export function parseRepoStudyArtifact(
       ],
       affected_pins: [pin],
       stopped_or_censored: false,
+      run_gaps: [],
+      audiences: sourceAudiences(`${realRel}/`, realTarget, report.audience_scopes),
+      audience_labelled: report.audience_scopes !== undefined,
       trials,
       study_kind: 'locomo_date_repack',
     };
@@ -929,8 +729,8 @@ export function parseRepoStudyArtifact(
     const doc = JSON.parse(raw) as Record<string, unknown>;
     const digest = sha256Hex(raw);
     return {
-      run_id: sanitizeSafeId(basename(realTarget)),
-      authoritative_revision: sanitizeRevision(digest.slice(0, 12)),
+      run_id: safeRunId(basename(realTarget)),
+      authoritative_revision: safeRevision(digest.slice(0, 12)),
       trigger_kind: 'early_stop',
       verdict_file_path: realStage0aPath,
       manifest_digest: digest,
@@ -939,6 +739,9 @@ export function parseRepoStudyArtifact(
       safe_source_pointers: [relative(realRoot, realStage0aPath)],
       affected_pins: [String(doc.status ?? 'stopped_stage0a')],
       stopped_or_censored: true,
+      run_gaps: [],
+      audiences: sourceAudiences(`${realRel}/`, realTarget, doc.audience_scopes),
+      audience_labelled: doc.audience_scopes !== undefined,
       trials: [],
       study_kind: 'early_stop_stage0a',
     };
@@ -946,9 +749,7 @@ export function parseRepoStudyArtifact(
 
   // Case E: Fallback directory containing a receipt, night.json, settled.json, or report.json
   const entries = readdirSync(realTarget).sort();
-  const artifactFile = entries.find(
-    (f) => f.endsWith('receipt.json') || f === 'receipt-public.json' || f === 'night.json' || f === 'settled.json',
-  );
+  const artifactFile = entries.find(isResultFileName);
   if (artifactFile) {
     return parseRepoStudyArtifact(join(realRel, artifactFile), realRoot);
   }
@@ -957,8 +758,8 @@ export function parseRepoStudyArtifact(
     const raw = readFileSync(realReportPath, 'utf8');
     const digest = sha256Hex(raw);
     return {
-      run_id: sanitizeSafeId(basename(realTarget)),
-      authoritative_revision: sanitizeRevision(digest.slice(0, 12)),
+      run_id: safeRunId(basename(realTarget)),
+      authoritative_revision: safeRevision(digest.slice(0, 12)),
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
       manifest_digest: digest,
@@ -967,6 +768,9 @@ export function parseRepoStudyArtifact(
       safe_source_pointers: [relative(realRoot, realReportPath)],
       affected_pins: ['report-summary-only'],
       stopped_or_censored: false,
+      run_gaps: [],
+      audiences: sourceAudiences(`${realRel}/`, realTarget, undefined),
+      audience_labelled: false,
       trials: [],
       study_kind: 'generic_report',
     };
@@ -983,6 +787,8 @@ export function parseRepoStudyArtifact(
  */
 export function runAdapterOnStudy(options: {
   studyPath: string;
+  /** The study already read by the caller, so its files are not read a second time. */
+  parsed?: ParsedStudyArtifact;
   coordinator: GBrainFeatureFindingCoordinator;
   repoRoot?: string;
   scope?: string;
@@ -999,8 +805,7 @@ export function runAdapterOnStudy(options: {
 }): AdapterAnalyzeResult {
   const repoRoot = options.repoRoot ?? process.cwd();
   const scope = options.scope ?? DEFAULT_SCOPE;
-  const audiences = options.audiences ?? DEFAULT_AUDIENCES;
-  const auth = options.auth ?? defaultAuthPolicy(scope, audiences);
+  const auth = options.auth ?? defaultAuthPolicy(scope, options.audiences);
   const nowUtc = isoUtcNow(options.nowUtc);
 
   const pinVerification = verifyCanonicalSkillPin({
@@ -1025,8 +830,9 @@ export function runAdapterOnStudy(options: {
     };
   }
 
-  const parsed = parseRepoStudyArtifact(options.studyPath, repoRoot);
-  const verdictDigestBefore = sha256File(parsed.verdict_file_path);
+  const parsed = options.parsed ?? parseRepoStudyArtifact(options.studyPath, repoRoot);
+  const audiences = parsed.audience_labelled ? parsed.audiences : (options.audiences ?? parsed.audiences);
+  const verdictDigest = parsed.verdict_digest;
 
   const envelope: TriggerEnvelope = {
     contract_version: CONTRACT_VERSION,
@@ -1037,7 +843,7 @@ export function runAdapterOnStudy(options: {
     trigger_kind: options.triggerKindOverride ?? parsed.trigger_kind,
     manifest_digest: parsed.manifest_digest,
     evidence_digest: parsed.evidence_digest,
-    verdict_digest: verdictDigestBefore,
+    verdict_digest: verdictDigest,
     producer_id: options.producerId ?? DEFAULT_PRODUCER_ID,
     enqueued_at_utc: options.enqueuedAtUtcOverride ?? nowUtc,
     retention_expires_at_utc: addDaysUtc(options.enqueuedAtUtcOverride ?? nowUtc, 7),
@@ -1059,7 +865,7 @@ export function runAdapterOnStudy(options: {
         validated_against_canonical_schema: envCheck.validated_against_canonical_schema,
         errors: envCheck.errors,
       },
-      verdict_digest_before: verdictDigestBefore,
+      verdict_digest_before: verdictDigest,
       outbox_emitted: 0,
       consumer_dispatched: 0,
     };
@@ -1082,8 +888,8 @@ export function runAdapterOnStudy(options: {
         validated_against_canonical_schema: envCheck.validated_against_canonical_schema,
         errors: [],
       },
-      verdict_digest_before: verdictDigestBefore,
-      verdict_digest_after: sha256File(parsed.verdict_file_path),
+      verdict_digest_before: verdictDigest,
+      verdict_digest_after: verdictDigest,
       outbox_emitted: 0,
       consumer_dispatched: 0,
     };
@@ -1105,34 +911,36 @@ export function runAdapterOnStudy(options: {
     scope,
     run_id: parsed.run_id,
     authoritative_revision: parsed.authoritative_revision,
-    verdict_digest_before: verdictDigestBefore,
-    verdict_digest_after: verdictDigestBefore,
+    verdict_digest_before: verdictDigest,
+    verdict_digest_after: verdictDigest,
     safe_source_pointers: parsed.safe_source_pointers,
-    audience_scopes: audiences,
+    audience_scopes: audiences ?? DEFAULT_AUDIENCES,
     affected_pins: parsed.affected_pins,
     pin_snapshot: pinSnapshot,
     trials: parsed.trials,
     stopped_or_censored: parsed.stopped_or_censored,
+    run_gaps: parsed.run_gaps,
     adapter_version: GBRAIN_EVALS_ADAPTER_VERSION,
     skill_sha256: pinVerification.skill_sha256,
   });
 
-  // Hash verdict file AFTER read-only analysis runs and stamp exact post-analysis digest.
-  const verdictDigestAfter = sha256File(parsed.verdict_file_path);
-  analysis.record.verdict_digest_after = verdictDigestAfter;
+  const withheld = audiences === null && analysis.record.findings.length > 0;
+  if (withheld) {
+    const { record } = analysis;
+    record.findings = [];
+    record.urgent_flags = [];
+    record.evidence_gaps.push('findings_withheld: the result does not say who may read them');
+    record.coverage.status = 'partial_unknown';
+  }
 
   const recCheck = validateContractRecord('RunDiscoveryRecord', analysis.record, {
     canonicalDir: options.canonicalDir,
   });
-  if (!recCheck.valid || verdictDigestBefore !== verdictDigestAfter) {
-    const errors = [
-      ...envCheck.errors,
-      ...recCheck.errors,
-      ...(verdictDigestBefore !== verdictDigestAfter ? ['verdict_digest_mutated_during_analysis'] : []),
-    ];
+  if (!recCheck.valid) {
+    const errors = [...envCheck.errors, ...recCheck.errors];
     return {
       ok: false,
-      status: verdictDigestBefore !== verdictDigestAfter ? 'verdict_mutated_forbidden' : 'invalid_discovery_record',
+      status: 'invalid_discovery_record',
       reason: errors.join('; '),
       claim_key: claimRes.claim_key,
       envelope,
@@ -1146,33 +954,29 @@ export function runAdapterOnStudy(options: {
         validated_against_canonical_schema: envCheck.validated_against_canonical_schema && recCheck.validated_against_canonical_schema,
         errors,
       },
-      verdict_digest_before: verdictDigestBefore,
-      verdict_digest_after: verdictDigestAfter,
+      verdict_digest_before: verdictDigest,
+      verdict_digest_after: verdictDigest,
       outbox_emitted: 0,
       consumer_dispatched: 0,
     };
   }
 
   const outboxBefore = options.coordinator.outbox.length;
-  // Partial runs (stopped/censored or missing_evidence > 0) NEVER retract prior support:
-  // with 0 findings they preserve prior support as unknown; with >=1 findings they commit
-  // positive findings additively (partial_evidence: true) without superseding prior revisions.
-  // Failures with no observed mechanism are unknown too, never a verified zero.
-  const partialEvidence =
-    analysis.record.coverage.status === 'partial_unknown' ||
-    analysis.record.coverage.stopped_or_censored === true ||
-    analysis.record.coverage.missing_evidence > 0;
-  const traceAvailable =
-    analysis.record.coverage.inspected_traces > 0 &&
-    (!partialEvidence || analysis.record.findings.length > 0);
+  // Only a run whose evidence is whole may withdraw earlier support. Anything less adds what it saw and leaves the rest alone.
+  const { status, inspected_traces } = analysis.record.coverage;
+  const conclusive = status === 'true_zero' || status === 'complete';
+  const findings = analysis.record.findings;
+  if (withheld) {
+    options.coordinator.recordLocalGap({ claim_key: claimRes.claim_key!, scope, reason: 'findings_withheld:audience_unknown', at_utc: nowUtc });
+  }
   const commitRes = options.coordinator.commitAnalysis({
     claim_key: claimRes.claim_key!,
     analysis_generation: generation,
     skill_sha256: pinVerification.skill_sha256,
-    verdict_digest_after: verdictDigestAfter,
-    trace_available: traceAvailable,
-    partial_evidence: partialEvidence,
-    contributions: analysis.record.findings,
+    verdict_digest_after: verdictDigest,
+    trace_available: inspected_traces > 0 && (conclusive || findings.length > 0),
+    partial_evidence: !conclusive,
+    contributions: findings,
     auth,
     nowUtc,
     fence_token: lease.fence_token,
@@ -1191,14 +995,14 @@ export function runAdapterOnStudy(options: {
   options.coordinator.consumerEnabled = !rolledBack;
   let dispatched = 0;
   if (!rolledBack && outboxErrors.length === 0) {
-    const drained = options.coordinator.drainPendingOutbox(auth);
+    const drained = options.coordinator.drainPendingOutbox(auth, scope);
     dispatched = drained.applied;
   }
 
   const allErrors = [...envCheck.errors, ...recCheck.errors, ...outboxErrors];
   return {
-    ok: commitRes.ok && allErrors.length === 0 && verdictDigestBefore === verdictDigestAfter,
-    status: commitRes.status,
+    ok: commitRes.ok && allErrors.length === 0,
+    status: withheld ? 'findings_withheld_audience_unknown' : commitRes.status,
     reason: commitRes.reason,
     claim_key: claimRes.claim_key,
     envelope,
@@ -1212,8 +1016,8 @@ export function runAdapterOnStudy(options: {
       validated_against_canonical_schema: envCheck.validated_against_canonical_schema && recCheck.validated_against_canonical_schema,
       errors: allErrors,
     },
-    verdict_digest_before: verdictDigestBefore,
-    verdict_digest_after: verdictDigestAfter,
+    verdict_digest_before: verdictDigest,
+    verdict_digest_after: verdictDigest,
     outbox_emitted: newOutbox.length,
     consumer_dispatched: dispatched,
   };
@@ -1317,15 +1121,33 @@ export function commitQueueDrain(
   });
 }
 
+interface QueuedResult {
+  entry: PendingQueueEntry;
+  /** Queued by this checkout, so study_rel_path is a path in it. */
+  local: boolean;
+  /** The file on disk with exactly the queued bytes. */
+  file?: ScannedResult;
+}
+
+interface ScannedResult {
+  path: string;
+  abs: string;
+  parsed: ParsedStudyArtifact;
+}
+
 /**
- * Nightly missing-result reconciliation: drains pending-queue.jsonl entries (when present)
- * and scans terminal manifests/receipts/markers under a directory, reconciling every eligible
- * terminal run missing from coordinator claims and replaying pending outbox entries once rollback ends.
+ * Turns queued and on-disk results into saved run records. A queue entry's evidence_digest pins what was queued: the entry
+ * is analyzed only from a file with those exact bytes, at its own path or anywhere in the scan. An entry whose bytes are
+ * gone is recorded as a conflict or a gap, or stays queued until it expires; it never disappears unreported.
  */
 export function reconcileNightlyMissingResults(options: {
   manifestPaths: readonly string[];
   coordinator: GBrainFeatureFindingCoordinator;
   repoRoot?: string;
+  /** Folder manifestPaths are relative to, when it is outside the repository. */
+  scanRoot?: string;
+  /** Also handle entries another checkout or machine queued, such as a nightly's queue copied back from its machine. */
+  takeOverQueue?: boolean;
   scope?: string;
   audiences?: readonly string[];
   auth?: AuthPolicy;
@@ -1340,243 +1162,241 @@ export function reconcileNightlyMissingResults(options: {
   already_claimed: number;
   failed: number;
   queue_drained: number;
+  queued_for_other_scopes: number;
   outbox_replayed: number;
   drained_entries: DrainedQueueKey[];
-  results: Array<{ path: string; status: string; claim_key?: string }>;
+  /** why says what kept a result from counting as clean. */
+  results: Array<{ path: string; status: string; claim_key?: string; why?: string[] }>;
 } {
-  const repoRoot = options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
+  const repoRoot = resolve(options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+  const scanRoot = resolve(options.scanRoot ?? repoRoot);
   const scope = options.scope ?? DEFAULT_SCOPE;
-  const queuedPathSet = new Set<string>();
-  const otherScopePaths = new Set<string>();
-  const snapshottedByPath = new Map<
-    string,
-    Array<{ key: DrainedQueueKey; authoritative_revision: string; enqueued_at_utc?: string }>
-  >();
-  const results: Array<{ path: string; status: string; claim_key?: string }> = [];
-  let failed = 0;
+  const nowUtc = isoUtcNow(options.nowUtc);
+  const { coordinator } = options;
+  const out = {
+    scanned: 0,
+    newly_reconciled: 0,
+    already_claimed: 0,
+    failed: 0,
+    queue_drained: 0,
+    queued_for_other_scopes: 0,
+    outbox_replayed: 0,
+    drained_entries: [] as DrainedQueueKey[],
+    results: [] as Array<{ path: string; status: string; claim_key?: string; why?: string[] }>,
+  };
+  const report = (path: string, status: string, claim_key?: string) => void out.results.push({ path, status, ...(claim_key ? { claim_key } : {}) });
+  const fail = (path: string, status: string, claim_key?: string) => {
+    out.failed += 1;
+    report(path, status, claim_key);
+  };
 
-  const thisCheckout = checkoutId(repoRoot);
-  // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
-  const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
-  for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
-    const entry = parseQueueLine(line);
-    if (!entry) {
-      failed += 1;
-      results.push({ path: options.queueFile!, status: 'error:corrupt_queue_entry' });
-      continue;
-    }
-    if (entry.checkout ? entry.checkout !== thisCheckout : !ownQueue) {
-      results.push({ path: entry.study_rel_path, status: 'skipped:queued_by_another_checkout' });
-      continue;
-    }
-    if (entry.envelope.scope !== scope) {
-      otherScopePaths.add(entry.study_rel_path);
-      results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
-      continue;
-    }
-    queuedPathSet.add(entry.study_rel_path);
-    const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
-    if (entry.envelope.run_id && entry.envelope.evidence_digest) {
-      list.push({
-        key: {
-          scope,
-          checkout: entry.checkout,
-          study_rel_path: entry.study_rel_path,
-          run_id: entry.envelope.run_id,
-          evidence_digest: entry.envelope.evidence_digest,
-        },
-        authoritative_revision: entry.envelope.authoritative_revision ?? 'unknown',
-        enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
-      });
-    }
-    snapshottedByPath.set(entry.study_rel_path, list);
-  }
-
-  // A receipt queued only for another scope is left to that scope, even when the scan also finds it or its public copy.
-  const heldForOtherScope = (p: string) => otherScopePaths.has(p) && !queuedPathSet.has(p);
-  const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])]
-    .filter((p) => !heldForOtherScope(p))
-    .filter((p) => basename(p) !== 'receipt-public.json' || !heldForOtherScope(join(dirname(p), 'receipt.json')))
-    .sort();
-  const effectiveAuth = options.auth ?? defaultAuthPolicy(scope, options.audiences ?? DEFAULT_AUDIENCES);
-  if (!effectiveAuth.available) {
-    failed = Math.max(1, failed + Math.max(1, allPaths.length));
-    results.push({
-      path: options.queueFile ?? repoRoot,
-      status: 'failed:failed_closed_auth_unavailable',
-    });
-    return {
-      scanned: allPaths.length,
-      newly_reconciled: 0,
-      already_claimed: 0,
-      failed,
-      queue_drained: 0,
-      outbox_replayed: 0,
-      drained_entries: [],
-      results,
-    };
-  }
-
-  const pinForGen = verifyCanonicalSkillPin({
+  const effectiveAuth = options.auth ?? defaultAuthPolicy(scope, options.audiences);
+  const pin = verifyCanonicalSkillPin({
     canonicalDir: options.canonicalDir,
     allowOfflinePinFallback: options.allowOfflinePinFallback ?? true,
   });
-  const currentGeneration =
-    pinForGen.ok && pinForGen.skill_sha256
-      ? formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pinForGen.skill_sha256)
-      : null;
-  if (!pinForGen.ok || !currentGeneration) {
-    failed = Math.max(1, failed + Math.max(1, allPaths.length));
-    results.push({
-      path: options.canonicalDir ?? repoRoot,
-      status: `failed:${pinForGen.reason ?? 'failed_closed_skill_pin'}`,
-    });
-    return {
-      scanned: allPaths.length,
-      newly_reconciled: 0,
-      already_claimed: 0,
-      failed,
-      queue_drained: 0,
-      outbox_replayed: 0,
-      drained_entries: [],
-      results,
-    };
+  if (!effectiveAuth.available || !pin.ok || !pin.skill_sha256) {
+    fail(options.queueFile ?? repoRoot, `failed:${effectiveAuth.available ? (pin.reason ?? 'failed_closed_skill_pin') : 'failed_closed_auth_unavailable'}`);
+    return out;
+  }
+  const generation = formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pin.skill_sha256);
+
+  // 1. Read the queue.
+  const thisCheckout = checkoutId(repoRoot);
+  // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
+  const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
+  const queued: QueuedResult[] = [];
+  const otherScope = { digests: new Set<string>(), paths: new Set<string>() };
+  for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
+    const entry = parseQueueLine(line);
+    if (!entry) {
+      fail(options.queueFile!, 'error:corrupt_queue_entry');
+      continue;
+    }
+    const local = entry.checkout ? entry.checkout === thisCheckout : ownQueue;
+    if (entry.envelope.scope !== scope) {
+      out.queued_for_other_scopes += 1;
+      if (local) otherScope.paths.add(resolve(repoRoot, entry.study_rel_path));
+      if (local || options.takeOverQueue) otherScope.digests.add(entry.envelope.evidence_digest);
+    } else if (local || options.takeOverQueue) {
+      queued.push({ entry, local });
+    } else {
+      report(entry.study_rel_path, 'skipped:queued_by_another_checkout');
+    }
   }
 
-  const drainedEntries: DrainedQueueKey[] = [];
-  let newlyReconciled = 0;
-  let alreadyClaimed = 0;
-
-  const recordDrainedForPath = (p: string, runId: string) => {
-    // Drains only the entries this run read for the path, superseded ones included (e.g. attempt-1
-    // before --resume overwrote night.json with attempt-2). Entries another checkout queued, or that
-    // arrived after the read, stay queued. A different run whose bytes were
-    // overwritten at this path before analysis leaves a durable gap instead of vanishing with its entry.
-    for (const snap of snapshottedByPath.get(p) ?? []) {
-      drainedEntries.push(snap.key);
-      if (snap.key.run_id === runId) continue;
-      const lostClaimKey = buildClaimKey(scope, GBRAIN_EVALS_SUITE, snap.key.run_id, snap.authoritative_revision);
-      if (options.coordinator.claims.get(lostClaimKey)?.evidence_digest === snap.key.evidence_digest) continue;
-      options.coordinator.recordLocalGap({
-        claim_key: lostClaimKey,
-        scope,
-        reason: `evidence_overwritten_before_analysis:${snap.key.evidence_digest}`,
-        at_utc: isoUtcNow(options.nowUtc),
-      });
-      results.push({ path: p, status: 'gap:evidence_overwritten_before_analysis', claim_key: lostClaimKey });
-    }
-  };
-
-  for (const p of allPaths) {
+  // 2. Read every result file once. A raw receipt comes before its redacted copy.
+  const wanted = new Map<string, { path: string; root: string }>();
+  for (const path of options.manifestPaths) wanted.set(resolve(scanRoot, path), { path, root: scanRoot });
+  for (const { entry, local } of queued) {
+    const abs = resolve(repoRoot, entry.study_rel_path);
+    if (local && !wanted.has(abs) && existsSync(abs)) wanted.set(abs, { path: entry.study_rel_path, root: repoRoot });
+  }
+  const order = (abs: string) => (publicCopyOf(abs) ? `${publicCopyOf(abs)}~` : abs);
+  const files = new Map<string, ScannedResult>();
+  const unreadable = new Set<string>();
+  for (const [abs, { path, root }] of [...wanted].sort(([a], [b]) => (order(a) < order(b) ? -1 : 1))) {
     try {
-      const parsed = parseRepoStudyArtifact(p, repoRoot);
-      const rawSibling = join(dirname(p), 'receipt.json');
-      if (basename(p) === 'receipt-public.json' && allPaths.includes(rawSibling)) {
-        const rawParsed = parseRepoStudyArtifact(rawSibling, repoRoot);
-        if (
-          rawParsed.run_id === parsed.run_id &&
-          rawParsed.authoritative_revision === parsed.authoritative_revision
-        ) {
-          recordDrainedForPath(p, parsed.run_id);
-          results.push({ path: p, status: 'public_copy_skipped' });
-          continue;
-        }
+      files.set(abs, { path, abs, parsed: parseRepoStudyArtifact(path, root) });
+    } catch (err) {
+      unreadable.add(abs);
+      fail(path, `error:${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  out.scanned = wanted.size;
+
+  // 3. Pair each entry with the file that still has its bytes. The entry's identity then names the run, so a moved result keeps it.
+  for (const q of queued) {
+    const own = q.local ? files.get(resolve(repoRoot, q.entry.study_rel_path)) : undefined;
+    const digest = q.entry.envelope.evidence_digest;
+    q.file = own?.parsed.evidence_digest === digest ? own : [...files.values()].find((f) => f.parsed.evidence_digest === digest);
+  }
+  const claimKeyOf = (runId: string, revision: string) => buildClaimKey(scope, GBRAIN_EVALS_SUITE, runId, revision);
+  const claimWithBytes = (digest: string) => [...coordinator.claims.values()].find((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && c.evidence_digest === digest);
+  const drain = ({ entry }: QueuedResult) =>
+    void out.drained_entries.push({
+      scope,
+      checkout: entry.checkout,
+      study_rel_path: entry.study_rel_path,
+      run_id: entry.envelope.run_id,
+      evidence_digest: entry.envelope.evidence_digest,
+    });
+
+  // 4. Entries whose bytes are gone.
+  for (const q of queued) {
+    if (q.file) continue;
+    const { envelope, study_rel_path: path } = q.entry;
+    const key = claimKeyOf(envelope.run_id, envelope.authoritative_revision);
+    const gap = (reason: string) => {
+      coordinator.recordLocalGap({ claim_key: key, scope, reason: `${reason}:${envelope.evidence_digest}`, at_utc: nowUtc });
+      report(path, `gap:${reason}`, key);
+      drain(q);
+    };
+    if (claimWithBytes(envelope.evidence_digest)) {
+      drain(q);
+      continue;
+    }
+    // What took this entry's place: the file at its path now, or a later entry for the same path whose bytes were found.
+    const sibling = queued.find((o) => o.file && o.entry.checkout === q.entry.checkout && o.entry.study_rel_path === path);
+    const now = sibling
+      ? { run_id: sibling.entry.envelope.run_id, revision: sibling.entry.envelope.authoritative_revision }
+      : q.local && files.has(resolve(repoRoot, path))
+        ? { run_id: files.get(resolve(repoRoot, path))!.parsed.run_id, revision: files.get(resolve(repoRoot, path))!.parsed.authoritative_revision }
+        : null;
+    if (now && now.run_id === envelope.run_id && now.revision === envelope.authoritative_revision) {
+      // The same run was rewritten. Claiming what was queued first makes the rewritten file below a recorded conflict.
+      const claim = coordinator.claimRun({ ...envelope, trigger_kind: 'nightly_reconcile' }, effectiveAuth, nowUtc);
+      if (claim.status === 'claimed') {
+        coordinator.commitAnalysis({
+          claim_key: claim.claim_key!, analysis_generation: generation, skill_sha256: pin.skill_sha256, verdict_digest_after: envelope.verdict_digest,
+          trace_available: false, contributions: [], auth: effectiveAuth, nowUtc,
+        });
+        gap('evidence_rewritten_before_analysis');
+      } else {
+        fail(path, `failed:${claim.reason ?? claim.status}`, key);
+        if (claim.status === 'quarantined') drain(q);
       }
-      const claimKey = `${scope}::claim::${GBRAIN_EVALS_SUITE}::${parsed.run_id}::${parsed.authoritative_revision}`;
-      const existing = options.coordinator.claims.get(claimKey);
-      const digestsMatch =
-        Boolean(existing) &&
-        existing!.evidence_digest === parsed.evidence_digest &&
-        existing!.verdict_digest === parsed.verdict_digest &&
-        existing!.manifest_digest === parsed.manifest_digest;
-      if (existing && digestsMatch && existing.invalidated) {
-        alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id);
-        results.push({ path: p, status: 'already_invalidated', claim_key: claimKey });
+    } else if (now && now.run_id === envelope.run_id && isNewerRevision(now.revision, envelope.authoritative_revision)) {
+      report(path, 'superseded_before_analysis', key);
+      drain(q);
+    } else if (now) {
+      gap('evidence_overwritten_before_analysis');
+    } else if (Date.parse(envelope.retention_expires_at_utc) < Date.parse(nowUtc)) {
+      gap('evidence_not_found_before_expiry');
+    } else if (!unreadable.has(resolve(repoRoot, path))) {
+      fail(path, 'error:evidence_not_found', key);
+    }
+  }
+
+  // 5. Results on disk.
+  for (const { path, abs, parsed: found } of files.values()) {
+    const entries = queued.filter((q) => q.file?.abs === abs);
+    const drainEntries = () => entries.forEach(drain);
+    const rawAbs = publicCopyOf(abs);
+    const raw = rawAbs ? files.get(rawAbs) : undefined;
+    // A result queued only for another scope is left to that scope, and so is its public copy. Unqueued files belong to the default scope.
+    const heldForOther = (a: string | null, digest?: string) => a !== null && (otherScope.paths.has(a) || (digest !== undefined && otherScope.digests.has(digest)));
+    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || heldForOther(abs, found.evidence_digest) || heldForOther(rawAbs, raw?.parsed.evidence_digest))) continue;
+    if (raw && raw.parsed.run_id === found.run_id && raw.parsed.authoritative_revision === found.authoritative_revision) {
+      drainEntries();
+      report(path, 'public_copy_skipped');
+      continue;
+    }
+    const envelope = entries[0]?.entry.envelope;
+    const parsed = envelope
+      ? { ...found, run_id: envelope.run_id, authoritative_revision: envelope.authoritative_revision, audiences: found.audience_labelled ? found.audiences : (found.audiences ?? [DEFAULT_AUDIENCES[0]]) }
+      : found;
+    const claim = coordinator.claims.get(claimKeyOf(parsed.run_id, parsed.authoritative_revision)) ?? claimWithBytes(parsed.evidence_digest);
+    const key = claim?.claim_key ?? claimKeyOf(parsed.run_id, parsed.authoritative_revision);
+    if (claim && claim.evidence_digest === parsed.evidence_digest) {
+      const latest = coordinator.latestRevisionByRun.get(`${scope}::run::${GBRAIN_EVALS_SUITE}::${claim.run_id}`);
+      const superseded = claim.superseded_by_revision !== null || (latest !== undefined && latest.seq > claim.revision_seq);
+      const analyzed =
+        claim.unknown_generations.includes(generation) ||
+        (claim.active_generation !== null && compareAnalysisGenerations(claim.active_generation, generation) >= 0);
+      if (claim.invalidated || superseded || analyzed) {
+        out.already_claimed += 1;
+        drainEntries();
+        report(path, claim.invalidated ? 'already_invalidated' : superseded ? 'already_superseded' : 'already_claimed', key);
         continue;
       }
-      if (existing && digestsMatch && existing.superseded_by_revision !== null) {
-        alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id);
-        results.push({ path: p, status: 'already_superseded', claim_key: claimKey });
-        continue;
-      }
-      const alreadyProcessedAtGen =
-        existing &&
-        (existing.active_generation !== null || existing.unknown_generations.includes(currentGeneration));
-      if (existing && alreadyProcessedAtGen && digestsMatch) {
-        alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id);
-        results.push({ path: p, status: 'already_claimed', claim_key: claimKey });
-        continue;
-      }
-      const queuedForPath = snapshottedByPath.get(p) ?? [];
-      const matchingQueued =
-        [...queuedForPath].reverse().find((s) => s.key.evidence_digest === parsed.evidence_digest) ??
-        queuedForPath[queuedForPath.length - 1];
+      parsed.run_id = claim.run_id;
+      parsed.authoritative_revision = claim.authoritative_revision;
+    }
+    const reported = coordinator.quarantine.some((q) => q.claim_key === key && q.conflicting_digest === parsed.evidence_digest);
+    if (reported) {
+      drainEntries();
+      report(path, 'conflict_already_reported', key);
+      continue;
+    }
+    try {
       const res = runAdapterOnStudy({
-        studyPath: p,
-        coordinator: options.coordinator,
+        studyPath: path,
+        parsed,
+        coordinator,
         repoRoot,
         scope,
         producerId: 'gbrain-evals-nightly',
         audiences: options.audiences,
         auth: effectiveAuth,
-        nowUtc: options.nowUtc,
-        enqueuedAtUtcOverride: matchingQueued?.enqueued_at_utc,
+        nowUtc,
+        enqueuedAtUtcOverride: envelope?.enqueued_at_utc,
         canonicalDir: options.canonicalDir,
         allowOfflinePinFallback: options.allowOfflinePinFallback ?? true,
         triggerKindOverride: 'nightly_reconcile',
       });
       if (res.ok) {
-        newlyReconciled += 1;
-        recordDrainedForPath(p, parsed.run_id);
-        results.push({ path: p, status: res.status, claim_key: res.claim_key });
+        out.newly_reconciled += 1;
+        drainEntries();
+        const why = res.status.startsWith('unknown') ? res.record!.evidence_gaps.filter((g) => !g.startsWith('tracker_')) : [];
+        out.results.push({ path, status: res.status, claim_key: res.claim_key, ...(why.length > 0 ? { why } : {}) });
       } else {
-        failed += 1;
-        results.push({ path: p, status: `failed:${res.reason ?? res.status}`, claim_key: res.claim_key });
+        fail(path, `failed:${res.reason ?? res.status}`, res.claim_key);
+        // A refusal saved in the quarantine list no longer needs its queue entry.
+        if (res.status === 'quarantined' || res.status === 'stale_revision') drainEntries();
       }
     } catch (err) {
-      failed += 1;
-      results.push({ path: p, status: `error:${err instanceof Error ? err.message : String(err)}` });
+      fail(path, `error:${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
   // Always sync consumer rollback state and replay pending outbox entries once rollback ends,
   // even if all studies were already claimed while rollback was active.
   const rolledBack = isConsumerRolledBack();
-  options.coordinator.consumerEnabled = !rolledBack;
-  let outboxReplayed = 0;
-  let outboxFailedClosed = 0;
+  coordinator.consumerEnabled = !rolledBack;
   if (!rolledBack) {
-    const drainRes = options.coordinator.drainPendingOutbox(effectiveAuth, scope);
-    outboxReplayed = drainRes.applied;
-    outboxFailedClosed = drainRes.failed_closed;
-    if (outboxFailedClosed > 0) {
-      failed += outboxFailedClosed;
-      drainedEntries.length = 0;
-      results.push({
-        path: options.queueFile ?? repoRoot,
-        status: 'failed:outbox_failed_closed',
-      });
+    const drained = coordinator.drainPendingOutbox(effectiveAuth, scope);
+    out.outbox_replayed = drained.applied;
+    if (drained.failed_closed > 0) {
+      out.failed += drained.failed_closed;
+      out.drained_entries.length = 0;
+      report(options.queueFile ?? repoRoot, 'failed:outbox_failed_closed');
     }
   }
-
-  let queueDrained = 0;
-  if (!options.deferQueueCommit && options.queueFile && drainedEntries.length > 0 && outboxFailedClosed === 0) {
-    queueDrained = commitQueueDrain(options.queueFile, drainedEntries);
+  if (!options.deferQueueCommit && options.queueFile && out.drained_entries.length > 0) {
+    out.queue_drained = commitQueueDrain(options.queueFile, out.drained_entries);
   }
-
-  return {
-    scanned: allPaths.length,
-    newly_reconciled: newlyReconciled,
-    already_claimed: alreadyClaimed,
-    failed,
-    queue_drained: queueDrained,
-    outbox_replayed: outboxReplayed,
-    drained_entries: drainedEntries,
-    results,
-  };
+  return out;
 }
 
 /**
@@ -1593,6 +1413,8 @@ export function runWeeklyCrossSuiteSynthesis(options: {
   peerClearedContributions?: Array<{
     envelope: TriggerEnvelope;
     contributions: FindingContribution[];
+    /** The peer's own coverage. Without a complete one its results add support and never withdraw any. */
+    coverage?: RunCoverage['status'];
     nowUtc: string;
     skillSha256?: string;
   }>;
@@ -1639,6 +1461,7 @@ export function runWeeklyCrossSuiteSynthesis(options: {
         skill_sha256: peer.skillSha256 ?? CANONICAL_SKILL_SHA256,
         verdict_digest_after: peer.envelope.verdict_digest,
         trace_available: true,
+        partial_evidence: peer.coverage !== 'complete' && peer.coverage !== 'true_zero',
         contributions: peer.contributions,
         auth: options.auth,
         nowUtc: peer.nowUtc,
@@ -1667,44 +1490,50 @@ export function runWeeklyCrossSuiteSynthesis(options: {
   };
 }
 
-export function discoverTerminalReceiptPaths(reportsDir: string, repoRoot: string = process.cwd()): string[] {
-  const abs = resolve(repoRoot, reportsDir);
-  if (!existsSync(abs)) return [];
+/** Finds result files under a folder at any depth, and lists what it could not look at or could not use. */
+export function scanForResults(reportsDir: string, root: string = process.cwd()): { found: string[]; not_scanned: Array<{ path: string; reason: string }> } {
   const found: string[] = [];
-  const walk = (dir: string, depth: number) => {
-    if (depth > 3) return;
-    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (ent.name.startsWith('.')) continue; // Never walk .feature-finding discovery outputs (zero recursion).
+  const not_scanned: Array<{ path: string; reason: string }> = [];
+  const walk = (dir: string) => {
+    const skip = (name: string, reason: string) => void not_scanned.push({ path: relative(root, join(dir, name)) || '.', reason });
+    let entries: Dirent[];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1));
+    } catch {
+      skip('', 'unreadable_folder');
+      return;
+    }
+    for (const ent of entries) {
       const full = join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (
-        ent.isFile() &&
-        (ent.name === 'receipt.json' ||
-          ent.name === 'receipt-public.json' ||
-          ent.name === 'night.json' ||
-          ent.name === 'settled.json')
-      ) {
-        if (ent.name === 'night.json') {
-          try {
-            const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
-            if (
-              !parsed ||
-              typeof parsed !== 'object' ||
-              Array.isArray(parsed) ||
-              !isTerminalNightlyManifest(parsed as Record<string, unknown>)
-            ) {
-              continue;
-            }
-          } catch {
-            // Skip mid-write / unreadable night.json rather than claiming a partial nightly run.
-            continue;
-          }
-        }
-        found.push(relative(repoRoot, full));
+      if (ent.name === '.feature-finding') continue; // This tool's own queue and state.
+      if (ent.isSymbolicLink()) {
+        if (isResultFileName(ent.name) || statSync(full, { throwIfNoEntry: false })?.isDirectory()) skip(ent.name, 'link_not_followed');
+      } else if (ent.isDirectory()) {
+        if (ent.name.startsWith('.')) skip(ent.name, 'hidden_folder');
+        else walk(full);
+      } else if (ent.name === 'report.json' && existsSync(join(dir, 'records'))) {
+        skip(ent.name, 'study_folder_needs_analyze');
+      } else if (ent.isFile() && isResultFileName(ent.name)) {
+        if (ent.name === 'night.json' && !isFinishedNight(full)) skip(ent.name, 'night_not_finished_or_unreadable');
+        else found.push(relative(root, full));
       }
     }
   };
-  walk(abs, 0);
-  return found.sort();
+  const abs = resolve(root, reportsDir);
+  if (existsSync(abs)) walk(abs);
+  else not_scanned.push({ path: relative(root, abs) || '.', reason: 'folder_not_found' });
+  return { found: found.sort(), not_scanned };
+}
+
+function isFinishedNight(path: string): boolean {
+  try {
+    const night = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown> | null;
+    return typeof night === 'object' && night !== null && !Array.isArray(night) && isTerminalNightlyManifest(night);
+  } catch {
+    return false;
+  }
+}
+
+export function discoverTerminalReceiptPaths(reportsDir: string, repoRoot: string = process.cwd()): string[] {
+  return scanForResults(reportsDir, repoRoot).found;
 }

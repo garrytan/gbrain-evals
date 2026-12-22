@@ -156,6 +156,13 @@ function parseNumberedRevision(rev: string): { prefix: string; num: number } | n
   return { prefix: m[1]!, num };
 }
 
+/** True when both revisions count the same thing and `a` has the higher number, as attempt-2 has over attempt-1. */
+export function isNewerRevision(a: string, b: string): boolean {
+  const newer = parseNumberedRevision(a);
+  const older = parseNumberedRevision(b);
+  return newer !== null && older !== null && newer.prefix === older.prefix && newer.num > older.num;
+}
+
 export class GBrainFeatureFindingCoordinator {
   public claims = new Map<string, ClaimRecord>();
   public contributions = new Map<string, FindingContribution>();

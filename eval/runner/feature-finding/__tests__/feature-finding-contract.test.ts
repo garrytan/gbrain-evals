@@ -3120,18 +3120,17 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(unauthOutboxRes.drained_entries).toEqual([]);
       expect(unauthOutboxRes.results.some((r) => r.status === 'failed:outbox_failed_closed')).toBe(true);
 
-      // 6. withFileLock preserves live-PID locks under 10m (e.g. 2m old), reclaims live-PID locks past 10m (PID reuse), and reclaims dead-PID locks immediately
+      // 6. A lock is held for as long as its holder runs, and a leftover lock file from an earlier version holds nothing
       const lockPath = join(tmp, 'live.lock');
-      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 120_000, token: 'live-holder' }));
-      expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
-      // Expired live-PID lock (>10m, e.g. reused PID after SIGKILL/OOM) is reclaimed atomically
-      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 700_000, token: 'reused-pid-holder' }));
-      expect(withFileLock(lockPath, () => 'reclaimed-aged-live-ok', 500)).toBe('reclaimed-aged-live-ok');
-      expect(existsSync(lockPath)).toBe(false);
-      // Dead PID lock is cleanly reclaimed via rename tombstone
-      writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, at: Date.now(), token: 'dead-holder' }));
-      expect(withFileLock(lockPath, () => 'reclaimed-ok', 500)).toBe('reclaimed-ok');
-      expect(existsSync(lockPath)).toBe(false);
+      withFileLock(lockPath, () => {
+        expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
+      });
+      expect(withFileLock(lockPath, () => 'released-ok', 500)).toBe('released-ok');
+      for (const pid of [process.pid, 999_999_999]) {
+        writeFileSync(lockPath, JSON.stringify({ pid, at: Date.now() - 700_000, token: 'old-version' }));
+        expect(withFileLock(lockPath, () => 'leftover-ignored', 500)).toBe('leftover-ignored');
+        expect(existsSync(lockPath)).toBe(false);
+      }
 
       // 7. cli.ts nightly-reconcile honors --repo-root for default stateFile & queueFile resolution
       const cliRoot = join(tmp, 'cli-repo');
