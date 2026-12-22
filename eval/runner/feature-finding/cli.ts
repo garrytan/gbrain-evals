@@ -12,9 +12,10 @@ import { pendingQueueFile } from '../receipt.ts';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
+  HeldByOthers,
   commitQueueDrain,
   defaultAuthPolicy,
-  narrowToCurrentReaders,
+  isFeatureFindingDisabled,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
@@ -34,6 +35,7 @@ const REFUSALS = [
   ['invalid_state_file:', 'not a feature-finding state file, which is always a .json file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
+  ['held_by_another_scope_or_suite:', 'another scope or suite queued or analyzed it; nothing from it is shown'],
   ['state_lock_timeout:', 'another process holds it; run again when that finishes'],
 ] as const;
 
@@ -42,6 +44,18 @@ function stateFileFor(argv: readonly string[], repoRoot: string): string {
   const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
   if (!stateFile.endsWith('.json')) throw new Error(`invalid_state_file:${stateFile}`);
   return stateFile;
+}
+
+/**
+ * What other scopes and suites hold according to the checkout's own state and queues, whichever files a command was
+ * given, so a trial state file never hides who a result belongs to.
+ */
+function heldByOthers(scope: string, repoRoot: string, stateFile: string, queueFile?: string): HeldByOthers {
+  const others = new HeldByOthers(scope, repoRoot);
+  others.addClaims(GBrainFeatureFindingCoordinator.loadFromFile(stateFileFor([], repoRoot)).claims.values());
+  const queues = [pendingQueueFile(repoRoot), pendingQueueFile(repoRoot, ''), pendingQueueFile(repoRoot, dirname(resolve(stateFile)))];
+  for (const queue of new Set(queues)) if (queue !== (queueFile && resolve(queueFile))) others.addQueue(queue);
+  return others;
 }
 
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
@@ -67,6 +81,12 @@ function run(argv: readonly string[]): number {
     return 0;
   }
 
+  if (isFeatureFindingDisabled() && ['analyze', 'nightly-reconcile', 'weekly-synthesis'].includes(cmd ?? '')) {
+    const reason = 'EVAL_FEATURE_FINDING_DISABLED=1: read no results, wrote nothing and left the queue as it is';
+    console.log(JSON.stringify({ switched_off: true, command: cmd, reason }, null, 2));
+    return 0;
+  }
+
   if (cmd === 'analyze') {
     const study = flag(rest, '--study');
     if (!study) {
@@ -77,12 +97,16 @@ function run(argv: readonly string[]): number {
     const stateFile = stateFileFor(rest, repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const others = heldByOthers(scope, repoRoot, stateFile);
+      others.addClaims(coord.claims.values());
+      if (others.holdsStudy(study)) throw new Error(`held_by_another_scope_or_suite:${study}`);
       const quarantineBefore = coord.quarantine.length;
-      narrowToCurrentReaders({ coordinator: coord, repoRoot, scope, auth: defaultAuthPolicy(scope) });
       const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope });
       return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
     });
-    console.log(JSON.stringify(res, null, 2));
+    // Whoever runs this reads as a maintainer.
+    const hidden = res.record !== undefined && !res.audiences?.includes(DEFAULT_AUDIENCES[0]);
+    console.log(JSON.stringify(!hidden ? res : { ...res, record: undefined, metrics: undefined, not_shown: 'maintainers may not read this result' }, null, 2));
     return res.ok ? 0 : 1;
   }
 
@@ -107,6 +131,7 @@ function run(argv: readonly string[]): number {
         takeOverQueue: rest.includes('--take-over-queue'),
         scope,
         queueFile,
+        others: heldByOthers(scope, repoRoot, stateFile, queueFile),
         deferQueueCommit: true,
       });
       return { result: r, persist: JSON.stringify(coord.toSnapshot()) !== before };
@@ -147,10 +172,9 @@ function run(argv: readonly string[]): number {
       console.error(`unauthorized_audience:${audience}`);
       return 1;
     }
-    const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
-    narrowToCurrentReaders({ coordinator: coord, repoRoot, scope, auth });
     const out = runWeeklyCrossSuiteSynthesis({
-      coordinator: coord,
+      coordinator: GBrainFeatureFindingCoordinator.loadFromFile(stateFile),
+      repoRoot,
       scope,
       requiredCommonAudience: audience,
       auth,

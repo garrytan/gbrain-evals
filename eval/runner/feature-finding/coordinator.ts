@@ -1142,6 +1142,11 @@ export class GBrainFeatureFindingCoordinator {
     const key = `${rec.audience}::${rec.canonical_finding_id}`;
     const last = this.consumerAppliedVersion.get(key) ?? 0;
     if (rec.finding_version <= last) return 'ignored_stale_or_duplicate';
+    if (rec.event_kind === 'upsert') {
+      // An upsert that waited is sent only while the finding is still what it announces, for a reader it still has.
+      const now = this.findings.get(rec.canonical_finding_id);
+      if (!now || now.state === 'retracted' || now.material_digest !== rec.payload_hash || !now.audiences.includes(rec.audience)) return 'ignored_cancelled';
+    }
     this.consumerAppliedVersion.set(key, rec.finding_version);
     this.consumerState.set(key, {
       version: rec.finding_version,
@@ -1269,9 +1274,16 @@ export class GBrainFeatureFindingCoordinator {
   }
 
   static loadFromFile(filePath: string): GBrainFeatureFindingCoordinator {
+    return existsSync(filePath) ? GBrainFeatureFindingCoordinator.fromSnapshot(readStateSnapshot(filePath)) : new GBrainFeatureFindingCoordinator();
+  }
+
+  /** The same state, which can change without changing this one. */
+  copy(): GBrainFeatureFindingCoordinator {
+    return GBrainFeatureFindingCoordinator.fromSnapshot(structuredClone(this.toSnapshot()));
+  }
+
+  private static fromSnapshot(snap: Partial<CoordinatorSnapshot>): GBrainFeatureFindingCoordinator {
     const coord = new GBrainFeatureFindingCoordinator();
-    if (!existsSync(filePath)) return coord;
-    const snap = readStateSnapshot(filePath);
     coord.stateRevision = snap.state_revision ?? 0;
     coord.outboxSeq = snap.outbox_seq ?? 0;
     coord.leaseSeq = snap.lease_seq ?? 0;

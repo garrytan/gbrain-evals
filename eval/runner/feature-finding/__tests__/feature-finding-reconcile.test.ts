@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -47,7 +47,10 @@ function put(path: string, body: unknown): string {
 const lines = (rows: Json[]) => rows.map((r) => `${JSON.stringify(r)}\n`).join('');
 const passing = { rows: [{ id: 'a', pass: true }] };
 const leaking = { rows: [{ id: 'a', pass: false, privacy_leaks: ['doc'] }] };
-const receipt = (over: Json = {}): Json => ({ category: 'cat', run_status: 'completed', verdict: 'pass', errors: [], data: passing, ...over });
+const receipt = (over: Json = {}): Json => {
+  const { rows } = (over.data ?? passing) as { rows?: unknown[] };
+  return { category: 'cat', run_status: 'completed', verdict: 'pass', errors: [], data: passing, n_total: rows?.length, n_scored: rows?.length, ...over };
+};
 const night = (over: Json = {}): Json => ({
   schema: 'nightly-night/1', night: '2026-12-22', tier: 'nightly', ref: 'master', sha: '9da4261fde5d7480', version: '0.60.881.0', attempts: 1,
   finished_at: '2026-12-22T09:25:48.578Z', exit: null, suites: [{ id: 'writers', items: 2, status: 'ran' }], ...over,
@@ -1137,5 +1140,424 @@ test('probe', () => {
       expect(reconcile(tmp).exit).toBe(0);
       expect(snapshot()).toEqual(before);
     });
+  });
+
+  const LEADS_ONLY = ['gbrain-evals-leads'];
+  const MAINTAINERS_ONLY = ['eval-maintainers'];
+  const BOTH = [...MAINTAINERS_ONLY, ...LEADS_ONLY];
+
+  function command(tmp: string, ...argv: string[]) {
+    const printed: string[] = [];
+    const { log, error } = console;
+    console.log = console.error = (...a: unknown[]) => void printed.push(a.join(' '));
+    try {
+      return { exit: cliMain([...argv, '--repo-root', tmp]), text: printed.join('\n') };
+    } finally {
+      Object.assign(console, { log, error });
+    }
+  }
+
+  function heldBack<T>(fn: () => T): T {
+    process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+    try {
+      return fn();
+    } finally {
+      delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+    }
+  }
+
+  /** Every delivery that reached a reader, also one that a later delivery replaced. */
+  function deliveries<T>(fn: () => T): { out: T; sent: string[] } {
+    const sent: string[] = [];
+    const apply = GBrainFeatureFindingCoordinator.prototype.applyOutboxRecord;
+    GBrainFeatureFindingCoordinator.prototype.applyOutboxRecord = function (rec, auth) {
+      const res = apply.call(this, rec, auth);
+      if (res === 'applied') sent.push(`${rec.scope} ${rec.audience} ${rec.event_kind}`);
+      return res;
+    };
+    try {
+      return { out: fn(), sent };
+    } finally {
+      GBrainFeatureFindingCoordinator.prototype.applyOutboxRecord = apply;
+    }
+  }
+
+  const failing = (over: Json = {}) => receipt({ run_id: 'run-1', revision: 'rev-0001', verdict: 'fail', data: leaking, ...over });
+  const saveState = (tmp: string, coordinator: State) => {
+    mkdirSync(home(tmp), { recursive: true });
+    coordinator.saveToFile(join(home(tmp), 'state.json'));
+  };
+  /** The findings of a result, given to the coordinator as another suite's own. */
+  function addAsPeer(tmp: string, path: string, coordinator: State): void {
+    const own = analyze(tmp, path);
+    const envelope = { ...own.envelope!, suite: 'gstack-evals' as const, producer_id: 'gstack-evals-runner' };
+    const out = runWeeklyCrossSuiteSynthesis({
+      coordinator, scope: DEFAULT_SCOPE, requiredCommonAudience: 'eval-maintainers', auth: defaultAuthPolicy(),
+      peerClearedContributions: [{ envelope, contributions: own.record!.findings.map((f) => ({ ...f, suite: envelope.suite })), nowUtc: '2026-12-22T00:00:00Z' }],
+    });
+    expect(out.peer_claims_rejected).toEqual([]);
+  }
+
+  test('analyze refuses a result another scope or suite holds and prints nothing from it', () => {
+    const study = 'eval/reports/cat/receipt.json';
+    const requeue = (tmp: string, over: Json) => {
+      enqueue(tmp, join(tmp, study));
+      const [entry] = queued(queueOf(tmp));
+      put(queueOf(tmp), lines([{ ...entry, envelope: { ...entry.envelope, ...over } }]));
+    };
+    const holders: Array<[string, (tmp: string) => void]> = [
+      ['analyzed for another scope', (tmp) => void command(tmp, 'analyze', '--scope', 'other-scope', '--study', study)],
+      ['queued for another scope', (tmp) => requeue(tmp, { scope: 'other-scope' })],
+      ['queued for another suite', (tmp) => requeue(tmp, { suite: 'gstack-evals', producer_id: 'gstack-evals-runner' })],
+      ['handled for another suite', (tmp) => {
+        const coordinator = new GBrainFeatureFindingCoordinator();
+        addAsPeer(tmp, study, coordinator);
+        saveState(tmp, coordinator);
+      }],
+    ];
+    const publicCopy = 'eval/reports/cat/receipt-public.json';
+    const attempts: Array<[string, (tmp: string) => string[]]> = [
+      ['as it was', () => [study]],
+      ['reformatted', (tmp) => (put(join(tmp, study), JSON.stringify(failing(), null, 2)), [study])],
+      ['moved', (tmp) => (put(join(tmp, 'eval/reports/moved/receipt.json'), failing()), ['eval/reports/moved/receipt.json'])],
+      ['its public copy', (tmp) => (put(join(tmp, publicCopy), failing({ run_id: 'run-1-public', redacted: true })), [publicCopy])],
+      ['with a trial state file', (tmp) => [study, '--state-file', join(tmp, 'trial/state.json')]],
+    ];
+    for (const [holder, hold] of holders) {
+      for (const [attempt, prepare] of attempts) {
+        withRepo((tmp) => {
+          put(join(tmp, study), failing());
+          hold(tmp);
+          const [path, ...flags] = prepare(tmp);
+          const { out, sent } = deliveries(() => command(tmp, 'analyze', '--study', path!, ...flags));
+          expect({ holder, attempt, exit: out.exit, text: out.text, sent }).toEqual({
+            holder, attempt, exit: 1, sent: [],
+            text: `held_by_another_scope_or_suite:${path} (another scope or suite queued or analyzed it; nothing from it is shown; left unchanged)`,
+          });
+        });
+      }
+    }
+    // Its public copy being theirs makes the raw receipt theirs too.
+    withRepo((tmp) => {
+      put(join(tmp, study), failing());
+      put(join(tmp, publicCopy), failing({ run_id: 'run-1-public', redacted: true }));
+      command(tmp, 'analyze', '--scope', 'other-scope', '--study', publicCopy);
+      expect(command(tmp, 'analyze', '--study', study)).toMatchObject({ exit: 1, text: expect.stringContaining('held_by_another_scope_or_suite') });
+      expect(deliveries(() => reconcile(tmp))).toMatchObject({ out: { exit: 0, statuses: [] }, sent: [] });
+    });
+    // An unreadable one is refused before it is read, and a result nobody else holds is still analyzed.
+    withRepo((tmp) => {
+      const path = put(join(tmp, study), failing());
+      expect(command(tmp, 'analyze', '--study', study).exit).toBe(0);
+      requeue(tmp, { scope: 'other-scope' });
+      put(path, '{"run_id": secret-row}');
+      const refused = command(tmp, 'analyze', '--study', study);
+      expect(refused.exit).toBe(1);
+      expect(refused.text).not.toContain('secret-row');
+    });
+  });
+
+  test('reconcile leaves alone what another suite handled, and a trial state file does not hide who holds a result', () => {
+    withRepo((tmp) => {
+      const study = 'eval/reports/cat/receipt.json';
+      put(join(tmp, study), failing());
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      addAsPeer(tmp, study, coordinator);
+      saveState(tmp, coordinator);
+      for (const flags of [['--state-file', join(tmp, 'trial/state.json')], []]) {
+        const { out, sent } = deliveries(() => reconcile(tmp, ...flags));
+        expect(out).toMatchObject({ exit: 0, out: { newly_reconciled: 0 } });
+        expect(sent.filter((s) => s.endsWith('upsert') && flags.length > 0)).toEqual([]);
+      }
+      expect([...stateOf(tmp).claims.values()].map((c) => c.suite)).toEqual(['gstack-evals']);
+    });
+    withRepo((tmp) => {
+      const study = 'eval/reports/cat/receipt.json';
+      put(join(tmp, study), failing());
+      command(tmp, 'analyze', '--scope', 'other-scope', '--study', study);
+      const { out, sent } = deliveries(() => reconcile(tmp, '--state-file', join(tmp, 'trial/state.json')));
+      expect({ statuses: out.statuses, sent }).toEqual({ statuses: [], sent: [] });
+      expect(out.text).not.toContain('eval/reports/cat');
+    });
+  });
+
+  test('analyze does not print a result that maintainers may not read', () => {
+    for (const audience_scopes of [LEADS_ONLY, ['nobody-knows-this']]) {
+      withRepo((tmp) => {
+        put(join(tmp, 'eval/reports/cat/receipt.json'), failing({ audience_scopes }));
+        const { exit, text } = command(tmp, 'analyze', '--study', 'eval/reports/cat/receipt.json');
+        const out = JSON.parse(text);
+        expect([exit, out.record, out.metrics, out.not_shown]).toEqual([0, undefined, undefined, 'maintainers may not read this result']);
+        expect(text).not.toContain('privacy');
+      });
+    }
+  });
+
+  test('another suite\'s finding follows its source\'s label', () => {
+    const study = 'eval/reports/peer/receipt.json';
+    const changes: Array<[string, (path: string) => void, string[]]> = [
+      ['unchanged', () => {}, ['eval-maintainers upsert', 'gbrain-evals-leads upsert']],
+      ['maintainers only', (path) => void put(path, failing({ audience_scopes: MAINTAINERS_ONLY })), ['eval-maintainers upsert', 'gbrain-evals-leads content_free_revocation']],
+      ['gone', (path) => rmSync(path), ['eval-maintainers upsert', 'gbrain-evals-leads content_free_revocation']],
+      ['another run there', (path) => void put(path, failing({ run_id: 'run-2', audience_scopes: BOTH })), ['eval-maintainers upsert', 'gbrain-evals-leads content_free_revocation']],
+      ['unknown label', (path) => void put(path, failing({ audience_scopes: ['nobody-knows-this'] })), ['eval-maintainers content_free_revocation', 'gbrain-evals-leads content_free_revocation']],
+    ];
+    for (const [change, apply, expected] of changes) {
+      withRepo((tmp) => {
+        const path = put(join(tmp, study), failing({ audience_scopes: BOTH }));
+        const coordinator = new GBrainFeatureFindingCoordinator();
+        addAsPeer(tmp, study, coordinator);
+        saveState(tmp, coordinator);
+        apply(path);
+        const { sent } = deliveries(() => reconcile(tmp, '--reports-dir', 'nothing-here'));
+        expect({ change, sent: sent.map((s) => s.split(' ').slice(1).join(' ')).sort() }).toEqual({ change, sent: expected });
+      });
+    }
+  });
+
+  test('two files with the same relative path never share a label', () => {
+    const study = 'eval/reports/cat/receipt.json';
+    // An unrelated result in a folder outside the repository does not speak for the one inside.
+    withRepo((tmp) => {
+      const repo = join(tmp, 'repo');
+      const path = put(join(repo, study), failing({ audience_scopes: LEADS_ONLY }));
+      heldBack(() => command(repo, 'analyze', '--study', study));
+      put(path, failing({ audience_scopes: MAINTAINERS_ONLY }));
+      put(join(tmp, 'outside', study), receipt({ run_id: 'run-2', audience_scopes: LEADS_ONLY }));
+      const { sent } = deliveries(() => reconcile(repo, '--reports-dir', join(tmp, 'outside')));
+      expect(sent.filter((s) => s.endsWith('upsert'))).toEqual([]);
+    });
+    // Nor does one inside speak for a result that was read outside, which is for maintainers at most.
+    withRepo((tmp) => {
+      const repo = join(tmp, 'repo');
+      put(join(repo, study), receipt({ run_id: 'run-2', audience_scopes: BOTH }));
+      const outside = put(join(tmp, 'outside', study), failing({ audience_scopes: BOTH }));
+      const first = deliveries(() => heldBack(() => reconcile(repo, '--reports-dir', join(tmp, 'outside'))));
+      expect(first.sent).toEqual([]);
+      expect(stateOf(repo).outbox.map((o) => o.audience)).toEqual(MAINTAINERS_ONLY);
+      put(outside, failing({ audience_scopes: LEADS_ONLY }));
+      const { sent } = deliveries(() => reconcile(repo, '--reports-dir', join(tmp, 'outside')));
+      expect(sent.filter((s) => s.endsWith('upsert'))).toEqual([]);
+    });
+    // A later run saved over the source has its own label.
+    withRepo((tmp) => {
+      const path = put(join(tmp, study), failing({ audience_scopes: BOTH }));
+      heldBack(() => command(tmp, 'analyze', '--study', study));
+      put(path, receipt({ run_id: 'run-2', audience_scopes: BOTH }));
+      const { sent } = deliveries(() => reconcile(tmp));
+      expect(sent.filter((s) => s.endsWith('upsert'))).toEqual([`${DEFAULT_SCOPE} eval-maintainers upsert`]);
+    });
+  });
+
+  test('a waiting delivery of a withdrawn finding is never sent, also from a state file saved earlier', () => {
+    withRepo((tmp) => {
+      const first = put(join(tmp, 'eval/reports/one/receipt.json'), failing({ audience_scopes: LEADS_ONLY }));
+      put(join(tmp, 'eval/reports/two/receipt.json'), receipt({ run_id: 'run-1', revision: 'rev-0002', audience_scopes: LEADS_ONLY }));
+      heldBack(() => {
+        command(tmp, 'analyze', '--study', 'eval/reports/one/receipt.json');
+        command(tmp, 'analyze', '--study', 'eval/reports/two/receipt.json');
+      });
+      const saved = stateOf(tmp);
+      expect(saved.outbox.map((o) => o.event_kind)).toEqual(['upsert', 'tombstone']);
+      expect(saved.toSnapshot().cancelled_outbox_ids).toEqual([]);
+      put(first, failing({ audience_scopes: MAINTAINERS_ONLY }));
+      const { out, sent } = deliveries(() => reconcile(tmp, '--reports-dir', 'nothing-here'));
+      expect(sent).toEqual([`${DEFAULT_SCOPE} gbrain-evals-leads tombstone`]);
+      expect(out.out.outbox_replayed).toBe(1);
+    });
+  });
+
+  test('every way to print or deliver a finding asks for its present readers first', () => {
+    const study = 'eval/reports/cat/receipt.json';
+    const other = 'eval/reports/other/receipt.json';
+    const ways: Array<[string, (tmp: string) => { text?: string }]> = [
+      ['analyze', (tmp) => command(tmp, 'analyze', '--study', other)],
+      ['nightly-reconcile', (tmp) => reconcile(tmp)],
+      ['nightly-reconcile of nothing', (tmp) => reconcile(tmp, '--reports-dir', 'nothing-here')],
+      ['the adapter', (tmp) => (analyze(tmp, other, stateOf(tmp)), {})],
+      ['the reconcile function', (tmp) => (reconcileNightlyMissingResults({ manifestPaths: [other], coordinator: stateOf(tmp), repoRoot: tmp }), {})],
+      ['weekly-synthesis', (tmp) => command(tmp, 'weekly-synthesis', '--audience', 'gbrain-evals-leads')],
+      ['the weekly function', (tmp) => ({ text: JSON.stringify(runWeeklyCrossSuiteSynthesis({
+        coordinator: stateOf(tmp), repoRoot: tmp, scope: DEFAULT_SCOPE, requiredCommonAudience: 'gbrain-evals-leads', auth: defaultAuthPolicy(),
+      }).recurring_mechanisms) })],
+    ];
+    const changes: Array<[string, (path: string) => void]> = [
+      ['maintainers only', (path) => void put(path, failing({ audience_scopes: MAINTAINERS_ONLY }))],
+      ['unknown label', (path) => void put(path, failing({ audience_scopes: ['nobody-knows-this'] }))],
+      ['no label', (path) => void put(path, failing())],
+      ['gone', (path) => rmSync(path)],
+      ['unreadable', (path) => void put(path, '{broken')],
+      ['another run there', (path) => void put(path, receipt({ run_id: 'run-9', audience_scopes: BOTH }))],
+    ];
+    const setUp = (tmp: string) => {
+      const path = put(join(tmp, study), failing({ audience_scopes: BOTH }));
+      put(join(tmp, other), receipt({ run_id: 'run-other' }));
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      heldBack(() => analyze(tmp, study, coordinator));
+      const peer = 'eval/reports/peer/receipt.json';
+      put(join(tmp, peer), failing({ run_id: 'run-peer', audience_scopes: BOTH }));
+      addAsPeer(tmp, peer, coordinator);
+      saveState(tmp, coordinator);
+      return path;
+    };
+    const reachedLeads = (tmp: string, way: (tmp: string) => { text?: string }) => {
+      const { out, sent } = deliveries(() => way(tmp));
+      return sent.some((s) => s.endsWith('gbrain-evals-leads upsert')) || Boolean(out.text?.includes('canonical_finding_id'));
+    };
+    for (const [name, way] of ways) {
+      expect([name, withRepo((tmp) => (setUp(tmp), reachedLeads(tmp, way)))]).toEqual([name, true]);
+      for (const [change, apply] of changes) {
+        expect([name, change, withRepo((tmp) => (apply(setUp(tmp)), reachedLeads(tmp, way)))]).toEqual([name, change, false]);
+      }
+    }
+  });
+
+  test('the off switch stops every command that reads results, before it reads or writes anything', () => {
+    withRepo((tmp) => {
+      const study = 'eval/reports/cat/receipt.json';
+      enqueue(tmp, put(join(tmp, study), failing({ audience_scopes: BOTH })));
+      command(tmp, 'analyze', '--study', study);
+      enqueue(tmp, put(join(tmp, 'eval/reports/two/receipt.json'), receipt({ run_id: 'run-2' })));
+      const files = () => readdirSync(home(tmp)).sort().map((f) => [f, readFileSync(join(home(tmp), f), 'utf8')]);
+      const before = files();
+      // Reading this one would stop with an error.
+      put(join(tmp, 'eval/reports/broken/receipt.json'), '{broken');
+      const trial = join(tmp, 'trial/state.json');
+      process.env.EVAL_FEATURE_FINDING_DISABLED = '1';
+      try {
+        for (const argv of [
+          ['nightly-reconcile'], ['nightly-reconcile', '--take-over-queue', '--state-file', trial], ['weekly-synthesis'],
+          ['analyze', '--study', study], ['analyze', '--study', 'eval/reports/broken/receipt.json', '--state-file', trial],
+        ]) {
+          const { out, sent } = deliveries(() => command(tmp, ...argv));
+          expect([argv[0], out.exit, JSON.parse(out.text), sent]).toEqual([argv[0], 0, {
+            switched_off: true, command: argv[0], reason: 'EVAL_FEATURE_FINDING_DISABLED=1: read no results, wrote nothing and left the queue as it is',
+          }, []]);
+        }
+      } finally {
+        process.env.EVAL_FEATURE_FINDING_DISABLED = '';
+      }
+      expect(files()).toEqual(before);
+      expect(existsSync(join(tmp, 'trial'))).toBe(false);
+      rmSync(join(tmp, 'eval/reports/broken'), { recursive: true });
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 2 } });
+    });
+  });
+
+  test('new and old results are told apart by when their run finished', () => {
+    withRepo((tmp) => {
+      const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+      const cases: Array<[string, Json, 'new' | 'old' | 'age_unknown']> = [
+        ['today', { finished_at: ago(0) }, 'new'],
+        ['six-days', { finished_at: ago(6) }, 'new'],
+        ['eight-days', { finished_at: ago(8) }, 'old'],
+        ['old', { finished_at: ago(100) }, 'old'],
+        // Neither the build nor the start time makes it new.
+        ['old-on-todays-build', { finished_at: ago(100), started_at: ago(100), gbrain_pin: 'b'.repeat(40) }, 'old'],
+        ['no-time', {}, 'age_unknown'],
+        ['only-started', { started_at: ago(0) }, 'age_unknown'],
+        ['not-a-time', { finished_at: 'today' }, 'age_unknown'],
+        ['no-time-zone', { finished_at: ago(0).replace('Z', '') }, 'age_unknown'],
+        ['tomorrow', { finished_at: ago(-1) }, 'age_unknown'],
+      ];
+      for (const [i, [name, times]] of cases.entries()) {
+        const path = put(join(tmp, 'eval/reports', name, 'receipt.json'), receipt({ run_id: `run-${i}`, ...times }));
+        if (i % 2 === 0) enqueue(tmp, path);
+      }
+      const { exit, out } = reconcile(tmp);
+      expect([exit, out.newly_reconciled]).toEqual([0, cases.length]);
+      const pathsOf = (age: string) => cases.filter(([, , a]) => a === age).map(([name]) => `eval/reports/${name}/receipt.json`).sort();
+      for (const age of ['new', 'old', 'age_unknown']) {
+        const listed = out.newly_reconciled_by_age[age];
+        expect([age, listed.count, [...listed.paths].sort()]).toEqual([age, pathsOf(age).length, pathsOf(age)]);
+        expect(out.results.filter((r: Json) => r.age === age).map((r: Json) => r.path).sort()).toEqual(pathsOf(age));
+      }
+      // A result an earlier run used is never new again, not even when a newer adapter analyzes it once more.
+      const none = Array(3).fill({ count: 0, paths: [] });
+      for (let run = 0; run < 7; run++) {
+        const again = reconcile(tmp).out;
+        expect([Object.values(again.newly_reconciled_by_age), again.results.filter((r: Json) => 'age' in r)]).toEqual([none, []]);
+      }
+      const state = stateOf(tmp);
+      for (const c of state.claims.values()) if (c.active_generation) c.active_generation = c.active_generation.replace(/\d+$/, '0');
+      state.saveToFile(join(home(tmp), 'state.json'));
+      const newer = reconcile(tmp).out;
+      expect([newer.newly_reconciled, newer.newly_reconciled_by_age.new.count]).toEqual([cases.length, 0]);
+      expect(newer.newly_reconciled_by_age.old.count).toBe(pathsOf('new').length + pathsOf('old').length);
+    });
+    // One that analyze used is not new to reconcile either.
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', finished_at: new Date().toISOString() }));
+      command(tmp, 'analyze', '--study', 'eval/reports/cat/receipt.json');
+      expect(reconcile(tmp).out.newly_reconciled_by_age.new.count).toBe(0);
+    });
+  });
+
+  test('a receipt is clean only when its own counts agree with its different rows', () => {
+    const rows = (...ids: Array<string | Json>) => ({ rows: ids.map((id) => ({ ...(typeof id === 'string' ? { id } : id), pass: true })) });
+    const counts = (n_total: unknown, n_scored: unknown, data: Json, over: Json = {}) => ({ n_total, n_scored, data, ...over });
+    const cases: Array<[string, Json, string | null]> = [
+      ['agrees', counts(2, 2, rows('a', 'b'), { completion_rate: 1, accounting: { planned: 2, scored: 2, errors: 0 } }), null],
+      ['one name in two variants', counts(2, 2, rows({ scenario: 'S1', seed: 1 }, { scenario: 'S1', seed: 2 })), null],
+      ['nothing scored', counts(1, 0, rows('a')), 'n_scored is 0 and the different rows say 1'],
+      ['one row twice', counts(2, 1, rows('a', 'a')), '2 rows are only 1 different trials'],
+      ['one row twice, counted twice', counts(2, 2, rows('a', 'a')), '2 rows are only 1 different trials'],
+      ['one row twice, with another time', counts(2, 2, rows({ id: 'a', latency_ms: 1 }, { id: 'a', latency_ms: 2 })), '2 rows are only 1 different trials'],
+      ['more rows than trials', counts(1, 1, rows('a', 'b')), 'n_total is 1 and the different rows say 2'],
+      ['more trials than rows', counts(3, 2, rows('a', 'b')), 'n_total is 3 and the different rows say 2'],
+      ['one trial under two names', counts(2, 2, rows({ id: 'first', probe_id: 'a' }, { id: 'second', probe_id: 'A ' })), '2 rows are only 1 different trials'],
+      ['one trial under two kinds of name', counts(2, 2, rows({ id: 'a' }, { probe_id: 'a' })), '2 rows are only 1 different trials'],
+      ['no rows', counts(0, 0, { rows: [] }), 'the receipt lists no rows'],
+      ['no counts', counts(undefined, undefined, rows('a')), 'n_total is missing'],
+      ['no scored count', counts(1, undefined, rows('a')), 'n_scored is missing'],
+      ['a count that is no number', counts('1', 1, rows('a')), 'n_total is not a number'],
+      ['another completion rate', counts(1, 1, rows('a'), { completion_rate: 0.5 }), 'completion_rate is 0.5'],
+      ['another accounting', counts(1, 1, rows('a'), { accounting: { planned: 2, scored: 1, errors: 0 } }), 'accounting.planned is 2'],
+      ['counted errors', counts(1, 1, rows('a'), { accounting: { planned: 1, scored: 1, errors: 1 } }), 'accounting.errors is 1'],
+    ];
+    for (const [name, over, reason] of cases) {
+      withRepo((tmp) => {
+        put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', ...over }));
+        const [result] = reconcile(tmp).out.results;
+        expect([name, result.status]).toEqual([name, reason === null ? CLEAN : UNKNOWN]);
+        if (reason !== null) expect(result.why.join('\n')).toContain(`run_counts: ${reason}`);
+      });
+    }
+  });
+
+  test('a night or week is clean only when its own counts agree with its different rows', () => {
+    const suite = (over: Json = {}): Json => ({ id: 'writers', items: 2, readers: [null], k: 1, status: 'ran', ...over });
+    const cases: Array<[string, Json, Json[], string | null]> = [
+      ['agrees', suite(), [outcome('1'), outcome('2')], null],
+      ['each item once in two variants', suite(), ['x:1', 'x:2', 'y:1', 'y:2'].map((i) => outcome(i)), null],
+      ['one variant is short', suite(), ['x:1', 'x:2', 'y:1'].map((i) => outcome(i)), 'nightly_counts: a suite has 2 items and 3 different rows'],
+      ['more rows than items', suite(), ['1', '2', '3'].map((i) => outcome(i)), 'nightly_counts: a suite has 2 items and 3 different rows'],
+      ['one item under a number and a text', suite(), [outcome('1'), { ...outcome('1'), item: 1 }], 'missing_evidence: 1/2'],
+      ['a suite nobody listed', suite(), [outcome('1'), outcome('2'), outcome('1', { suite: 'other' })], 'nightly_counts: 1 rows are from a suite the night does not list'],
+      ['no suites', { suites: undefined }, [outcome('1')], 'nightly_counts: the night lists no suites'],
+      ['an empty list of suites', { suites: [] }, [outcome('1')], 'nightly_counts: the night lists no suites'],
+      ['no item count', suite({ items: undefined }), [outcome('1')], 'nightly_counts: the night does not say how many items'],
+    ];
+    for (const [name, planned, rows, reason] of cases) {
+      withRepo((tmp) => {
+        put(join(tmp, 'eval/reports/n/night.json'), night('suites' in planned ? planned : { suites: [planned] }));
+        put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines(rows));
+        const [result] = reconcile(tmp).out.results;
+        expect([name, result.status]).toEqual([name, reason === null ? CLEAN : UNKNOWN]);
+        if (reason !== null) expect(result.why.join('\n')).toContain(reason);
+      });
+    }
+    const answer = { answer_id: 'a', question_id: 'q', reader: 'r', system: 'gbrain', outcome: 'scored', stop_reason: 'submitted' };
+    for (const [answers, harness_failures, expected] of [[[answer], 0, CLEAN], [[answer, answer], 0, UNKNOWN], [[answer], 1, UNKNOWN]] as const) {
+      withRepo((tmp) => {
+        const files = { 'cells/c/answers.ndjson': lines([...answers]), 'cells/c/judgments.ndjson': lines([{ answer_id: 'a', view: 'gating', judge_replicate: 0, outcome: 'scored', score: 1 }]) };
+        for (const [file, text] of Object.entries(files)) put(join(tmp, 'eval/reports/w', file), text);
+        put(join(tmp, 'eval/reports/w/settled.json'), {
+          schema: 'gbrain-evals/weekly-line-settled/v1', run_id: 'wl-1', week: '2026-W52', no_point: null, gbrain: { release: '0.60', commit: '1234567' },
+          worlds: ['w'], steps: { cells: 1, rereads: 0, judgments: 1, harness_failures }, records: Object.entries(files).map(([file, text]) => ({ file, sha256: sha(text) })),
+        });
+        expect(reconcile(tmp).statuses).toEqual([expected]);
+      });
+    }
   });
 });

@@ -9,7 +9,8 @@
  *       disables consumer dispatch while preserving all pending outbox references untouched;
  *       removing the flag automatically re-enables dispatch and replays pending outbox records.
  *   - EVAL_FEATURE_FINDING_DISABLED=1:
- *       disables post-result enqueue completely while leaving the eval runner untouched.
+ *       disables post-result enqueue completely while leaving the eval runner untouched, and stops the analyze,
+ *       nightly-reconcile and weekly-synthesis commands before they read or write anything.
  */
 
 import { execFileSync } from 'node:child_process';
@@ -88,6 +89,8 @@ export interface AdapterAnalyzeResult {
   envelope?: TriggerEnvelope;
   record?: RunDiscoveryRecord;
   metrics?: LifecycleMetrics;
+  /** Who may read record and metrics; nobody when the result does not say. */
+  audiences?: readonly string[];
   pin_verification: CanonicalPinVerification;
   schema_checks: {
     envelope_valid: boolean;
@@ -190,6 +193,8 @@ export interface ParsedStudyArtifact {
   stopped_or_censored: boolean;
   /** Why the run as a whole cannot count as clean, whatever its trials say. */
   run_gaps: string[];
+  /** When the result says the run finished, or null when it does not. */
+  finished_at: string | null;
   /** Who may read findings from this result, or null when the result does not say. */
   audiences: readonly string[] | null;
   /** The result names its own audiences, which a caller cannot widen. */
@@ -207,6 +212,9 @@ export interface ParsedStudyArtifact {
 
 const isResultFileName = (name: string): boolean => /(?:receipt|receipt-public)\.json$|^night\.json$|^settled\.json$/.test(name);
 const publicCopyOf = (path: string): string | null => (path.endsWith('receipt-public.json') ? path.replace(/receipt-public\.json$/, 'receipt.json') : null);
+
+/** The raw receipt of a public copy, or the public copy of a raw receipt. */
+const siblingOf = (path: string): string | null => publicCopyOf(path) ?? (path.endsWith('receipt.json') ? path.replace(/receipt\.json$/, 'receipt-public.json') : null);
 
 const COMPLETED_STOP_REASONS: ReadonlySet<string> = new Set([
   'submitted',
@@ -361,9 +369,10 @@ function extractInspectableReceiptRows(data: unknown): Array<Record<string, unkn
   return null;
 }
 
+const nightlyRun = (suite: unknown, reader: unknown, trial: unknown) => JSON.stringify([suite, reader ?? '', trial ?? 1].map(String));
+
 function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTrial[] {
   const trials: GBrainLifecycleTrial[] = [];
-  const runOf = (suite: string, reader: unknown, trial: unknown) => JSON.stringify([suite, reader ?? '', trial ?? 1]);
   const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
   const seen = new Map<string, number>();
   // As nightly/outcome.ts readOutcomes() does, the last row for a key wins, so a resumed trial counts once.
@@ -371,11 +380,11 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
   const onCorrupt = (idx: number) => void trials.push(unseenTrial(`nightly-corrupt-${idx}`, `nightly-corrupt-${idx}`, 'parse_error'));
   for (const { row, idx } of rows.flatMap((r) => parseRowLines(r.text, onCorrupt))) {
     const item = row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`;
-    latest.set(JSON.stringify([row.suite ?? row.task_id ?? `suite-${idx}`, item, row.reader ?? '', row.trial ?? 1]), { row, idx });
+    latest.set(`${nightlyRun(row.suite ?? row.task_id ?? `suite-${idx}`, row.reader, row.trial)} ${String(item).trim()}`, { row, idx });
   }
   for (const { row, idx } of latest.values()) {
     const suite = String(row.suite ?? row.task_id ?? `suite-${idx}`);
-    for (const key of [suite, runOf(suite, row.reader, row.trial)]) seen.set(key, (seen.get(key) ?? 0) + 1);
+    for (const key of [suite, nightlyRun(suite, row.reader, row.trial)]) seen.set(key, (seen.get(key) ?? 0) + 1);
     const skipped = Boolean(row.skipped) || row.status === 'skipped' || row.outcome === 'skipped';
     const harness = Boolean(row.harness) || TRUNCATED_FINISH_REASONS.has(String(row.finish_reason));
     const rawStop = typeof row.stop === 'string' && row.stop.trim().length > 0 ? row.stop.trim() : null;
@@ -406,7 +415,7 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
     const items = typeof s.items === 'number' && s.items > 0 ? s.items : 1;
     // A night that does not record its readers and trials can only be held to its item count.
     const planned = Array.isArray(s.readers) && s.readers.length > 0 && typeof s.k === 'number'
-      ? s.readers.flatMap((reader) => Array.from({ length: s.k as number }, (_, t) => runOf(suite, reader, t + 1)))
+      ? s.readers.flatMap((reader) => Array.from({ length: s.k as number }, (_, t) => nightlyRun(suite, reader, t + 1)))
       : [suite];
     for (const key of planned) {
       for (let i = seen.get(key) ?? 0; i < items; i++) trials.push(unseenTrial(`${key}#${i}`, `${suite}-item-${i}`, stop));
@@ -420,6 +429,34 @@ function nightlyRowsNameTheirSuite({ json, rows }: TerminalArtifact): boolean {
   const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
   const versions = new Map(suites.map((s) => [s.id, s.digest]));
   return rows.flatMap((r) => parseRowLines(r.text, () => {})).every(({ row }) => (versions.get(row.suite) ?? row.suite_digest) === row.suite_digest);
+}
+
+/**
+ * Where a night's own item counts disagree with its different rows. A suite may run each item in several variants, named
+ * variant:item, but then in each variant the same number of times. Missing rows are counted as missing evidence instead.
+ */
+function nightlyCountGaps({ json, rows }: TerminalArtifact): string[] {
+  const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
+  if (suites.length === 0) return ['nightly_counts: the night lists no suites, so nothing says what should have run'];
+  const itemsOf = new Map<string, Set<string>>();
+  const suiteOf = new Map<string, string>();
+  for (const { row, idx } of rows.flatMap((r) => parseRowLines(r.text, () => {}))) {
+    const suite = String(row.suite ?? row.task_id ?? `suite-${idx}`);
+    const run = nightlyRun(suite, row.reader, row.trial);
+    suiteOf.set(run, suite);
+    itemsOf.set(run, (itemsOf.get(run) ?? new Set()).add(String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`).trim()));
+  }
+  const gaps: string[] = [];
+  for (const [run, items] of itemsOf) {
+    const suite = suites.find((s) => String(s.id) === suiteOf.get(run));
+    const variants = new Map<string, number>();
+    for (const item of items) variants.set(item.slice(item.indexOf(':') + 1), (variants.get(item.slice(item.indexOf(':') + 1)) ?? 0) + 1);
+    const evenly = variants.size === suite?.items && new Set(variants.values()).size === 1;
+    if (!suite) gaps.push(`nightly_counts: ${items.size} rows are from a suite the night does not list`);
+    else if (typeof suite.items !== 'number') gaps.push(`nightly_counts: the night does not say how many items a suite with ${items.size} different rows has`);
+    else if (items.size > suite.items && !evenly) gaps.push(`nightly_counts: a suite has ${suite.items} items and ${items.size} different rows`);
+  }
+  return [...new Set(gaps)];
 }
 
 function parseWeeklyTrials({ json, rows, stopped_or_censored }: TerminalArtifact): GBrainLifecycleTrial[] {
@@ -486,6 +523,77 @@ function weeklyRecordsIntact({ json, rows }: TerminalArtifact): boolean {
   return rows.length > 0 && settled.size === rows.length && rows.every((r) => settled.get(r.file) === sha256Hex(r.text));
 }
 
+/** What a week's marker and answers say about their own completeness. */
+function weeklyCountGaps({ json, rows }: TerminalArtifact): string[] {
+  const failures = (json.steps as { harness_failures?: unknown } | null | undefined)?.harness_failures;
+  const gaps = failures === undefined || failures === 0 ? [] : [`weekly_counts: ${shown(failures)} steps ended in a harness failure`];
+  for (const { file, text } of rows.filter((r) => r.file.endsWith('/answers.ndjson'))) {
+    const ids = parseRowLines(text, () => {}).filter(({ row }) => row.answer_id !== undefined && !(Number(row.replicate) > 0)).map(({ row }) => String(row.answer_id));
+    if (new Set(ids).size < ids.length) gaps.push(`weekly_counts: ${file} has ${ids.length} answers and only ${new Set(ids).size} different ones`);
+  }
+  return gaps;
+}
+
+const shown = (count: unknown) => (count === undefined ? 'missing' : typeof count === 'number' ? String(count) : 'not a number');
+
+const ROW_NAMES = ['id', 'probe_id', 'trial_id', 'item_id', 'case_id'];
+/** Fields that make two rows with one name different trials. A field outside this list never does, so doubt is not clean. */
+const ROW_VARIANTS = [
+  'arm', 'system', 'model', 'reader', 'variant', 'surface', 'family', 'kind', 'candidate', 'config', 'suite', 'category',
+  'task', 'task_id', 'scenario', 'template', 'origin', 'seed', 'trial', 'replicate', 'repeat', 'run',
+];
+
+/** Gives each row the number of the trial it is about. Rows that share any name, in the same variant, are one trial. */
+function trialNumbers(rows: ReadonlyArray<Record<string, unknown>>): number[] {
+  const text = (v: unknown) => String(v).trim().toLowerCase();
+  const group = rows.map((_, i) => i);
+  const root = (i: number): number => (group[i] === i ? i : (group[i] = root(group[i]!)));
+  const first = new Map<string, number>();
+  for (const [i, row] of rows.entries()) {
+    const variant = ROW_VARIANTS.map((k) => (row[k] === undefined ? null : text(row[k])));
+    const named = ROW_NAMES.filter((k) => row[k] !== undefined && row[k] !== null).map((k) => text(row[k]));
+    // Without a name, a row is told apart by all it says.
+    for (const name of named.length > 0 ? named : row.scenario === undefined ? [JSON.stringify(row)] : ['']) {
+      const key = JSON.stringify([name, variant]);
+      if (first.has(key)) group[root(i)] = root(first.get(key)!);
+      else first.set(key, i);
+    }
+  }
+  return group.map((_, i) => root(i));
+}
+
+/** Where a receipt's own counts disagree with its different rows. It must give both counts: without them nothing says its rows are all there. */
+function receiptCountGaps(json: Record<string, unknown>, trials: readonly GBrainLifecycleTrial[]): string[] {
+  const rows = extractInspectableReceiptRows(json.data);
+  if (!rows) return ['run_counts: the receipt lists no rows'];
+  const numbers = trialNumbers(rows);
+  const about = (keep: (t: GBrainLifecycleTrial) => boolean) => new Set(numbers.filter((_, i) => keep(trials[i]!))).size;
+  const all = about(() => true);
+  const isGbrain = (t: GBrainLifecycleTrial) => t.arm.includes('gbrain');
+  // A receipt that compares systems may count every row, or only gbrain's.
+  const counted = [() => true, ...(rows.some((_, i) => isGbrain(trials[i]!)) ? [isGbrain] : [])].map((keep) => ({
+    total: about(keep), scored: about((t) => keep(t) && t.trace_present),
+  }));
+  const wanted = counted.find((c) => c.total === json.n_total) ?? counted[0]!;
+  const gaps: string[] = [];
+  if (all < rows.length) gaps.push(`run_counts: ${rows.length} rows are only ${all} different trials`);
+  const check = (name: string, given: unknown, rowsSay: number) => {
+    if (given === rowsSay) return;
+    gaps.push(`run_counts: ${name} is ${shown(given)} and the different rows say ${rowsSay}`);
+  };
+  check('n_total', json.n_total, wanted.total);
+  check('n_scored', json.n_scored, wanted.scored);
+  const accounting = (json.accounting ?? {}) as Record<string, unknown>;
+  if (accounting.planned !== undefined) check('accounting.planned', accounting.planned, wanted.total);
+  if (accounting.scored !== undefined) check('accounting.scored', accounting.scored, wanted.scored);
+  if (accounting.errors !== undefined && accounting.errors !== 0) gaps.push(`run_counts: accounting.errors is ${shown(accounting.errors)}`);
+  const rate = wanted.scored / wanted.total;
+  if (json.completion_rate !== undefined && !(Math.abs(Number(json.completion_rate) - rate) < 0.001)) {
+    gaps.push(`run_counts: completion_rate is ${shown(json.completion_rate)} and the different rows say ${Number(rate.toFixed(4))}`);
+  }
+  return gaps;
+}
+
 function parseReceiptTrials({ json, stopped_or_censored }: TerminalArtifact, relPath: string): GBrainLifecycleTrial[] {
   const count = (v: unknown) => (typeof v === 'number' ? v : 0);
   const nTotal = count(json.n_total);
@@ -544,6 +652,7 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
     affected_pins: [pin],
     stopped_or_censored: artifact.stopped_or_censored || stopped,
     run_gaps,
+    finished_at: typeof json.finished_at === 'string' ? json.finished_at : null,
     trials,
     study_kind,
   });
@@ -553,11 +662,13 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
     const nothingRan = suites.length > 0 && suites.every((s) => s.status === 'skipped' || s.status === 'not_built');
     const gaps = json.exit === null ? [] : [`nightly_exit: the night ended with ${String(json.exit)}`];
     if (!nightlyRowsNameTheirSuite(artifact)) gaps.push('nightly_suite_version: a row does not name the version of the suite this night ran');
+    gaps.push(...nightlyCountGaps(artifact));
     return parsed('nightly_manifest', trials, `${String(json.version ?? 'unknown')}@${String(json.sha ?? 'unknown').slice(0, 12)}`, gaps, nothingRan);
   }
   if (artifact.artifact_kind === 'weekly_settled') {
     const gbrain = json.gbrain as { release?: string; version?: string; commit?: string } | null | undefined;
     const gaps = weeklyRecordsIntact(artifact) ? [] : ['weekly_records: the answer and judgment files are not exactly the ones the week settled'];
+    gaps.push(...weeklyCountGaps(artifact));
     const pin = `${gbrain?.release ?? gbrain?.version ?? 'unknown'}@${String(gbrain?.commit ?? 'unknown').slice(0, 12)}`;
     return parsed('weekly_settled', parseWeeklyTrials(artifact), pin, gaps);
   }
@@ -572,6 +683,7 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
   if (Array.isArray(json.errors) ? json.errors.length > 0 : Boolean(json.errors)) gaps.push('run_errors: the receipt lists errors');
   const listed = (json.data as { findings?: unknown } | null | undefined)?.findings;
   if (Array.isArray(listed) && listed.length > 0) gaps.push(`run_findings: the receipt lists ${listed.length} of its own`);
+  gaps.push(...receiptCountGaps(json, trials));
   return parsed('ws0_receipt', trials, pin, gaps);
 }
 
@@ -684,6 +796,7 @@ export function parseRepoStudyArtifact(
       affected_pins: [pin],
       stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
       run_gaps: [],
+      finished_at: null,
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -768,6 +881,7 @@ export function parseRepoStudyArtifact(
       affected_pins: [pin],
       stopped_or_censored: false,
       run_gaps: [],
+      finished_at: null,
       trials,
       study_kind: 'locomo_date_repack',
     };
@@ -792,6 +906,7 @@ export function parseRepoStudyArtifact(
       affected_pins: [String(doc.status ?? 'stopped_stage0a')],
       stopped_or_censored: true,
       run_gaps: [],
+      finished_at: null,
       trials: [],
       study_kind: 'early_stop_stage0a',
     };
@@ -820,6 +935,7 @@ export function parseRepoStudyArtifact(
       affected_pins: ['report-summary-only'],
       stopped_or_censored: false,
       run_gaps: [],
+      finished_at: null,
       trials: [],
       study_kind: 'generic_report',
     };
@@ -838,6 +954,9 @@ export function runAdapterOnStudy(options: {
   studyPath: string;
   /** The study already read by the caller, so its files are not read a second time. */
   parsed?: ParsedStudyArtifact;
+  /** Folder parsed was read from, when it is outside the repository. */
+  parsedRoot?: string;
+  read?: ResultsRead;
   coordinator: GBrainFeatureFindingCoordinator;
   repoRoot?: string;
   scope?: string;
@@ -880,7 +999,11 @@ export function runAdapterOnStudy(options: {
   }
 
   const parsed = options.parsed ?? parseRepoStudyArtifact(options.studyPath, repoRoot);
-  const audiences = parsed.audience_labelled ? parsed.audiences : (options.audiences ?? parsed.audiences);
+  const labelled = parsed.audience_labelled ? parsed.audiences : (options.audiences ?? parsed.audiences);
+  // Later runs cannot look up who may read a result outside the repository, so it is for maintainers at most.
+  const outside = options.parsedRoot !== undefined && realpathSync(options.parsedRoot) !== realpathSync(repoRoot);
+  const forNobody = outside && labelled !== null && mayRead(labelled, MAINTAINERS).length === 0;
+  const audiences = labelled === null || forNobody ? null : outside ? mayRead(labelled, MAINTAINERS) : labelled;
   const verdictDigest = parsed.verdict_digest;
 
   const envelope: TriggerEnvelope = {
@@ -995,6 +1118,7 @@ export function runAdapterOnStudy(options: {
       envelope,
       record: analysis.record,
       metrics: analysis.metrics,
+      audiences: audiences ?? [],
       pin_verification: pinVerification,
       schema_checks: {
         envelope_valid: envCheck.valid,
@@ -1018,6 +1142,7 @@ export function runAdapterOnStudy(options: {
   if (withheld) {
     options.coordinator.recordLocalGap({ claim_key: claimRes.claim_key!, scope, reason: 'findings_withheld:audience_unknown', at_utc: nowUtc });
   }
+  narrowToCurrentReaders({ coordinator: options.coordinator, repoRoot, scope, audiences: options.audiences, auth, nowUtc, read: options.read });
   const commitRes = options.coordinator.commitAnalysis({
     claim_key: claimRes.claim_key!,
     analysis_generation: generation,
@@ -1057,6 +1182,7 @@ export function runAdapterOnStudy(options: {
     envelope,
     record: analysis.record,
     metrics: analysis.metrics,
+    audiences: audiences ?? [],
     pin_verification: pinVerification,
     schema_checks: {
       envelope_valid: envCheck.valid,
@@ -1072,9 +1198,37 @@ export function runAdapterOnStudy(options: {
   };
 }
 
+/** The results a run has read, kept by file and by run, so one file's label never stands in for another's. */
+export class ResultsRead {
+  private readonly byFile = new Map<string, ParsedStudyArtifact>();
+  private readonly labelled = new Map<string, ParsedStudyArtifact[]>();
+
+  add(root: string, parsed: ParsedStudyArtifact): ParsedStudyArtifact {
+    this.byFile.set(join(realpathSync(root), parsed.safe_source_pointers[0]!), parsed);
+    if (parsed.audience_labelled) {
+      // A name taken from a folder says nothing about a file in another one, so only equal bytes make those the same run.
+      const keys = [`digest:${parsed.manifest_digest}`, ...(parsed.named_by_path ? [] : [`run:${parsed.run_id}`])];
+      for (const key of keys) this.labelled.set(key, [...(this.labelled.get(key) ?? []), parsed]);
+    }
+    return parsed;
+  }
+
+  at(root: string, pointer: string): ParsedStudyArtifact {
+    return this.byFile.get(join(realpathSync(root), pointer)) ?? this.add(root, parseRepoStudyArtifact(pointer, root));
+  }
+
+  labelledCopies(runId: string, manifestDigest: string | undefined): readonly ParsedStudyArtifact[] {
+    return [...(this.labelled.get(`run:${runId}`) ?? []), ...(this.labelled.get(`digest:${manifestDigest}`) ?? [])];
+  }
+}
+
+const MAINTAINERS: readonly string[] = [DEFAULT_AUDIENCES[0]];
+const mayRead = (readers: readonly string[], limit: readonly string[]) => readers.filter((a) => limit.includes(a));
+
 /**
- * Narrows every finding on file to who may read its source now, before anything pending is delivered. The source is read
- * again even when this run did not scan it or its bytes changed. One that cannot be read is for maintainers at most.
+ * Narrows every finding on file, from any suite, to who may read its source now. The source is read again even when this
+ * run did not scan it. Only a file of the finding's own run in this repository can keep it readable beyond maintainers:
+ * a source that is gone, unreadable, outside the repository or replaced by another run leaves maintainers at most.
  */
 export function narrowToCurrentReaders(options: {
   coordinator: GBrainFeatureFindingCoordinator;
@@ -1083,30 +1237,34 @@ export function narrowToCurrentReaders(options: {
   audiences?: readonly string[];
   auth: AuthPolicy;
   nowUtc?: string;
-  /** Results this run already read. */
-  read?: readonly ParsedStudyArtifact[];
+  read?: ResultsRead;
 }): void {
-  const known = new Map((options.read ?? []).map((p) => [p.safe_source_pointers[0]!, p]));
-  const realRoot = realpathSync(options.repoRoot);
-  const readersOf = (pointers: readonly string[]): readonly string[] => {
-    const pointer = pointers[0]!;
+  const { coordinator, repoRoot } = options;
+  const read = options.read ?? new ResultsRead();
+  const realRoot = realpathSync(repoRoot);
+  const readersAtSource = (c: FindingContribution, manifestDigest: string | undefined): readonly string[] => {
     try {
-      const p = known.get(pointer) ?? parseRepoStudyArtifact(pointer, options.repoRoot);
-      known.set(pointer, p);
+      const p = read.at(repoRoot, c.safe_source_pointers[0]!);
+      const sameRun = p.manifest_digest === manifestDigest || (p.run_id === c.run_id && !p.named_by_path);
       // A label decides alone, even when another file of the study is gone. A label nobody knows is for no one.
-      if (p.audience_labelled) return p.audiences ?? [];
+      if (p.audience_labelled) return mayRead(p.audiences ?? [], sameRun ? DEFAULT_AUDIENCES : MAINTAINERS);
+      if (!sameRun) return MAINTAINERS;
       // A study is published only while all its files are, not just the report that names it.
-      const others = pointers.filter((path) => !p.safe_source_pointers.includes(path)).map((path) => ({ path, bytes: readFileSync(join(realRoot, path)) }));
-      if (others.length > 0 && !committedAsIs(realRoot, others)) return [DEFAULT_AUDIENCES[0]];
+      const others = c.safe_source_pointers.filter((path) => !p.safe_source_pointers.includes(path)).map((path) => ({ path, bytes: readFileSync(join(realRoot, path)) }));
+      if (others.length > 0 && !committedAsIs(realRoot, others)) return MAINTAINERS;
       // A queued result without a label was recorded for maintainers, wherever it is.
-      return options.audiences ?? p.audiences ?? [DEFAULT_AUDIENCES[0]];
+      return (c.suite === GBRAIN_EVALS_SUITE ? options.audiences : undefined) ?? p.audiences ?? MAINTAINERS;
     } catch {
-      return [DEFAULT_AUDIENCES[0]];
+      return MAINTAINERS;
     }
   };
-  options.coordinator.narrowAudiences(
+  coordinator.narrowAudiences(
     options.scope,
-    (c) => (c.suite === GBRAIN_EVALS_SUITE ? readersOf(c.safe_source_pointers) : c.audience_scopes),
+    (c) => {
+      const manifestDigest = coordinator.claims.get(buildClaimKey(c.scope, c.suite, c.run_id, c.authoritative_revision))?.manifest_digest;
+      const atSource = readersAtSource(c, manifestDigest);
+      return read.labelledCopies(c.run_id, manifestDigest).reduce((readers, copy) => mayRead(readers, copy.audiences ?? []), atSource);
+    },
     options.auth,
     isoUtcNow(options.nowUtc),
   );
@@ -1210,6 +1368,80 @@ export function commitQueueDrain(
   });
 }
 
+/**
+ * What other scopes and suites hold, from the claims and queue entries that name them. A result one of them holds is
+ * theirs even after it was rewritten or moved, so no other scope may analyze it, print it or deliver from it.
+ */
+export class HeldByOthers {
+  private readonly digests = new Set<string>();
+  private readonly runs = new Set<string>();
+  private readonly paths = new Set<string>();
+  private readonly realRoot: string;
+
+  constructor(private readonly scope: string, private readonly repoRoot: string) {
+    this.realRoot = realpathSync(repoRoot);
+  }
+
+  private hold({ run_id, evidence_digest, manifest_digest }: Pick<TriggerEnvelope, 'run_id' | 'evidence_digest' | 'manifest_digest'>): void {
+    this.digests.add(evidence_digest).add(manifest_digest);
+    this.runs.add(run_id);
+  }
+
+  addClaims(claims: Iterable<ClaimRecord>): void {
+    for (const c of claims) if (c.scope !== this.scope || c.suite !== GBRAIN_EVALS_SUITE) this.hold(c);
+  }
+
+  addEntry(entry: PendingQueueEntry, local: boolean): void {
+    if (local) this.paths.add(resolve(this.realRoot, entry.study_rel_path));
+    this.hold(entry.envelope);
+  }
+
+  addQueue(queueFile: string): void {
+    for (const line of readQueueLines(queueFile)) {
+      const entry = parseQueueLine(line);
+      if (!entry || (entry.envelope.scope === this.scope && entry.envelope.suite === GBRAIN_EVALS_SUITE)) continue;
+      this.addEntry(entry, queuedHere(entry, queueFile, this.repoRoot));
+    }
+  }
+
+  /** Whether they hold the file at a path in this repository, or its raw receipt or public copy. */
+  holdsPath(abs: string): boolean {
+    const own = [resolve(this.realRoot, relative(resolve(this.repoRoot), abs)), ...(existsSync(abs) ? [realpathSync(abs)] : [])];
+    return own.some((path) => [path, siblingOf(path)].some((a) => a !== null && this.paths.has(a)));
+  }
+
+  holdsResult(p: ParsedStudyArtifact): boolean {
+    return this.runs.has(p.run_id) || this.digests.has(p.evidence_digest) || this.digests.has(p.manifest_digest);
+  }
+
+  /** The same for a study in this repository, read here: whether they hold it, any of its files, or its raw receipt or public copy. */
+  holdsStudy(studyPath: string): boolean {
+    const abs = resolve(this.repoRoot, studyPath);
+    if (this.holdsPath(abs) || !existsSync(abs)) return this.holdsPath(abs);
+    const parsed = parseRepoStudyArtifact(studyPath, this.repoRoot);
+    if (this.holdsResult(parsed) || parsed.safe_source_pointers.some((path) => this.holdsPath(join(this.realRoot, path)))) return true;
+    const sibling = siblingOf(abs);
+    return sibling !== null && existsSync(sibling) && this.holdsResult(parseRepoStudyArtifact(relative(resolve(this.repoRoot), sibling), this.repoRoot));
+  }
+}
+
+/** An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder. */
+const queuedHere = (entry: PendingQueueEntry, queueFile: string, repoRoot: string): boolean =>
+  entry.checkout ? entry.checkout === checkoutId(repoRoot) : resolve(queueFile) === pendingQueueFile(repoRoot, '');
+
+/** A result is new for as long as its queue entry would wait for it. */
+const NEW_RESULT_DAYS = 7;
+type ResultAge = 'new' | 'old' | 'age_unknown';
+
+/** Recent or not by when the run says it finished. Without a full time in its time zone, or with one still to come, unknown. */
+export function resultAge(finishedAt: string | null, nowUtc: string): ResultAge {
+  if (finishedAt === null || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/.test(finishedAt)) return 'age_unknown';
+  const hours = (Date.parse(nowUtc) - Date.parse(finishedAt)) / 3_600_000;
+  // Two machines' clocks may differ a little.
+  if (!Number.isFinite(hours) || hours < -1) return 'age_unknown';
+  return hours <= NEW_RESULT_DAYS * 24 ? 'new' : 'old';
+}
+
 interface QueuedResult {
   entry: PendingQueueEntry;
   /** Queued by this checkout, so study_rel_path is a path in it. */
@@ -1221,6 +1453,8 @@ interface QueuedResult {
 interface ScannedResult {
   path: string;
   abs: string;
+  /** Folder path is relative to. */
+  root: string;
   parsed: ParsedStudyArtifact;
 }
 
@@ -1244,6 +1478,8 @@ export function reconcileNightlyMissingResults(options: {
   canonicalDir?: string;
   allowOfflinePinFallback?: boolean;
   queueFile?: string;
+  /** What other scopes and suites hold according to records other than coordinator and queueFile. */
+  others?: HeldByOthers;
   deferQueueCommit?: boolean;
 }): {
   scanned: number;
@@ -1255,7 +1491,12 @@ export function reconcileNightlyMissingResults(options: {
   outbox_replayed: number;
   drained_entries: DrainedQueueKey[];
   /** why says what kept a result from counting as clean. */
-  results: Array<{ path: string; status: string; claim_key?: string; why?: string[] }>;
+  results: Array<{ path: string; status: string; claim_key?: string; why?: string[]; age?: ResultAge; finished_at?: string }>;
+  /**
+   * The newly reconciled results. New means that the run finished in the last days and that no earlier reconcile or
+   * analyze used the result. One analyzed again, such as by a newer adapter, is old.
+   */
+  newly_reconciled_by_age: Record<ResultAge, { count: number; paths: string[] }>;
 } {
   const repoRoot = resolve(options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
   const scanRoot = resolve(options.scanRoot ?? repoRoot);
@@ -1271,7 +1512,8 @@ export function reconcileNightlyMissingResults(options: {
     queued_for_other_scopes: 0,
     outbox_replayed: 0,
     drained_entries: [] as DrainedQueueKey[],
-    results: [] as Array<{ path: string; status: string; claim_key?: string; why?: string[] }>,
+    results: [] as Array<{ path: string; status: string; claim_key?: string; why?: string[]; age?: ResultAge; finished_at?: string }>,
+    newly_reconciled_by_age: { new: { count: 0, paths: [] }, old: { count: 0, paths: [] }, age_unknown: { count: 0, paths: [] } } as Record<ResultAge, { count: number; paths: string[] }>,
   };
   const report = (path: string, status: string, claim_key?: string) => void out.results.push({ path, status, ...(claim_key ? { claim_key } : {}) });
   const fail = (path: string, status: string, claim_key?: string) => {
@@ -1291,11 +1533,10 @@ export function reconcileNightlyMissingResults(options: {
   const generation = formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pin.skill_sha256);
 
   // 1. Read the queue.
-  const thisCheckout = checkoutId(repoRoot);
-  // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
-  const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
   const queued: QueuedResult[] = [];
-  const otherScope = { digests: new Set<string>(), paths: new Set<string>(), runs: new Set<string>() };
+  const others = options.others ?? new HeldByOthers(scope, repoRoot);
+  // A result already handled for another scope or suite stays theirs after its entry leaves the queue, rewritten or not.
+  others.addClaims(coordinator.claims.values());
   // Entries this run leaves in the queue. A file that belongs to one is not analyzed until its entry is.
   const waiting: Array<Pick<QueuedResult, 'entry' | 'local'>> = [];
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
@@ -1304,12 +1545,10 @@ export function reconcileNightlyMissingResults(options: {
       fail(options.queueFile!, 'error:corrupt_queue_entry');
       continue;
     }
-    const local = entry.checkout ? entry.checkout === thisCheckout : ownQueue;
+    const local = queuedHere(entry, options.queueFile!, repoRoot);
     if (entry.envelope.scope !== scope) {
       out.queued_for_other_scopes += 1;
-      if (local) otherScope.paths.add(resolve(repoRoot, entry.study_rel_path));
-      otherScope.digests.add(entry.envelope.evidence_digest).add(entry.envelope.manifest_digest);
-      otherScope.runs.add(entry.envelope.run_id);
+      others.addEntry(entry, local);
     } else if (entry.envelope.suite !== GBRAIN_EVALS_SUITE) {
       waiting.push({ entry, local });
       report(entry.study_rel_path, 'skipped:queued_for_another_suite');
@@ -1326,13 +1565,6 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  // A result already handled for another scope stays that scope's after its entry leaves the queue, rewritten or not.
-  for (const c of coordinator.claims.values()) {
-    if (c.scope === scope) continue;
-    otherScope.digests.add(c.evidence_digest).add(c.manifest_digest);
-    otherScope.runs.add(c.run_id);
-  }
-
   // 2. Read every result file once. A raw receipt comes before its redacted copy.
   const wanted = new Map<string, { path: string; root: string }>();
   for (const path of options.manifestPaths) wanted.set(resolve(scanRoot, path), { path, root: scanRoot });
@@ -1342,14 +1574,14 @@ export function reconcileNightlyMissingResults(options: {
   }
   const order = (abs: string) => (publicCopyOf(abs) ? `${publicCopyOf(abs)}~` : abs);
   const files = new Map<string, ScannedResult>();
+  const read = new ResultsRead();
   const unreadable = new Set<string>();
   for (const [abs, { path, root }] of [...wanted].sort(([a], [b]) => (order(a) < order(b) ? -1 : 1))) {
     try {
-      files.set(abs, { path, abs, parsed: parseRepoStudyArtifact(path, root) });
+      files.set(abs, { path, abs, root, parsed: read.add(root, parseRepoStudyArtifact(path, root)) });
     } catch (err) {
       unreadable.add(abs);
-      const forOtherScope = [abs, publicCopyOf(abs)].some((a) => a !== null && otherScope.paths.has(a));
-      if (forOtherScope && !queued.some((q) => q.local && resolve(repoRoot, q.entry.study_rel_path) === abs)) continue;
+      if (others.holdsPath(abs) && !queued.some((q) => q.local && resolve(repoRoot, q.entry.study_rel_path) === abs)) continue;
       fail(path, `error:${err instanceof Error ? err.message : String(err)}`);
     }
   }
@@ -1449,22 +1681,22 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  narrowToCurrentReaders({ coordinator, repoRoot, scope, audiences: options.audiences, auth: effectiveAuth, nowUtc, read: [...files.values()].map((f) => f.parsed) });
+  narrowToCurrentReaders({ coordinator, repoRoot, scope, audiences: options.audiences, auth: effectiveAuth, nowUtc, read });
 
   // 5. Results on disk, each run's earlier attempts first, so folder names never decide which attempt counts. Within an
   // attempt, what was queued first comes before anything that took its place.
   const attempt = (f: ScannedResult) => revisionNumber(f.parsed.authoritative_revision);
   const place = (f: ScannedResult) => (queued.findIndex((q) => q.file === f) + 1) || queued.length + 1;
   for (const file of [...files.values()].sort((a, b) => attempt(a) - attempt(b) || place(a) - place(b))) {
-    const { path, abs, parsed: found } = file;
+    const { path, abs, root, parsed: found } = file;
     const entries = queued.filter((q) => q.file?.abs === abs);
     const drainEntries = () => entries.forEach(drain);
     const rawAbs = publicCopyOf(abs);
     const raw = rawAbs ? files.get(rawAbs) : undefined;
-    // A result queued only for another scope is left to that scope, and so is its public copy. Unqueued files belong to the default scope.
-    const heldForOther = (a: string | null, f?: ParsedStudyArtifact) =>
-      a !== null && (otherScope.paths.has(a) || (f !== undefined && (otherScope.runs.has(f.run_id) || [f.evidence_digest, f.manifest_digest].some((d) => otherScope.digests.has(d)))));
-    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || heldForOther(abs, found) || heldForOther(rawAbs, raw?.parsed))) continue;
+    // A result queued only for another scope is left to that scope, and so is its raw receipt or public copy. Unqueued files belong to the default scope.
+    const sibling = files.get(siblingOf(abs) ?? '');
+    const held = others.holdsPath(abs) || others.holdsResult(found) || (sibling !== undefined && others.holdsResult(sibling.parsed));
+    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || held)) continue;
     if (raw && raw.parsed.run_id === found.run_id && raw.parsed.authoritative_revision === found.authoritative_revision) {
       drainEntries();
       report(path, 'public_copy_skipped');
@@ -1508,10 +1740,13 @@ export function reconcileNightlyMissingResults(options: {
       report(path, 'conflict_already_reported', key);
       continue;
     }
+    const usedBefore = claim !== undefined && (claim.active_generation !== null || claim.unknown_generations.length > 0);
     try {
       const res = runAdapterOnStudy({
         studyPath: path,
         parsed,
+        parsedRoot: root,
+        read,
         coordinator,
         repoRoot,
         scope,
@@ -1527,8 +1762,14 @@ export function reconcileNightlyMissingResults(options: {
       if (res.ok) {
         out.newly_reconciled += 1;
         drainEntries();
-        const why = res.status.startsWith('unknown') ? res.record!.evidence_gaps.filter((g) => !g.startsWith('tracker_')) : [];
-        out.results.push({ path, status: res.status, claim_key: res.claim_key, ...(why.length > 0 ? { why } : {}) });
+        const notShown = parsed.audience_labelled && !res.audiences?.includes(DEFAULT_AUDIENCES[0]);
+        const gaps = notShown ? ['not_shown: maintainers may not read this result'] : res.record!.evidence_gaps.filter((g) => !g.startsWith('tracker_'));
+        const why = res.status.startsWith('unknown') ? gaps : [];
+        const finished = resultAge(found.finished_at, nowUtc);
+        const age = finished === 'new' && usedBefore ? 'old' : finished;
+        out.results.push({ path, status: res.status, claim_key: res.claim_key, ...(why.length > 0 ? { why } : {}), age, ...(age === 'age_unknown' ? {} : { finished_at: found.finished_at! }) });
+        const sameAge = out.newly_reconciled_by_age[age];
+        sameAge.count = sameAge.paths.push(path);
       } else {
         fail(path, `failed:${res.reason ?? res.status}`, res.claim_key);
         // A refusal saved in the quarantine list no longer needs its queue entry.
@@ -1568,6 +1809,7 @@ export function runWeeklyCrossSuiteSynthesis(options: {
   scope: string;
   requiredCommonAudience: string;
   auth: AuthPolicy;
+  repoRoot?: string;
   canonicalDir?: string;
   peerClearedContributions?: Array<{
     envelope: TriggerEnvelope;
@@ -1635,7 +1877,10 @@ export function runWeeklyCrossSuiteSynthesis(options: {
     }
   }
 
-  const recurring = options.coordinator.weeklyCrossSuiteSynthesis(
+  // Only what is returned is narrowed here: the commands that deliver narrow the saved findings themselves.
+  const current = options.coordinator.copy();
+  narrowToCurrentReaders({ coordinator: current, repoRoot: options.repoRoot ?? process.cwd(), scope: options.scope, auth: options.auth });
+  const recurring = current.weeklyCrossSuiteSynthesis(
     options.scope,
     options.requiredCommonAudience,
     options.auth,

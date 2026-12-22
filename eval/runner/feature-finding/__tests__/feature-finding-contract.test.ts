@@ -2616,6 +2616,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         version: '0.60.841.0',
         attempts: 1,
         exit: null,
+        suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'memory-qa'].map((id) => ({ id, items: 1, status: 'ran' })),
       }));
       writeFileSync(join(cleanNight, 'outcomes.jsonl'), [
         JSON.stringify({ schema: 'nightly-outcome/1', suite: 'tool-contract-replay', item: 'i1', reader: null, trial: 1, pass: true, score: null, stop: 'replayed', harness: null }),
@@ -3180,7 +3181,8 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     const dir = join(tmp, 'eval/reports', category);
     mkdirSync(dir, { recursive: true });
     const path = join(dir, name);
-    writeFileSync(path, JSON.stringify({ category, run_status: 'completed', verdict: 'pass', errors: [], ...body }));
+    const rows = (body.data as { rows?: unknown[] } | undefined)?.rows;
+    writeFileSync(path, JSON.stringify({ category, run_status: 'completed', verdict: 'pass', errors: [], n_total: rows?.length, n_scored: rows?.length, ...body }));
     return path;
   }
 
