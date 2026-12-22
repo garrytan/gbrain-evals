@@ -109,6 +109,7 @@ describe('feature-finding reconcile', () => {
         ['every planned item passed', night(), [outcome('1'), outcome('2')], CLEAN],
         ['an item with no row', night(), [outcome('1')], UNKNOWN],
         ['a reader with no rows', night({ suites: [{ id: 'writers', items: 1, k: 1, readers: ['r1', 'r2'], status: 'ran' }] }), [outcome('1', { reader: 'r1' })], UNKNOWN],
+        ['a reader with no rows, hidden by an extra trial', night({ suites: [{ id: 'writers', items: 1, k: 1, readers: ['r1', 'r2'], status: 'ran' }] }), [1, 2].map((trial) => outcome('1', { reader: 'r1', trial })), UNKNOWN],
         ['a trial with no row', night({ suites: [{ id: 'writers', items: 1, k: 2, readers: [null], status: 'ran' }] }), [outcome('1')], UNKNOWN],
         ['every reader and trial passed', night({ suites: [{ id: 'writers', items: 1, k: 2, readers: ['r1', 'r2'], status: 'ran' }] }), ['r1', 'r2'].flatMap((reader) => [1, 2].map((trial) => outcome('1', { reader, trial }))), CLEAN],
         ['a suite with no rows', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }, { id: 'smokes', items: 7, status: 'ran' }] }), [outcome('1')], UNKNOWN],
@@ -249,7 +250,9 @@ describe('feature-finding reconcile', () => {
       const [entry] = queued(queueOf(tmp));
       const renamed = { ...entry, envelope: { ...entry.envelope, run_id: 'run-1', authoritative_revision: 'rev-0002' } };
       put(queueOf(tmp), lines([{ ...renamed, envelope: { ...renamed.envelope, producer_id: 'someone-else' } }]));
-      expect(reconcile(tmp)).toMatchObject({ exit: 1, out: { failed: 1, queue_drained: 0 } });
+      const before = readFileSync(join(home(tmp), 'state.json'), 'utf8');
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:invalid_queue_entry', 'already_claimed', 'skipped:waiting_for_its_queue_entry'], out: { queue_drained: 0 } });
+      expect(readFileSync(join(home(tmp), 'state.json'), 'utf8')).toBe(before);
       put(queueOf(tmp), lines([renamed]));
       reconcile(tmp);
       expect([...stateOf(tmp).claims.values()].map((c) => [c.run_id, c.authoritative_revision])).toEqual([['run-1', 'rev-0001'], ['run-2', 'rev-0001']]);
@@ -270,7 +273,52 @@ describe('feature-finding reconcile', () => {
     });
   });
 
-  test('an older attempt found on disk after a newer one is reported as superseded and fails no run', () => {
+  test('attempts are analyzed in order whatever their folders are called, and an inconclusive later one hides no finding', () => {
+    const attempt = (tmp: string, dir: string, n: number, over: Json = {}) => {
+      put(join(tmp, 'eval/reports', dir, 'outcomes.jsonl'), lines([outcome('1', over), outcome('2')]));
+      return put(join(tmp, 'eval/reports', dir, 'night.json'), night({ attempts: n }));
+    };
+    const failing = { pass: false, retrieved: 'all', delivered: 'partial' };
+    for (const [first, second] of [['a', 'b'], ['b', 'a']] as const) {
+      withRepo((tmp) => {
+        attempt(tmp, first, 1, failing);
+        // Attempt 2 was queued before reconcile found attempt 1, and proves nothing.
+        enqueue(tmp, attempt(tmp, second, 2, { pass: undefined }), { nowUtc: '2026-12-22T01:00:00Z' });
+        expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['committed', UNKNOWN], out: { queue_drained: 1 } });
+        expect([...stateOf(tmp).findings.values()].map((f) => f.support_count)).toEqual([1]);
+      });
+    }
+    // Found only after the inconclusive one was recorded, it is a gap on record, never a silent pass.
+    withRepo((tmp) => {
+      attempt(tmp, 'a', 2, { pass: undefined });
+      expect(reconcile(tmp).statuses).toEqual([UNKNOWN]);
+      enqueue(tmp, attempt(tmp, 'b', 1, failing));
+      expect(reconcile(tmp).statuses).toEqual(['gap:found_after_a_later_attempt', 'already_claimed']);
+      expect(stateOf(tmp).localGaps.map((g) => g.reason.split(':')[0])).toEqual(['found_after_a_later_attempt']);
+    });
+  });
+
+  test('the results are still printed when the queue cannot be updated after the state is saved', () => {
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' }));
+      const save = GBrainFeatureFindingCoordinator.prototype.saveToFile;
+      const spy = spyOn(GBrainFeatureFindingCoordinator.prototype, 'saveToFile').mockImplementation(function (this: State, file: string) {
+        save.call(this, file);
+        symlinkSync('elsewhere', queueOf(tmp));
+      });
+      try {
+        const run = reconcile(tmp);
+        expect(run).toMatchObject({ exit: 1, out: { newly_reconciled: 1, failed: 1, damaged_queue_entries: null } });
+        expect(run.statuses[0]).toBe(CLEAN);
+        expect(run.statuses[1]).toStartWith('error:queue_not_updated:');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(stateOf(tmp).claims.size).toBe(1);
+    });
+  });
+
+  test('an older attempt found on disk after a newer one is recorded as a gap and fails no run', () => {
     withRepo((tmp) => {
       const attempt = (n: number, dir: string) => {
         put(join(tmp, 'eval/reports', dir, 'outcomes.jsonl'), lines([outcome('1'), outcome('2')]));
@@ -280,7 +328,7 @@ describe('feature-finding reconcile', () => {
       expect(reconcile(tmp).statuses).toEqual([CLEAN]);
       enqueue(tmp, attempt(1, 'first'));
       for (const drained of [1, 0]) {
-        expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['superseded_by_a_later_attempt', 'already_claimed'], out: { queue_drained: drained } });
+        expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['gap:found_after_a_later_attempt', 'already_claimed'], out: { queue_drained: drained } });
       }
       expect(stateOf(tmp).quarantine).toEqual([]);
     });

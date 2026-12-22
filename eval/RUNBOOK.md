@@ -198,7 +198,7 @@ bun eval/runner/feature-finding/cli.ts weekly-synthesis
 
 - **Clean** needs proof: the result says it passed, lists no errors, has all its rows, and every row says it passed. Anything else without a finding is recorded as unknown, and `why` in the output says what was missing.
 - **A rewritten result** is reported once as a conflict. Reconcile analyzes a queued result only from a file with exactly the bytes that were queued, so it also finds one that moved within the folder it reads. A result that names its own run keeps that name whatever its queue entry says.
-- **A missing result** stays queued and fails the run until its entry expires after 7 days, then is recorded as a gap.
+- **A missing result** stays queued and fails the run until its entry expires after 7 days, then is recorded as a gap. So is an attempt first found after a later attempt of the same run was recorded.
 - **What it could not read** is listed under `not_scanned`: links, hidden folders, unfinished nights, unreadable folders and study folders that need `analyze`.
 - **Who may read a finding** comes from the result's `audience_scopes`. Without one, findings go to `eval-maintainers` only. Findings from a published benchmark also go to `gbrain-evals-leads`: its files must be in `docs/benchmarks/`, committed as they are on disk, with no redacted public copy beside the receipt. An audience it doesn't know gets nothing, and neither does an unqueued result from any other folder.
 - **A cause nobody measured** is worded as a guess.

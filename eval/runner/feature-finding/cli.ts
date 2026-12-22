@@ -110,12 +110,19 @@ function run(argv: readonly string[]): number {
       return { result: r, persist: JSON.stringify(coord.toSnapshot()) !== before };
     });
     // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
-    out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
-    const damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
-    // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
-    for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {
+    let damaged_queue_entries: ReturnType<typeof setAsideDamagedQueueLines> | null = null;
+    try {
+      out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
+      damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
+      // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
+      for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {
+        out.failed += 1;
+        out.results.push({ path: queueFile, status: 'error:corrupt_queue_entry' });
+      }
+    } catch (err) {
+      // The state is already saved, so the results are still printed. The next run drains what is left.
       out.failed += 1;
-      out.results.push({ path: queueFile, status: 'error:corrupt_queue_entry' });
+      out.results.push({ path: queueFile, status: `error:queue_not_updated:${err instanceof Error ? err.message : String(err)}` });
     }
     console.log(JSON.stringify({ ...out, not_scanned: scan.not_scanned, damaged_queue_entries }, null, 2));
     return out.failed === 0 ? 0 : 1;

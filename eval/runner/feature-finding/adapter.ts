@@ -63,7 +63,7 @@ import {
   type TriggerEnvelope,
   type TriggerKind,
 } from './contract.ts';
-import { GBrainFeatureFindingCoordinator, isNewerRevision, type WeeklySynthesisRow } from './coordinator.ts';
+import { GBrainFeatureFindingCoordinator, isNewerRevision, revisionNumber, type WeeklySynthesisRow } from './coordinator.ts';
 
 export {
   deriveTerminalArtifactIdentity,
@@ -361,7 +361,8 @@ function extractInspectableReceiptRows(data: unknown): Array<Record<string, unkn
 
 function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTrial[] {
   const trials: GBrainLifecycleTrial[] = [];
-  const seenBySuite = new Map<string, number>();
+  const runOf = (suite: string, reader: unknown, trial: unknown) => JSON.stringify([suite, reader ?? '', trial ?? 1]);
+  const seen = new Map<string, number>();
   // As nightly/outcome.ts readOutcomes() does, the last row for a key wins, so a resumed trial counts once.
   const latest = new Map<string, { row: Record<string, unknown>; idx: number }>();
   const onCorrupt = (idx: number) => void trials.push(unseenTrial(`nightly-corrupt-${idx}`, `nightly-corrupt-${idx}`, 'parse_error'));
@@ -371,7 +372,7 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
   }
   for (const { row, idx } of latest.values()) {
     const suite = String(row.suite ?? row.task_id ?? `suite-${idx}`);
-    seenBySuite.set(suite, (seenBySuite.get(suite) ?? 0) + 1);
+    for (const key of [suite, runOf(suite, row.reader, row.trial)]) seen.set(key, (seen.get(key) ?? 0) + 1);
     const skipped = Boolean(row.skipped) || row.status === 'skipped' || row.outcome === 'skipped';
     const harness = Boolean(row.harness) || TRUNCATED_FINISH_REASONS.has(String(row.finish_reason));
     const rawStop = typeof row.stop === 'string' && row.stop.trim().length > 0 ? row.stop.trim() : null;
@@ -397,9 +398,14 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
     const suite = String(s.id ?? 'suite');
     const status = String(s.status ?? 'unknown');
     const stop = ['ok', 'ran', 'done', 'completed'].includes(status) ? 'submitted' : status;
-    const atLeastOne = (v: unknown) => (typeof v === 'number' && v > 0 ? v : 1);
-    const planned = atLeastOne(s.items) * atLeastOne(s.k) * atLeastOne(Array.isArray(s.readers) ? s.readers.length : 1);
-    for (let i = seenBySuite.get(suite) ?? 0; i < planned; i++) trials.push(unseenTrial(`${suite}#${i}`, `${suite}-item-${i}`, stop));
+    const items = typeof s.items === 'number' && s.items > 0 ? s.items : 1;
+    // A night that does not record its readers and trials can only be held to its item count.
+    const planned = Array.isArray(s.readers) && s.readers.length > 0 && typeof s.k === 'number'
+      ? s.readers.flatMap((reader) => Array.from({ length: s.k as number }, (_, t) => runOf(suite, reader, t + 1)))
+      : [suite];
+    for (const key of planned) {
+      for (let i = seen.get(key) ?? 0; i < items; i++) trials.push(unseenTrial(`${key}#${i}`, `${suite}-item-${i}`, stop));
+    }
   }
   return trials;
 }
@@ -1237,7 +1243,7 @@ export function reconcileNightlyMissingResults(options: {
   const queued: QueuedResult[] = [];
   const otherScope = { digests: new Set<string>(), paths: new Set<string>() };
   // Entries this run leaves in the queue. A file that belongs to one is not analyzed until its entry is.
-  const waiting: PendingQueueEntry[] = [];
+  const waiting: Array<Pick<QueuedResult, 'entry' | 'local'>> = [];
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
     const entry = parseQueueLine(line);
     if (!entry) {
@@ -1252,9 +1258,12 @@ export function reconcileNightlyMissingResults(options: {
     } else if (local || options.takeOverQueue) {
       const check = validateContractRecord('TriggerEnvelope', entry.envelope, { canonicalDir: options.canonicalDir });
       if (check.valid && producers.has(entry.envelope.producer_id)) queued.push({ entry, local });
-      else fail(entry.study_rel_path, 'error:invalid_queue_entry');
+      else {
+        waiting.push({ entry, local });
+        fail(entry.study_rel_path, 'error:invalid_queue_entry');
+      }
     } else {
-      waiting.push(entry);
+      waiting.push({ entry, local });
       report(entry.study_rel_path, 'skipped:queued_by_another_checkout');
     }
   }
@@ -1358,13 +1367,14 @@ export function reconcileNightlyMissingResults(options: {
     } else if (Date.parse(envelope.retention_expires_at_utc) < Date.parse(nowUtc)) {
       gap('evidence_not_found_before_expiry');
     } else {
-      waiting.push(q.entry);
+      waiting.push(q);
       if (!unreadable.has(resolve(repoRoot, path))) fail(path, 'error:evidence_not_found', claimId);
     }
   }
 
-  // 5. Results on disk.
-  for (const file of files.values()) {
+  // 5. Results on disk, each run's earlier attempts first, so folder names never decide which attempt counts.
+  const attempt = (f: ScannedResult) => revisionNumber(f.parsed.authoritative_revision);
+  for (const file of [...files.values()].sort((a, b) => attempt(a) - attempt(b))) {
     const { path, abs, parsed: found } = file;
     const entries = queued.filter((q) => q.file?.abs === abs);
     const drainEntries = () => entries.forEach(drain);
@@ -1380,7 +1390,8 @@ export function reconcileNightlyMissingResults(options: {
     }
     const envelope = entries[0]?.entry.envelope;
     // Claiming it now, without what its entry knows or from a partial copy, would shut out the entry's own evidence later.
-    const belongsTo = ({ envelope: e }: PendingQueueEntry) => sameBytes(e, found) || (e.run_id === found.run_id && e.authoritative_revision === found.authoritative_revision);
+    const belongsTo = ({ entry: { envelope: e, study_rel_path }, local }: (typeof waiting)[number]) =>
+      sameBytes(e, found) || (e.run_id === found.run_id && e.authoritative_revision === found.authoritative_revision) || (local && resolve(repoRoot, study_rel_path) === abs);
     if (!envelope && waiting.some(belongsTo)) {
       report(path, 'skipped:waiting_for_its_queue_entry');
       continue;
@@ -1407,8 +1418,10 @@ export function reconcileNightlyMissingResults(options: {
       parsed.authoritative_revision = claim.authoritative_revision;
     }
     if (!claim && newerClaimed(parsed.run_id, parsed.authoritative_revision)) {
+      // It can no longer be claimed, and the later attempt may not have covered what it shows, so that stays on record.
+      coordinator.recordLocalGap({ claim_key: key, scope, reason: `found_after_a_later_attempt:${parsed.evidence_digest}`, at_utc: nowUtc });
       drainEntries();
-      report(path, 'superseded_by_a_later_attempt', key);
+      report(path, 'gap:found_after_a_later_attempt', key);
       continue;
     }
     const reported = coordinator.quarantine.some((q) => q.claim_key === key && q.conflicting_digest === parsed.evidence_digest);

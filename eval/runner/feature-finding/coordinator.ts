@@ -156,6 +156,11 @@ function parseNumberedRevision(rev: string): { prefix: string; num: number } | n
   return { prefix: m[1]!, num };
 }
 
+/** The number at the end of a revision such as attempt-2, or 0 for one that is not numbered. */
+export function revisionNumber(rev: string): number {
+  return parseNumberedRevision(rev)?.num ?? 0;
+}
+
 /** True when both revisions count the same thing and `a` has the higher number, as attempt-2 has over attempt-1. */
 export function isNewerRevision(a: string, b: string): boolean {
   const newer = parseNumberedRevision(a);
@@ -331,7 +336,11 @@ export class GBrainFeatureFindingCoordinator {
           }
         }
       }
-      if (olderByTimestamp || olderByNumberedRev) {
+      // A higher number is newer whatever the clock says: an attempt can be queued before an older one is found on disk.
+      const newerByNumberedRev = latestForRun
+        ? isNewerRevision(env.authoritative_revision, latestForRun.revision)
+        : [...this.claims.values()].every((c) => c.scope !== env.scope || c.suite !== env.suite || c.run_id !== env.run_id || isNewerRevision(env.authoritative_revision, c.authoritative_revision));
+      if (olderByNumberedRev || (olderByTimestamp && !newerByNumberedRev)) {
         this.quarantine.push({
           claim_key: claimKey,
           scope: env.scope,
