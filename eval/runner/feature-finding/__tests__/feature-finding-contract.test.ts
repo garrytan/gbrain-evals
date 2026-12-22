@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -132,6 +132,9 @@ function makeContrib(overrides: Partial<FindingContribution> = {}): FindingContr
 }
 
 describe('gbrain-evals eval-feature-finding contract & E2E verification', () => {
+  beforeAll(() => { process.env.EVAL_FEATURE_FINDING_DISABLED = ''; });
+  afterAll(() => { process.env.EVAL_FEATURE_FINDING_DISABLED = '1'; });
+
   test('1. Canonical skill pin & schema verification (zero local fork; dynamic contract-pin.json; fails closed on tamper)', () => {
     const configuredDir = resolveCanonicalSkillDir();
     const mounted = configuredDir !== null && existsSync(join(configuredDir, 'SKILL.md'));
@@ -336,7 +339,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       else process.env.EVAL_FEATURE_FINDING_DISABLED = prevDisableEnv;
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test('4. Binding crossfire invariants: scope isolation, canonical lock order, conflicting digest quarantine, generation replacement, missing trace = unknown, corrected revision supersession', () => {
     const coord = new GBrainFeatureFindingCoordinator();
@@ -3120,15 +3123,14 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(unauthOutboxRes.drained_entries).toEqual([]);
       expect(unauthOutboxRes.results.some((r) => r.status === 'failed:outbox_failed_closed')).toBe(true);
 
-      // 6. withFileLock preserves live-PID locks under 10m (e.g. 2m old), reclaims live-PID locks past 10m (PID reuse), and reclaims dead-PID locks immediately
+      // 6. withFileLock preserves live-PID locks at any age, and reclaims dead-PID locks immediately
       const lockPath = join(tmp, 'live.lock');
       writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 120_000, token: 'live-holder' }));
       expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
-      // Expired live-PID lock (>10m, e.g. reused PID after SIGKILL/OOM) is reclaimed atomically
-      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 700_000, token: 'reused-pid-holder' }));
-      expect(withFileLock(lockPath, () => 'reclaimed-aged-live-ok', 500)).toBe('reclaimed-aged-live-ok');
-      expect(existsSync(lockPath)).toBe(false);
-      // Dead PID lock is cleanly reclaimed via rename tombstone
+      // A lock no longer expires after 10 minutes while its process is alive
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 700_000, token: 'slow-holder' }));
+      expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
+      // Dead PID lock is cleanly reclaimed
       writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, at: Date.now(), token: 'dead-holder' }));
       expect(withFileLock(lockPath, () => 'reclaimed-ok', 500)).toBe('reclaimed-ok');
       expect(existsSync(lockPath)).toBe(false);

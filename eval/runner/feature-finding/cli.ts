@@ -3,21 +3,22 @@
  * CLI for garrytan/gbrain-evals eval-feature-finding workflow:
  *   bun eval/runner/feature-finding/cli.ts inventory
  *   bun eval/runner/feature-finding/cli.ts analyze --study <path> [--state-file <path>] [--scope <scope>]
- *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>] [--queue-file <path>]
+ *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>] [--queue-file <path>] [--take-over-queue]
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { pendingQueueFile } from '../receipt.ts';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
   commitQueueDrain,
   defaultAuthPolicy,
-  discoverTerminalReceiptPaths,
+  narrowToCurrentReaders,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
+  scanForResults,
   setAsideDamagedQueueLines,
 } from './adapter.ts';
 import { isValidScope } from './contract.ts';
@@ -30,15 +31,16 @@ function flag(argv: readonly string[], name: string): string | undefined {
 }
 
 const REFUSALS = [
-  ['invalid_state_file:', 'not a feature-finding state file'],
+  ['invalid_state_file:', 'not a feature-finding state file, which is always a .json file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
+  ['state_lock_timeout:', 'another process holds it; run again when that finishes'],
 ] as const;
 
-/** The state file to use. Refuses the queue's own file names, where saving state would replace the queue. */
+/** The state file to use: a .json file, so it can never be the queue, a lock or another file beside them. */
 function stateFileFor(argv: readonly string[], repoRoot: string): string {
   const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
-  if (stateFile.endsWith('.jsonl')) throw new Error(`invalid_state_file:${stateFile}`);
+  if (!stateFile.endsWith('.json')) throw new Error(`invalid_state_file:${stateFile}`);
   return stateFile;
 }
 
@@ -76,6 +78,7 @@ function run(argv: readonly string[]): number {
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
+      narrowToCurrentReaders({ coordinator: coord, repoRoot, scope, auth: defaultAuthPolicy(scope) });
       const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope });
       return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
     });
@@ -85,44 +88,45 @@ function run(argv: readonly string[]): number {
 
   if (cmd === 'nightly-reconcile') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
+    const reportsDir = resolve(repoRoot, flag(rest, '--reports-dir') ?? 'eval/reports');
+    // A folder outside the repository, such as one a nightly was copied to, is its own root.
+    const scanRoot = relative(repoRoot, reportsDir).startsWith('..') ? reportsDir : repoRoot;
     const trialState = flag(rest, '--state-file');
     const stateFile = stateFileFor(rest, repoRoot);
     // A trial state file in its own folder reads the queue there, so it never drains the hook's queue into a state nobody else reads.
     const queueFile = flag(rest, '--queue-file') ?? (trialState ? pendingQueueFile(repoRoot, dirname(resolve(trialState))) : pendingQueueFile(repoRoot));
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
-    const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
+    const scan = scanForResults(reportsDir, scanRoot);
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
-      const quarantineBefore = coord.quarantine.length;
-      const consumerBefore = coord.consumerEnabled;
-      const gapsBefore = coord.localGaps.length;
+      const before = JSON.stringify(coord.toSnapshot());
       const r = reconcileNightlyMissingResults({
-        manifestPaths: paths,
+        manifestPaths: scan.found,
         coordinator: coord,
         repoRoot,
+        scanRoot,
+        takeOverQueue: rest.includes('--take-over-queue'),
         scope,
         queueFile,
         deferQueueCommit: true,
       });
-      return {
-        result: r,
-        persist:
-          r.newly_reconciled > 0 ||
-          r.outbox_replayed > 0 ||
-          coord.quarantine.length > quarantineBefore ||
-          coord.localGaps.length > gapsBefore ||
-          coord.consumerEnabled !== consumerBefore,
-      };
+      return { result: r, persist: JSON.stringify(coord.toSnapshot()) !== before };
     });
     // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
-    out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
-    const damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
-    // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
-    for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {
+    let damaged_queue_entries: ReturnType<typeof setAsideDamagedQueueLines> | null = null;
+    try {
+      out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
+      damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
+      // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
+      for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {
+        out.failed += 1;
+        out.results.push({ path: queueFile, status: 'error:corrupt_queue_entry' });
+      }
+    } catch (err) {
+      // The state is already saved, so the results are still printed. The next run drains what is left.
       out.failed += 1;
-      out.results.push({ path: queueFile, status: 'error:corrupt_queue_entry' });
+      out.results.push({ path: queueFile, status: `error:queue_not_updated:${err instanceof Error ? err.message : String(err)}` });
     }
-    console.log(JSON.stringify({ ...out, damaged_queue_entries }, null, 2));
+    console.log(JSON.stringify({ ...out, not_scanned: scan.not_scanned, damaged_queue_entries }, null, 2));
     return out.failed === 0 ? 0 : 1;
   }
 
@@ -144,6 +148,7 @@ function run(argv: readonly string[]): number {
       return 1;
     }
     const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
+    narrowToCurrentReaders({ coordinator: coord, repoRoot, scope, auth });
     const out = runWeeklyCrossSuiteSynthesis({
       coordinator: coord,
       scope,

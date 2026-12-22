@@ -302,8 +302,10 @@ provider and memory-qa's fake system. It makes no paid call and refuses `--paid`
 release tags (`--gbrain-clone`, or `GBRAIN_REPO`, or `../gbrain` by default):
 
 ```bash
-bun eval/runner/nightly/run.ts --ref master --tier matrix --fake --out eval/reports/nightly --gbrain-clone ../gbrain
+bun eval/runner/nightly/run.ts --ref master --tier matrix --fake --out /tmp/nightly-fake --gbrain-clone ../gbrain
 ```
+
+Keep a fake night out of `eval/reports/`, where real results go. Reconcile never counts one as evidence, wherever it is.
 
 The runner builds the commit into a verified copy of gbrain and runs each suite in its own child processes. The
 Postgres trials need `--pg-admin <url>`; without it they are skipped and the suite is marked partial. The Postgres 15
@@ -421,6 +423,11 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-22: The keyless example writes outside eval/reports
+
+"Run a night without keys" wrote its fake night to `eval/reports/nightly`, which `nightly-reconcile` reads as real
+results. The example now writes to `/tmp/nightly-fake`, and the hook and reconcile both refuse a fake night.
 
 ### 2026-12-22: The concurrent-writers trials retry their own commit when HEAD is locked
 

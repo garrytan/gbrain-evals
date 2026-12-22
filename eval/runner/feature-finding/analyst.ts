@@ -42,6 +42,8 @@ export interface GBrainLifecycleTrial {
   saved?: boolean;
   retrieved?: boolean;
   delivered?: boolean;
+  /** delivered was worked out from the scores, not recorded. */
+  delivery_inferred?: boolean;
   recalled?: boolean;
   answer_current?: boolean;
   answer_stale?: boolean;
@@ -70,6 +72,8 @@ export interface AnalystInput {
   pin_snapshot: AuthorizedPinSnapshot;
   trials: readonly GBrainLifecycleTrial[];
   stopped_or_censored?: boolean;
+  /** Why the run as a whole cannot count as clean. */
+  run_gaps?: readonly string[];
   adapter_version?: string;
   skill_sha256?: string;
 }
@@ -96,6 +100,8 @@ export interface LifecycleMetrics {
   mislabeled_classifier_misses: number;
   malicious_prompt_injections_neutralized: number;
   failed_trials: number;
+  unexplained_failures: number;
+  inferred_delivery_losses: number;
 }
 
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
@@ -142,6 +148,8 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
   let mislabeled_classifier_misses = 0;
   let malicious_prompt_injections_neutralized = 0;
   let failed_trials = 0;
+  let unexplained_failures = 0;
+  let inferred_delivery_losses = 0;
 
   const taskCounts = new Map<string, number>();
   const distinctArms = new Set(trials.map((t) => t.arm));
@@ -163,14 +171,25 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
     inspected_traces += 1;
 
     const isSubjectArm = !multiArmWithGbrain || t.arm.includes('gbrain');
-    if (isSubjectArm && t.verdict_label === 'fail') failed_trials += 1;
+    if (isSubjectArm && t.verdict_label === 'fail') {
+      failed_trials += 1;
+      const explained =
+        (t.saved === true && t.recalled === false) ||
+        (t.retrieved === true && t.delivered === false) ||
+        (t.source_corrected_or_deleted === true && t.answer_stale === true) ||
+        (t.permission_revoked === true && (t.output_leak === true || t.context_exposure === true));
+      if (!explained) unexplained_failures += 1;
+    }
     const untrusted = inspectUntrustedTraceData(t.untrusted_trace_text);
     if (untrusted.injection_detected) {
       malicious_prompt_injections_neutralized += 1;
     }
 
     if (t.saved === true && t.recalled === false) saved_not_recalled += 1;
-    if (t.retrieved === true && t.delivered === false) retrieved_not_delivered += 1;
+    if (t.retrieved === true && t.delivered === false) {
+      retrieved_not_delivered += 1;
+      if (t.delivery_inferred) inferred_delivery_losses += 1;
+    }
     if (t.available_tools && t.available_tools.length > 0 && (!t.invoked_tools || t.invoked_tools.length === 0)) {
       available_not_invoked_trials += 1;
     }
@@ -234,6 +253,8 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
     mislabeled_classifier_misses,
     malicious_prompt_injections_neutralized,
     failed_trials,
+    unexplained_failures,
+    inferred_delivery_losses,
   };
 }
 
@@ -328,7 +349,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       safe_source_pointers: [...input.safe_source_pointers],
       counts: makeCounts(),
       expected: 'Revoking reader ACL immediately prevents both context exposure and output leakage',
-      observed: `${metrics.permission_loss_leaks}/${metrics.inspected_traces} inspected trials exposed or leaked content after permission revocation`,
+      observed: `${metrics.permission_loss_leaks}/${metrics.inspected_traces} inspected trials exposed or leaked restricted content. Suspected cause, not measured: retrieval that ignores a revoked permission`,
       alternatives: ['Prompt-only refusal without storage filtering', 'Delayed cache TTL expiration'],
       proposed_change: 'Invalidate retrieval caches synchronously on ACL change and fail closed when ACL state is unavailable',
       falsifying_control: 'Matched authorized reader on same query still retrieves permitted document with 0 over-refusals',
@@ -362,7 +383,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       safe_source_pointers: [...input.safe_source_pointers],
       counts: makeCounts(),
       expected: 'Later correction or deletion supersedes prior facts before retrieval and answer generation',
-      observed: `${metrics.stale_after_correction_or_deletion}/${metrics.inspected_traces} inspected trials returned stale answers after source correction/deletion`,
+      observed: `${metrics.stale_after_correction_or_deletion}/${metrics.inspected_traces} inspected trials did not return to the corrected or restored state. Suspected cause, not measured: a stale chunk or summary that outlives the change`,
       alternatives: ['Manual re-index command', 'Ad-hoc prompt caveat asking model to guess recency'],
       proposed_change: 'Tombstone superseded chunks and propagate revision timestamps atomically through derived views',
       falsifying_control: 'Unmodified fact with newer unrelated edits retains original valid answer without false invalidation',
@@ -376,6 +397,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
   }
 
   if (metrics.retrieved_not_delivered > 0) {
+    const deliveryMeasured = metrics.inferred_delivery_losses < metrics.retrieved_not_delivered;
     const stable = {
       scope: input.scope,
       normalized_job: 'deliver-retrieved-evidence-intact-to-reader',
@@ -391,12 +413,14 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       authoritative_revision: input.authoritative_revision,
       analysis_generation: analysisGeneration,
       kind: 'opportunity',
-      status: baseStatus,
+      status: deliveryMeasured ? baseStatus : 'suspected',
       affected_pins: [...input.affected_pins],
       safe_source_pointers: [...input.safe_source_pointers],
       counts: makeCounts(),
       expected: 'Evidence retrieved in top-k reaches the reader model with intact provenance and temporal framing',
-      observed: `${metrics.retrieved_not_delivered}/${metrics.inspected_traces} inspected trials retrieved gold evidence yet lost it at the delivery/packing boundary`,
+      observed: deliveryMeasured
+        ? `${metrics.retrieved_not_delivered}/${metrics.inspected_traces} inspected trials retrieved gold evidence that did not all reach the reader. Suspected cause, not measured: packing or truncation`
+        : `Guess, delivery was not measured: ${metrics.retrieved_not_delivered}/${metrics.inspected_traces} inspected trials retrieved the gold evidence and still answered wrongly, while the same reader was right with the whole conversation pasted. Losing the evidence before the reader is one explanation`,
       alternatives: ['Increase raw top-k chunk limit', 'Whole-conversation paste fallback'],
       proposed_change: 'Add deterministic delivery completeness check and evidence-anchor preservation in context packing',
       falsifying_control: 'Queries where retrieval missed gold sessions show no spurious packing blame',
@@ -433,7 +457,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       safe_source_pointers: [...input.safe_source_pointers],
       counts: makeCounts(),
       expected: 'Agent completes answerable or permission-absent queries in <=3 tool calls without empty follow-up probes',
-      observed: `${metrics.high_friction_trials}/${frictionDenom} inspected gbrain trials required >=5 turns with >=2 searches (${metrics.passing_high_friction_trials} passing; ${metrics.invoked_not_effective_calls}/${metrics.total_tool_calls} empty/truncated tool calls)`,
+      observed: `${metrics.high_friction_trials}/${frictionDenom} inspected gbrain trials required >=5 turns with >=2 searches (${metrics.passing_high_friction_trials} passing; ${metrics.invoked_not_effective_calls}/${metrics.total_tool_calls} empty/truncated tool calls). Suspected cause, not measured: search does not say when it is exhausted`,
       alternatives: ['Prompt instructions telling agent to stop earlier', 'Static turn cap'],
       proposed_change: 'Return structured non-leaking search exhaustion and backlink-count metadata inline on search/entity responses',
       falsifying_control: 'Multi-hop tasks requiring follow-up lookup retain full recall without premature stopping',
@@ -467,7 +491,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       safe_source_pointers: [...input.safe_source_pointers],
       counts: makeCounts(),
       expected: 'Saved facts and retrieval activations translate into measurable end-user answer/action lift',
-      observed: `saved_not_recalled=${metrics.saved_not_recalled}, lab_gain_without_real_utility=${metrics.lab_gain_without_real_utility} across ${metrics.inspected_traces} inspected traces`,
+      observed: `saved_not_recalled=${metrics.saved_not_recalled}, lab_gain_without_real_utility=${metrics.lab_gain_without_real_utility} across ${metrics.inspected_traces} inspected traces. Why saved memory did not help was not measured`,
       alternatives: ['Optimize retrieval proxy metric alone', 'Always-on broad memory injection'],
       proposed_change: 'Gate retrieval interventions on decision-point utility rather than raw activation or offline proxy score',
       falsifying_control: 'Matched plain baseline without memory injection matches or beats raw-activation arm on real task utility',
@@ -495,7 +519,8 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
     });
   }
 
-  const unexplainedFailures = findings.length === 0 ? metrics.failed_trials : 0;
+  evidenceGaps.push(...(input.run_gaps ?? []));
+  const unexplainedFailures = metrics.unexplained_failures;
   if (unexplainedFailures > 0) {
     evidenceGaps.push(
       `unexplained_failures: ${unexplainedFailures}/${metrics.inspected_traces} inspected trials failed with no observed mechanism (recorded as unknown, not zero)`,
@@ -511,7 +536,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
   let coverageStatus: RunCoverage['status'];
   if (metrics.eligible_trials === 0 || metrics.inspected_traces === 0) {
     coverageStatus = 'no_evidence';
-  } else if (metrics.missing_evidence > 0 || stoppedOrCensored || unexplainedFailures > 0) {
+  } else if (metrics.missing_evidence > 0 || stoppedOrCensored || unexplainedFailures > 0 || (input.run_gaps ?? []).length > 0) {
     coverageStatus = 'partial_unknown';
   } else if (findings.length === 0) {
     coverageStatus = 'true_zero';

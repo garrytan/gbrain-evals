@@ -44,7 +44,7 @@
 
 import { Database } from 'bun:sqlite';
 import { execFileSync } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   existsSync,
@@ -54,10 +54,10 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  statSync,
-  unlinkSync,
+  rmSync,
   writeFileSync,
 } from 'fs';
+import { gunzipSync } from 'node:zlib';
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { regressionPackageHash } from './situation-recall-provenance.ts';
@@ -732,23 +732,24 @@ export interface DerivedArtifactIdentity {
   trigger_kind: 'durable_completion' | 'early_stop';
   stopped_or_censored: boolean;
   artifact_kind: 'ws0_receipt' | 'nightly_manifest' | 'weekly_settled';
+  /** The result does not name its run, so run_id comes from its folder and changes when it moves. */
+  named_by_path: boolean;
 }
 
-function hookSanitizeSafeId(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 128) || 'run-unnamed';
+const shortHash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
+const safeChars = (raw: string) => raw.replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/\.{2,}/g, '.').replace(/^-+/, '');
+/** Keeps an ID within its length limit without letting two long IDs that differ only at the end become the same one. */
+const fitId = (id: string, max: number) => (id.length <= max ? id : `${id.slice(0, max - 17)}-${shortHash(id)}`);
+
+export function safeRunId(raw: string): string {
+  return fitId(safeChars(raw).replace(/-+$/, ''), 128) || 'run-unnamed';
 }
 
-function hookSanitizeRevision(raw: string): string {
-  const cleaned = raw.replace(/[^A-Za-z0-9._:-]+/g, '-').slice(0, 64);
-  if (cleaned.length >= 7) return cleaned;
-  return cleaned.padEnd(7, '0');
+export function safeRevision(raw: string): string {
+  const cleaned = safeChars(raw);
+  return fitId(cleaned.length >= 7 ? cleaned : `revision-${cleaned}`, 64);
 }
 
-/**
- * Shared identity derivation used identically by post-result runner hooks and
- * eval/runner/feature-finding/adapter.ts so queued envelopes and reconciled
- * claims always produce matching (run_id, authoritative_revision) claim keys.
- */
 /**
  * Returns false for in-progress or mid-run crashed `nightly-night/1` manifests
  * (missing `finished_at`, missing explicit `exit`, or still carrying `pending` suites)
@@ -768,65 +769,64 @@ export function isTerminalNightlyManifest(json: Record<string, unknown>): boolea
   return true;
 }
 
-export function deriveTerminalArtifactIdentity(
-  filePath: string,
-  json: Record<string, unknown>,
-  fallbackCategory: string,
-): DerivedArtifactIdentity {
+/** A night run with --fake tests the plumbing and measures no model, so it is never evidence about gbrain. */
+export const isFakeNight = (json: Record<string, unknown>): boolean => json.schema === 'nightly-night/1' && json.fake === true;
+
+/** A nightly that ended with harness errors still ran to the end unless a suite itself failed or stopped partway. */
+function nightlyStoppedEarly(json: Record<string, unknown>): boolean {
+  if (json.exit === null || json.exit === undefined) return false;
+  const suites = Array.isArray(json.suites) ? (json.suites as Array<{ status?: unknown } | null>) : [];
+  return json.exit !== 'NIGHTLY_HARNESS' || suites.length === 0 || suites.some((s) => s?.status === 'error' || s?.status === 'partial');
+}
+
+const textOf = (v: unknown): string | null => (typeof v === 'string' && v.trim().length > 0 ? v.trim() : null);
+
+/** Names the run a result belongs to. relPath separates receipts that record no category or no time of their own. */
+export function deriveTerminalArtifactIdentity(relPath: string, json: Record<string, unknown>): DerivedArtifactIdentity {
+  const identity = (kind: DerivedArtifactIdentity['artifact_kind'], runId: string, revision: string, stopped: boolean): DerivedArtifactIdentity => ({
+    run_id: safeRunId(runId),
+    authoritative_revision: safeRevision(revision),
+    trigger_kind: stopped ? 'early_stop' : 'durable_completion',
+    stopped_or_censored: stopped,
+    artifact_kind: kind,
+    named_by_path: false,
+  });
   if (json.schema === 'nightly-night/1') {
-    const night = String(json.night ?? 'unknown-night');
-    const tier = String(json.tier ?? 'unknown');
-    const ref = String(json.ref ?? 'master');
     const sha = String(json.sha ?? '00000000').slice(0, 8);
     const attempts = typeof json.attempts === 'number' && Number.isFinite(json.attempts) ? json.attempts : 1;
-    const stopped = json.exit !== null && json.exit !== undefined;
-    return {
-      run_id: hookSanitizeSafeId(`nightly-${night}-${tier}-${ref}-${sha}`),
-      authoritative_revision: hookSanitizeRevision(`attempt-${attempts}`),
-      trigger_kind: stopped ? 'early_stop' : 'durable_completion',
-      stopped_or_censored: stopped,
-      artifact_kind: 'nightly_manifest',
-    };
+    const runId = `nightly-${String(json.night ?? 'unknown-night')}-${String(json.tier ?? 'unknown')}-${String(json.ref ?? 'master')}-${sha}`;
+    return identity('nightly_manifest', runId, `attempt-${attempts}`, nightlyStoppedEarly(json));
   }
   if (json.schema === 'gbrain-evals/weekly-line-settled/v1') {
-    const runId = String(json.run_id ?? `weekly-${String(json.week ?? 'unknown')}`);
     const week = String(json.week ?? 'unknown');
     const steps = json.steps as { harness_failures?: number } | undefined;
-    const hasHarnessFailures = typeof steps?.harness_failures === 'number' && steps.harness_failures > 0;
-    const stopped = (json.no_point !== null && json.no_point !== undefined) || hasHarnessFailures;
-    return {
-      run_id: hookSanitizeSafeId(runId),
-      authoritative_revision: hookSanitizeRevision(`week-${week}`),
-      trigger_kind: stopped ? 'early_stop' : 'durable_completion',
-      stopped_or_censored: stopped,
-      artifact_kind: 'weekly_settled',
-    };
+    const stopped = (json.no_point !== null && json.no_point !== undefined) || (steps?.harness_failures ?? 0) > 0;
+    return identity('weekly_settled', String(json.run_id ?? `weekly-${week}`), `week-${week}`, stopped);
   }
-  const category = String(json.category ?? fallbackCategory ?? basename(filePath, '.json'));
-  const explicitRunId = typeof json.run_id === 'string' && json.run_id.trim().length > 0 ? json.run_id.trim() : null;
-  const startedAt = typeof json.started_at === 'string' && json.started_at.trim().length > 0
-    ? json.started_at.trim()
-    : typeof json.finished_at === 'string' && json.finished_at.trim().length > 0
-      ? json.finished_at.trim()
-      : typeof json.timestamp === 'string' && json.timestamp.trim().length > 0
-        ? json.timestamp.trim()
-        : null;
-  const runId = explicitRunId ?? (startedAt ? `${category}@${startedAt}` : category);
-  const explicitRev = typeof json.revision === 'string' && json.revision.trim().length > 0
-    ? json.revision.trim()
-    : 'rev-0001';
-  const runStatus = String(json.run_status ?? 'completed');
+  const category = textOf(json.category);
+  const times = [textOf(json.started_at), textOf(json.finished_at) ?? textOf(json.timestamp)].filter((t) => t !== null);
+  // A redacted receipt-public.json is the same run as the receipt.json beside it.
+  const place = relPath.replace(/receipt-public\.json$/, 'receipt.json');
+  const named = textOf(json.run_id) ?? (category && times.length > 0 ? `${category}@${times.join('--')}` : null);
+  const byPath = `${category ?? basename(dirname(place))}@${shortHash([place, ...times].join('\n'))}`;
+  const runStatus = json.run_status ?? 'completed';
   return {
-    run_id: hookSanitizeSafeId(runId),
-    authoritative_revision: hookSanitizeRevision(explicitRev),
-    trigger_kind: runStatus === 'completed' ? 'durable_completion' : 'early_stop',
-    stopped_or_censored: runStatus !== 'completed',
-    artifact_kind: 'ws0_receipt',
+    ...identity('ws0_receipt', named ?? byPath, textOf(json.revision) ?? 'rev-0001', runStatus !== 'completed' && runStatus !== 'complete'),
+    named_by_path: named === null,
   };
 }
 
-function isLockPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+class LockBusyError extends Error {}
+
+/** True while the process that wrote this lock file is running. Earlier versions of this file held the lock by writing it. */
+function heldByEarlierVersion(lockPath: string): boolean {
+  let pid: unknown;
+  try {
+    pid = (JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown } | null)?.pid;
+  } catch {
+    return false;
+  }
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -835,13 +835,27 @@ function isLockPidAlive(pid: number): boolean {
   }
 }
 
-/** Runs fn inside an OS-backed exclusive section, which the kernel releases when its holder exits. */
+/**
+ * Runs fn while holding an exclusive lock that the kernel releases when its holder exits, however long fn takes.
+ * A checkout on an earlier version may share the queue: it waits for this lock, and its own lock file is respected here
+ * until its process ends.
+ */
 function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
+  mkdirSync(dirname(lockPath), { recursive: true });
   const guard = new Database(`${lockPath}.guard`, { create: true });
   try {
-    guard.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.ceil(waitMs))}`);
-    guard.exec('BEGIN EXCLUSIVE');
     try {
+      guard.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.ceil(waitMs))}`);
+      guard.exec('BEGIN EXCLUSIVE');
+    } catch (err) {
+      if ((err as { code?: string }).code === 'SQLITE_BUSY') throw new LockBusyError(`state_lock_timeout:${lockPath}`);
+      throw err;
+    }
+    try {
+      if (lstatSync(lockPath, { throwIfNoEntry: false })?.isFile()) {
+        if (heldByEarlierVersion(lockPath)) throw new LockBusyError(`state_lock_timeout:${lockPath}: held by an earlier version. If none is running, delete this file`);
+        rmSync(lockPath);
+      }
       return fn();
     } finally {
       guard.exec('ROLLBACK');
@@ -851,87 +865,33 @@ function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   }
 }
 
-function isStaleLock(lockPath: string): boolean {
-  // Reclaim dead-PID locks immediately, corrupt locks after 1s, and live-PID locks only past 10m
-  // (protects long reconciles while preventing reused container PIDs after SIGKILL from wedging forever).
-  const livePidMaxAgeMs = 10 * 60_000;
-  const agedOut = (): boolean => {
-    try {
-      return Date.now() - statSync(lockPath).mtimeMs > 1_000;
-    } catch {
-      return false;
-    }
-  };
-  try {
-    const info = JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: number; at?: number };
-    if (typeof info.pid !== 'number') return agedOut();
-    return !isLockPidAlive(info.pid) || (typeof info.at === 'number' && Date.now() - info.at > livePidMaxAgeMs);
-  } catch {
-    return agedOut();
-  }
-}
-
-/**
- * Owner-token exclusive file lock shared by post-result queue appends,
- * atomic queue drains, and coordinator state transactions.
- * Acquire, stale takeover and release each run under withLockGuard, so no process can
- * remove a lock that changed hands after it was read.
- */
+/** Waits up to timeoutMs for the lock shared by queue appends, queue drains and state saves, then runs fn. */
 export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
-  mkdirSync(dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
-  const token = randomBytes(12).toString('hex');
-  const tryAcquire = (): boolean => {
-    if (existsSync(lockPath)) {
-      if (!isStaleLock(lockPath)) return false;
-      unlinkSync(lockPath);
-    }
-    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now(), token }), { flag: 'wx' });
-    return true;
-  };
   while (true) {
     let acquired = false;
     try {
-      acquired = withLockGuard(lockPath, deadline - Date.now(), tryAcquire);
-    } catch (err) {
-      if ((err as { code?: string }).code !== 'SQLITE_BUSY') throw err;
-    }
-    if (acquired) break;
-    if (Date.now() >= deadline) {
-      throw new Error(`state_lock_timeout:${lockPath}`);
-    }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-  }
-  try {
-    return fn();
-  } finally {
-    try {
-      withLockGuard(lockPath, 5_000, () => {
-        const parsed = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string };
-        if (parsed.token === token) unlinkSync(lockPath);
+      return withLockGuard(lockPath, deadline - Date.now(), () => {
+        acquired = true;
+        return fn();
       });
-    } catch {
-      // already removed or reclaimed by another owner
+    } catch (err) {
+      if (acquired || !(err instanceof LockBusyError) || Date.now() >= deadline) throw err;
     }
+    Bun.sleepSync(15);
   }
 }
 
-/**
- * Runs fn only if the lock is free right now, else returns null. Holds the guard until fn returns
- * instead of writing a lock file, so neither acquire nor release can wait on another process.
- */
+/** Runs fn only if the lock is free right now, else returns null. */
 export function tryWithFileLock<T>(lockPath: string, fn: () => T): T | null {
-  mkdirSync(dirname(lockPath), { recursive: true });
+  let acquired = false;
   try {
     return withLockGuard(lockPath, 0, () => {
-      if (existsSync(lockPath)) {
-        if (!isStaleLock(lockPath)) return null;
-        unlinkSync(lockPath);
-      }
+      acquired = true;
       return fn();
     });
   } catch (err) {
-    if ((err as { code?: string }).code === 'SQLITE_BUSY') return null;
+    if (!acquired && err instanceof LockBusyError) return null;
     throw err;
   }
 }
@@ -949,64 +909,55 @@ function isRealPathWithinRoot(filePath: string, realRoot: string): string | null
   }
 }
 
+export interface TerminalArtifact extends DerivedArtifactIdentity {
+  json: Record<string, unknown>;
+  bytes: Buffer;
+  /** SHA-256 of the result file. */
+  digest: string;
+  /** SHA-256 of the result file and the row files beside it. */
+  evidence_digest: string;
+  /** The row files beside the result: a nightly's outcomes, or a week's answers and judgments. */
+  rows: Array<{ file: string; real_path: string; bytes: Buffer; text: string }>;
+}
+
 /**
- * Shared evidence_digest calculation for terminal artifacts so queued envelopes
- * and adapter parses always compute identical digests for the same claim key.
+ * Reads a finished result and its row files once. The hook and reconcile both use this, so equal digests mean the
+ * bytes being analyzed are the bytes that were queued. Outcomes kept only as outcomes.jsonl.gz digest the same as before
+ * they were compressed.
  */
-export function computeTerminalArtifactEvidenceDigest(
-  realTarget: string,
-  raw: string,
-  artifactKind: DerivedArtifactIdentity['artifact_kind'],
-  realRoot: string,
-): string {
-  const baseDigest = createHash('sha256').update(raw).digest('hex');
-  const dir = dirname(realTarget);
-  if (artifactKind === 'nightly_manifest') {
-    const outcomesPath = join(dir, 'outcomes.jsonl');
-    if (existsSync(outcomesPath)) {
-      const realOutcomes = isRealPathWithinRoot(outcomesPath, realRoot);
-      if (!realOutcomes) {
-        throw new Error(`unsafe_study_symlink_outside_repo:${outcomesPath}`);
-      }
-      const outcomesRaw = readFileSync(realOutcomes, 'utf8');
-      return createHash('sha256').update(raw + '\n' + outcomesRaw).digest('hex');
+export function readTerminalArtifact(realPath: string, realRoot: string): TerminalArtifact {
+  const bytes = readFileSync(realPath);
+  const raw = bytes.toString('utf8');
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json_artifact');
+  const json = parsed as Record<string, unknown>;
+  if (!isTerminalNightlyManifest(json)) throw new Error('non_terminal_nightly_manifest');
+  if (isFakeNight(json)) throw new Error('fake_night');
+  const identity = deriveTerminalArtifactIdentity(relative(realRoot, realPath), json);
+  const dir = dirname(realPath);
+  const rows: TerminalArtifact['rows'] = [];
+  const add = (file: string): boolean => {
+    const path = join(dir, file);
+    if (!existsSync(path)) return false;
+    const real = isRealPathWithinRoot(path, realRoot);
+    if (!real) throw new Error(`unsafe_study_symlink_outside_repo:${path}`);
+    const rowBytes = readFileSync(real);
+    rows.push({ file, real_path: real, bytes: rowBytes, text: (file.endsWith('.gz') ? gunzipSync(rowBytes) : rowBytes).toString('utf8') });
+    return true;
+  };
+  let evidence = raw;
+  if (identity.artifact_kind === 'nightly_manifest') {
+    if (add('outcomes.jsonl') || add('outcomes.jsonl.gz')) evidence = `${raw}\n${rows[0]!.text}`;
+  } else if (identity.artifact_kind === 'weekly_settled' && existsSync(join(dir, 'cells'))) {
+    const cells = isRealPathWithinRoot(join(dir, 'cells'), realRoot);
+    if (!cells) throw new Error(`unsafe_study_symlink_outside_repo:${join(dir, 'cells')}`);
+    for (const cell of readdirSync(cells).sort()) {
+      for (const name of ['answers.ndjson', 'judgments.ndjson']) add(join('cells', cell, name));
     }
-    return baseDigest;
+    if (rows.length > 0) evidence = [raw, ...rows.map((r) => `${r.file.slice('cells/'.length)}\n${r.text}`)].join('\n');
   }
-  if (artifactKind === 'weekly_settled') {
-    const cellsDir = join(dir, 'cells');
-    if (existsSync(cellsDir)) {
-      const realCells = isRealPathWithinRoot(cellsDir, realRoot);
-      if (!realCells) {
-        throw new Error(`unsafe_study_symlink_outside_repo:${cellsDir}`);
-      }
-      if (statSync(realCells).isDirectory()) {
-        const cellNames = readdirSync(realCells).sort();
-        const parts: string[] = [];
-        for (const cell of cellNames) {
-          const cellDir = join(realCells, cell);
-          const realCellDir = isRealPathWithinRoot(cellDir, realRoot);
-          if (!realCellDir) {
-            throw new Error(`unsafe_study_symlink_outside_repo:${cellDir}`);
-          }
-          for (const fname of ['answers.ndjson', 'judgments.ndjson']) {
-            const p = join(realCellDir, fname);
-            if (!existsSync(p)) continue;
-            const realP = isRealPathWithinRoot(p, realRoot);
-            if (!realP) {
-              throw new Error(`unsafe_study_symlink_outside_repo:${p}`);
-            }
-            parts.push(`${cell}/${fname}\n${readFileSync(realP, 'utf8')}`);
-          }
-        }
-        if (parts.length > 0) {
-          return createHash('sha256').update(raw + '\n' + parts.join('\n')).digest('hex');
-        }
-      }
-    }
-    return baseDigest;
-  }
-  return baseDigest;
+  const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+  return { ...identity, json, bytes, digest: sha256(raw), evidence_digest: sha256(evidence), rows };
 }
 
 export const PENDING_QUEUE_NAME = 'pending-queue.jsonl';
@@ -1080,50 +1031,31 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
   }
 
-  const raw = readFileSync(realReceipt, 'utf8');
-  let parsedJson: Record<string, unknown> = {};
+  let artifact: TerminalArtifact;
   try {
-    const obj = JSON.parse(raw) as unknown;
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
-      parsedJson = obj as Record<string, unknown>;
-    }
-  } catch {
-    return { enqueued: false, reason: 'invalid_json_artifact' };
-  }
-
-  if (!isTerminalNightlyManifest(parsedJson)) {
-    return { enqueued: false, reason: 'non_terminal_nightly_manifest' };
-  }
-
-  const identity = deriveTerminalArtifactIdentity(realReceipt, parsedJson, input.category);
-  const nowUtc = input.nowUtc ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-  const retentionUtc = new Date(Date.parse(nowUtc) + 7 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
-  const verdictDigest = createHash('sha256').update(raw).digest('hex');
-  let evidenceDigest: string;
-  try {
-    evidenceDigest = computeTerminalArtifactEvidenceDigest(
-      realReceipt,
-      raw,
-      identity.artifact_kind,
-      realRoot,
-    );
+    artifact = readTerminalArtifact(realReceipt, realRoot);
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('unsafe_study_symlink_outside_repo:')) {
-      return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
-    }
+    const message = err instanceof Error ? err.message : '';
+    if (err instanceof SyntaxError || message === 'invalid_json_artifact') return { enqueued: false, reason: 'invalid_json_artifact' };
+    if (message === 'non_terminal_nightly_manifest' || message === 'fake_night') return { enqueued: false, reason: message };
+    if (message.startsWith('unsafe_study_symlink_outside_repo:')) return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
     throw err;
   }
+  const nowUtc = input.nowUtc ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+  const retentionUtc = new Date(Date.parse(nowUtc) + 7 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
 
   const envelope: PendingQueueEnvelope = {
     contract_version: '1.0.0',
     suite: 'gbrain-evals',
     scope: 'gbrain-evals-internal',
-    run_id: identity.run_id,
-    authoritative_revision: identity.authoritative_revision,
-    trigger_kind: identity.trigger_kind,
-    manifest_digest: verdictDigest,
-    evidence_digest: evidenceDigest,
-    verdict_digest: verdictDigest,
+    run_id: artifact.run_id,
+    authoritative_revision: artifact.authoritative_revision,
+    trigger_kind: artifact.trigger_kind,
+    // Equal on purpose: a nightly's night.json, like any receipt, is both the manifest and the verdict. evidence_digest also
+    // covers its row files.
+    manifest_digest: artifact.digest,
+    evidence_digest: artifact.evidence_digest,
+    verdict_digest: artifact.digest,
     producer_id: `gbrain-evals-${input.sourceHook}`,
     enqueued_at_utc: nowUtc,
     retention_expires_at_utc: retentionUtc,
@@ -1149,7 +1081,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
           prev.study_rel_path === studyRef &&
           prev.checkout === checkout &&
           prev.envelope?.scope === envelope.scope &&
-          prev.envelope?.evidence_digest === evidenceDigest &&
+          prev.envelope?.evidence_digest === envelope.evidence_digest &&
           prev.envelope?.run_id === envelope.run_id
         ) {
           return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };

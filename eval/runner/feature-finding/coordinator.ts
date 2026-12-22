@@ -156,6 +156,18 @@ function parseNumberedRevision(rev: string): { prefix: string; num: number } | n
   return { prefix: m[1]!, num };
 }
 
+/** The number at the end of a revision such as attempt-2, or 0 for one that is not numbered. */
+export function revisionNumber(rev: string): number {
+  return parseNumberedRevision(rev)?.num ?? 0;
+}
+
+/** True when both revisions count the same thing and `a` has the higher number, as attempt-2 has over attempt-1. */
+export function isNewerRevision(a: string, b: string): boolean {
+  const newer = parseNumberedRevision(a);
+  const older = parseNumberedRevision(b);
+  return newer !== null && older !== null && newer.prefix === older.prefix && newer.num > older.num;
+}
+
 export class GBrainFeatureFindingCoordinator {
   public claims = new Map<string, ClaimRecord>();
   public contributions = new Map<string, FindingContribution>();
@@ -324,7 +336,11 @@ export class GBrainFeatureFindingCoordinator {
           }
         }
       }
-      if (olderByTimestamp || olderByNumberedRev) {
+      // A higher number is newer whatever the clock says: an attempt can be queued before an older one is found on disk.
+      const newerByNumberedRev = latestForRun
+        ? isNewerRevision(env.authoritative_revision, latestForRun.revision)
+        : [...this.claims.values()].every((c) => c.scope !== env.scope || c.suite !== env.suite || c.run_id !== env.run_id || isNewerRevision(env.authoritative_revision, c.authoritative_revision));
+      if (olderByNumberedRev || (olderByTimestamp && !newerByNumberedRev)) {
         this.quarantine.push({
           claim_key: claimKey,
           scope: env.scope,
@@ -776,6 +792,21 @@ export class GBrainFeatureFindingCoordinator {
       this.recomputeFinding(fid, claim.scope, allowedAudiences, nowUtc);
     }
     return { ok: true, affected: locks };
+  }
+
+  /** Takes findings already on file away from readers their source no longer allows, pending deliveries included. */
+  narrowAudiences(scope: string, readersOf: (c: FindingContribution) => readonly string[], auth: AuthPolicy, nowUtc: string): void {
+    const allowed = getScopeAllowedAudiences(auth, scope);
+    if (!allowed) return;
+    const affected = new Set<string>();
+    for (const c of this.contributions.values()) {
+      if (c.scope !== scope) continue;
+      const readers = readersOf(c);
+      if (c.audience_scopes.every((a) => readers.includes(a))) continue;
+      c.audience_scopes = c.audience_scopes.filter((a) => readers.includes(a));
+      affected.add(c.canonical_finding_id);
+    }
+    for (const id of canonicalLockOrder([...affected])) this.recomputeFinding(id, scope, allowed, nowUtc);
   }
 
   revokeAudience(
