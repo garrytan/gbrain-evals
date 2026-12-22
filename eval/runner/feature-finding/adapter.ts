@@ -55,6 +55,7 @@ import {
   validateContractRecord,
   verifyCanonicalSkillPin,
   type AuthPolicy,
+  type ClaimRecord,
   type CanonicalPinVerification,
   type FindingContribution,
   type OutboxDeliveryRecord,
@@ -1236,7 +1237,6 @@ export function reconcileNightlyMissingResults(options: {
   const generation = formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pin.skill_sha256);
 
   // 1. Read the queue.
-  const producers = effectiveAuth.allowedProducersBySuite?.[GBRAIN_EVALS_SUITE] ?? effectiveAuth.allowedProducers;
   const thisCheckout = checkoutId(repoRoot);
   // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
   const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
@@ -1254,10 +1254,10 @@ export function reconcileNightlyMissingResults(options: {
     if (entry.envelope.scope !== scope) {
       out.queued_for_other_scopes += 1;
       if (local) otherScope.paths.add(resolve(repoRoot, entry.study_rel_path));
-      otherScope.digests.add(entry.envelope.evidence_digest);
+      otherScope.digests.add(entry.envelope.evidence_digest).add(entry.envelope.manifest_digest);
     } else if (local || options.takeOverQueue) {
       const check = validateContractRecord('TriggerEnvelope', entry.envelope, { canonicalDir: options.canonicalDir });
-      if (check.valid && producers.has(entry.envelope.producer_id)) queued.push({ entry, local });
+      if (check.valid && coordinator.validateTrigger(entry.envelope, effectiveAuth).ok) queued.push({ entry, local });
       else {
         waiting.push({ entry, local });
         fail(entry.study_rel_path, 'error:invalid_queue_entry');
@@ -1269,7 +1269,7 @@ export function reconcileNightlyMissingResults(options: {
   }
 
   // A result already handled for another scope stays that scope's after its entry leaves the queue.
-  for (const c of coordinator.claims.values()) if (c.scope !== scope) otherScope.digests.add(c.evidence_digest);
+  for (const c of coordinator.claims.values()) if (c.scope !== scope) otherScope.digests.add(c.evidence_digest).add(c.manifest_digest);
 
   // 2. Read every result file once. A raw receipt comes before its redacted copy.
   const wanted = new Map<string, { path: string; root: string }>();
@@ -1316,6 +1316,14 @@ export function reconcileNightlyMissingResults(options: {
       !(f.parsed.named_by_path && [...files.values()].some((o) => claimKeyOf(o.parsed.run_id, o.parsed.authoritative_revision) === c.claim_key)));
   const newerClaimed = (runId: string, revision: string) =>
     [...coordinator.claims.values()].some((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && c.run_id === runId && isNewerRevision(c.authoritative_revision, revision));
+  /** Why a claim needs no more analysis, or null when its analysis never finished. */
+  const settled = (c: ClaimRecord) => {
+    const latest = coordinator.latestRevisionByRun.get(`${scope}::run::${GBRAIN_EVALS_SUITE}::${c.run_id}`);
+    if (c.invalidated) return 'already_invalidated';
+    if (c.superseded_by_revision !== null || (latest !== undefined && latest.seq > c.revision_seq)) return 'already_superseded';
+    const analyzed = c.unknown_generations.includes(generation) || (c.active_generation !== null && compareAnalysisGenerations(c.active_generation, generation) >= 0);
+    return analyzed ? 'already_claimed' : null;
+  };
   const drain = ({ entry }: QueuedResult) =>
     void out.drained_entries.push({
       scope,
@@ -1336,7 +1344,7 @@ export function reconcileNightlyMissingResults(options: {
       drain(q);
     };
     const known = coordinator.claims.get(claimId);
-    if (known && sameBytes(known, envelope)) {
+    if (known && sameBytes(known, envelope) && (settled(known) || coordinator.localGaps.some((g) => g.claim_key === claimId))) {
       drain(q);
       continue;
     }
@@ -1353,7 +1361,7 @@ export function reconcileNightlyMissingResults(options: {
     } else if (now && now.run_id === envelope.run_id && now.revision === envelope.authoritative_revision) {
       // The same run was rewritten. Claiming what was queued first makes the rewritten file below a recorded conflict.
       const claim = coordinator.claimRun({ ...envelope, trigger_kind: 'nightly_reconcile' }, effectiveAuth, nowUtc);
-      if (claim.status === 'claimed') {
+      if (claim.status === 'claimed' || claim.status === 'existing') {
         gap('evidence_rewritten_before_analysis');
       } else {
         fail(path, `failed:${claim.reason ?? claim.status}`, claimId);
@@ -1372,17 +1380,26 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  // 5. Results on disk, each run's earlier attempts first, so folder names never decide which attempt counts.
+  // A finding still waiting to be delivered goes only to who may read its source now.
+  for (const { parsed } of files.values()) {
+    const readers = (parsed.audience_labelled ? parsed.audiences : (options.audiences ?? parsed.audiences)) ?? [DEFAULT_AUDIENCES[0]];
+    for (const c of coordinator.claims.values()) if (c.scope === scope && sameBytes(c, parsed)) coordinator.narrowAudiences(c.claim_key, parsed.safe_source_pointers[0]!, readers, effectiveAuth, nowUtc);
+  }
+
+  // 5. Results on disk, each run's earlier attempts first, so folder names never decide which attempt counts. Within an
+  // attempt, what was queued comes before anything that took its place.
   const attempt = (f: ScannedResult) => revisionNumber(f.parsed.authoritative_revision);
-  for (const file of [...files.values()].sort((a, b) => attempt(a) - attempt(b))) {
+  const unqueued = (f: ScannedResult) => Number(!queued.some((q) => q.file === f));
+  for (const file of [...files.values()].sort((a, b) => attempt(a) - attempt(b) || unqueued(a) - unqueued(b))) {
     const { path, abs, parsed: found } = file;
     const entries = queued.filter((q) => q.file?.abs === abs);
     const drainEntries = () => entries.forEach(drain);
     const rawAbs = publicCopyOf(abs);
     const raw = rawAbs ? files.get(rawAbs) : undefined;
     // A result queued only for another scope is left to that scope, and so is its public copy. Unqueued files belong to the default scope.
-    const heldForOther = (a: string | null, digest?: string) => a !== null && (otherScope.paths.has(a) || (digest !== undefined && otherScope.digests.has(digest)));
-    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || heldForOther(abs, found.evidence_digest) || heldForOther(rawAbs, raw?.parsed.evidence_digest))) continue;
+    const heldForOther = (a: string | null, f?: ParsedStudyArtifact) =>
+      a !== null && (otherScope.paths.has(a) || (f !== undefined && [f.evidence_digest, f.manifest_digest].some((d) => otherScope.digests.has(d))));
+    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || heldForOther(abs, found) || heldForOther(rawAbs, raw?.parsed))) continue;
     if (raw && raw.parsed.run_id === found.run_id && raw.parsed.authoritative_revision === found.authoritative_revision) {
       drainEntries();
       report(path, 'public_copy_skipped');
@@ -1403,15 +1420,11 @@ export function reconcileNightlyMissingResults(options: {
     const claim = coordinator.claims.get(claimKeyOf(parsed.run_id, parsed.authoritative_revision)) ?? (envelope && found.named_by_path ? undefined : renamedClaim(file));
     const key = claim?.claim_key ?? claimKeyOf(parsed.run_id, parsed.authoritative_revision);
     if (claim && sameBytes(claim, parsed)) {
-      const latest = coordinator.latestRevisionByRun.get(`${scope}::run::${GBRAIN_EVALS_SUITE}::${claim.run_id}`);
-      const superseded = claim.superseded_by_revision !== null || (latest !== undefined && latest.seq > claim.revision_seq);
-      const analyzed =
-        claim.unknown_generations.includes(generation) ||
-        (claim.active_generation !== null && compareAnalysisGenerations(claim.active_generation, generation) >= 0);
-      if (claim.invalidated || superseded || analyzed) {
+      const status = settled(claim);
+      if (status) {
         out.already_claimed += 1;
         drainEntries();
-        report(path, claim.invalidated ? 'already_invalidated' : superseded ? 'already_superseded' : 'already_claimed', key);
+        report(path, status, key);
         continue;
       }
       parsed.run_id = claim.run_id;

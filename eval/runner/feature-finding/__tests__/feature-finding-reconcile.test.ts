@@ -273,6 +273,78 @@ describe('feature-finding reconcile', () => {
     });
   });
 
+  test('the bytes that were queued are analyzed even when they moved and a rewritten result took their place', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/a/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking }));
+      enqueue(tmp, path);
+      mkdirSync(join(tmp, 'eval/reports/z'));
+      renameSync(path, join(tmp, 'eval/reports/z/receipt.json'));
+      put(path, receipt({ run_id: 'run-1' }));
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['committed', 'failed:conflicting_evidence_digest'], out: { queue_drained: 1 } });
+      expect(stateOf(tmp).findings.size).toBe(1);
+    });
+  });
+
+  test('a partial copy of a night queued for another scope stays that scope\'s', () => {
+    withRepo((tmp) => {
+      const rows = [outcome('1', { pass: false, retrieved: 'all', delivered: 'partial' }), outcome('2')];
+      const path = put(join(tmp, 'eval/reports/n/night.json'), night());
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines(rows));
+      enqueue(tmp, path);
+      const [entry] = queued(queueOf(tmp));
+      const foreign = put(join(tmp, 'copied/pending-queue.jsonl'), lines([{ ...entry, checkout: '0123456789abcdef', envelope: { ...entry.envelope, scope: 'other-scope' } }]));
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines(rows.slice(0, 1)));
+      const run = reconcile(tmp, '--queue-file', foreign, '--state-file', join(tmp, 'copied/state.json'));
+      expect(run).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
+    });
+  });
+
+  test('a delivery still pending goes only to who may read its source now', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'docs/benchmarks/e/receipt.json'), receipt({ verdict: 'fail', data: leaking }));
+      for (const args of [['init', '-q'], ['add', '-A'], ['commit', '-qm', 'publish']]) execFileSync('git', ['-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'pipe' });
+      process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+      try {
+        reconcile(tmp, '--reports-dir', 'docs/benchmarks');
+      } finally {
+        delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+      }
+      expect(stateOf(tmp).outbox.map((o) => o.audience).sort()).toEqual(['eval-maintainers', 'gbrain-evals-leads']);
+      put(path.replace('receipt.json', 'receipt-public.json'), receipt({ verdict: 'fail', data: leaking, redacted: true }));
+      reconcile(tmp, '--reports-dir', 'docs/benchmarks');
+      const delivered = [...stateOf(tmp).consumerState].map(([key, d]) => [key.split('::')[0], d.kind]).sort();
+      expect(delivered).toEqual([['eval-maintainers', 'upsert'], ['gbrain-evals-leads', 'content_free_revocation']]);
+    });
+  });
+
+  test('a producer revoked for every suite is refused even when this suite still lists it', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' }));
+      const producer = enqueue(tmp, path).envelope!.producer_id;
+      const auth = defaultAuthPolicy('gbrain-evals-internal');
+      auth.allowedProducers = new Set([...auth.allowedProducers].filter((p) => p !== producer));
+      const out = reconcileNightlyMissingResults({ manifestPaths: [], coordinator: new GBrainFeatureFindingCoordinator(), repoRoot: tmp, queueFile: queueOf(tmp), auth, deferQueueCommit: true });
+      expect(out).toMatchObject({ failed: 1, queue_drained: 0, results: [{ status: 'error:invalid_queue_entry' }] });
+      expect(out.drained_entries).toEqual([]);
+    });
+  });
+
+  test('an entry whose analysis failed is not dropped when its result file then disappears', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' }));
+      enqueue(tmp, path);
+      const spy = spyOn(GBrainFeatureFindingCoordinator.prototype, 'commitAnalysis').mockReturnValue({ ok: false, status: 'rejected', reason: 'refused' });
+      try {
+        expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['failed:refused'], out: { queue_drained: 0 } });
+      } finally {
+        spy.mockRestore();
+      }
+      unlinkSync(path);
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:evidence_not_found'], out: { queue_drained: 0 } });
+      expect(queued(queueOf(tmp)).length).toBe(1);
+    });
+  });
+
   test('attempts are analyzed in order whatever their folders are called, and an inconclusive later one hides no finding', () => {
     const attempt = (tmp: string, dir: string, n: number, over: Json = {}) => {
       put(join(tmp, 'eval/reports', dir, 'outcomes.jsonl'), lines([outcome('1', over), outcome('2')]));
