@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -47,6 +47,7 @@ import {
   type PostResultHookInput,
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
+import * as inventoryModule from '../inventory.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
 import { enqueueRunResults, type CategoryRun } from '../../all.ts';
 import { BENCHMARK_VERSION, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
@@ -3663,11 +3664,62 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       const queueFile = queueRun(tmp, 'waiting').queue_file!;
       const queued = readFileSync(queueFile, 'utf8');
       symlinkSync(join(tmp, 'elsewhere'), join(queueFile, '../damaged-queue.jsonl'));
-      expect(cli('nightly-reconcile', '--repo-root', tmp).exit).toBe(1);
+      expect(cli('nightly-reconcile', '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringMatching(/queue_path_not_a_regular_file:\S*damaged-queue\.jsonl/) });
       expect(readFileSync(queueFile, 'utf8')).toBe(queued);
       expect(existsSync(join(queueFile, '../state.json'))).toBe(false);
     });
   }, 60_000);
+
+  test('35. a receipt or state file passed as --queue-file is refused and keeps its bytes', () => {
+    withTempRepo('ff-queue-flag-', (tmp) => {
+      const receipt = putReceipt(tmp, 'cat-flag', { run_id: 'run-flag', data: { rows: [{ id: 'a', pass: true }, { id: 'a', pass: true }] } });
+      expect(cliMain(['analyze', '--study', receipt, '--repo-root', tmp])).toBe(0);
+      for (const path of [receipt, join(tmp, 'eval/reports/.feature-finding/state.json')]) {
+        const before = readFileSync(path, 'utf8');
+        expect(cli('nightly-reconcile', '--repo-root', tmp, '--reports-dir', 'no-scan', '--queue-file', path)).toMatchObject({ exit: 1, text: expect.stringContaining('not_a_pending_queue') });
+        expect(readFileSync(path, 'utf8')).toBe(before);
+        expect(existsSync(join(path, '../damaged-queue.jsonl'))).toBe(false);
+      }
+    });
+  });
+
+  test('36. a queue write cut off while reconcile runs is reported by that run, which is the only one that sees it', () => {
+    withTempRepo('ff-late-cutoff-', (tmp) => {
+      const queueFile = queueRun(tmp, 'early').queue_file!;
+      const withStateLock = GBrainFeatureFindingCoordinator.withStateLock;
+      const spy = spyOn(GBrainFeatureFindingCoordinator, 'withStateLock').mockImplementation(((...args: Parameters<typeof withStateLock>) => {
+        const out = withStateLock.apply(GBrainFeatureFindingCoordinator, args);
+        appendFileSync(queueFile, '{"study_rel_path":"eval/repo');
+        return out;
+      }) as typeof withStateLock);
+      try {
+        const run = reconcile(tmp, '--reports-dir', 'no-scan');
+        expect(run).toMatchObject({ exit: 1, out: { failed: 1, newly_reconciled: 1, damaged_queue_entries: { set_aside: 1 } } });
+        expect(run.out.results.at(-1)).toEqual({ path: queueFile, status: 'error:corrupt_queue_entry' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { damaged_queue_entries: { set_aside: 0, on_file: 1 } } });
+    });
+  });
+
+  test('37. inventory --out keeps a file that another process saves there during the scan', () => {
+    withTempRepo('ff-inventory-race-', (tmp) => {
+      mkdirSync(join(tmp, 'docs/benchmarks'), { recursive: true });
+      for (const existing of [false, true]) {
+        const out = join(tmp, `out-${existing}.json`);
+        if (existing) expect(cli('inventory', '--out', out, '--repo-root', tmp).exit).toBe(0);
+        const spy = spyOn(inventoryModule, 'buildRepoBackfillInventory').mockImplementation((root) => {
+          spy.mockRestore();
+          writeFileSync(out, '{"receipt":true}');
+          return buildRepoBackfillInventory(root);
+        });
+        expect(cli('inventory', '--out', out, '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('invalid_inventory_file') });
+        expect(readFileSync(out, 'utf8')).toBe('{"receipt":true}');
+        expect(readdirSync(tmp).filter((f) => f.includes('.tmp-'))).toEqual([]);
+      }
+    });
+  });
 
   test('32. inventory --out replaces only an inventory this command wrote', () => {
     withTempRepo('ff-inventory-', (tmp) => {

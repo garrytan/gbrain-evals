@@ -7,7 +7,7 @@
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
-import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { isPlainFileOrMissing, pendingQueueFile } from '../receipt.ts';
 import {
@@ -34,6 +34,7 @@ const REFUSALS = [
   ['invalid_state_file:', 'not a feature-finding state file'],
   ['invalid_inventory_file:', 'not an inventory this command wrote'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
+  ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
 ] as const;
 
 /** True only for a plain file holding an inventory from this command, so --out never replaces anything else. */
@@ -64,14 +65,27 @@ function run(argv: readonly string[]): number {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const out = flag(rest, '--out');
     const abs = out && resolve(out);
-    if (abs && lstatSync(abs, { throwIfNoEntry: false }) && !isOwnInventory(abs)) throw new Error(`invalid_inventory_file:${out}`);
+    const replacing = () => {
+      if (!abs || !lstatSync(abs, { throwIfNoEntry: false })) return false;
+      if (!isOwnInventory(abs)) throw new Error(`invalid_inventory_file:${out}`);
+      return true;
+    };
+    replacing();
     const inv = buildRepoBackfillInventory(repoRoot);
     const json = JSON.stringify(inv, null, 2) + '\n';
     if (abs) {
       mkdirSync(dirname(abs), { recursive: true });
       const tmp = `${abs}.tmp-${process.pid}`;
       writeFileSync(tmp, json);
-      renameSync(tmp, abs);
+      try {
+        // The scan takes a while, so the destination is checked again. A link, unlike a rename, never replaces a file.
+        if (replacing()) renameSync(tmp, abs);
+        else linkSync(tmp, abs);
+      } catch (err) {
+        throw (err as NodeJS.ErrnoException).code === 'EEXIST' ? new Error(`invalid_inventory_file:${out}`) : err;
+      } finally {
+        rmSync(tmp, { force: true });
+      }
       console.log(`wrote inventory (${inv.backfill_summary.total_benchmark_dirs} dirs) to ${out}`);
     } else {
       console.log(json);
@@ -102,7 +116,7 @@ function run(argv: readonly string[]): number {
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
     const trialState = flag(rest, '--state-file');
     const stateFile = trialState ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
-    // A trial state file reads the queue beside it, so it never drains the hook's queue into a state nobody else reads.
+    // A trial state file in its own folder reads the queue there, so it never drains the hook's queue into a state nobody else reads.
     const queueFile = flag(rest, '--queue-file') ?? (trialState ? pendingQueueFile(repoRoot, dirname(resolve(trialState))) : pendingQueueFile(repoRoot));
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
@@ -131,6 +145,11 @@ function run(argv: readonly string[]): number {
     // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
     out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
     const damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
+    // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
+    for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {
+      out.failed += 1;
+      out.results.push({ path: queueFile, status: 'error:corrupt_queue_entry' });
+    }
     console.log(JSON.stringify({ ...out, damaged_queue_entries }, null, 2));
     return out.failed === 0 ? 0 : 1;
   }

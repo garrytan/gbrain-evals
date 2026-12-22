@@ -22,7 +22,8 @@ import {
   enqueuePostResultHook,
   isPlainFileOrMissing,
   isTerminalNightlyManifest,
-  queuePathsArePlainFiles,
+  PENDING_QUEUE_NAME,
+  unsafeQueuePath,
   withFileLock,
   type PendingQueueEntry,
   type PostResultHookInput,
@@ -1225,11 +1226,14 @@ export interface DrainedQueueKey {
 
 const damagedQueueFile = (queueFile: string) => join(dirname(queueFile), 'damaged-queue.jsonl');
 
-/** The queue's lines, read under its lock. Refuses a queue or damaged-line file that is not a plain file, before anything drains. */
+/**
+ * The queue's lines, read under its lock. Before anything drains, refuses a file without the queue's own name, whose lines
+ * would all count as damaged and be moved out of it, and a queue, lock or damaged-line file that is not a plain file.
+ */
 function readQueueLines(queueFile: string): string[] {
-  if (!queuePathsArePlainFiles(queueFile) || !isPlainFileOrMissing(damagedQueueFile(queueFile))) {
-    throw new Error(`queue_path_not_a_regular_file:${queueFile}`);
-  }
+  if (basename(queueFile) !== PENDING_QUEUE_NAME) throw new Error(`not_a_pending_queue:${queueFile}`);
+  const unsafe = unsafeQueuePath(queueFile) ?? [damagedQueueFile(queueFile)].find((path) => !isPlainFileOrMissing(path));
+  if (unsafe) throw new Error(`queue_path_not_a_regular_file:${unsafe}`);
   if (!existsSync(queueFile)) return [];
   return withFileLock(`${queueFile}.lock`, () =>
     existsSync(queueFile) ? readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [],

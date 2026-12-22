@@ -1007,9 +1007,11 @@ export function computeTerminalArtifactEvidenceDigest(
   return baseDigest;
 }
 
+export const PENDING_QUEUE_NAME = 'pending-queue.jsonl';
+
 /** The queue every hook writes and every command reads: EVAL_FEATURE_FINDING_QUEUE_DIR when set, else under eval/reports. */
 export function pendingQueueFile(repoRoot: string, queueDir = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR): string {
-  return resolve(repoRoot, queueDir || 'eval/reports/.feature-finding', 'pending-queue.jsonl');
+  return resolve(repoRoot, queueDir || 'eval/reports/.feature-finding', PENDING_QUEUE_NAME);
 }
 
 /** False for a symlink, hard link, pipe or directory: writing through one could change a receipt or block forever. */
@@ -1018,8 +1020,9 @@ export function isPlainFileOrMissing(path: string): boolean {
   return st === undefined || (st.isFile() && st.nlink === 1);
 }
 
-export function queuePathsArePlainFiles(queueFile: string): boolean {
-  return [queueFile, `${queueFile}.lock`, `${queueFile}.lock.guard`].every(isPlainFileOrMissing);
+/** The first of the queue file and its two lock files that is not a plain file. */
+export function unsafeQueuePath(queueFile: string): string | undefined {
+  return [queueFile, `${queueFile}.lock`, `${queueFile}.lock.guard`].find((path) => !isPlainFileOrMissing(path));
 }
 
 export function enqueuePostResultHook(input: PostResultHookInput): PostResultHookOutcome {
@@ -1122,7 +1125,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const queueFile = pendingQueueFile(repoRoot, explicitQueueDir);
   mkdirSync(dirname(queueFile), { recursive: true });
   const studyRef = relative(realRoot, realReceipt);
-  if (!queuePathsArePlainFiles(queueFile)) {
+  if (unsafeQueuePath(queueFile)) {
     return { enqueued: false, reason: 'queue_path_not_a_regular_file', envelope };
   }
 
