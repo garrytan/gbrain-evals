@@ -1,0 +1,14 @@
+{
+  "about": "Checks that used to stop a change and now only warn. A check belongs here when the problem it finds can be undone later and hides no lost data, leaked secret, wrong published number or missing evidence. The checks read this file: only \"on_failure\": \"warn\" lets a change through, and any other value, a missing entry or a missing file blocks.",
+  "checks": {
+    "missing-heading": {
+      "on_failure": "warn",
+      "what_it_finds": "A link to a heading that isn't in the page it points to. The page exists, so the reader lands at its top instead of the right section.",
+      "why_it_warns": "The link can be fixed at any time and nothing is lost meanwhile. In CI's history up to 2026-12-22 it was reported in two failed runs, and in one of them it was the only problem reported.",
+      "what_still_blocks": "A link to a file that isn't there, because that file may be the evidence for a number; changed protected files; and every other check in bun run validate.",
+      "where": ["scripts/check-links.py", "scripts/verify-documentation-refresh.py"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
+    }
+  }
+}

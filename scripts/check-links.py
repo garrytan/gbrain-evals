@@ -2,9 +2,10 @@
 """Check every link in the repository's own Markdown (docs audit B12).
 
 Local mode (default, run by `bun run validate` and CI): every relative link and
-heading anchor in every tracked Markdown file must resolve, from the file's own
+heading anchor in every tracked Markdown file is checked, from the file's own
 folder except in a changelog.d/ entry, which resolves from the repository root
-because the release copies it into CHANGELOG.md. Corpus content is
+because the release copies it into CHANGELOG.md. A missing file fails the check. A
+missing heading warns or fails as docs/warn-only-checks.json says. Corpus content is
 skipped because its wiki-style slugs are benchmark inputs, not doc links:
 eval/data/** and docs/benchmarks/**/artifacts/**.
 
@@ -46,7 +47,7 @@ def links(path):
 
 
 def check_local(files):
-    errors, external = [], set()
+    errors, external, missing_headings = [], set(), []
     for file in files:
         path = ROOT / file
         for link in links(path):
@@ -61,8 +62,8 @@ def check_local(files):
             if not present(destination):
                 errors.append(f"{file}: {link}: missing local target")
             elif anchor and destination.suffix.lower() == ".md" and anchor not in anchors(destination.read_text()):
-                errors.append(f"{file}: {link}: missing heading anchor")
-    return errors, sorted(external)
+                missing_headings.append((file, f"{link}: missing heading anchor"))
+    return errors, sorted(external), missing_headings
 
 
 def fetch(url):
@@ -78,8 +79,14 @@ def fetch(url):
 
 def main():
     files = markdown_files()
-    errors, external = check_local(files)
+    errors, external, missing_headings = check_local(files)
     warnings = []
+    if refresh.warns_only("missing-heading"):
+        for file, message in missing_headings:
+            refresh.warn(file, message)
+    else:
+        errors += [f"{file}: {message}" for file, message in missing_headings]
+        missing_headings = []
     if "--external" in sys.argv:
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
             for url, status in pool.map(fetch, external):
@@ -91,7 +98,7 @@ def main():
         print(f"warning: {warning}")
     for error in errors:
         print(f"error: {error}")
-    print(f"check-links: {len(files)} Markdown files, {len(external)} external links{' fetched' if '--external' in sys.argv else ' not fetched'}, {len(errors)} errors")
+    print(f"check-links: {len(files)} Markdown files, {len(external)} external links{' fetched' if '--external' in sys.argv else ' not fetched'}, {len(errors)} errors, {len(missing_headings)} missing headings that do not block")
     sys.exit(1 if errors else 0)
 
 

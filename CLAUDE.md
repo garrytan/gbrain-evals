@@ -112,6 +112,12 @@ details and never content from a private brain. A results folder dated 2026-11-3
 `.jsonl` files (compressed or not) under `records/`; `test/eval/results-records-placement.test.ts` fails one that sits
 anywhere else.
 
+A check should stop a change only for harm that can't be undone: lost data, a leaked secret or private detail, unplanned
+spending, a wrong published number, missing evidence, or code that doesn't work. A check that only warns is listed in
+[docs/warn-only-checks.json](docs/warn-only-checks.json), which says what it finds, why it warns, what still blocks and
+how to switch it back. The checks read that file, so the entry is both the record and the switch. Today it holds one: a
+link to a missing heading. A link to a missing file still fails.
+
 ### Versions and the changelog
 
 A pull request never edits `VERSION`, the `version` in `package.json` or a released section of CHANGELOG.md. It adds its changelog entry as `changelog.d/<branch-slug>.md`: the entry text only, with no `## [x]` heading, opened with `bump: minor` or `bump: major` front matter only when the change warrants more than a patch. [changelog.d/README.md](changelog.d/README.md) has the format, and /ship writes the file in its changelog step. Write a fragment's links from the repository root, as in CHANGELOG.md, because the release copies its text into CHANGELOG.md unchanged and `scripts/check-links.py` checks fragment links from the root. `.gstack/ship-policy.json` sets `merge: direct`, `changelog_fragments`, `bump: patch` and `land.merged_checks`.
@@ -268,6 +274,12 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-22: A link to a missing heading warns instead of failing CI (GST-7173)
+
+"Test lanes and CI" says when a check may stop a change and names
+[docs/warn-only-checks.json](docs/warn-only-checks.json), the record and switch for checks that only warn. Before, a link
+to a heading that isn't there failed `bun run validate`; it now warns, and a link to a missing file still fails.
 
 ### 2026-12-22: Wire anthropic:claude-opus-5-6 as the active frontier Opus model
 
