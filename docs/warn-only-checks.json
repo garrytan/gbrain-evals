@@ -9,6 +9,33 @@
       "where": ["scripts/check-links.py", "scripts/verify-documentation-refresh.py"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "dashes": {
+      "on_failure": "warn",
+      "what_it_finds": "A long dash in a page, a results file or a report our code writes.",
+      "why_it_warns": "It is a style rule. The dash can be taken out at any time and no number or claim depends on it.",
+      "what_still_blocks": "Spending figures, private names, missing disclosures and wrong counts, which the same tests check beside it.",
+      "where": ["test/support/wording.ts"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "rule-codes": {
+      "on_failure": "warn",
+      "what_it_finds": "One of our internal rule codes, such as R79, in a public page or test fixture.",
+      "why_it_warns": "A code means nothing to an outside reader and gives nothing away. It can be reworded later.",
+      "what_still_blocks": "Private system names and spending figures, which the same tests check beside it.",
+      "where": ["test/support/wording.ts"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "exact-sentences": {
+      "on_failure": "warn",
+      "what_it_finds": "A sentence in eval/runner/predictive/README.md that was reworded or taken out.",
+      "why_it_warns": "The sentence explains how the code counts cost. Other tests check the counting itself, so a reworded guide can be fixed later.",
+      "what_still_blocks": "A change to how the code counts episodes, spend or cost per correct answer.",
+      "where": ["test/support/wording.ts"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
     }
   }
 }

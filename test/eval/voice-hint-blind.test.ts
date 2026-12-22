@@ -53,6 +53,7 @@ import {
   type HostTransportFacts,
   type UnseenHeldOutPack,
 } from '../../eval/suites/voice-hint-blind/types.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const CLI = join(ROOT, 'eval/suites/voice-hint-blind/cli.ts');
@@ -266,7 +267,7 @@ describe('VOICE-282549 v3 5-axis separated scoring', () => {
 
     const md = formatScorecardMarkdown(card);
     expect(md).toContain('Verdict:** PASS');
-    expect(md).not.toMatch(/[—–]/);
+    warnOnDashes('eval/suites/voice-hint-blind/scorer.ts', md, /[—–]/);
   });
 
   test('keeps axes separated so formatting failures stay isolated from leakage and gate axes', () => {
@@ -554,12 +555,12 @@ describe('VOICE-282549 v3 offline artifact-only regrader, planted-bug selftest, 
     expect(existsSync(join(outReceiptDir, 'receipt.json'))).toBe(true);
   });
 
-  test('validate-data checkVoiceHintBlind passes and README stays clean of em/en dashes and dollar caps', () => {
+  test('validate-data checkVoiceHintBlind passes and README stays clean of dollar caps; em/en dashes warn', () => {
     const check = checkVoiceHintBlind();
     expect(check).toEqual({ check: 'voice-hint-blind', failures: [], warnings: [] });
 
     const readme = readFileSync(join(ROOT, 'eval/suites/voice-hint-blind/README.md'), 'utf8');
-    expect(readme).not.toMatch(/[—–]/);
+    warnOnDashes('eval/suites/voice-hint-blind/README.md', readme, /[—–]/);
     expect(readme).not.toMatch(/\$\d/);
   });
 

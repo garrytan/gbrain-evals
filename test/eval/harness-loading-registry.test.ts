@@ -40,6 +40,7 @@ import {
 import { AgentBrain } from '../../eval/runner/p5-agent.ts';
 import { checkEntry, type PracticeEntry } from '../../eval/runner/prereg-practices.ts';
 import { MACHINE_LOCAL_PATH, validateStoredReceipt } from '../../eval/runner/receipt.ts';
+import { warnOnDashes, warnOnRuleCodes } from '../support/wording.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const REGISTRY_JSON_PATH = join(ROOT, 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0.json');
@@ -111,17 +112,16 @@ describe('synthetic fixture integrity and public-repo safety', () => {
     expect(fixture.manifest.probes.map(p => p.probe_id)).toEqual(['recency_lookup', 'provenance_deep_dive']);
   });
 
-  test('fixture, preregistration, registry JSON, and changelog contain no banned words, dollar figures, or org rule ids', () => {
+  test('fixture, preregistration, registry JSON, and changelog contain no banned words or dollar figures; org rule ids warn', () => {
     const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
     const texts: Array<{ label: string; content: string }> = [
-      ...fixture.pages.map(p => ({ label: p.path, content: p.content })),
+      ...fixture.pages.map(p => ({ label: `${DEFAULT_FIXTURE_DIR}/${p.path}`, content: p.content })),
       { label: HARNESS_LOADING_PREREGISTRATION_PATH, content: readFileSync(PREREG_ABS_PATH, 'utf8') },
-      { label: 'preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
+      { label: 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
       ...(existsSync(CHANGELOG_ABS_PATH) ? [{ label: 'changelog.d/harness-loading-registry-stage0.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') }] : []),
     ];
     const bannedPatterns = [
       /\$\s?\d/,
-      /\bR\d{2,3}\b/,
       /\bwintermute\b/i,
       /\bopenclaw\b/i,
       /\balphaclaw\b/i,
@@ -129,6 +129,7 @@ describe('synthetic fixture integrity and public-repo safety', () => {
       /\bcopyleft\b/i,
     ];
     for (const item of texts) {
+      warnOnRuleCodes(item.label, item.content);
       for (const pat of bannedPatterns) {
         expect([item.label, pat.toString(), pat.test(item.content)]).toEqual([item.label, pat.toString(), false]);
       }
@@ -417,7 +418,7 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     expect(summaryText).toContain('# Harness-Loading Canonical Registry: Uncounted Stage-0 Smoke');
     expect(summaryText).toContain('Verdict: NO-GO.');
     expect(summaryText).toContain("gbrain is Garry Tan's own project.");
-    expect(summaryText).not.toContain('\u2014');
+    warnOnDashes('docs/benchmarks/2026-12-08-harness-loading-registry-stage0/summary.md', summaryText);
     expect(/\b\d+(?:\.\d+)?%/.test(summaryText)).toBe(false);
   });
 
@@ -564,7 +565,7 @@ describe('Stage-0 guards, verdict logic, and preregistration validation', () => 
     expect(md).toContain('Zero-model baseline: FAIL (retrieval_not_harness)');
     expect(md).not.toContain('PASS (miss is not retrieval)');
     expect(md).not.toContain('3/3');
-    expect(md).not.toContain('\u2014');
+    warnOnDashes('eval/runner/harness-loading-registry.ts', md);
     expect(/\b\d+(?:\.\d+)?%/.test(md)).toBe(false);
   });
 

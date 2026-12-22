@@ -62,6 +62,7 @@ import {
   type Stage0JobRecord,
   type TaskTelemetry,
 } from '../../eval/runner/handoff-bus/index.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 const HARNESS_DIR = join(REPO_ROOT, 'eval/runner/handoff-bus');
@@ -131,12 +132,12 @@ describe('handoff-bus corpus and repo hygiene', () => {
     expect(() => selectTasks(['nonexistent-99'])).toThrow(/unknown handoff-bus task id/);
   });
 
-  test('committed harness files contain no em dashes or dollar-cap prose', () => {
+  test('committed harness files contain no dollar-cap prose; em dashes warn', () => {
     const files = readdirSync(HARNESS_DIR).filter(f => f.endsWith('.ts'));
     expect(files.length).toBeGreaterThanOrEqual(6);
     for (const f of files) {
       const content = readFileSync(join(HARNESS_DIR, f), 'utf8');
-      expect(content).not.toContain('\u2014');
+      warnOnDashes(`eval/runner/handoff-bus/${f}`, content);
       expect(content).not.toMatch(/\$\s?\d/);
     }
   });

@@ -13,6 +13,7 @@ import { familyOf, FIXTURE_CASES, parsePmbArgs, runPmb, type PmbRow } from '../.
 import { holmAdjusted } from '../../eval/runner/stats/paired.ts';
 import type { RetrievalCase } from '../../eval/precisionmembench/scorer/runCases.ts';
 import type { Outcome } from '../../eval/runner/memory-qa/outcomes.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const tmp = mkdtempSync(join(tmpdir(), 'pmb-s3-'));
@@ -115,7 +116,7 @@ describe('S3 pairing and tests', () => {
     expect(md).toContain('| temporal-graph | precision | 43 |');
     expect(md).toContain('30.0%');
     expect(md).toContain('## Structural categories (no tests)');
-    expect(md).not.toContain('\u2014');
+    warnOnDashes('eval/runner/precisionmembench-s3.ts', md);
   });
 
   test('runs on a different fixture or scorer are refused; a non-common config is a warning', () => {

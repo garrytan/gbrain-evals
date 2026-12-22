@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { confirmOutcome } from '../../eval/runner/bg1/confirm.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const ROOT = join(import.meta.dir, '../..');
 const DIR = join(ROOT, 'docs/benchmarks/2026-12-06-bg1-c2-v060809-results');
@@ -70,10 +71,10 @@ describe('BG1-C2 committed results integrity', () => {
     expect(doc).toContain('7.5% drop rate');
   });
 
-  test('CI sparse checkout lists the BG1-C2 results directory and results prose avoids em dashes', () => {
+  test('CI sparse checkout lists the BG1-C2 results directory and em dashes in the results prose warn', () => {
     const sparse = readFileSync(join(ROOT, 'scripts/ci-sparse-paths.txt'), 'utf8');
     expect(sparse).toContain('docs/benchmarks/2026-12-06-bg1-c2-v060809-results/');
-    expect(doc).not.toContain('—');
+    warnOnDashes('docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md', doc);
   });
 
   test('results doc carries exact frozen outcome sentences, panel disclosure, R55 disclosures, and no R79 caps/totals', () => {
