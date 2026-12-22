@@ -55,6 +55,7 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'fs';
 import { gunzipSync } from 'node:zlib';
@@ -865,15 +866,24 @@ function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   }
 }
 
+/** Locks this process holds now. All work under a lock is synchronous, so a second request comes from inside the first. */
+const heldLocks = new Set<string>();
+
 /** Waits up to timeoutMs for the lock shared by queue appends, queue drains and state saves, then runs fn. */
 export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
+  if (heldLocks.has(resolve(lockPath))) return fn();
   const deadline = Date.now() + timeoutMs;
   while (true) {
     let acquired = false;
     try {
       return withLockGuard(lockPath, deadline - Date.now(), () => {
         acquired = true;
-        return fn();
+        heldLocks.add(resolve(lockPath));
+        try {
+          return fn();
+        } finally {
+          heldLocks.delete(resolve(lockPath));
+        }
       });
     } catch (err) {
       if (acquired || !(err instanceof LockBusyError) || Date.now() >= deadline) throw err;
@@ -926,6 +936,7 @@ export interface TerminalArtifact extends DerivedArtifactIdentity {
  * they were compressed.
  */
 export function readTerminalArtifact(realPath: string, realRoot: string): TerminalArtifact {
+  if (!statSync(realPath).isFile()) throw new Error(`not_a_regular_file:${realPath}`);
   const bytes = readFileSync(realPath);
   const raw = bytes.toString('utf8');
   const parsed = JSON.parse(raw) as unknown;
@@ -941,6 +952,7 @@ export function readTerminalArtifact(realPath: string, realRoot: string): Termin
     if (!existsSync(path)) return false;
     const real = isRealPathWithinRoot(path, realRoot);
     if (!real) throw new Error(`unsafe_study_symlink_outside_repo:${path}`);
+    if (!statSync(real).isFile()) throw new Error(`not_a_regular_file:${path}`);
     const rowBytes = readFileSync(real);
     rows.push({ file, real_path: real, bytes: rowBytes, text: (file.endsWith('.gz') ? gunzipSync(rowBytes) : rowBytes).toString('utf8') });
     return true;
@@ -1087,7 +1099,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
           return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
         }
       } catch {
-        // A damaged line stays queued until reconcile reports it and sets it aside.
+        // A damaged line stays queued until a person has looked at it.
       }
     }
 

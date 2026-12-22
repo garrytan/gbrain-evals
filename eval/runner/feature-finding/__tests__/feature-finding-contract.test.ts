@@ -3066,19 +3066,22 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       // 5b. Cross-scope & custom-audience already-applied outbox records do NOT wedge default-scope nightly-reconcile,
       //     while genuine unapplied in-scope outbox records with unauthorized audience DO fail closed and preserve queue
       //     (the two scopes hold different results: one scope's result is refused in the other)
-      const sharedCoord = new GBrainFeatureFindingCoordinator();
+      let sharedCoord = new GBrainFeatureFindingCoordinator();
       const theirs = putReceipt(tmp, 'cat-their-scope', { run_id: 'their-run-1', data: { rows: [{ id: 't1', pass: false, privacy_leaks: ['doc'] }] } });
-      const theirQueue = enqueuePostResultHook({ receiptPath: theirs, category: 'cat-their-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp }).queue_file!;
-      const asTheirs = (line: string) => line.includes('their-run-1') ? line.replace(`"scope":"${DEFAULT_SCOPE}"`, '"scope":"other-scope"') : line;
-      writeFileSync(theirQueue, readFileSync(theirQueue, 'utf8').split('\n').map(asTheirs).join('\n'));
+      const theirQueue = enqueuePostResultHook({ receiptPath: theirs, category: 'cat-their-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp, queueDir: join(tmp, 'their-queue') }).queue_file!;
       expect(reconcileNightlyMissingResults({
         manifestPaths: ['eval/reports/cat-their-scope/receipt.json'],
         coordinator: sharedCoord,
         repoRoot: tmp,
-        scope: 'other-scope',
+        scope: DEFAULT_SCOPE,
         queueFile: theirQueue,
         allowOfflinePinFallback: true,
       })).toMatchObject({ newly_reconciled: 1, failed: 0 });
+      // No command works for another scope, so the saved state is what gives the result to one.
+      const sharedState = join(tmp, 'shared-state.json');
+      sharedCoord.saveToFile(sharedState);
+      writeFileSync(sharedState, readFileSync(sharedState, 'utf8').replaceAll(DEFAULT_SCOPE, 'other-scope'));
+      sharedCoord = GBrainFeatureFindingCoordinator.loadFromFile(sharedState);
       expect(runAdapterOnStudy({
         studyPath: 'eval/reports/cat-pin/receipt.json',
         coordinator: sharedCoord,
@@ -3389,22 +3392,20 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       const queued = readFileSync(queueFile, 'utf8');
       const stateFile = join(tmp, 'eval/reports/.feature-finding/state.json');
       const claimScopes = () => [...GBrainFeatureFindingCoordinator.loadFromFile(stateFile).claims.values()].map((c) => c.scope);
-
-      expect(cliMain(['nightly-reconcile', '--scope', 'other-scope', '--repo-root', tmp])).toBe(0);
-      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
-      expect(claimScopes()).toEqual([]);
-
-      // The same run queued for both scopes: each reconcile claims and drains only its own entry.
       const other = JSON.parse(queued);
       other.envelope.scope = 'other-scope';
-      appendFileSync(queueFile, JSON.stringify(other) + '\n');
-      expect(cliMain(['nightly-reconcile', '--scope', 'other-scope', '--repo-root', tmp])).toBe(0);
-      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
-      expect(claimScopes()).toEqual(['other-scope']);
+      const theirs = JSON.stringify(other) + '\n';
 
+      writeFileSync(queueFile, theirs);
       expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
-      expect(readFileSync(queueFile, 'utf8').trim()).toBe('');
-      expect(claimScopes().sort()).toEqual([DEFAULT_SCOPE, 'other-scope']);
+      expect(readFileSync(queueFile, 'utf8')).toBe(theirs);
+      expect(claimScopes()).toEqual([]);
+
+      // The same run queued for both scopes: only the entry of its own scope is claimed and drained.
+      appendFileSync(queueFile, queued);
+      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
+      expect(readFileSync(queueFile, 'utf8')).toBe(theirs);
+      expect(claimScopes()).toEqual([DEFAULT_SCOPE]);
     });
   });
 
@@ -3580,7 +3581,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     return { exit, out: JSON.parse(text) };
   };
 
-  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, reconciles, and the damage is reported once', async () => {
+  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, reconciles, and the damage stays reported until a person deletes it', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ff-cutoff-'));
     try {
       const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
@@ -3626,17 +3627,19 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(first.out.results.map((r: { status: string }) => r.status).sort()).toEqual([
         ...[...before, 'next'].map(() => 'committed_true_zero'), 'error:corrupt_queue_entry',
       ]);
-      expect(first.out.damaged_queue_entries).toMatchObject({ set_aside: 1, on_file: 1 });
+      expect(first.out.damaged_queue_entries).toBe(1);
       expect(first.exit).toBe(1);
-      expect(readFileSync(first.out.damaged_queue_entries.file, 'utf8')).toBe(`${partial}\n`);
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${partial}\n`);
       const claimed = [...GBrainFeatureFindingCoordinator.loadFromFile(join(queueFile, '../state.json')).claims.values()].map((c) => c.run_id);
       expect(claimed.sort()).toEqual([...before, 'next'].map((c) => `run-${c}`).sort());
 
       expect(queueRun(tmp, 'later').reason).toBe('enqueued');
       const second = reconcile(tmp, '--reports-dir', 'no-scan');
-      expect(second.exit).toBe(0);
-      expect(second.out).toMatchObject({ newly_reconciled: 1, failed: 0, queue_drained: 1, damaged_queue_entries: { set_aside: 0, on_file: 1 } });
-      expect(readFileSync(queueFile, 'utf8')).toBe('');
+      expect(second.exit).toBe(1);
+      expect(second.out).toMatchObject({ newly_reconciled: 1, failed: 1, queue_drained: 1, damaged_queue_entries: 1 });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${partial}\n`);
+      writeFileSync(queueFile, '');
+      expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { failed: 0, damaged_queue_entries: 0 } });
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -3692,7 +3695,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     });
   });
 
-  test('36. a queue write cut off while reconcile runs is reported by that run, which is the only one that sees it', () => {
+  test('36. a queue write cut off while reconcile runs stays in the queue and is reported by every later run', () => {
     withTempRepo('ff-late-cutoff-', (tmp) => {
       const queueFile = queueRun(tmp, 'early').queue_file!;
       const withStateLock = GBrainFeatureFindingCoordinator.withStateLock;
@@ -3703,12 +3706,13 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       }) as typeof withStateLock);
       try {
         const run = reconcile(tmp, '--reports-dir', 'no-scan');
-        expect(run).toMatchObject({ exit: 1, out: { failed: 1, newly_reconciled: 1, damaged_queue_entries: { set_aside: 1 } } });
-        expect(run.out.results.at(-1)).toEqual({ path: queueFile, status: 'error:corrupt_queue_entry' });
+        expect(run).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
       } finally {
         spy.mockRestore();
       }
-      expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { damaged_queue_entries: { set_aside: 0, on_file: 1 } } });
+      for (let i = 0; i < 2; i += 1) {
+        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { failed: 1, damaged_queue_entries: 1, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] } });
+      }
     });
   });
 

@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
-import { withFileLock } from '../receipt.ts';
+import { isPlainFileOrMissing, withFileLock } from '../receipt.ts';
 import {
   CANONICAL_SKILL_SHA256,
   CONTRACT_VERSION,
@@ -1325,6 +1325,8 @@ export class GBrainFeatureFindingCoordinator {
     filePath: string,
     fn: (coord: GBrainFeatureFindingCoordinator) => { result: T; persist: boolean },
   ): T {
+    const unsafe = [`${filePath}.lock`, `${filePath}.lock.guard`].find((path) => !isPlainFileOrMissing(path));
+    if (unsafe) throw new Error(`state_path_not_a_regular_file:${unsafe}`);
     return withFileLock(`${filePath}.lock`, () => {
       const coord = GBrainFeatureFindingCoordinator.loadFromFile(filePath);
       const { result, persist } = fn(coord);
