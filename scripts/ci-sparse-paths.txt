@@ -629,3 +629,8 @@ docs/benchmarks/2026-11-27-engine-bench/gate-suites/
 docs/benchmarks/2026-11-27-engine-bench/lme-recall/aggregate.json
 docs/benchmarks/2026-12-09-locomo10-date-repack-v060829/records/judgments.jsonl
 docs/benchmarks/2026-12-11-locomo10-step-a-v060835/
+docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions/report.json
+docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions/records/results.jsonl
+docs/benchmarks/2026-12-09-locomo10-date-repack-v060829/report.json
+docs/benchmarks/2026-12-09-locomo10-date-repack-v060829/records/retrievals.jsonl
+docs/benchmarks/2026-12-01-keyless-blind-spots-v060791/people-merge-round-trip.receipt.json

@@ -79,6 +79,7 @@ import { REGISTRY, registryEntry, tiersFor, type CategoryEntry, type GateStatus,
 import { PaidArmRefusal, requirePaidArm } from './paid-arm.ts';
 import { budgetOptionsFrom } from './budget-ledger.ts';
 import { describeOutcome, evaluatePromotion } from './promotion.ts';
+import { enqueuePostResultHook } from './feature-finding/adapter.ts';
 
 // ─── Category registry ───────────────────────────────────────────────
 // The rows live in eval/registry.ts. all.ts keeps each row's legacy alias
@@ -560,6 +561,22 @@ async function main() {
   if (!existsSync(reportDir)) mkdirSync(reportDir, { recursive: true });
   const reportPath = join(reportDir, `${new Date().toISOString().slice(0, 10)}-brainbench.md`);
   writeFileSync(reportPath, buildReport(tier, runs, notRun));
+  try {
+    for (const r of runs) {
+      if (r.statusSource === 'receipt') {
+        enqueuePostResultHook({
+          receiptPath: receiptPath(r.script),
+          category: r.id,
+          runStatus: r.status === 'skipped' ? 'skipped' : 'completed',
+          verdict: r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'fail' : 'partial',
+          sourceHook: 'all',
+          isDiscoveryOutput: false,
+        });
+      }
+    }
+  } catch {
+    // Discovery hook runs strictly outside scoring and never alters exit codes or receipts.
+  }
 
   const skippedRuns = runs.filter(r => r.status === 'skipped');
   // eslint-disable-next-line no-console

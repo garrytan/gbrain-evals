@@ -48,6 +48,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSy
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'path';
 import { regressionPackageHash } from './situation-recall-provenance.ts';
+import { enqueuePostResultHook } from './feature-finding/adapter.ts';
 
 export const BENCHMARK_VERSION = '0.5.0';
 export const RECEIPT_SCHEMA_VERSION = 2;
@@ -645,6 +646,18 @@ export function writeReceipt(path: string, input: Receipt, options?: WriteReceip
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(receipt, null, 2) + '\n');
   renameSync(tmp, path);
+  try {
+    enqueuePostResultHook({
+      receiptPath: path,
+      category: receipt.category,
+      runStatus: receipt.run_status,
+      verdict: receipt.verdict,
+      sourceHook: 'receipt',
+      isDiscoveryOutput: false,
+    });
+  } catch {
+    // Discovery hook runs strictly outside scoring and never disrupts receipt persistence.
+  }
 }
 
 /** Read + validate. Throws with the violation list on an invalid receipt. */
