@@ -309,6 +309,8 @@ function committedAsIs(realRoot: string, sources: readonly SourceFile[]): boolea
   }
 }
 
+const namesItself = (id: unknown): id is string => typeof id === 'string' && id.trim().length > 0;
+
 /** The readers a label names, or null for a label nobody knows. */
 const labelReaders = (label: unknown): readonly string[] | null =>
   Array.isArray(label) && label.length > 0 && label.every((a) => (DEFAULT_AUDIENCES as readonly unknown[]).includes(a)) ? (label as string[]) : null;
@@ -789,8 +791,8 @@ export function parseRepoStudyArtifact(
     });
 
     return {
-      run_id: safeRunId(String(report.experiment_id ?? basename(realTarget))),
-      named_by_path: report.experiment_id === undefined,
+      run_id: safeRunId(namesItself(report.experiment_id) ? report.experiment_id : basename(realTarget)),
+      named_by_path: !namesItself(report.experiment_id),
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
@@ -802,7 +804,7 @@ export function parseRepoStudyArtifact(
       stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
       run_gaps: [],
       finished_at: null,
-      public_copy: false,
+      public_copy: Boolean(report.redacted),
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -875,8 +877,8 @@ export function parseRepoStudyArtifact(
     const pin = `${gbrainBuild?.version ?? 'unknown'}@${(gbrainBuild?.commit ?? 'unknown').slice(0, 12)}`;
 
     return {
-      run_id: safeRunId(String(report.experiment_id ?? basename(realTarget))),
-      named_by_path: report.experiment_id === undefined,
+      run_id: safeRunId(namesItself(report.experiment_id) ? report.experiment_id : basename(realTarget)),
+      named_by_path: !namesItself(report.experiment_id),
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
@@ -888,7 +890,7 @@ export function parseRepoStudyArtifact(
       stopped_or_censored: false,
       run_gaps: [],
       finished_at: null,
-      public_copy: false,
+      public_copy: Boolean(report.redacted),
       trials,
       study_kind: 'locomo_date_repack',
     };
@@ -1029,7 +1031,8 @@ function analyzeStudy(options: AnalyzeStudyOptions, done?: { parsed: ParsedStudy
   }
   // Later runs cannot look up who may read a result outside the repository, so it is for maintainers at most.
   const outside = done !== undefined && realpathSync(done.root) !== realpathSync(repoRoot);
-  const limits = [...(outside ? [MAINTAINERS] : []), ...(options.audiences ? [options.audiences] : [])];
+  // Another copy of the same run, read just now, may restrict it too.
+  const limits = [...(outside ? [MAINTAINERS] : []), ...(done?.read.limitsOn(parsed, parsed.manifest_digest) ?? []), ...(options.audiences ? [options.audiences] : [])];
   const allowed = limits.reduce(mayRead, parsed.audiences ?? []);
   const audiences = allowed.length > 0 ? allowed : null;
   const verdictDigest = parsed.verdict_digest;
@@ -1246,10 +1249,12 @@ class ResultsRead {
   addUnusable(root: string, path: string): readonly string[] | undefined {
     try {
       const abs = realpathSync(resolve(root, path));
-      const label = (JSON.parse(readFileSync(abs, 'utf8')) as { audience_scopes?: unknown } | null)?.audience_scopes;
-      if (label === undefined) return undefined;
-      const readers = labelReaders(label) ?? [];
-      this.limit([`path:${relative(realpathSync(root), abs)}`], readers);
+      const json = JSON.parse(readFileSync(abs, 'utf8')) as Record<string, unknown> | null;
+      if (json?.audience_scopes === undefined) return undefined;
+      const readers = labelReaders(json.audience_scopes) ?? [];
+      const pointer = relative(realpathSync(root), abs);
+      const names = [json.run_id, json.experiment_id].filter(namesItself).map(safeRunId);
+      this.limit([`path:${pointer}`, ...[deriveTerminalArtifactIdentity(pointer, json).run_id, ...names].map((id) => `run:${id}`)], readers);
       return readers;
     } catch {
       return undefined;
@@ -1260,9 +1265,9 @@ class ResultsRead {
     return this.byFile.get(join(realpathSync(root), pointer)) ?? this.add(root, parseRepoStudyArtifact(pointer, root));
   }
 
-  /** Every label seen on a file with this finding's path, bytes or run. Each can only narrow who may read it. */
-  limitsOn(c: FindingContribution, manifestDigest: string | undefined): ReadonlyArray<readonly string[]> {
-    return [`path:${c.safe_source_pointers[0]}`, `digest:${manifestDigest}`, `run:${c.run_id}`].flatMap((key) => this.limits.get(key) ?? []);
+  /** Every label seen on a file with this path, these bytes or this run. Each can only narrow who may read the finding. */
+  limitsOn(of: { safe_source_pointers: readonly string[]; run_id: string }, manifestDigest: string | undefined): ReadonlyArray<readonly string[]> {
+    return [`path:${of.safe_source_pointers[0]}`, `digest:${manifestDigest}`, `run:${of.run_id}`].flatMap((key) => this.limits.get(key) ?? []);
   }
 }
 
@@ -1384,8 +1389,12 @@ export function setAsideDamagedQueueLines(queueFile: string): { file: string; se
  */
 export function commitQueueDrain(
   queueFile: string,
-  drainedKeys: readonly DrainedQueueKey[],
+  drained: readonly DrainedQueueKey[],
+  repoRoot: string = process.cwd(),
 ): number {
+  // An entry is the only record that a result is another scope's, until the checkout's own state says so.
+  const saved = drained.some((k) => k.scope !== DEFAULT_SCOPE) ? savedClaims(repoRoot) : [];
+  const drainedKeys = drained.filter((k) => k.scope === DEFAULT_SCOPE || saved.some((c) => c.scope === k.scope && c.run_id === k.run_id && c.evidence_digest === k.evidence_digest));
   if (!existsSync(queueFile) || drainedKeys.length === 0) return 0;
   const keyOf = (k: Partial<DrainedQueueKey>) => JSON.stringify([k.scope, k.checkout ?? '', k.study_rel_path, k.run_id, k.evidence_digest]);
   const keySet = new Set(drainedKeys.map(keyOf));
@@ -1393,12 +1402,12 @@ export function commitQueueDrain(
     if (!existsSync(queueFile)) return 0;
     const rawLines = readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0);
     const remainingLines: string[] = [];
-    let drained = 0;
+    let removed = 0;
     for (const line of rawLines) {
       try {
         const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
         if (keySet.has(keyOf({ ...entry.envelope, checkout: entry.checkout, study_rel_path: entry.study_rel_path }))) {
-          drained += 1;
+          removed += 1;
           continue;
         }
       } catch {
@@ -1406,10 +1415,10 @@ export function commitQueueDrain(
       }
       remainingLines.push(line);
     }
-    if (drained > 0) {
+    if (removed > 0) {
       replaceFile(queueFile, remainingLines);
     }
-    return drained;
+    return removed;
   });
 }
 
@@ -1421,18 +1430,27 @@ class HeldByOthers {
   private readonly digests = new Set<string>();
   private readonly runs = new Set<string>();
   private readonly paths = new Set<string>();
+  /** Digests of what this checkout's own state and queues give to this scope. */
+  private readonly ours = new Set<string>();
   private readonly realRoot: string;
 
   /** Reads the checkout's own state and queues, whichever files a caller works with, so a trial never hides an owner. */
   constructor(private readonly scope: string, private readonly repoRoot: string, claims: Iterable<ClaimRecord>, queueFiles: readonly string[] = []) {
     this.realRoot = realpathSync(repoRoot);
-    const saved = GBrainFeatureFindingCoordinator.loadFromFile(resolve(repoRoot, DEFAULT_STATE_FILE)).claims.values();
-    for (const c of [...claims, ...saved]) if (!this.isOurs(c)) this.hold(c);
-    const queues = [pendingQueueFile(repoRoot), pendingQueueFile(repoRoot, ''), ...queueFiles.map((f) => resolve(f))];
-    for (const queueFile of new Set(queues)) {
+    for (const c of claims) if (!this.isOurs(c)) this.hold(c);
+    for (const c of savedClaims(repoRoot)) {
+      if (this.isOurs(c)) this.ours.add(c.evidence_digest);
+      else this.hold(c);
+    }
+    const ownQueues = ownQueueFiles(repoRoot);
+    for (const queueFile of new Set([...ownQueues, ...queueFiles.map((f) => resolve(f))])) {
       for (const line of readQueueLines(queueFile)) {
         const entry = parseQueueLine(line);
-        if (!entry || this.isOurs(entry.envelope)) continue;
+        if (!entry) continue;
+        if (this.isOurs(entry.envelope)) {
+          if (ownQueues.includes(queueFile)) this.ours.add(entry.envelope.evidence_digest);
+          continue;
+        }
         if (queuedHere(entry, queueFile, repoRoot)) this.paths.add(resolve(this.realRoot, entry.study_rel_path));
         this.hold(entry.envelope);
       }
@@ -1475,6 +1493,8 @@ class HeldByOthers {
       throw err;
     }
     const files = parsed.safe_source_pointers.map((path) => join(this.realRoot, path));
+    // What nobody queued belongs to the default scope.
+    if (this.scope !== DEFAULT_SCOPE && !this.ours.has(parsed.evidence_digest)) return null;
     if (this.holdsResult(parsed) || this.mayHold(parsed) || files.some((path) => this.holdsPath(path))) return null;
     const sibling = siblingOf(files[0]!);
     if (sibling === null || !existsSync(sibling)) return parsed;
@@ -1485,6 +1505,10 @@ class HeldByOthers {
     }
   }
 }
+
+const savedClaims = (repoRoot: string): ClaimRecord[] =>
+  [...GBrainFeatureFindingCoordinator.loadFromFile(resolve(repoRoot, DEFAULT_STATE_FILE)).claims.values()];
+const ownQueueFiles = (repoRoot: string): string[] => [pendingQueueFile(repoRoot), pendingQueueFile(repoRoot, '')];
 
 /** An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder. */
 const queuedHere = (entry: PendingQueueEntry, queueFile: string, repoRoot: string): boolean =>
@@ -1610,6 +1634,7 @@ function reconcileResults(options: ReconcileOptions): ReconcileOutcome {
 
   // 1. Read the queue.
   const queued: QueuedResult[] = [];
+  if (scope !== DEFAULT_SCOPE && options.queueFile && !ownQueueFiles(repoRoot).includes(resolve(options.queueFile))) throw new Error(`scope_not_supported:${scope}`);
   const others = new HeldByOthers(scope, repoRoot, coordinator.claims.values(), [...(options.queueFile ? [options.queueFile] : []), ...(options.queueFiles ?? [])]);
   // Entries this run leaves in the queue. A file that belongs to one is not analyzed until its entry is.
   const waiting: Array<Pick<QueuedResult, 'entry' | 'local'>> = [];
@@ -1873,7 +1898,7 @@ function reconcileResults(options: ReconcileOptions): ReconcileOutcome {
     }
   }
   if (!options.deferQueueCommit && options.queueFile && out.drained_entries.length > 0) {
-    out.queue_drained = commitQueueDrain(options.queueFile, out.drained_entries);
+    out.queue_drained = commitQueueDrain(options.queueFile, out.drained_entries, repoRoot);
   }
   return out;
 }

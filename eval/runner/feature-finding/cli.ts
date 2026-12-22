@@ -37,7 +37,7 @@ const REFUSALS = [
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
   [`${HELD_BY_OTHERS}:`, 'another scope or suite queued or handled it, or may have; nothing from it is shown'],
-  ['scope_not_supported:', 'another scope is only for nightly-reconcile with the default state file'],
+  ['scope_not_supported:', 'another scope is only for nightly-reconcile with the default state and queue files'],
   ['not_valid_json:', 'the result cannot be read'],
   ['state_lock_timeout:', 'another process holds it; run again when that finishes'],
 ] as const;
@@ -142,7 +142,7 @@ function run(argv: readonly string[]): number {
     // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
     let damaged_queue_entries: ReturnType<typeof setAsideDamagedQueueLines> | null = null;
     try {
-      out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
+      out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries, repoRoot) : 0;
       damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
       // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
       for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {

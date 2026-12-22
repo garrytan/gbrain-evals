@@ -1435,6 +1435,13 @@ test('probe', () => {
       ['the folder that has its public copy', failing(), (tmp) => (put(join(tmp, publicCopy), redacted), dirname(study))],
       ['its public copy after the raw file is gone', failing(), (tmp) => (put(join(tmp, publicCopy), redacted), rmSync(join(tmp, study)), publicCopy)],
       ['moved and reformatted, with no run ID', failing({ run_id: undefined }), (tmp, body) => (rmSync(join(tmp, study)), put(join(tmp, moved), JSON.stringify(body, null, 2)), moved)],
+      ...[{ experiment_id: 'run-1-public', redacted: true }, { experiment_id: null }].map((report): (typeof copies)[number] => [
+        `a study folder with ${JSON.stringify(report)}`, failing(), (tmp) => {
+          put(join(tmp, 'eval/reports/study/report.json'), report);
+          put(join(tmp, 'eval/reports/study/records/results.jsonl'), lines([{ arm: 'gbrain', score: { success: false, output_leak: true }, run: { stop: 'submitted', tool_calls: [] } }]));
+          return 'eval/reports/study';
+        },
+      ]),
       ['a later attempt somewhere else', failing(), (tmp) => (rmSync(join(tmp, study)), put(join(tmp, moved), failing({ revision: 'rev-0002' })), moved)],
     ];
     for (const holder of [{ scope: 'other-scope' }, { suite: 'gstack-evals', producer_id: 'gstack-evals-runner' }]) {
@@ -1476,11 +1483,24 @@ test('probe', () => {
       for (const argv of [
         ['analyze', '--scope', 'other-scope', '--study', study],
         ['nightly-reconcile', '--scope', 'other-scope', '--state-file', trial, '--queue-file', queueOf(tmp)],
+        ['nightly-reconcile', '--scope', 'other-scope', '--queue-file', put(join(tmp, 'copied/pending-queue.jsonl'), before)],
       ]) {
         const { out, sent } = deliveries(() => command(tmp, ...argv));
-        expect([out.exit, out.text, sent]).toEqual([1, 'scope_not_supported:other-scope (another scope is only for nightly-reconcile with the default state file; left unchanged)', []]);
+        expect([out.exit, out.text, sent]).toEqual([1, 'scope_not_supported:other-scope (another scope is only for nightly-reconcile with the default state and queue files; left unchanged)', []]);
       }
       expect([readFileSync(queueOf(tmp), 'utf8'), existsSync(trial), existsSync(join(home(tmp), 'state.json'))]).toEqual([before, false, false]);
+      // Called as a function and saved elsewhere, it leaves the entry that says whose the result is.
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      const theirs = { manifestPaths: [], repoRoot: tmp, coordinator, scope: 'other-scope', queueFile: queueOf(tmp) };
+      expect(reconcileNightlyMissingResults(theirs)).toMatchObject({ newly_reconciled: 1, queue_drained: 0 });
+      mkdirSync(dirname(trial));
+      coordinator.saveToFile(trial);
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe(before);
+      expect(command(tmp, 'analyze', '--study', study).text).toStartWith('held_by_another_scope_or_suite:');
+      // What nobody queued for it is not another scope's.
+      put(join(tmp, 'eval/reports/own/receipt.json'), failing({ run_id: 'run-own' }));
+      const own = { studyPath: 'eval/reports/own/receipt.json', repoRoot: tmp, coordinator: new GBrainFeatureFindingCoordinator() };
+      expect([runAdapterOnStudy({ ...own, scope: 'other-scope' }).status, runAdapterOnStudy(own).status]).toEqual(['held_by_another_scope_or_suite', 'committed']);
     });
   });
 
@@ -1503,6 +1523,15 @@ test('probe', () => {
       put(manifest, night({ suites, audience_scopes: ['nobody-knows-this'] }));
       rmSync(rows);
       put(`${rows}.gz`, 'cut off');
+      renameSync(join(tmp, 'eval/reports/n'), join(tmp, 'eval/reports/moved'));
+      expect(upserts(deliveries(() => reconcile(tmp)).sent)).toEqual([]);
+      renameSync(join(tmp, 'eval/reports/moved'), join(tmp, 'eval/reports/n'));
+      expect(upserts(deliveries(() => reconcile(tmp)).sent)).toEqual([]);
+    });
+    // Two copies of one run, read together the first time, restrict each other.
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/cat/receipt.json'), failing({ audience_scopes: BOTH }));
+      put(join(tmp, 'eval/reports/other/receipt.json'), failing({ audience_scopes: ['nobody-knows-this'] }));
       expect(upserts(deliveries(() => reconcile(tmp)).sent)).toEqual([]);
     });
     // Two run IDs that look alike once cleaned up are still two runs.

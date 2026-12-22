@@ -3067,7 +3067,10 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       //     while genuine unapplied in-scope outbox records with unauthorized audience DO fail closed and preserve queue
       //     (the two scopes hold different results: one scope's result is refused in the other)
       const sharedCoord = new GBrainFeatureFindingCoordinator();
-      putReceipt(tmp, 'cat-their-scope', { run_id: 'their-run-1', data: { rows: [{ id: 't1', pass: false, privacy_leaks: ['doc'] }] } });
+      const theirs = putReceipt(tmp, 'cat-their-scope', { run_id: 'their-run-1', data: { rows: [{ id: 't1', pass: false, privacy_leaks: ['doc'] }] } });
+      const theirQueue = enqueuePostResultHook({ receiptPath: theirs, category: 'cat-their-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp }).queue_file!;
+      const asTheirs = (line: string) => line.includes('their-run-1') ? line.replace(`"scope":"${DEFAULT_SCOPE}"`, '"scope":"other-scope"') : line;
+      writeFileSync(theirQueue, readFileSync(theirQueue, 'utf8').split('\n').map(asTheirs).join('\n'));
       expect(runAdapterOnStudy({
         studyPath: 'eval/reports/cat-their-scope/receipt.json',
         coordinator: sharedCoord,
