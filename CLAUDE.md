@@ -290,8 +290,8 @@ When a claim changes, keep the old result identifiable and explain the new evide
 ### 2026-12-22: Lists that only describe something warn (GST-7173)
 
 "Test lanes and CI" says which kinds of check `docs/warn-only-checks.json` holds instead of naming each one. The file
-gains four: descriptions of runner files and categories, the list a suite sits in, a page that repeats the installed
-gbrain correctly, and the wording of `CITATION.cff`. Before, each failed CI. The section also gains Garry Tan's rule of
+gains three: descriptions of runner notes, data files and categories, the list a suite sits in, and the wording of
+`CITATION.cff`. Before, each failed CI. The section also gains Garry Tan's rule of
 2026-12-22: a new check blocks only when it names the permanent harm it prevents, and a serious finding closes on a test,
 a run that disproves it, or his own words.
 

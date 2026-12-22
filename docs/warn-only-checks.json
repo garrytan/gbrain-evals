@@ -39,9 +39,9 @@
     },
     "runner-lists": {
       "on_failure": "warn",
-      "what_it_finds": "A new file under eval/runner/ with nothing to run in it that no list describes, or a benchmark category that is registered but missing from, or out of order in, the test's own list.",
+      "what_it_finds": "A note, data or test file, or a folder of them, under eval/runner/ that no list describes, or a benchmark category that is registered but missing from, or out of order in, the test's own list.",
       "why_it_warns": "Only a description is out of date. Everything that should run still runs.",
-      "what_still_blocks": "An unlisted file or folder with code that does anything when run, or that the test can't judge, a numbered runner no category points to, and a category that disappears from the registry: nothing would run those, so evidence would be missing.",
+      "what_still_blocks": "An unlisted code file, or a folder that holds one, a numbered runner no category points to, and a category that disappears from the registry: nothing may run those, so evidence could be missing.",
       "where": ["test/eval/registry.test.ts", "test/eval/all-and-budget.test.ts"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
@@ -52,15 +52,6 @@
       "why_it_warns": "It is bookkeeping. No published number changes, and the suite can be moved later.",
       "what_still_blocks": "Spending figures, rates that disagree with their counts, missing or repeated ids, missing evidence files, unknown categories and changed thresholds.",
       "where": ["eval/runner/lanes.ts", "test/eval/eval-lanes.test.ts"],
-      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
-      "to_switch_back": "Change on_failure to \"block\"."
-    },
-    "repeated-pin": {
-      "on_failure": "warn",
-      "what_it_finds": "A page other than docs/gbrain-under-test.md that names the installed gbrain release or commit, correctly.",
-      "why_it_warns": "The statement is true today. It only means one more page to update at the next re-pin.",
-      "what_still_blocks": "A page that names another gbrain, or says what is installed in words the test can't confirm, because its numbers could be read against the wrong build.",
-      "where": ["test/eval/docs-pin-claims.test.ts"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
     },

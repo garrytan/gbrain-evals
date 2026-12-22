@@ -1,28 +1,17 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import ts from 'typescript';
 import { REGISTRY, RUNNER_HELPER_DIRS, RUNNER_HELPERS, registryEntry, tiersFor } from '../../eval/registry.ts';
 import { CATEGORIES, parseTier, selectCategories } from '../../eval/runner/all.ts';
 import { warnOrThrow } from '../../scripts/warn-only.ts';
 
-/** Whether running this TypeScript file would do nothing: it only imports, exports and declares, and calls nothing outside a function. Anything unclear counts as doing something. */
-function onlyDeclares(source: string): boolean {
-  if (source.startsWith('#!')) return false;
-  const calls = (node: ts.Node): boolean => !ts.isFunctionLike(node)
-    && (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node) || ts.isTaggedTemplateExpression(node) || !!ts.forEachChild(node, calls));
-  return ts.createSourceFile('file.ts', source, ts.ScriptTarget.Latest, true).statements.every(s =>
-    (ts.isImportDeclaration(s) ? !!s.importClause : ts.isExportDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)
-      || ts.isEnumDeclaration(s) || ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s) || ts.isVariableStatement(s)) && !calls(s));
-}
-
-/** Splits files and folders by whether anything in them can be run by itself: an unlisted one of those is a runner nothing dispatches. */
-function splitByEntryPoint(paths: string[]): { runnable: string[]; inert: string[] } {
-  const canRun = (path: string): boolean => statSync(path).isDirectory()
-    ? readdirSync(path, { recursive: true, encoding: 'utf8' }).some(f => statSync(`${path}/${f}`).isFile() && canRun(`${path}/${f}`))
-    : !/\.test\.ts$|\.(?:md|json|jsonl|txt|csv)$/.test(path) && !(path.endsWith('.ts') && onlyDeclares(readFileSync(path, 'utf8')));
-  return { runnable: paths.filter(canRun), inert: paths.filter(p => !canRun(p)) };
+/** Splits unlisted files and folders by whether they hold any code. Code blocks: it may be a runner that nothing dispatches, and the test can't tell. Notes and data only warn. */
+function splitByCode(paths: string[]): { code: string[]; notes: string[] } {
+  const isCode = (path: string): boolean => statSync(path).isDirectory()
+    ? readdirSync(path, { recursive: true, encoding: 'utf8' }).some(f => !statSync(`${path}/${f}`).isDirectory() && isCode(`${path}/${f}`))
+    : !/\.test\.ts$|\.(?:md|json|jsonl|txt|csv)$/.test(path);
+  return { code: paths.filter(isCode), notes: paths.filter(p => !isCode(p)) };
 }
 
 const MATURITY = ['regression-only', 'synthetic-production-path', 'independently-labeled-held-out', 'externally-replicated'];
@@ -77,7 +66,7 @@ describe('category registry', () => {
     expect(selectCategories('P').dispatch.map(c => c.id)).toContain('35');
   });
 
-  test('every file under eval/runner/ that can be run is a registry script or a classified helper; a file with nothing to run warns', () => {
+  test('every code file under eval/runner/ is a registry script or a classified helper; an unlisted note or data file warns', () => {
     const scripts = new Set(REGISTRY.map(e => e.script));
     const unclassified: string[] = [];
     for (const name of readdirSync('eval/runner').sort()) {
@@ -89,28 +78,28 @@ describe('category registry', () => {
       if (name.endsWith('.test.ts')) continue;
       if (!scripts.has(path) && !(name in RUNNER_HELPERS)) unclassified.push(path);
     }
-    const { runnable, inert } = splitByEntryPoint(unclassified);
-    expect(runnable).toEqual([]);
-    for (const path of inert) warnOrThrow('runner-lists', path, 'not listed in eval/registry.ts as a runner or a helper');
+    const { code, notes } = splitByCode(unclassified);
+    expect(code).toEqual([]);
+    for (const path of notes) warnOrThrow('runner-lists', path, 'not listed in eval/registry.ts as a runner or a helper');
   });
 
-  test('an unlisted file or folder blocks when anything in it can be run, and only warns when nothing can', () => {
+  test('an unlisted file or folder blocks when it holds any code, and only warns when it holds notes, data or tests', () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-lists-'));
     try {
       const add = (name: string, text: string) => { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text); return join(dir, name); };
-      const library = add('scoring.ts', "import { join } from 'node:path';\nexport const half = (n: number) => n / 2;\nexport function at(d: string) { return join(d, 'x'); }\nexport interface Row { n: number }\n");
-      const notes = add('notes.md', '# Notes\n');
-      add('shared/deep/tables.ts', 'export const rows = [];\n');
-      add('shared/deep/tables.test.ts', 'if (import.meta.main) {}\n');
-      const runner = add('cat99-new.ts', 'if (import.meta.main) await main();\n');
-      const topLevel = add('top-level.ts', 'const args = process.argv.slice(2);\n');
-      const script = add('collect.py', 'print(1)\n');
-      add('suite/deep/cli.ts', '#!/usr/bin/env bun\n');
-      const others = ['void runBenchmark();', 'runBenchmark().then(console.log);', 'const done = runBenchmark();', "import './cat40/loop.ts';", 'export default { port: 0, fetch: () => new Response() };', 'class A { static x = runBenchmark(); }', 'for (const x of [1]) runBenchmark();', 'export const t = sql`select 1`;']
-        .map((code, i) => add(`other-${i}.ts`, `async function runBenchmark() {}\n${code}\n`));
-      expect(splitByEntryPoint(others)).toEqual({ runnable: others, inert: [] });
-      expect(splitByEntryPoint([library, notes, join(dir, 'shared'), runner, topLevel, script, join(dir, 'suite')]))
-        .toEqual({ runnable: [runner, topLevel, script, join(dir, 'suite')], inert: [library, notes, join(dir, 'shared')] });
+      const note = add('notes.md', '# Notes\n');
+      add('shared/deep/rows.json', '[]\n');
+      add('shared/deep/rows.test.ts', '');
+      const code = [
+        add('cat99-new.ts', 'if (import.meta.main) await main();\n'),
+        add('direct.ts', 'void runBenchmark();\n'),
+        add('reexport.ts', "export { result } from './direct.ts';\n"),
+        add('library.ts', 'export const half = (n: number) => n / 2;\n'),
+        add('collect.py', 'print(1)\n'),
+        add('no-extension', '#!/bin/sh\n'),
+      ];
+      add('suite/deep/cli.ts', 'void runBenchmark();\n');
+      expect(splitByCode([note, join(dir, 'shared'), ...code, join(dir, 'suite')])).toEqual({ code: [...code, join(dir, 'suite')], notes: [note, join(dir, 'shared')] });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
