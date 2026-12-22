@@ -2,15 +2,26 @@ import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import ts from 'typescript';
 import { REGISTRY, RUNNER_HELPER_DIRS, RUNNER_HELPERS, registryEntry, tiersFor } from '../../eval/registry.ts';
 import { CATEGORIES, parseTier, selectCategories } from '../../eval/runner/all.ts';
 import { warnOrThrow } from '../../scripts/warn-only.ts';
+
+/** Whether running this TypeScript file would do nothing: it only imports, exports and declares, and calls nothing outside a function. Anything unclear counts as doing something. */
+function onlyDeclares(source: string): boolean {
+  if (source.startsWith('#!')) return false;
+  const calls = (node: ts.Node): boolean => !ts.isFunctionLike(node)
+    && (ts.isCallExpression(node) || ts.isNewExpression(node) || ts.isAwaitExpression(node) || ts.isTaggedTemplateExpression(node) || !!ts.forEachChild(node, calls));
+  return ts.createSourceFile('file.ts', source, ts.ScriptTarget.Latest, true).statements.every(s =>
+    (ts.isImportDeclaration(s) ? !!s.importClause : ts.isExportDeclaration(s) || ts.isInterfaceDeclaration(s) || ts.isTypeAliasDeclaration(s)
+      || ts.isEnumDeclaration(s) || ts.isFunctionDeclaration(s) || ts.isClassDeclaration(s) || ts.isVariableStatement(s)) && !calls(s));
+}
 
 /** Splits files and folders by whether anything in them can be run by itself: an unlisted one of those is a runner nothing dispatches. */
 function splitByEntryPoint(paths: string[]): { runnable: string[]; inert: string[] } {
   const canRun = (path: string): boolean => statSync(path).isDirectory()
     ? readdirSync(path, { recursive: true, encoding: 'utf8' }).some(f => statSync(`${path}/${f}`).isFile() && canRun(`${path}/${f}`))
-    : !/\.test\.ts$|\.(?:md|json|jsonl|txt|csv)$/.test(path) && (!path.endsWith('.ts') || /import\.meta\.main|^#!|process\.argv|Bun\.argv|^await |^main\(/m.test(readFileSync(path, 'utf8')));
+    : !/\.test\.ts$|\.(?:md|json|jsonl|txt|csv)$/.test(path) && !(path.endsWith('.ts') && onlyDeclares(readFileSync(path, 'utf8')));
   return { runnable: paths.filter(canRun), inert: paths.filter(p => !canRun(p)) };
 }
 
@@ -87,7 +98,7 @@ describe('category registry', () => {
     const dir = mkdtempSync(join(tmpdir(), 'runner-lists-'));
     try {
       const add = (name: string, text: string) => { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text); return join(dir, name); };
-      const library = add('scoring.ts', 'export const half = (n: number) => n / 2;\n');
+      const library = add('scoring.ts', "import { join } from 'node:path';\nexport const half = (n: number) => n / 2;\nexport function at(d: string) { return join(d, 'x'); }\nexport interface Row { n: number }\n");
       const notes = add('notes.md', '# Notes\n');
       add('shared/deep/tables.ts', 'export const rows = [];\n');
       add('shared/deep/tables.test.ts', 'if (import.meta.main) {}\n');
@@ -95,6 +106,9 @@ describe('category registry', () => {
       const topLevel = add('top-level.ts', 'const args = process.argv.slice(2);\n');
       const script = add('collect.py', 'print(1)\n');
       add('suite/deep/cli.ts', '#!/usr/bin/env bun\n');
+      const others = ['void runBenchmark();', 'runBenchmark().then(console.log);', 'const done = runBenchmark();', "import './cat40/loop.ts';", 'export default { port: 0, fetch: () => new Response() };', 'class A { static x = runBenchmark(); }', 'for (const x of [1]) runBenchmark();', 'export const t = sql`select 1`;']
+        .map((code, i) => add(`other-${i}.ts`, `async function runBenchmark() {}\n${code}\n`));
+      expect(splitByEntryPoint(others)).toEqual({ runnable: others, inert: [] });
       expect(splitByEntryPoint([library, notes, join(dir, 'shared'), runner, topLevel, script, join(dir, 'suite')]))
         .toEqual({ runnable: [runner, topLevel, script, join(dir, 'suite')], inert: [library, notes, join(dir, 'shared')] });
     } finally {

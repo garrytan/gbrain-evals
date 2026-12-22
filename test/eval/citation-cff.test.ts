@@ -86,6 +86,9 @@ function validateCff(
   if (doc.type !== 'software') {
     throw new Error(`Expected type "software", got ${String(doc.type)}`);
   }
+  if (doc.abstract !== undefined && typeof doc.abstract !== 'string') {
+    throw new Error('CITATION.cff abstract must be a string');
+  }
   style(isNonEmptyString(doc.abstract) && doc.abstract.toLowerCase().includes('external memory'), 'abstract does not mention external memory');
 
   if (!Array.isArray(doc.authors) || doc.authors.length === 0) {
@@ -126,6 +129,9 @@ function validateCff(
   }
   if (doc['repository-code'] !== expected.repoUrl || doc.url !== expected.repoUrl) {
     throw new Error(`Repository URL mismatch: expected ${expected.repoUrl}`);
+  }
+  if (doc.keywords !== undefined && !(Array.isArray(doc.keywords) && doc.keywords.every(k => typeof k === 'string'))) {
+    throw new Error('CITATION.cff keywords must be a list of strings');
   }
   style(Array.isArray(doc.keywords) && doc.keywords.length >= 4 && doc.keywords.every(isNonEmptyString), 'fewer than 4 keywords, or an empty one');
 
@@ -176,7 +182,9 @@ describe('CITATION.cff conforms to CFF 1.2.0 and project attribution policy', ()
       expect(() => check(plain, 'block')).toThrow(/title is 5 characters or shorter/);
       expect(() => check(plain)).not.toThrow();
       expect(printed.mock.calls.flat().join('\n')).toMatch(/title is 5 characters or shorter[\s\S]*abstract does not mention external memory/);
-      expect(() => check(plain.replace(/^license: .*$/m, 'license: GPL-3.0-only'))).toThrow(/License mismatch/);
+      expect(() => check(plain.replace(/^license: .*$/m, 'license: invalid-test-license'))).toThrow(/License mismatch/);
+      expect(() => check(plain.replace(/^abstract:[\s\S]*?\n(?=\S)/m, 'abstract: 5\n'))).toThrow(/abstract must be a string/);
+      expect(() => check(plain.replace(/^keywords:[\s\S]*$/m, 'keywords: 5\n'))).toThrow(/keywords must be a list/);
       expect(() => check(plain.replace('family-names: Tan', 'family-names: Nobody'))).toThrow(/Garry Tan/);
     } finally {
       printed.mockRestore();

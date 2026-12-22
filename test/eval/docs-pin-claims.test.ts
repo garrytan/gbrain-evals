@@ -20,16 +20,17 @@ function claimSentences(text: string): string[] {
 /**
  * Sentences in a page's current state, above its `## Changelog`, claiming what this repository installs. The pin page
  * names the package.json pin; every other page links to that page's pin section and names no commit or release of its
- * own, so a re-pin (eval/runner/gbrain-pin.ts) changes one page. `wrong` names another build than the installed one, or
- * leaves the pin page without it. `loose` is true today but would go stale at the next re-pin, or lacks the link.
+ * own, so a re-pin (eval/runner/gbrain-pin.ts) changes one page. `loose` breaks that but names the installed release or
+ * commit, and holds no other number or hash, so it is true today. Everything else that breaks it is `wrong`.
  */
 function installClaims(file: string, text: string): { wrong: string[]; loose: string[] } {
   const isPin = (name: string) => name.replace(/^v/, '') === release || (/^`/.test(name) && sha!.startsWith(name.replaceAll('`', '')));
   const out = { wrong: [] as string[], loose: [] as string[] };
   for (const s of claimSentences(text.split('\n## Changelog\n')[0]!)) {
     const names = s.match(COMMIT_OR_RELEASE) ?? [];
-    if (file === PIN_PAGE ? !s.includes(sha!.slice(0, 7)) : !names.every(isPin)) out.wrong.push(`${file}: ${s}`);
-    else if (file !== PIN_PAGE && (names.length || !s.includes('gbrain-under-test.md#the-pin'))) out.loose.push(s);
+    if (file === PIN_PAGE ? s.includes(sha!.slice(0, 7)) : !names.length && s.includes('gbrain-under-test.md#the-pin')) continue;
+    const isTrue = file !== PIN_PAGE && names.length > 0 && names.every(isPin) && !/\d|\b[a-f]{7,40}\b/i.test(s.replace(COMMIT_OR_RELEASE, ''));
+    if (isTrue) out.loose.push(s); else out.wrong.push(`${file}: ${s}`);
   }
   return out;
 }
@@ -47,7 +48,7 @@ describe('documentation names the installed gbrain pin on one page (audit B1)', 
     expect(sha).toMatch(/^[a-f0-9]{40}$/);
   });
 
-  test('the pin page names the package.json pin, and no other page claims another build; a repeated or unlinked claim warns', () => {
+  test('the pin page names the package.json pin, and every other install claim links there instead; one that only repeats the pin correctly warns', () => {
     expect(claimSentences(readFileSync(join(ROOT, PIN_PAGE), 'utf8')).some(s => s.includes(sha!.slice(0, 9)))).toBe(true);
     const claims = DOCS.map(file => ({ file, ...installClaims(file, readFileSync(join(ROOT, file), 'utf8')) }));
     expect(claims.flatMap(c => c.wrong)).toEqual([]);
@@ -67,6 +68,9 @@ describe('documentation names the installed gbrain pin on one page (audit B1)', 
     const repeated = `This repository installs gbrain v${release}, commit \`${sha!.slice(0, 9)}\`.`;
     expect(installClaims('docs/settings.md', repeated)).toEqual({ wrong: [], loose: [repeated] });
     expect(installClaims(PIN_PAGE, repeated)).toEqual({ wrong: [], loose: [] });
+    for (const claim of ['commit deadbeef', 'commit [`deadbee`](https://example.com/commit/deadbeef)', `v${release} (commit deadbeef)`, `v${release} (commit 1234567)`, `v${release}, not v0.48`, "gbrain's previous release"]) {
+      expect(installClaims('docs/settings.md', `This repository installs gbrain ${claim}.`).wrong).toHaveLength(1);
+    }
     expect(wrongClaims('docs/settings.md', "This repository installs gbrain's newest release ([the pin](gbrain-under-test.md#the-pin)).")).toEqual([]);
   });
 });

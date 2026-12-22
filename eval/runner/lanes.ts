@@ -312,12 +312,12 @@ export function validateLaneRegistry(
       continue;
     }
     const id = typeof s.id === 'string' ? s.id : '<missing-id>';
-    if (typeof s.id !== 'string' || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(s.id)) {
-      filing.push(`${id}: id must be kebab-case ([a-z0-9-]+)`);
-    } else if (seenIds.has(s.id)) {
-      errors.push(`${s.id}: duplicate suite id`);
+    if (typeof s.id !== 'string' || !/^[A-Za-z0-9._-]+$/.test(s.id)) {
+      errors.push(`${id}: id must be letters, digits, dots, underscores and hyphens, so the table can tell suites apart`);
     } else {
+      if (seenIds.has(s.id)) errors.push(`${s.id}: duplicate suite id`);
       seenIds.add(s.id);
+      if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(s.id)) filing.push(`${id}: id must be kebab-case ([a-z0-9-]+)`);
     }
 
     if (typeof s.name !== 'string' || s.name.trim().length === 0) {
@@ -384,7 +384,7 @@ export function validateLaneRegistry(
         errors.push(`${id}: baseline.numerator must be an integer in 0..denominator`);
       } else if (isValidRate(s.baseline.rate) && Number.isInteger(s.baseline.denominator) && s.baseline.denominator >= 1) {
         const expectedRate = s.baseline.numerator / s.baseline.denominator;
-        if (Math.abs(s.baseline.rate - expectedRate) > 0.001) {
+        if (Math.abs(s.baseline.rate - expectedRate) > 0.001 || (s.baseline.rate * 100).toFixed(1) !== (expectedRate * 100).toFixed(1)) {
           errors.push(
             `${id}: baseline.rate (${s.baseline.rate}) disagrees with numerator/denominator (${s.baseline.numerator}/${s.baseline.denominator} = ${expectedRate.toFixed(5)})`,
           );

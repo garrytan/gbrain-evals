@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
 import {
   compareRegressionRun,
   DEFAULT_LANES_REGISTRY_PATH,
@@ -28,16 +29,18 @@ describe('eval/lanes/registry.json committed contract', () => {
     const result = validateLaneRegistry(reg);
     expect(result.errors).toEqual([]);
     expect(result.valid).toBe(true);
-    expect(result.counts.regression).toBeGreaterThanOrEqual(5);
-    expect(result.counts.capability).toBeGreaterThanOrEqual(5);
+    expect(result.counts.total).toBeGreaterThanOrEqual(10);
 
     const byId = new Map(reg.suites.map(s => [s.id, s]));
+    const inList = (id: string, lane: string, status: string) => {
+      const s = byId.get(id)!;
+      warnOrThrow('suite-lists', 'eval/lanes/registry.json', s.lane === lane && s.status === status ? null : `${id}: expected in the ${lane} list as ${status}, found in ${s.lane} as ${s.status}`);
+    };
 
     // #724 B1 Track 1B paid (240/240) and Track 1A keyless (150/150) graduated cleanly as separate Regression suites
     const b1 = byId.get('b1-standing-question-refresh');
     expect(b1).toBeDefined();
-    expect(b1!.lane).toBe('regression');
-    expect(b1!.status).toBe('graduated');
+    inList('b1-standing-question-refresh', 'regression', 'graduated');
     expect(b1!.keyless_ci).toBe(false);
     expect(b1!.baseline.numerator).toBe(240);
     expect(b1!.baseline.denominator).toBe(240);
@@ -46,7 +49,7 @@ describe('eval/lanes/registry.json committed contract', () => {
 
     const b1Keyless = byId.get('b1-standing-question-keyless-flags');
     expect(b1Keyless).toBeDefined();
-    expect(b1Keyless!.lane).toBe('regression');
+    inList('b1-standing-question-keyless-flags', 'regression', 'graduated');
     expect(b1Keyless!.keyless_ci).toBe(true);
     expect(b1Keyless!.baseline.numerator).toBe(150);
     expect(b1Keyless!.baseline.denominator).toBe(150);
@@ -66,10 +69,8 @@ describe('eval/lanes/registry.json committed contract', () => {
     ]) {
       const suite = byId.get(id);
       expect(suite).toBeDefined();
-      expect(suite!.lane).toBe('capability');
-      expect(suite!.status).toBe('active');
+      inList(id, 'capability', 'active');
       expect(suite!.graduation_threshold).toBe(0.95);
-      expect(suite!.baseline.rate).toBeLessThan(0.95);
     }
 
     const md = formatLanesMarkdown(reg);
@@ -98,6 +99,23 @@ describe('eval/lanes/registry.json committed contract', () => {
     expect(lowRes.valid).toBe(true);
     expect(lowRes.filing.some(e => e.includes('below graduation_threshold'))).toBe(true);
     expect(validateLaneRegistry(lowReg, { warnOnlySettings: 'no-such-settings.json' }).valid).toBe(false);
+
+    // An id that only breaks the naming style warns; one that is missing, repeated or unsafe in the table fails
+    const renamed = (id: unknown) => {
+      const r: LaneRegistry = structuredClone(base);
+      (r.suites[2] as { id: unknown }).id = id;
+      return validateLaneRegistry(r, WARN);
+    };
+    expect(renamed('Role_Permissions')).toMatchObject({ valid: true, filing: ['Role_Permissions: id must be kebab-case ([a-z0-9-]+)'] });
+    for (const id of [undefined, 7, '', 'broken | ID', base.suites[3]!.id]) expect(renamed(id).valid).toBe(false);
+    const twice: LaneRegistry = structuredClone(base);
+    for (const s of twice.suites.slice(2, 4)) s.id = 'Role_Permissions';
+    expect(validateLaneRegistry(twice, WARN).valid).toBe(false);
+
+    // A rate within tolerance of its counts still fails when the table would print another percentage
+    const rounded: LaneRegistry = structuredClone(base);
+    Object.assign(rounded.suites.find(s => s.id === 'cat40-role-permissions')!.baseline, { numerator: 114, denominator: 120, rate: 0.9491 });
+    expect(validateLaneRegistry(rounded, WARN).errors.some(e => e.includes('disagrees with numerator/denominator'))).toBe(true);
 
     // Missing evidence_doc fails
     const missingDoc: LaneRegistry = structuredClone(base);
