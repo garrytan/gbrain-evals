@@ -137,3 +137,4 @@ For metered spend tracking, lease enforcement, and model-selection rules, see
 Split practitioner setup, live-verified keyless commands, offline study recount instructions, runner routing, and paid
 environment variable reference into a standalone quickstart document so root [README.md](../README.md) can lead with
 the central research question and empirical results.
+Demo [heading](README.md#no-such-heading).
