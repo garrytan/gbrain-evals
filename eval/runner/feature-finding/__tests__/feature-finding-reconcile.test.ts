@@ -1397,6 +1397,28 @@ test('probe', () => {
         expect(upserts(run().sent)).toEqual([]);
       });
     }
+    // Neither does one recorded under an older name.
+    withRepo((tmp) => {
+      const times = { run_id: undefined, started_at: '2026-12-01T00:00:00Z', finished_at: '2026-12-01T01:00:00Z' };
+      const { repo, run, paths } = setUp(tmp, { ...times, audience_scopes: LEADS_ONLY }, { ...times, audience_scopes: ['nobody-knows-this'] });
+      heldBack(() => reconcile(repo));
+      const file = join(home(repo), 'state.json');
+      const [name] = [...stateOf(repo).claims.values()].map((c) => c.run_id);
+      writeFileSync(file, readFileSync(file, 'utf8').replaceAll(name!, 'older-name').replaceAll(GBRAIN_EVALS_ADAPTER_VERSION, 'gbrain-evals-adapter-1.0.0'));
+      enqueue(repo, paths[0]!);
+      expect(upserts(run().sent)).toEqual([]);
+    });
+    // Nor one whose path-derived name another result in the repository uses for itself.
+    withRepo((tmp) => {
+      const [repo, outside] = [join(tmp, 'repo'), join(tmp, 'outside')];
+      mkdirSync(repo);
+      const path = put(join(outside, study), failing({ run_id: undefined, audience_scopes: MAINTAINERS_ONLY }));
+      heldBack(() => reconcile(repo, '--reports-dir', outside));
+      const [name] = [...stateOf(repo).claims.values()].map((c) => c.run_id);
+      put(join(repo, study), receipt({ run_id: name, audience_scopes: MAINTAINERS_ONLY }));
+      put(path, receipt({ run_id: 'run-new', audience_scopes: ['nobody-knows-this'] }));
+      expect(upserts(deliveries(() => reconcile(repo, '--reports-dir', outside)).sent)).toEqual([]);
+    });
   });
 
   test('a result recorded as clean by older code is checked again', () => {

@@ -1301,18 +1301,18 @@ function narrowToCurrentReaders(options: {
   const { coordinator, repoRoot } = options;
   const read = options.read ?? new ResultsRead();
   const realRoot = realpathSync(repoRoot);
-  /** Whether the file at the finding's path in this repository names a run, and whether it is the finding's. */
-  const runInRepo = (c: FindingContribution): 'same' | 'another' | 'unknown' => {
+  /** The result at the finding's path in this repository, if it names its own run. */
+  const namedInRepo = (c: FindingContribution): ParsedStudyArtifact | undefined => {
     try {
       const p = read.at(repoRoot, c.safe_source_pointers[0]!);
-      return p.named_by_path ? 'unknown' : p.run_id === c.run_id ? 'same' : 'another';
+      return p.named_by_path ? undefined : p;
     } catch {
-      return 'unknown';
+      return undefined;
     }
   };
   const readersAtSource = (c: FindingContribution, manifestDigest: string | undefined, outsideFolder: string | undefined): readonly string[] => {
     const pointer = c.safe_source_pointers[0]!;
-    if (outsideFolder !== undefined && runInRepo(c) === 'another') return MAINTAINERS;
+    if (outsideFolder !== undefined && (namedInRepo(c)?.run_id ?? c.run_id) !== c.run_id) return MAINTAINERS;
     try {
       const p = read.at(repoRoot, pointer);
       const readers = p.audience_labelled ? (p.audiences ?? []) : (p.audiences ?? MAINTAINERS);
@@ -1331,7 +1331,9 @@ function narrowToCurrentReaders(options: {
     (c) => {
       const claim = coordinator.claims.get(buildClaimKey(c.scope, c.suite, c.run_id, c.authoritative_revision));
       const atSource = readersAtSource(c, claim?.manifest_digest, claim?.outside_folder);
-      const folder = claim?.outside_folder ?? (runInRepo(c) === 'same' ? checkoutId(repoRoot) : undefined);
+      const inRepo = namedInRepo(c);
+      const isSource = inRepo !== undefined && inRepo.run_id === c.run_id && inRepo.manifest_digest === claim?.manifest_digest;
+      const folder = claim?.outside_folder ?? (isSource ? checkoutId(repoRoot) : undefined);
       return read.limitsOn(c, claim?.manifest_digest, folder).reduce(mayRead, atSource);
     },
     options.auth,
@@ -1838,6 +1840,8 @@ function reconcileResults(options: ReconcileOptions): ReconcileOutcome {
         report(path, status, key);
         continue;
       }
+      // Under an older name it no longer names its own run, so it can't be told apart from another file by name.
+      parsed.named_by_path ||= claim.run_id !== parsed.run_id;
       parsed.run_id = claim.run_id;
       parsed.authoritative_revision = claim.authoritative_revision;
     }
