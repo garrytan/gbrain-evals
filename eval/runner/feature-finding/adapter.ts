@@ -1032,7 +1032,7 @@ function analyzeStudy(options: AnalyzeStudyOptions, done?: { parsed: ParsedStudy
   // Later runs cannot look up who may read a result outside the repository, so it is for maintainers at most.
   const outside = done !== undefined && realpathSync(done.root) !== realpathSync(repoRoot);
   // Another copy of the same run, read just now, may restrict it too.
-  const limits = [...(outside ? [MAINTAINERS] : []), ...(done?.read.limitsOn(parsed, parsed.manifest_digest) ?? []), ...(options.audiences ? [options.audiences] : [])];
+  const limits = [...(outside ? [MAINTAINERS] : []), ...(done?.read.limitsOn(parsed, parsed.manifest_digest, parsed.named_by_path ? undefined : checkoutId(done.root)) ?? []), ...(options.audiences ? [options.audiences] : [])];
   const allowed = limits.reduce(mayRead, parsed.audiences ?? []);
   const audiences = allowed.length > 0 ? allowed : null;
   const verdictDigest = parsed.verdict_digest;
@@ -1097,6 +1097,8 @@ function analyzeStudy(options: AnalyzeStudyOptions, done?: { parsed: ParsedStudy
       consumer_dispatched: 0,
     };
   }
+
+  if (outside && !parsed.named_by_path && claimRes.status === 'claimed') options.coordinator.claims.get(claimRes.claim_key!)!.outside_folder = checkoutId(done.root);
 
   const generation = formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pinVerification.skill_sha256);
   const lease = options.coordinator.acquireLease({
@@ -1232,16 +1234,17 @@ function analyzeStudy(options: AnalyzeStudyOptions, done?: { parsed: ParsedStudy
 /** What a run has read, kept by file, so one file's label never stands in for another's. */
 class ResultsRead {
   private readonly byFile = new Map<string, ParsedStudyArtifact>();
-  private readonly limits = new Map<string, Array<readonly string[]>>();
+  private readonly limits = new Map<string, Array<{ readers: readonly string[]; folder: string; named: boolean }>>();
 
-  private limit(keys: readonly string[], readers: readonly string[] | null): void {
-    for (const key of keys) this.limits.set(key, [...(this.limits.get(key) ?? []), readers ?? []]);
+  private limit(keys: readonly string[], readers: readonly string[] | null, root: string, named: boolean): void {
+    const label = { readers: readers ?? [], folder: checkoutId(root), named };
+    for (const key of keys) this.limits.set(key, [...(this.limits.get(key) ?? []), label]);
   }
 
   add(root: string, parsed: ParsedStudyArtifact): ParsedStudyArtifact {
     const pointer = parsed.safe_source_pointers[0]!;
     this.byFile.set(join(realpathSync(root), pointer), parsed);
-    if (parsed.audience_labelled) this.limit([`path:${pointer}`, `digest:${parsed.manifest_digest}`, `run:${parsed.run_id}`], parsed.audiences);
+    if (parsed.audience_labelled) this.limit([`path:${pointer}`, `digest:${parsed.manifest_digest}`, `run:${parsed.run_id}`], parsed.audiences, root, !parsed.named_by_path);
     return parsed;
   }
 
@@ -1254,7 +1257,7 @@ class ResultsRead {
       const readers = labelReaders(json.audience_scopes) ?? [];
       const pointer = relative(realpathSync(root), abs);
       const names = [json.run_id, json.experiment_id].filter(namesItself).map(safeRunId);
-      this.limit([`path:${pointer}`, ...[deriveTerminalArtifactIdentity(pointer, json).run_id, ...names].map((id) => `run:${id}`)], readers);
+      this.limit([`path:${pointer}`, ...[deriveTerminalArtifactIdentity(pointer, json).run_id, ...names].map((id) => `run:${id}`)], readers, root, names.length > 0);
       return readers;
     } catch {
       return undefined;
@@ -1265,9 +1268,14 @@ class ResultsRead {
     return this.byFile.get(join(realpathSync(root), pointer)) ?? this.add(root, parseRepoStudyArtifact(pointer, root));
   }
 
-  /** Every label seen on a file with this path, these bytes or this run. Each can only narrow who may read the finding. */
-  limitsOn(of: { safe_source_pointers: readonly string[]; run_id: string }, manifestDigest: string | undefined): ReadonlyArray<readonly string[]> {
-    return [`path:${of.safe_source_pointers[0]}`, `digest:${manifestDigest}`, `run:${of.run_id}`].flatMap((key) => this.limits.get(key) ?? []);
+  /**
+   * Every label seen on a file with this path, these bytes or this run. Each can only narrow who may read the finding.
+   * folder is given when the finding's result is known to come from it and names its own run. A file at the same path in
+   * another folder that names another run is then unrelated. In any other case it may be the same result, so it counts.
+   */
+  limitsOn(of: { safe_source_pointers: readonly string[]; run_id: string }, manifestDigest: string | undefined, folder?: string): ReadonlyArray<readonly string[]> {
+    const samePath = (this.limits.get(`path:${of.safe_source_pointers[0]}`) ?? []).filter((l) => folder === undefined || !l.named || l.folder === folder);
+    return [...samePath, ...[`digest:${manifestDigest}`, `run:${of.run_id}`].flatMap((key) => this.limits.get(key) ?? [])].map((l) => l.readers);
   }
 }
 
@@ -1293,8 +1301,18 @@ function narrowToCurrentReaders(options: {
   const { coordinator, repoRoot } = options;
   const read = options.read ?? new ResultsRead();
   const realRoot = realpathSync(repoRoot);
-  const readersAtSource = (c: FindingContribution, manifestDigest: string | undefined): readonly string[] => {
+  /** Whether the file at the finding's path in this repository names a run, and whether it is the finding's. */
+  const runInRepo = (c: FindingContribution): 'same' | 'another' | 'unknown' => {
+    try {
+      const p = read.at(repoRoot, c.safe_source_pointers[0]!);
+      return p.named_by_path ? 'unknown' : p.run_id === c.run_id ? 'same' : 'another';
+    } catch {
+      return 'unknown';
+    }
+  };
+  const readersAtSource = (c: FindingContribution, manifestDigest: string | undefined, outsideFolder: string | undefined): readonly string[] => {
     const pointer = c.safe_source_pointers[0]!;
+    if (outsideFolder !== undefined && runInRepo(c) === 'another') return MAINTAINERS;
     try {
       const p = read.at(repoRoot, pointer);
       const readers = p.audience_labelled ? (p.audiences ?? []) : (p.audiences ?? MAINTAINERS);
@@ -1311,9 +1329,10 @@ function narrowToCurrentReaders(options: {
   coordinator.narrowAudiences(
     options.scope,
     (c) => {
-      const manifestDigest = coordinator.claims.get(buildClaimKey(c.scope, c.suite, c.run_id, c.authoritative_revision))?.manifest_digest;
-      const atSource = readersAtSource(c, manifestDigest);
-      return read.limitsOn(c, manifestDigest).reduce(mayRead, atSource);
+      const claim = coordinator.claims.get(buildClaimKey(c.scope, c.suite, c.run_id, c.authoritative_revision));
+      const atSource = readersAtSource(c, claim?.manifest_digest, claim?.outside_folder);
+      const folder = claim?.outside_folder ?? (runInRepo(c) === 'same' ? checkoutId(repoRoot) : undefined);
+      return read.limitsOn(c, claim?.manifest_digest, folder).reduce(mayRead, atSource);
     },
     options.auth,
     isoUtcNow(options.nowUtc),

@@ -15,6 +15,7 @@ import {
   runWeeklyCrossSuiteSynthesis,
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
+import { GBRAIN_EVALS_ADAPTER_VERSION } from '../contract.ts';
 import { GBrainFeatureFindingCoordinator } from '../coordinator.ts';
 import { enqueuePostResultHook, withFileLock, type PostResultHookInput } from '../../receipt.ts';
 
@@ -652,7 +653,7 @@ describe('feature-finding reconcile', () => {
       expect(reconcile(tmp).statuses).toEqual(['committed', 'public_copy_skipped']);
       const file = join(home(tmp), 'state.json');
       const [name] = [...stateOf(tmp).claims.values()].map((c) => c.run_id);
-      const text = readFileSync(file, 'utf8').replaceAll(name!, 'older-name').replaceAll('gbrain-evals-adapter-1.0.1', 'gbrain-evals-adapter-1.0.0');
+      const text = readFileSync(file, 'utf8').replaceAll(name!, 'older-name').replaceAll(GBRAIN_EVALS_ADAPTER_VERSION, 'gbrain-evals-adapter-1.0.0');
       writeFileSync(file, text);
       expect(reconcile(tmp).statuses[1]).toBe('public_copy_skipped');
       expect([...stateOf(tmp).claims.values()].map((c) => c.run_id)).toEqual(['older-name']);
@@ -1359,6 +1360,63 @@ test('probe', () => {
       put(path, receipt({ run_id: 'run-2', audience_scopes: BOTH }));
       const { sent } = deliveries(() => reconcile(tmp));
       expect(sent.filter((s) => s.endsWith('upsert'))).toEqual([`${DEFAULT_SCOPE} eval-maintainers upsert`]);
+    });
+  });
+
+  test('two unrelated results at the same relative path in different folders take no readers from each other', () => {
+    const study = 'eval/reports/cat/receipt.json';
+    const upserts = (sent: string[]) => sent.filter((s) => s.endsWith('upsert'));
+    const readers = (repo: string) => [...stateOf(repo).contributions.values()].map((c) => [c.run_id, c.audience_scopes]).sort();
+    const setUp = (tmp: string, inside: Json, outside: Json) => {
+      const repo = join(tmp, 'repo');
+      const paths = [put(join(repo, study), failing(inside)), put(join(tmp, 'outside', study), failing(outside))];
+      enqueue(repo, paths[0]!);
+      return { repo, paths, run: () => deliveries(() => reconcile(repo, '--reports-dir', join(tmp, 'outside'))) };
+    };
+    withRepo((tmp) => {
+      const { repo, paths, run } = setUp(tmp, { audience_scopes: LEADS_ONLY }, { run_id: 'run-out', audience_scopes: MAINTAINERS_ONLY });
+      const both = [['run-1', LEADS_ONLY], ['run-out', MAINTAINERS_ONLY]];
+      expect(run().out.statuses).toEqual(['committed', 'committed']);
+      expect(readers(repo)).toEqual(both);
+      // Neither does so on a later run, also when only one of the folders is read or a third has the same path.
+      put(join(tmp, 'third', study), receipt({ run_id: 'run-3', audience_scopes: ['nobody-knows-this'] }));
+      for (const dir of ['outside', 'third', 'repo/eval/reports']) reconcile(repo, '--reports-dir', join(tmp, dir));
+      expect(readers(repo)).toEqual(both);
+      // Each still follows its own label.
+      put(paths[1]!, failing({ run_id: 'run-out', audience_scopes: ['nobody-knows-this'] }));
+      run();
+      expect(readers(repo)).toEqual([['run-1', LEADS_ONLY], ['run-out', []]]);
+      put(paths[0]!, failing({ audience_scopes: ['nobody-knows-this'] }));
+      run();
+      expect(readers(repo)).toEqual([['run-1', []], ['run-out', []]]);
+    });
+    // A result that doesn't name its run may be a changed copy of the other, so its label still counts.
+    for (const [inside, outside] of [[{}, { run_id: undefined }], [{ run_id: undefined }, { run_id: 'run-out' }]] as Array<[Json, Json]>) {
+      withRepo((tmp) => {
+        const { run } = setUp(tmp, { ...inside, audience_scopes: LEADS_ONLY }, { ...outside, audience_scopes: MAINTAINERS_ONLY });
+        expect(upserts(run().sent)).toEqual([]);
+      });
+    }
+  });
+
+  test('a result recorded as clean by older code is checked again', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' }));
+      expect(reconcile(tmp).statuses).toEqual([CLEAN]);
+      expect(reconcile(tmp).statuses).toEqual(['already_claimed']);
+      // What older code saved for a receipt whose counts disagree with its rows.
+      const file = join(home(tmp), 'state.json');
+      const old = JSON.parse(readFileSync(path, 'utf8'));
+      put(path, { ...old, n_scored: 0 });
+      const digests = (text: string) => sha(text);
+      const text = readFileSync(file, 'utf8').replaceAll(digests(JSON.stringify(old)), digests(readFileSync(path, 'utf8')));
+      writeFileSync(file, text);
+      expect(reconcile(tmp).statuses).toEqual(['already_claimed']);
+      writeFileSync(file, text.replaceAll(GBRAIN_EVALS_ADAPTER_VERSION, 'gbrain-evals-adapter-1.0.1'));
+      const again = reconcile(tmp);
+      expect(again.statuses).toEqual([UNKNOWN]);
+      expect(again.out.results[0].why.join('\n')).toContain('n_scored is 0');
+      expect(reconcile(tmp).statuses).toEqual(['already_claimed']);
     });
   });
 

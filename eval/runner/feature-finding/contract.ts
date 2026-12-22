@@ -21,7 +21,7 @@ export const CANONICAL_SCHEMA_SHA256 =
   '6e2e154f9a1181348e195701a4327ae644bf994339f4bf1c816e3b8a362eab02' as const;
 
 export const GBRAIN_EVALS_SUITE = 'gbrain-evals' as const;
-export const GBRAIN_EVALS_ADAPTER_VERSION = 'gbrain-evals-adapter-1.0.1' as const;
+export const GBRAIN_EVALS_ADAPTER_VERSION = 'gbrain-evals-adapter-1.0.3' as const;
 export const SKILL_DIR_ENV_VAR = 'EVAL_FEATURE_FINDING_SKILL_DIR' as const;
 
 export type SuiteId = 'g-harness-evals' | 'gbrain-evals' | 'gstack-evals';
@@ -199,6 +199,8 @@ export interface ClaimRecord {
   unknown_generations: string[];
   superseded_by_revision: string | null;
   enqueued_at_utc?: string;
+  /** The folder outside the repository, as a checkoutId, where a result that names its own run was read. */
+  outside_folder?: string;
 }
 
 export interface AuthPolicy {
