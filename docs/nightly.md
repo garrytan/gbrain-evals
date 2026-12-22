@@ -117,8 +117,9 @@ Each night writes `report.md`, `summary.json` and `outcomes.jsonl.gz` into its n
   commit with `cannot lock ref 'HEAD'`, and the harness tries again up to five times, 250 ms apart. It retries no other
   error this way; it already waits for a held index lock. The report gives the retries, the trials that needed them and
   the previous master night's count, so a rise shows even while every trial passes. `summary.json` has them as
-  `outside_commit_retries`. The count never flags by itself. A commit that never lands is still a harness error, and
-  the same error in a gbrain writer's answer is never retried and fails the trial.
+  `outside_commit_retries`. The count never flags by itself. A commit that never lands is still a harness error. The
+  retry covers only the harness's own commit: a gbrain writer that answers with the same error is scored by the usual
+  rules for its answers.
 - **Write-agent rows you can read without a rerun.** A fact counts as saved when a page holds it or, with no page, a
   live row of gbrain's facts table does: `remember` with no entity page stores the fact there alone and recall finds it,
   so that fact is neither lost nor missing; two live rows of it, with no page, are a duplicate. A fact a page holds
