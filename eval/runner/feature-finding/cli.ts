@@ -100,8 +100,10 @@ function run(argv: readonly string[]): number {
   if (cmd === 'nightly-reconcile') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
-    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
-    const queueFile = flag(rest, '--queue-file') ?? pendingQueueFile(repoRoot);
+    const trialState = flag(rest, '--state-file');
+    const stateFile = trialState ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    // A trial state file reads the queue beside it, so it never drains the hook's queue into a state nobody else reads.
+    const queueFile = flag(rest, '--queue-file') ?? (trialState ? pendingQueueFile(repoRoot, dirname(resolve(trialState))) : pendingQueueFile(repoRoot));
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {

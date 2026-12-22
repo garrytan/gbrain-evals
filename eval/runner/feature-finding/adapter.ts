@@ -1223,9 +1223,13 @@ export interface DrainedQueueKey {
   evidence_digest: string;
 }
 
-/** The queue's lines, read under its lock. Refuses a queue path that is not a plain file. */
+const damagedQueueFile = (queueFile: string) => join(dirname(queueFile), 'damaged-queue.jsonl');
+
+/** The queue's lines, read under its lock. Refuses a queue or damaged-line file that is not a plain file, before anything drains. */
 function readQueueLines(queueFile: string): string[] {
-  if (!queuePathsArePlainFiles(queueFile)) throw new Error(`queue_path_not_a_regular_file:${queueFile}`);
+  if (!queuePathsArePlainFiles(queueFile) || !isPlainFileOrMissing(damagedQueueFile(queueFile))) {
+    throw new Error(`queue_path_not_a_regular_file:${queueFile}`);
+  }
   if (!existsSync(queueFile)) return [];
   return withFileLock(`${queueFile}.lock`, () =>
     existsSync(queueFile) ? readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [],
@@ -1254,8 +1258,7 @@ function replaceFile(path: string, lines: readonly string[]): void {
  * failing every later reconcile. The copy is saved before the line leaves the queue. Returns the lines moved now and on file.
  */
 export function setAsideDamagedQueueLines(queueFile: string): { file: string; set_aside: number; on_file: number } {
-  const file = join(dirname(queueFile), 'damaged-queue.jsonl');
-  if (!isPlainFileOrMissing(file)) throw new Error(`queue_path_not_a_regular_file:${file}`);
+  const file = damagedQueueFile(queueFile);
   const readLines = (path: string) =>
     existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [];
   if (!readQueueLines(queueFile).some((l) => parseQueueLine(l) === null)) {

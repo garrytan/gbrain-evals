@@ -3658,6 +3658,15 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         });
       }
     }
+    // A linked damaged-line file is refused before the queue drains.
+    withTempRepo('ff-damaged-path-', (tmp) => {
+      const queueFile = queueRun(tmp, 'waiting').queue_file!;
+      const queued = readFileSync(queueFile, 'utf8');
+      symlinkSync(join(tmp, 'elsewhere'), join(queueFile, '../damaged-queue.jsonl'));
+      expect(cli('nightly-reconcile', '--repo-root', tmp).exit).toBe(1);
+      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
+      expect(existsSync(join(queueFile, '../state.json'))).toBe(false);
+    });
   }, 60_000);
 
   test('32. inventory --out replaces only an inventory this command wrote', () => {
@@ -3697,6 +3706,12 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
 
         expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
         expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(entry)}\n`);
+
+        // A trial state file never drains the hook's queue.
+        expect(queueRun(tmp, 'cat-trial').reason).toBe('enqueued');
+        const before = readFileSync(queueFile, 'utf8');
+        expect(reconcile(tmp, '--reports-dir', 'no-scan', '--state-file', join(tmp, 'trial/state.json'))).toMatchObject({ exit: 0, out: { newly_reconciled: 0 } });
+        expect(readFileSync(queueFile, 'utf8')).toBe(before);
       } finally {
         process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = prev;
       }

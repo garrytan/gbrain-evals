@@ -192,7 +192,7 @@ bun eval/runner/feature-finding/cli.ts nightly-reconcile
 bun eval/runner/feature-finding/cli.ts weekly-synthesis
 ```
 
-`inventory` lists the committed studies and replaces an `--out` file only if it wrote that file. `analyze` reads one result. `nightly-reconcile` reads the queue and `eval/reports/`, then removes the entries it handled. `weekly-synthesis` prints findings that more than one eval suite supports. `analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`, and none of the four edits a result.
+`inventory` lists the committed studies and replaces an `--out` file only if it wrote that file. `analyze` reads one result. `nightly-reconcile` reads the queue and `eval/reports/`, then removes the entries it handled. `weekly-synthesis` prints findings that more than one eval suite supports. `analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. For a trial, pass `--state-file <file>`: `nightly-reconcile` then reads a queue in that file's folder and leaves the hook's queue alone, unless you also pass `--queue-file`. None of the four edits a result.
 
 If a process dies while writing to the queue, the next `nightly-reconcile` reports `error:corrupt_queue_entry`, exits 1 and moves the damaged line to `damaged-queue.jsonl` beside the queue. Later runs no longer fail on it and keep printing how many damaged lines are on file.
 
