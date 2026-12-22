@@ -95,6 +95,9 @@ describe('feature-finding reconcile', () => {
         ['a failed verdict no row explains', receipt({ verdict: 'fail' }), UNKNOWN],
         ['a verdict that is not a pass', receipt({ verdict: 'partial' }), UNKNOWN],
         ['no verdict', receipt({ verdict: undefined }), UNKNOWN],
+        ['a failed run whose only failing row is another system\'s', receipt({ verdict: 'fail', data: { rows: [{ id: 'a', arm: 'gbrain', pass: true }, { id: 'a', arm: 'control', pass: false }] } }), UNKNOWN],
+        ['an error that names no row', receipt({ errors: [{ message: 'boom' }] }), UNKNOWN],
+        ['an error that is only text', receipt({ errors: ['boom'] }), UNKNOWN],
         ['a planned trial with no row', receipt({ n_total: 2 }), UNKNOWN],
       ];
       for (const [name, body, status] of receipts) {
@@ -105,6 +108,9 @@ describe('feature-finding reconcile', () => {
       const nights: Array<[string, Json, Json[], string]> = [
         ['every planned item passed', night(), [outcome('1'), outcome('2')], CLEAN],
         ['an item with no row', night(), [outcome('1')], UNKNOWN],
+        ['a reader with no rows', night({ suites: [{ id: 'writers', items: 1, k: 1, readers: ['r1', 'r2'], status: 'ran' }] }), [outcome('1', { reader: 'r1' })], UNKNOWN],
+        ['a trial with no row', night({ suites: [{ id: 'writers', items: 1, k: 2, readers: [null], status: 'ran' }] }), [outcome('1')], UNKNOWN],
+        ['every reader and trial passed', night({ suites: [{ id: 'writers', items: 1, k: 2, readers: ['r1', 'r2'], status: 'ran' }] }), ['r1', 'r2'].flatMap((reader) => [1, 2].map((trial) => outcome('1', { reader, trial }))), CLEAN],
         ['a suite with no rows', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }, { id: 'smokes', items: 7, status: 'ran' }] }), [outcome('1')], UNKNOWN],
         ['a row with no result', night(), [outcome('1'), outcome('2', { pass: undefined })], UNKNOWN],
         ['a night that ended with harness errors', night({ exit: 'NIGHTLY_HARNESS' }), [outcome('1'), outcome('2')], UNKNOWN],
@@ -200,6 +206,120 @@ describe('feature-finding reconcile', () => {
     });
   });
 
+  test('forgetting --take-over-queue, or copying a night in parts, does not lose the queued night', () => {
+    withRepo((tmp) => {
+      const [machine, copy, repo] = [join(tmp, 'machine'), join(tmp, 'copy'), join(tmp, 'repo')];
+      const rows = lines([outcome('1'), outcome('2', { pass: false, retrieved: 'all', delivered: 'partial' })]);
+      const result = put(join(machine, 'eval/reports/n/night.json'), night());
+      put(join(machine, 'eval/reports/n/outcomes.jsonl'), rows);
+      expect(enqueue(machine, result).reason).toBe('enqueued');
+      const queueFile = put(join(copy, 'pending-queue.jsonl'), readFileSync(queueOf(machine), 'utf8'));
+      mkdirSync(repo);
+      const run = (...argv: string[]) => reconcile(repo, '--reports-dir', join(copy, 'n'), '--queue-file', queueFile, ...argv);
+
+      put(join(copy, 'n/night.json'), night());
+      expect(run('--take-over-queue')).toMatchObject({ exit: 1, statuses: ['error:evidence_not_found', 'skipped:waiting_for_its_queue_entry'] });
+      put(join(copy, 'n/outcomes.jsonl'), rows);
+      expect(run()).toMatchObject({ exit: 0, statuses: ['skipped:queued_by_another_checkout', 'skipped:waiting_for_its_queue_entry'] });
+      expect([stateOf(repo).claims.size, queued(queueFile).length]).toEqual([0, 1]);
+
+      expect(run('--take-over-queue')).toMatchObject({ exit: 0, statuses: ['committed'], out: { queue_drained: 1 } });
+      expect(stateOf(repo).outbox.map((o) => o.audience)).toEqual(['eval-maintainers']);
+      expect(stateOf(repo).quarantine).toEqual([]);
+    });
+  });
+
+  test('an attempt replaced before reconcile is reported as superseded, and the newer one is analyzed', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/n/night.json'), night());
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines([outcome('1'), outcome('2')]));
+      enqueue(tmp, path);
+      put(path, night({ attempts: 2 }));
+      expect(reconcile(tmp).statuses).toEqual(['superseded_before_analysis', CLEAN]);
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe('');
+    });
+  });
+
+  test('a queue entry cannot rename a result that names its own run, and one from an unknown producer does nothing', () => {
+    withRepo((tmp) => {
+      const failed = put(join(tmp, 'eval/reports/one/receipt.json'), receipt({ run_id: 'run-1', revision: 'rev-0001', verdict: 'fail', data: leaking }));
+      enqueue(tmp, failed);
+      expect(reconcile(tmp).statuses).toEqual(['committed']);
+      enqueue(tmp, put(join(tmp, 'eval/reports/two/receipt.json'), receipt({ run_id: 'run-2', revision: 'rev-0001' })));
+      const [entry] = queued(queueOf(tmp));
+      const renamed = { ...entry, envelope: { ...entry.envelope, run_id: 'run-1', authoritative_revision: 'rev-0002' } };
+      put(queueOf(tmp), lines([{ ...renamed, envelope: { ...renamed.envelope, producer_id: 'someone-else' } }]));
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, out: { failed: 1, queue_drained: 0 } });
+      put(queueOf(tmp), lines([renamed]));
+      reconcile(tmp);
+      expect([...stateOf(tmp).claims.values()].map((c) => [c.run_id, c.authoritative_revision])).toEqual([['run-1', 'rev-0001'], ['run-2', 'rev-0001']]);
+      expect([...stateOf(tmp).findings.values()].map((f) => f.support_count)).toEqual([1]);
+    });
+  });
+
+  test('two runs that do not name themselves and have equal bytes are two runs, and one that moved is still one', () => {
+    withRepo((tmp) => {
+      const nameless = receipt({ verdict: 'fail', data: leaking });
+      for (const dir of ['a', 'b']) enqueue(tmp, put(join(tmp, 'eval/reports', dir, 'receipt.json'), nameless));
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['committed', 'committed'], out: { queue_drained: 2 } });
+      const support = () => [stateOf(tmp).claims.size, [...stateOf(tmp).findings.values()].map((f) => f.support_count)];
+      expect(support()).toEqual([2, [2]]);
+      renameSync(join(tmp, 'eval/reports/b'), join(tmp, 'eval/reports/moved'));
+      expect(reconcile(tmp).statuses).toEqual(['already_claimed', 'already_claimed']);
+      expect(support()).toEqual([2, [2]]);
+    });
+  });
+
+  test('an older attempt found on disk after a newer one is reported as superseded and fails no run', () => {
+    withRepo((tmp) => {
+      const attempt = (n: number, dir: string) => {
+        put(join(tmp, 'eval/reports', dir, 'outcomes.jsonl'), lines([outcome('1'), outcome('2')]));
+        return put(join(tmp, 'eval/reports', dir, 'night.json'), night({ attempts: n }));
+      };
+      attempt(2, 'z-second');
+      expect(reconcile(tmp).statuses).toEqual([CLEAN]);
+      enqueue(tmp, attempt(1, 'first'));
+      for (const drained of [1, 0]) {
+        expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['superseded_by_a_later_attempt', 'already_claimed'], out: { queue_drained: drained } });
+      }
+      expect(stateOf(tmp).quarantine).toEqual([]);
+    });
+  });
+
+  test('a receipt recorded under an older name keeps it, and its public copy is not a second run', () => {
+    withRepo((tmp) => {
+      const raw = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ started_at: '2026-12-01T00:00:00Z', verdict: 'fail', data: leaking }));
+      put(join(tmp, 'eval/reports/cat/receipt-public.json'), receipt({ started_at: '2026-12-01T00:00:00Z', verdict: 'fail', data: leaking, redacted: true }));
+      expect(reconcile(tmp).statuses).toEqual(['committed', 'public_copy_skipped']);
+      const file = join(home(tmp), 'state.json');
+      const [name] = [...stateOf(tmp).claims.values()].map((c) => c.run_id);
+      const text = readFileSync(file, 'utf8').replaceAll(name!, 'older-name').replaceAll('gbrain-evals-adapter-1.0.1', 'gbrain-evals-adapter-1.0.0');
+      writeFileSync(file, text);
+      expect(reconcile(tmp).statuses[1]).toBe('public_copy_skipped');
+      expect([...stateOf(tmp).claims.values()].map((c) => c.run_id)).toEqual(['older-name']);
+      expect(existsSync(raw)).toBe(true);
+    });
+  });
+
+  test('two studies with the same rows and different reports are different runs', () => {
+    withRepo((tmp) => {
+      const study = (name: string, note: string) => {
+        put(join(tmp, name, 'report.json'), { experiment_id: name, gbrain_build: { version: '1', commit: '1234567' }, note });
+        put(join(tmp, name, 'records/retrievals.jsonl'), lines([{ question_id: 'q', recall_all_10: true }]));
+        put(join(tmp, name, 'records/judgments.jsonl'), lines([{ question_id: 'q', category: 'c', arm: 'gbrain', reader: 'r', outcome: 'scored', score: 1 }]));
+      };
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      const statuses = () => reconcileNightlyMissingResults({ manifestPaths: ['one', 'two'], coordinator, repoRoot: tmp }).results.map((r) => r.status);
+      study('one', 'a');
+      study('two', 'a');
+      expect(statuses()).toEqual([CLEAN, CLEAN]);
+      expect([...coordinator.claims.values()].map((c) => c.run_id)).toEqual(['one', 'two']);
+      expect(statuses()).toEqual(['already_claimed', 'already_claimed']);
+      study('two', 'edited');
+      expect(statuses()).toEqual(['already_claimed', 'failed:conflicting_verdict_digest']);
+    });
+  });
+
   test('a receipt rewritten at any point is reported once as a conflict, and what was queued stays on record', () => {
     const rewritten = receipt({ run_id: 'run-1', verdict: 'fail', data: { rows: [{ id: 'a', pass: false }] } });
     const setUp = (tmp: string) => {
@@ -224,6 +344,9 @@ describe('feature-finding reconcile', () => {
         expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['gap:evidence_rewritten_before_analysis', 'failed:conflicting_evidence_digest'] });
         expect(stateOf(tmp).localGaps.map((g) => g.reason)).toEqual([`evidence_rewritten_before_analysis:${queuedDigest}`]);
         settle(tmp, queuedDigest);
+        // The queued bytes were never read, so putting them back gets them analyzed.
+        put(path, receipt({ run_id: 'run-1' }));
+        expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: [CLEAN] });
       });
     }
     // While reconcile runs, after it read the file: the bytes it read are the ones recorded.
@@ -504,6 +627,24 @@ describe('feature-finding reconcile', () => {
       expect(audiences('docs/benchmarks/e', {})).toEqual(published);
       expect(audiences('docs/benchmarks/e', { note: 'edited since' })).toEqual(maintainersOnly);
       expect(audiences('docs/benchmarks/e', {})).toEqual(published);
+      // Restoring the committed file while an edited one is being read does not publish what was read.
+      const path = join(tmp, 'docs/benchmarks/e/receipt.json');
+      const committed = readFileSync(path, 'utf8');
+      const edited = put(join(tmp, 'edited.json'), receipt({ verdict: 'fail', data: leaking, note: 'edited' }));
+      cpSync(edited, path);
+      const parse = JSON.parse;
+      const spy = spyOn(JSON, 'parse').mockImplementation((text: string) => {
+        if (text.includes('"edited"')) writeFileSync(path, committed);
+        return parse(text);
+      });
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      try {
+        expect(analyze(tmp, 'docs/benchmarks/e/receipt.json', coordinator).status).toBe('committed');
+      } finally {
+        spy.mockRestore();
+      }
+      expect(readFileSync(path, 'utf8')).toBe(committed);
+      expect(coordinator.outbox.map((o) => o.audience)).toEqual(['eval-maintainers']);
       put(join(tmp, 'docs/benchmarks/e/receipt-public.json'), receipt());
       expect(audiences('docs/benchmarks/e', {})).toEqual(maintainersOnly);
     });
@@ -519,9 +660,25 @@ describe('feature-finding reconcile', () => {
       const own = reconcile(tmp);
       expect(own).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
       expect(own.text).not.toContain('secret-name');
+      // The same holds for a copy whose entry came from another machine, whether or not the queue is taken over.
+      const foreign = put(join(tmp, 'copied/pending-queue.jsonl'), lines([{ ...entry, checkout: '0123456789abcdef' }]));
+      for (const flags of [[], ['--take-over-queue']]) {
+        const copied = reconcile(tmp, '--queue-file', foreign, '--state-file', join(tmp, 'copied/state.json'), ...flags);
+        expect(copied).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
+      }
+      const bytes = readFileSync(path, 'utf8');
+      put(path, '{broken');
+      const unreadable = reconcile(tmp);
+      expect(unreadable).toMatchObject({ exit: 0, statuses: [], out: { failed: 0, queued_for_other_scopes: 1 } });
+      expect(unreadable.text).not.toContain('secret-name');
+      put(path, bytes);
       // Unqueued files belong to the default scope, so another scope's run claims only what was queued for it.
       put(join(tmp, 'eval/reports/unqueued/receipt.json'), receipt({ run_id: 'run-unqueued' }));
       expect(reconcile(tmp, '--scope', 'other-scope')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+      // Its result stays that scope's once its queue entry is gone.
+      const later = reconcile(tmp);
+      expect(later).toMatchObject({ exit: 0, statuses: [CLEAN] });
+      expect(later.text).not.toContain('secret-name');
 
       const coordinator = new GBrainFeatureFindingCoordinator();
       coordinator.consumerEnabled = false;
@@ -549,12 +706,14 @@ describe('feature-finding reconcile', () => {
       put(at('study/report.json'), {});
       put(at('study/records/results.jsonl'), '');
       symlinkSync(at('a'), at('linked'));
+      symlinkSync('loop', at('loop'));
       const run = reconcile(tmp);
       expect(run).toMatchObject({ exit: 0, out: { newly_reconciled: 2 } });
       expect(run.out.not_scanned).toEqual([
         { path: 'eval/reports/.hidden', reason: 'hidden_folder' },
         { path: 'eval/reports/linked', reason: 'link_not_followed' },
         { path: 'eval/reports/live/night.json', reason: 'night_not_finished_or_unreadable' },
+        { path: 'eval/reports/loop', reason: 'link_not_followed' },
         { path: 'eval/reports/study/report.json', reason: 'study_folder_needs_analyze' },
       ]);
       expect(reconcile(tmp, '--reports-dir', 'missing').out.not_scanned).toEqual([{ path: 'missing', reason: 'folder_not_found' }]);

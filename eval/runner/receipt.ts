@@ -732,6 +732,8 @@ export interface DerivedArtifactIdentity {
   trigger_kind: 'durable_completion' | 'early_stop';
   stopped_or_censored: boolean;
   artifact_kind: 'ws0_receipt' | 'nightly_manifest' | 'weekly_settled';
+  /** The result does not name its run, so run_id comes from its folder and changes when it moves. */
+  named_by_path: boolean;
 }
 
 const shortHash = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 16);
@@ -784,6 +786,7 @@ export function deriveTerminalArtifactIdentity(relPath: string, json: Record<str
     trigger_kind: stopped ? 'early_stop' : 'durable_completion',
     stopped_or_censored: stopped,
     artifact_kind: kind,
+    named_by_path: false,
   });
   if (json.schema === 'nightly-night/1') {
     const sha = String(json.sha ?? '00000000').slice(0, 8);
@@ -801,11 +804,13 @@ export function deriveTerminalArtifactIdentity(relPath: string, json: Record<str
   const times = [textOf(json.started_at), textOf(json.finished_at) ?? textOf(json.timestamp)].filter((t) => t !== null);
   // A redacted receipt-public.json is the same run as the receipt.json beside it.
   const place = relPath.replace(/receipt-public\.json$/, 'receipt.json');
-  const derived = category && times.length > 0
-    ? `${category}@${times.join('--')}`
-    : `${category ?? basename(dirname(place))}@${shortHash([place, ...times].join('\n'))}`;
+  const named = textOf(json.run_id) ?? (category && times.length > 0 ? `${category}@${times.join('--')}` : null);
+  const byPath = `${category ?? basename(dirname(place))}@${shortHash([place, ...times].join('\n'))}`;
   const runStatus = json.run_status ?? 'completed';
-  return identity('ws0_receipt', textOf(json.run_id) ?? derived, textOf(json.revision) ?? 'rev-0001', runStatus !== 'completed' && runStatus !== 'complete');
+  return {
+    ...identity('ws0_receipt', named ?? byPath, textOf(json.revision) ?? 'rev-0001', runStatus !== 'completed' && runStatus !== 'complete'),
+    named_by_path: named === null,
+  };
 }
 
 class LockBusyError extends Error {}
@@ -845,7 +850,7 @@ function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
     }
     try {
       if (lstatSync(lockPath, { throwIfNoEntry: false })?.isFile()) {
-        if (heldByEarlierVersion(lockPath)) throw new LockBusyError(`state_lock_timeout:${lockPath}: held by a process running an earlier version`);
+        if (heldByEarlierVersion(lockPath)) throw new LockBusyError(`state_lock_timeout:${lockPath}: held by an earlier version. If none is running, delete this file`);
         rmSync(lockPath);
       }
       return fn();
@@ -903,12 +908,13 @@ function isRealPathWithinRoot(filePath: string, realRoot: string): string | null
 
 export interface TerminalArtifact extends DerivedArtifactIdentity {
   json: Record<string, unknown>;
+  bytes: Buffer;
   /** SHA-256 of the result file. */
   digest: string;
   /** SHA-256 of the result file and the row files beside it. */
   evidence_digest: string;
   /** The row files beside the result: a nightly's outcomes, or a week's answers and judgments. */
-  rows: Array<{ file: string; real_path: string; text: string }>;
+  rows: Array<{ file: string; real_path: string; bytes: Buffer; text: string }>;
 }
 
 /**
@@ -917,7 +923,8 @@ export interface TerminalArtifact extends DerivedArtifactIdentity {
  * they were compressed.
  */
 export function readTerminalArtifact(realPath: string, realRoot: string): TerminalArtifact {
-  const raw = readFileSync(realPath, 'utf8');
+  const bytes = readFileSync(realPath);
+  const raw = bytes.toString('utf8');
   const parsed = JSON.parse(raw) as unknown;
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json_artifact');
   const json = parsed as Record<string, unknown>;
@@ -930,7 +937,8 @@ export function readTerminalArtifact(realPath: string, realRoot: string): Termin
     if (!existsSync(path)) return false;
     const real = isRealPathWithinRoot(path, realRoot);
     if (!real) throw new Error(`unsafe_study_symlink_outside_repo:${path}`);
-    rows.push({ file, real_path: real, text: file.endsWith('.gz') ? gunzipSync(readFileSync(real)).toString('utf8') : readFileSync(real, 'utf8') });
+    const rowBytes = readFileSync(real);
+    rows.push({ file, real_path: real, bytes: rowBytes, text: (file.endsWith('.gz') ? gunzipSync(rowBytes) : rowBytes).toString('utf8') });
     return true;
   };
   let evidence = raw;
@@ -945,7 +953,7 @@ export function readTerminalArtifact(realPath: string, realRoot: string): Termin
     if (rows.length > 0) evidence = [raw, ...rows.map((r) => `${r.file.slice('cells/'.length)}\n${r.text}`)].join('\n');
   }
   const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
-  return { ...identity, json, digest: sha256(raw), evidence_digest: sha256(evidence), rows };
+  return { ...identity, json, bytes, digest: sha256(raw), evidence_digest: sha256(evidence), rows };
 }
 
 export const PENDING_QUEUE_NAME = 'pending-queue.jsonl';

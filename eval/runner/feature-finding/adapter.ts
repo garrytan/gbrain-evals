@@ -36,6 +36,7 @@ import {
   type TerminalArtifact,
 } from '../receipt.ts';
 import {
+  computeLifecycleMetrics,
   runReadOnlyFeatureFindingAnalysis,
   type AuthorizedPinSnapshot,
   type GBrainLifecycleTrial,
@@ -174,6 +175,8 @@ function addDaysUtc(iso: string, days: number): string {
 
 export interface ParsedStudyArtifact {
   run_id: string;
+  /** The result does not name its run, so run_id comes from its folder. */
+  named_by_path: boolean;
   authoritative_revision: string;
   trigger_kind: TriggerKind;
   verdict_file_path: string;
@@ -270,15 +273,24 @@ function parseRowLines(text: string, onCorrupt: (idx: number) => void): Array<{ 
   return rows;
 }
 
-/** True only when every file is committed at HEAD with exactly the bytes on disk. Anything git cannot confirm is not. */
-function committedAsIs(realRoot: string, relPaths: readonly string[]): boolean {
+/** A file as it was read, with its path from the repository root. */
+interface SourceFile {
+  path: string;
+  bytes: Buffer;
+}
+
+const publishedBlobs = new Map<string, Map<string, string>>();
+
+/** True only when every file is committed at HEAD with exactly the bytes that were read. Anything git cannot confirm is not. */
+function committedAsIs(realRoot: string, sources: readonly SourceFile[]): boolean {
   try {
-    const tree = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', ...relPaths], { cwd: realRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-    const blobs = new Map(tree.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, l.indexOf('\t')).split(' ')[2]]));
-    return relPaths.every((path) => {
-      const bytes = readFileSync(join(realRoot, path));
-      return blobs.get(path) === createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
-    });
+    const blobs = sources.map(({ bytes }) => createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex'));
+    const committed = () => sources.every(({ path }, i) => publishedBlobs.get(realRoot)?.get(path) === blobs[i]);
+    if (committed()) return true;
+    // One listing serves every published receipt. A file it does not confirm may be newer than the listing, so list again.
+    const tree = execFileSync('git', ['ls-tree', '-r', '-z', 'HEAD', '--', 'docs/benchmarks/'], { cwd: realRoot, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+    publishedBlobs.set(realRoot, new Map(tree.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, l.indexOf('\t')).split(' ')[2]!])));
+    return committed();
   } catch {
     return false;
   }
@@ -288,21 +300,21 @@ function committedAsIs(realRoot: string, relPaths: readonly string[]): boolean {
  * A result's own audience_scopes label wins, and an unknown label withholds. Without one, only maintainers may read it,
  * unless it is a published benchmark: a folder name alone does not publish it, its files must be committed.
  */
-function sourceAudiences(realRoot: string, sources: readonly string[], label: unknown): readonly string[] | null {
+function sourceAudiences(realRoot: string, sources: readonly SourceFile[], label: unknown): readonly string[] | null {
   if (label !== undefined) {
     const known = Array.isArray(label) && label.length > 0 && label.every((a) => (DEFAULT_AUDIENCES as readonly unknown[]).includes(a));
     return known ? (label as string[]) : null;
   }
-  const inFolder = (dir: string) => sources.every((path) => path.startsWith(dir));
+  const inFolder = (dir: string) => sources.every(({ path }) => path.startsWith(dir));
   if (inFolder('eval/reports/')) return [DEFAULT_AUDIENCES[0]];
   if (!inFolder('docs/benchmarks/')) return null;
-  const result = join(realRoot, sources[0]!);
+  const result = join(realRoot, sources[0]!.path);
   const hasRedactedCopy = result.endsWith('receipt.json') && existsSync(result.replace(/receipt\.json$/, 'receipt-public.json'));
   return hasRedactedCopy || !committedAsIs(realRoot, sources) ? [DEFAULT_AUDIENCES[0]] : DEFAULT_AUDIENCES;
 }
 
-function sourceFields(realRoot: string, sources: string[], label: unknown): Pick<ParsedStudyArtifact, 'safe_source_pointers' | 'audiences' | 'audience_labelled'> {
-  return { safe_source_pointers: sources, audiences: sourceAudiences(realRoot, sources, label), audience_labelled: label !== undefined };
+function sourceFields(realRoot: string, sources: readonly SourceFile[], label: unknown): Pick<ParsedStudyArtifact, 'safe_source_pointers' | 'audiences' | 'audience_labelled'> {
+  return { safe_source_pointers: sources.map(({ path }) => path), audiences: sourceAudiences(realRoot, sources, label), audience_labelled: label !== undefined };
 }
 
 const COVERAGE_RANK: Readonly<Record<Coverage, number>> = { none: 0, partial: 1, all: 2 };
@@ -380,12 +392,13 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
       ...(outcome !== undefined ? nightlyLifecycleFields(row) : {}),
     });
   }
-  // Every item a suite planned needs a row. The ones without count as missing evidence.
+  // Every item a suite planned needs a row for each reader and trial. The ones without count as missing evidence.
   for (const s of Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : []) {
     const suite = String(s.id ?? 'suite');
     const status = String(s.status ?? 'unknown');
     const stop = ['ok', 'ran', 'done', 'completed'].includes(status) ? 'submitted' : status;
-    const planned = typeof s.items === 'number' && s.items > 0 ? s.items : 1;
+    const atLeastOne = (v: unknown) => (typeof v === 'number' && v > 0 ? v : 1);
+    const planned = atLeastOne(s.items) * atLeastOne(s.k) * atLeastOne(Array.isArray(s.readers) ? s.readers.length : 1);
     for (let i = seenBySuite.get(suite) ?? 0; i < planned; i++) trials.push(unseenTrial(`${suite}#${i}`, `${suite}-item-${i}`, stop));
   }
   return trials;
@@ -502,21 +515,20 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
   const { json } = artifact;
   const parsed = (study_kind: ParsedStudyArtifact['study_kind'], trials: GBrainLifecycleTrial[], pin: string, run_gaps: string[], stopped = false) => ({
     run_id: artifact.run_id,
+    named_by_path: artifact.named_by_path,
     authoritative_revision: artifact.authoritative_revision,
     trigger_kind: artifact.trigger_kind,
     verdict_file_path: absTarget,
     manifest_digest: artifact.digest,
     evidence_digest: artifact.evidence_digest,
     verdict_digest: artifact.digest,
-    ...sourceFields(realRoot, [relTarget, ...artifact.rows.map((r) => relative(realRoot, r.real_path))], json.audience_scopes),
+    ...sourceFields(realRoot, [{ path: relTarget, bytes: artifact.bytes }, ...artifact.rows.map((r) => ({ path: relative(realRoot, r.real_path), bytes: r.bytes }))], json.audience_scopes),
     affected_pins: [pin],
     stopped_or_censored: artifact.stopped_or_censored || stopped,
     run_gaps,
     trials,
     study_kind,
   });
-  const failedTrials = (trials: GBrainLifecycleTrial[]) => trials.some((t) => t.verdict_label === 'fail');
-
   if (artifact.artifact_kind === 'nightly_manifest') {
     const trials = parseNightlyTrials(artifact);
     const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
@@ -535,9 +547,10 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
   // The build that was loaded, when known, over the one that was declared.
   const pin = String(product?.loaded_git_head ?? json.gbrain_pin ?? product?.declared_sha ?? 'unknown');
   const gaps =
-    json.verdict === 'pass' || (json.verdict === 'fail' && failedTrials(trials))
+    json.verdict === 'pass' || (json.verdict === 'fail' && computeLifecycleMetrics(trials).failed_trials > 0)
       ? []
       : [json.verdict === 'fail' ? 'run_verdict: the receipt failed and no trial says why' : 'run_verdict: the receipt does not say it passed'];
+  if (Array.isArray(json.errors) ? json.errors.length > 0 : Boolean(json.errors)) gaps.push('run_errors: the receipt lists errors');
   return parsed('ws0_receipt', trials, pin, gaps);
 }
 
@@ -565,6 +578,7 @@ export function parseRepoStudyArtifact(
     throw new Error(`unsafe_study_symlink_outside_repo:${studyPath}`);
   }
 
+  const source = (path: string, text: string): SourceFile => ({ path: relative(realRoot, path), bytes: Buffer.from(text) });
   const st = statSync(realTarget);
 
   // Case A: Direct WS0 receipt, night.json, or settled.json file
@@ -638,13 +652,14 @@ export function parseRepoStudyArtifact(
 
     return {
       run_id: safeRunId(String(report.experiment_id ?? basename(realTarget))),
+      named_by_path: report.experiment_id === undefined,
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
       manifest_digest: verdictDigest,
       evidence_digest: evidenceDigest,
       verdict_digest: verdictDigest,
-      ...sourceFields(realRoot, [relative(realRoot, realReportPath), relative(realRoot, realResultsPath)], report.audience_scopes),
+      ...sourceFields(realRoot, [source(realReportPath, reportRaw), source(realResultsPath, resultsRaw)], report.audience_scopes),
       affected_pins: [pin],
       stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
       run_gaps: [],
@@ -721,17 +736,14 @@ export function parseRepoStudyArtifact(
 
     return {
       run_id: safeRunId(String(report.experiment_id ?? basename(realTarget))),
+      named_by_path: report.experiment_id === undefined,
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
       manifest_digest: verdictDigest,
       evidence_digest: evidenceDigest,
       verdict_digest: verdictDigest,
-      ...sourceFields(realRoot, [
-        relative(realRoot, realReportPath),
-        relative(realRoot, realRetPath),
-        relative(realRoot, realJudPath),
-      ], report.audience_scopes),
+      ...sourceFields(realRoot, [source(realReportPath, reportRaw), source(realRetPath, retRaw), source(realJudPath, judRaw)], report.audience_scopes),
       affected_pins: [pin],
       stopped_or_censored: false,
       run_gaps: [],
@@ -748,13 +760,14 @@ export function parseRepoStudyArtifact(
     const digest = sha256Hex(raw);
     return {
       run_id: safeRunId(basename(realTarget)),
+      named_by_path: true,
       authoritative_revision: safeRevision(digest.slice(0, 12)),
       trigger_kind: 'early_stop',
       verdict_file_path: realStage0aPath,
       manifest_digest: digest,
       evidence_digest: digest,
       verdict_digest: digest,
-      ...sourceFields(realRoot, [relative(realRoot, realStage0aPath)], doc.audience_scopes),
+      ...sourceFields(realRoot, [source(realStage0aPath, raw)], doc.audience_scopes),
       affected_pins: [String(doc.status ?? 'stopped_stage0a')],
       stopped_or_censored: true,
       run_gaps: [],
@@ -775,13 +788,14 @@ export function parseRepoStudyArtifact(
     const digest = sha256Hex(raw);
     return {
       run_id: safeRunId(basename(realTarget)),
+      named_by_path: true,
       authoritative_revision: safeRevision(digest.slice(0, 12)),
       trigger_kind: 'durable_completion',
       verdict_file_path: realReportPath,
       manifest_digest: digest,
       evidence_digest: digest,
       verdict_digest: digest,
-      ...sourceFields(realRoot, [relative(realRoot, realReportPath)], undefined),
+      ...sourceFields(realRoot, [source(realReportPath, raw)], undefined),
       affected_pins: ['report-summary-only'],
       stopped_or_censored: false,
       run_gaps: [],
@@ -1216,11 +1230,14 @@ export function reconcileNightlyMissingResults(options: {
   const generation = formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pin.skill_sha256);
 
   // 1. Read the queue.
+  const producers = effectiveAuth.allowedProducersBySuite?.[GBRAIN_EVALS_SUITE] ?? effectiveAuth.allowedProducers;
   const thisCheckout = checkoutId(repoRoot);
   // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
   const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
   const queued: QueuedResult[] = [];
   const otherScope = { digests: new Set<string>(), paths: new Set<string>() };
+  // Entries this run leaves in the queue. A file that belongs to one is not analyzed until its entry is.
+  const waiting: PendingQueueEntry[] = [];
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
     const entry = parseQueueLine(line);
     if (!entry) {
@@ -1231,13 +1248,19 @@ export function reconcileNightlyMissingResults(options: {
     if (entry.envelope.scope !== scope) {
       out.queued_for_other_scopes += 1;
       if (local) otherScope.paths.add(resolve(repoRoot, entry.study_rel_path));
-      if (local || options.takeOverQueue) otherScope.digests.add(entry.envelope.evidence_digest);
+      otherScope.digests.add(entry.envelope.evidence_digest);
     } else if (local || options.takeOverQueue) {
-      queued.push({ entry, local });
+      const check = validateContractRecord('TriggerEnvelope', entry.envelope, { canonicalDir: options.canonicalDir });
+      if (check.valid && producers.has(entry.envelope.producer_id)) queued.push({ entry, local });
+      else fail(entry.study_rel_path, 'error:invalid_queue_entry');
     } else {
+      waiting.push(entry);
       report(entry.study_rel_path, 'skipped:queued_by_another_checkout');
     }
   }
+
+  // A result already handled for another scope stays that scope's after its entry leaves the queue.
+  for (const c of coordinator.claims.values()) if (c.scope !== scope) otherScope.digests.add(c.evidence_digest);
 
   // 2. Read every result file once. A raw receipt comes before its redacted copy.
   const wanted = new Map<string, { path: string; root: string }>();
@@ -1254,19 +1277,36 @@ export function reconcileNightlyMissingResults(options: {
       files.set(abs, { path, abs, parsed: parseRepoStudyArtifact(path, root) });
     } catch (err) {
       unreadable.add(abs);
+      const forOtherScope = [abs, publicCopyOf(abs)].some((a) => a !== null && otherScope.paths.has(a));
+      if (forOtherScope && !queued.some((q) => q.local && resolve(repoRoot, q.entry.study_rel_path) === abs)) continue;
       fail(path, `error:${err instanceof Error ? err.message : String(err)}`);
     }
   }
   out.scanned = wanted.size;
 
-  // 3. Pair each entry with the file that still has its bytes. The entry's identity then names the run, so a moved result keeps it.
+  type Digests = Pick<TriggerEnvelope, 'manifest_digest' | 'evidence_digest' | 'verdict_digest'>;
+  const sameBytes = (a: Digests, b: Digests) => a.evidence_digest === b.evidence_digest && a.verdict_digest === b.verdict_digest && a.manifest_digest === b.manifest_digest;
+
+  // 3. Pair each entry with the file that still has its bytes: the one at its path, else one that moved.
   for (const q of queued) {
     const own = q.local ? files.get(resolve(repoRoot, q.entry.study_rel_path)) : undefined;
-    const digest = q.entry.envelope.evidence_digest;
-    q.file = own?.parsed.evidence_digest === digest ? own : [...files.values()].find((f) => f.parsed.evidence_digest === digest);
+    if (own && sameBytes(own.parsed, q.entry.envelope)) q.file = own;
+  }
+  for (const q of queued) {
+    // Two runs that do not name themselves can have equal bytes, so a file one of them has is not the other's.
+    const takenByAnother = (f: ScannedResult) => f.parsed.named_by_path && queued.some((o) => o.file === f && o.entry.envelope.run_id !== q.entry.envelope.run_id);
+    q.file ??= [...files.values()].find((f) => sameBytes(f.parsed, q.entry.envelope) && !takenByAnother(f));
   }
   const claimKeyOf = (runId: string, revision: string) => buildClaimKey(scope, GBRAIN_EVALS_SUITE, runId, revision);
-  const claimWithBytes = (digest: string) => [...coordinator.claims.values()].find((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && c.evidence_digest === digest);
+  /**
+   * The claim these bytes already have under another name: one from an earlier adapter version, or, for a result named by
+   * its folder, one from before it moved.
+   */
+  const renamedClaim = (f: ScannedResult) =>
+    [...coordinator.claims.values()].find((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && sameBytes(c, f.parsed) &&
+      !(f.parsed.named_by_path && [...files.values()].some((o) => claimKeyOf(o.parsed.run_id, o.parsed.authoritative_revision) === c.claim_key)));
+  const newerClaimed = (runId: string, revision: string) =>
+    [...coordinator.claims.values()].some((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && c.run_id === runId && isNewerRevision(c.authoritative_revision, revision));
   const drain = ({ entry }: QueuedResult) =>
     void out.drained_entries.push({
       scope,
@@ -1286,7 +1326,8 @@ export function reconcileNightlyMissingResults(options: {
       report(path, `gap:${reason}`, claimId);
       drain(q);
     };
-    if (claimWithBytes(envelope.evidence_digest)) {
+    const known = coordinator.claims.get(claimId);
+    if (known && sameBytes(known, envelope)) {
       drain(q);
       continue;
     }
@@ -1297,15 +1338,13 @@ export function reconcileNightlyMissingResults(options: {
       : q.local && files.has(resolve(repoRoot, path))
         ? { run_id: files.get(resolve(repoRoot, path))!.parsed.run_id, revision: files.get(resolve(repoRoot, path))!.parsed.authoritative_revision }
         : null;
-    if (now && now.run_id === envelope.run_id && now.revision === envelope.authoritative_revision) {
+    if (newerClaimed(envelope.run_id, envelope.authoritative_revision)) {
+      report(path, 'superseded_before_analysis', claimId);
+      drain(q);
+    } else if (now && now.run_id === envelope.run_id && now.revision === envelope.authoritative_revision) {
       // The same run was rewritten. Claiming what was queued first makes the rewritten file below a recorded conflict.
       const claim = coordinator.claimRun({ ...envelope, trigger_kind: 'nightly_reconcile' }, effectiveAuth, nowUtc);
       if (claim.status === 'claimed') {
-        coordinator.commitAnalysis({
-          claim_key: claim.claim_key!,
-          analysis_generation: generation, skill_sha256: pin.skill_sha256, verdict_digest_after: envelope.verdict_digest,
-          trace_available: false, contributions: [], auth: effectiveAuth, nowUtc,
-        });
         gap('evidence_rewritten_before_analysis');
       } else {
         fail(path, `failed:${claim.reason ?? claim.status}`, claimId);
@@ -1318,13 +1357,15 @@ export function reconcileNightlyMissingResults(options: {
       gap('evidence_overwritten_before_analysis');
     } else if (Date.parse(envelope.retention_expires_at_utc) < Date.parse(nowUtc)) {
       gap('evidence_not_found_before_expiry');
-    } else if (!unreadable.has(resolve(repoRoot, path))) {
-      fail(path, 'error:evidence_not_found', claimId);
+    } else {
+      waiting.push(q.entry);
+      if (!unreadable.has(resolve(repoRoot, path))) fail(path, 'error:evidence_not_found', claimId);
     }
   }
 
   // 5. Results on disk.
-  for (const { path, abs, parsed: found } of files.values()) {
+  for (const file of files.values()) {
+    const { path, abs, parsed: found } = file;
     const entries = queued.filter((q) => q.file?.abs === abs);
     const drainEntries = () => entries.forEach(drain);
     const rawAbs = publicCopyOf(abs);
@@ -1338,12 +1379,19 @@ export function reconcileNightlyMissingResults(options: {
       continue;
     }
     const envelope = entries[0]?.entry.envelope;
-    const parsed = envelope
-      ? { ...found, run_id: envelope.run_id, authoritative_revision: envelope.authoritative_revision, audiences: found.audience_labelled ? found.audiences : (found.audiences ?? [DEFAULT_AUDIENCES[0]]) }
-      : found;
-    const claim = coordinator.claims.get(claimKeyOf(parsed.run_id, parsed.authoritative_revision)) ?? claimWithBytes(parsed.evidence_digest);
+    // Claiming it now, without what its entry knows or from a partial copy, would shut out the entry's own evidence later.
+    const belongsTo = ({ envelope: e }: PendingQueueEntry) => sameBytes(e, found) || (e.run_id === found.run_id && e.authoritative_revision === found.authoritative_revision);
+    if (!envelope && waiting.some(belongsTo)) {
+      report(path, 'skipped:waiting_for_its_queue_entry');
+      continue;
+    }
+    const parsed = { ...found };
+    // A result that names its own run keeps that name. One named by its folder keeps the name it was queued under.
+    if (envelope && found.named_by_path) Object.assign(parsed, { run_id: envelope.run_id, authoritative_revision: envelope.authoritative_revision });
+    if (envelope && !found.audience_labelled) parsed.audiences ??= [DEFAULT_AUDIENCES[0]];
+    const claim = coordinator.claims.get(claimKeyOf(parsed.run_id, parsed.authoritative_revision)) ?? (envelope && found.named_by_path ? undefined : renamedClaim(file));
     const key = claim?.claim_key ?? claimKeyOf(parsed.run_id, parsed.authoritative_revision);
-    if (claim && claim.evidence_digest === parsed.evidence_digest) {
+    if (claim && sameBytes(claim, parsed)) {
       const latest = coordinator.latestRevisionByRun.get(`${scope}::run::${GBRAIN_EVALS_SUITE}::${claim.run_id}`);
       const superseded = claim.superseded_by_revision !== null || (latest !== undefined && latest.seq > claim.revision_seq);
       const analyzed =
@@ -1357,6 +1405,11 @@ export function reconcileNightlyMissingResults(options: {
       }
       parsed.run_id = claim.run_id;
       parsed.authoritative_revision = claim.authoritative_revision;
+    }
+    if (!claim && newerClaimed(parsed.run_id, parsed.authoritative_revision)) {
+      drainEntries();
+      report(path, 'superseded_by_a_later_attempt', key);
+      continue;
     }
     const reported = coordinator.quarantine.some((q) => q.claim_key === key && q.conflicting_digest === parsed.evidence_digest);
     if (reported) {
@@ -1522,7 +1575,7 @@ export function scanForResults(reportsDir: string, root: string = process.cwd())
       const full = join(dir, ent.name);
       if (ent.name === '.feature-finding') continue; // This tool's own queue and state.
       if (ent.isSymbolicLink()) {
-        if (isResultFileName(ent.name) || statSync(full, { throwIfNoEntry: false })?.isDirectory()) skip(ent.name, 'link_not_followed');
+        if (isResultFileName(ent.name) || !isLinkToFile(full)) skip(ent.name, 'link_not_followed');
       } else if (ent.isDirectory()) {
         if (ent.name.startsWith('.')) skip(ent.name, 'hidden_folder');
         else walk(full);
@@ -1538,6 +1591,15 @@ export function scanForResults(reportsDir: string, root: string = process.cwd())
   if (existsSync(abs)) walk(abs);
   else not_scanned.push({ path: relative(root, abs) || '.', reason: 'folder_not_found' });
   return { found: found.sort(), not_scanned };
+}
+
+/** False for a link to a folder, a broken link and one that loops. */
+function isLinkToFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
 }
 
 function isFinishedNight(path: string): boolean {

@@ -197,7 +197,7 @@ bun eval/runner/feature-finding/cli.ts weekly-synthesis
 ### What reconcile records
 
 - **Clean** needs proof: the result says it passed, lists no errors, has all its rows, and every row says it passed. Anything else without a finding is recorded as unknown, and `why` in the output says what was missing.
-- **A rewritten result** is reported once as a conflict. Reconcile analyzes a queued result only from a file with exactly the bytes that were queued, so it also finds one that moved within the folder it reads.
+- **A rewritten result** is reported once as a conflict. Reconcile analyzes a queued result only from a file with exactly the bytes that were queued, so it also finds one that moved within the folder it reads. A result that names its own run keeps that name whatever its queue entry says.
 - **A missing result** stays queued and fails the run until its entry expires after 7 days, then is recorded as a gap.
 - **What it could not read** is listed under `not_scanned`: links, hidden folders, unfinished nights, unreadable folders and study folders that need `analyze`.
 - **Who may read a finding** comes from the result's `audience_scopes`. Without one, findings go to `eval-maintainers` only. Findings from a published benchmark also go to `gbrain-evals-leads`: its files must be in `docs/benchmarks/`, committed as they are on disk, with no redacted public copy beside the receipt. An audience it doesn't know gets nothing, and neither does an unqueued result from any other folder.
@@ -209,7 +209,7 @@ bun eval/runner/feature-finding/cli.ts weekly-synthesis
 
 For a trial, pass `--state-file <file>.json` in a folder of its own: `nightly-reconcile` then reads a queue in that folder and leaves the hook's queue alone, unless you also pass `--queue-file`. A state file must end in `.json`, and a queue file is always named `pending-queue.jsonl`.
 
-Reconcile leaves entries from another checkout or machine queued and lists them as `skipped:queued_by_another_checkout`. The same happens to your own entries after you move or rename the checkout. `--take-over-queue` handles them too. To read a night copied from its machine, work on a copy of its queue file, because reconcile removes the lines it handles:
+Reconcile leaves entries from another checkout or machine queued and lists them as `skipped:queued_by_another_checkout`. The same happens to your own entries after you move or rename the checkout. `--take-over-queue` handles them too. Until an entry is handled, the result file it belongs to is reported as `skipped:waiting_for_its_queue_entry` and not analyzed. To read a night copied from its machine, work on a copy of its queue file, because reconcile removes the lines it handles:
 
 ```sh
 bun eval/runner/feature-finding/cli.ts nightly-reconcile --take-over-queue \
