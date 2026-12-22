@@ -3,7 +3,7 @@
  * benchmark, fail-closed private opt-in pack contract, nightly integration,
  * and offline real-gbrain fresh/upgrade release check (GST-6987).
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -1139,6 +1139,28 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
     expect(serialized).not.toMatch(/wintermute|garrytan|garry\.tan|@gmail\.com/i);
     expect(serialized).not.toMatch(/\$\s*\d/);
     warnOnDashes('eval/suites/directness-correctness/keyword-control.ts', serialized, /[\u2013\u2014]/);
+  });
+
+  test('a long dash in a fixture page warns, or fails when set to "block"; a dollar figure beside it always fails', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'keyword-control-settings-'));
+    const printed = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const settings = (on_failure: string) => {
+        const path = join(dir, `${on_failure}.json`);
+        writeFileSync(path, JSON.stringify({ checks: { dashes: { on_failure } } }));
+        return path;
+      };
+      const fixture = buildKeywordControlFixture();
+      fixture.documents[0]!.body += '\nOne \u2014 two';
+      expect(validateKeywordControlFixture(fixture, settings('warn')).ok).toBe(true);
+      expect(printed.mock.calls.flat().join('\n')).toContain(`long dash in doc ${fixture.documents[0]!.slug}`);
+      expect(() => validateKeywordControlFixture(fixture, settings('block'))).toThrow(/long dash/);
+      fixture.documents[0]!.body += ' $' + '5';
+      expect(() => validateKeywordControlFixture(fixture, settings('warn'))).toThrow(/dollar figure/);
+    } finally {
+      printed.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('planted-bug selftest passes 7/7 and zero-result isolation catches unexpected slugs fail-closed', async () => {

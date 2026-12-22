@@ -4,6 +4,9 @@
  * (docs/comparison-systems/<kind>/). Everywhere else a system is described by
  * its kind id (eval/systems/kinds.json).
  *
+ * This guard blocks. The repository is public, and a statement about another company's product can't be taken back once
+ * it is out. Only Garry Tan changes this rule (GST-7173, 2026-12-22).
+ *
  * Files that already named a product before the guard existed are frozen in a
  * ratchet baseline (eval/systems/name-guard-baseline.json): their count may
  * fall, never rise, and a new file may not add any.

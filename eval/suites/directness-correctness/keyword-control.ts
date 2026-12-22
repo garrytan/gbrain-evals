@@ -30,6 +30,7 @@ import { createHash } from 'node:crypto';
 import { accessSync, closeSync, constants as fsConstants, existsSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { warnOrThrow } from '../../../scripts/warn-only.ts';
 import { brainDirs, keylessEnv } from '../../runner/nightly/smokes/harness.ts';
 import { redactUrlPasswords } from '../../runner/hermetic-env.ts';
 import { parseGbrainSearchPayload } from '../gbreal-scale/gbrain-client.ts';
@@ -1286,9 +1287,9 @@ export function computeKeywordControlFixtureDigest(fixture: KeywordControlFixtur
  *   3. Every isolation dimension (source, type present/absent, date, visibility,
  *      restricted readers, quarantine, soft-delete, archived source, held fence,
  *      min_trust) has explicit decoys and cases.
- *   4. Clean-room hygiene: zero dollar-digit strings, zero em/en dashes, unique slugs.
+ *   4. Clean-room hygiene: zero dollar-digit strings, unique slugs. A long dash warns or fails as docs/warn-only-checks.json says.
  */
-export function validateKeywordControlFixture(fixture: KeywordControlFixture): {
+export function validateKeywordControlFixture(fixture: KeywordControlFixture, warnOnlySettings?: string): {
   ok: true;
   title_only_documents: number;
   recurring_cluster_size: number;
@@ -1305,7 +1306,7 @@ export function validateKeywordControlFixture(fixture: KeywordControlFixture): {
       problems.push(`R79 dollar figure found in doc ${doc.slug}`);
     }
     if (/[\u2013\u2014]/.test(doc.body) || /[\u2013\u2014]/.test(doc.title)) {
-      problems.push(`em/en dash found in doc ${doc.slug}`);
+      warnOrThrow('dashes', 'eval/suites/directness-correctness/keyword-control.ts', `long dash in doc ${doc.slug}`, warnOnlySettings);
     }
   }
 

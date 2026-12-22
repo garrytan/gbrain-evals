@@ -8,7 +8,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { liveLine } from '../../scripts/test-shards.ts';
-import { checkWording, warnOnDashes, warnOnRuleCodes, warnUnlessSentence } from '../support/wording.ts';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
+import { warnOnDashes, warnOnRuleCodes, warnUnlessSentence } from '../support/wording.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'wording-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -71,7 +72,7 @@ describe('wording checks', () => {
 
   test('"block", a misspelled setting, a missing entry, a missing file or broken JSON fails the test', () => {
     const settings = join(tmp, 'settings.json');
-    const run = () => checkWording('dashes', 'docs/a.md', 'long dash on line 1', settings);
+    const run = () => warnOrThrow('dashes', 'docs/a.md', 'long dash on line 1', settings);
     expect(run).toThrow('docs/a.md: long dash on line 1');
     for (const text of ['{"checks":{"dashes":{"on_failure":"block"}}}', '{"checks":{"dashes":{"on_failure":"Warn"}}}', '{"checks":{}}', '{']) {
       writeFileSync(settings, text);

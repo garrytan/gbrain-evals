@@ -3,10 +3,12 @@
  * repository attribution policy (responsible human/project attribution, no DOI minting,
  * no model authorship, matching MIT license and repository URL). Keyless.
  */
-import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { describe, expect, spyOn, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
 
 const ROOT = join(import.meta.dir, '..', '..');
 const CFF_PATH = join(ROOT, 'CITATION.cff');
@@ -60,7 +62,10 @@ function validateCff(
     license: PKG.license,
     repoUrl: 'https://github.com/garrytan/gbrain-evals',
   },
+  settings?: string,
 ): CffDocument {
+  /** A short title or a missing keyword warns (docs/warn-only-checks.json); authors, license, links and DOIs throw. */
+  const style = (ok: boolean, problem: string) => warnOrThrow('citation-style', 'CITATION.cff', ok ? null : problem, settings);
   const parsed = yaml.load(raw, { schema: yaml.JSON_SCHEMA });
   if (!isPlainObject(parsed)) {
     throw new Error('CITATION.cff root must be a YAML mapping, not an array or scalar');
@@ -70,18 +75,21 @@ function validateCff(
   if (doc['cff-version'] !== '1.2.0') {
     throw new Error(`Expected cff-version 1.2.0, got ${String(doc['cff-version'])}`);
   }
-  if (!isNonEmptyString(doc.title) || doc.title.trim().length <= 5) {
-    throw new Error('CITATION.cff title must be a non-empty string (>5 chars)');
+  if (!isNonEmptyString(doc.title)) {
+    throw new Error('CITATION.cff title must be a non-empty string');
   }
-  if (!isNonEmptyString(doc.message) || doc.message.trim().length <= 10) {
-    throw new Error('CITATION.cff message must be a non-empty string (>10 chars)');
+  style(doc.title.trim().length > 5, 'title is 5 characters or shorter');
+  if (!isNonEmptyString(doc.message)) {
+    throw new Error('CITATION.cff message must be a non-empty string');
   }
+  style(doc.message.trim().length > 10, 'message is 10 characters or shorter');
   if (doc.type !== 'software') {
     throw new Error(`Expected type "software", got ${String(doc.type)}`);
   }
-  if (!isNonEmptyString(doc.abstract) || !doc.abstract.toLowerCase().includes('external memory')) {
-    throw new Error('CITATION.cff abstract must frame the external memory research focus');
+  if (doc.abstract !== undefined && typeof doc.abstract !== 'string') {
+    throw new Error('CITATION.cff abstract must be a string');
   }
+  style(isNonEmptyString(doc.abstract) && doc.abstract.toLowerCase().includes('external memory'), 'abstract does not mention external memory');
 
   if (!Array.isArray(doc.authors) || doc.authors.length === 0) {
     throw new Error('CITATION.cff must declare at least one author');
@@ -122,9 +130,10 @@ function validateCff(
   if (doc['repository-code'] !== expected.repoUrl || doc.url !== expected.repoUrl) {
     throw new Error(`Repository URL mismatch: expected ${expected.repoUrl}`);
   }
-  if (!Array.isArray(doc.keywords) || doc.keywords.length < 4 || !doc.keywords.every(isNonEmptyString)) {
-    throw new Error('CITATION.cff must include at least 4 non-empty keywords');
+  if (doc.keywords !== undefined && !(Array.isArray(doc.keywords) && doc.keywords.every(k => typeof k === 'string'))) {
+    throw new Error('CITATION.cff keywords must be a list of strings');
   }
+  style(Array.isArray(doc.keywords) && doc.keywords.length >= 4 && doc.keywords.every(isNonEmptyString), 'fewer than 4 keywords, or an empty one');
 
   // No DOI minting at root, identifiers (case-insensitive), preferred-citation, or doi.org URLs
   if (doc.doi !== undefined) {
@@ -158,6 +167,29 @@ describe('CITATION.cff conforms to CFF 1.2.0 and project attribution policy', ()
     const doc = validateCff(raw);
     expect(doc['cff-version']).toBe('1.2.0');
     expect(PKG.repository.url).toContain('garrytan/gbrain-evals');
+  });
+
+  test('a short title or an off-topic abstract passes with a warning, and a wrong license or author beside them does not; set to "block", they fail', () => {
+    const plain = readFileSync(CFF_PATH, 'utf8').replace(/^title: .*$/m, 'title: Eval').replace(/external memory/gi, 'memory');
+    const dir = mkdtempSync(join(tmpdir(), 'citation-'));
+    const check = (raw: string, on_failure = 'warn') => {
+      const settings = join(dir, 'settings.json');
+      writeFileSync(settings, JSON.stringify({ checks: { 'citation-style': { on_failure } } }));
+      return validateCff(raw, undefined, settings);
+    };
+    const printed = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => check(plain, 'block')).toThrow(/title is 5 characters or shorter/);
+      expect(() => check(plain)).not.toThrow();
+      expect(printed.mock.calls.flat().join('\n')).toMatch(/title is 5 characters or shorter[\s\S]*abstract does not mention external memory/);
+      expect(() => check(plain.replace(/^license: .*$/m, 'license: invalid-test-license'))).toThrow(/License mismatch/);
+      expect(() => check(plain.replace(/^abstract:[\s\S]*?\n(?=\S)/m, 'abstract: 5\n'))).toThrow(/abstract must be a string/);
+      expect(() => check(plain.replace(/^keywords:[\s\S]*$/m, 'keywords: 5\n'))).toThrow(/keywords must be a list/);
+      expect(() => check(plain.replace('family-names: Tan', 'family-names: Nobody'))).toThrow(/Garry Tan/);
+    } finally {
+      printed.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('validator rejects array roots, whitespace authors, model authors, and case-insensitive/nested DOIs', () => {

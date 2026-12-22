@@ -71,7 +71,7 @@ Use tables and charts when they improve understanding. Keep original charts with
 
 - **Report `pass^3` consistency beside `pass@1` (`eval/runner/stats/pass-k.ts`).** Use the shared helper in `eval/runner/stats/pass-k.ts` on multi-trial capability and reliability suites to report exact unbiased `pass@1` alongside `pass^3` (unbiased combinatorial `C(c, k) / C(n, k)` when `n >= k`, plus exact plug-in `p^k` and cluster-aware paired bootstrap 95% confidence intervals) so fragile single-trial passes stay distinct from repeatable reliability.
 - **Use `--bineval` binary YES/NO position-swapped pairwise judging with code pre-filters (`eval/runner/stats/bineval.ts`).** New pairwise LLM-judge comparisons default to the shared helper in `eval/runner/stats/bineval.ts`, which decomposes rubrics into atomic YES/NO questions, runs every LLM-judged pair in both `(A, B)` and `(B, A)` presentation orders (any order flip resolves fail-closed to `cant_tell`), enforces cross-family judging and suspended-model refusals (no model judges its own provider family, `particle-1` never judges counted cells, and suspended `gpt-4o`/`gpt-5.4-mini` models are refused), and runs deterministic code-grader pre-filters before spending judge tokens.
-- **Separate Regression (>=95%) from Capability (40-70%) lanes and emit a per-slice matrix (`eval/lanes/registry.json`, `eval/runner/lanes.ts`, `eval/runner/slice-matrix.ts`).** Track saturated suites at or above 95% (such as standing-question refresh `#724` at 240/240 and saturated keyless safety gates) in the Regression Lane and active frontier-headroom benchmarks below 95% in the Capability Lane. `bun run validate` runs `bun eval/runner/lanes.ts check` to enforce registry integrity and the >=95% graduation invariant; `compareRegressionRun` and `eval/runner/slice-matrix.ts` provide per-slice capability x cost x latency matrices (`n`, `pass@1`, `pass^3`, mean/p95 ms, unit `$/task`, `$/correct`) that flag any per-slice accuracy drop over 2 percentage points, any matched unit cost or latency spike over 20%, or missing/invalid observed metrics.
+- **Separate Regression (>=95%) from Capability (40-70%) lanes and emit a per-slice matrix (`eval/lanes/registry.json`, `eval/runner/lanes.ts`, `eval/runner/slice-matrix.ts`).** Track saturated suites at or above 95% (such as standing-question refresh `#724` at 240/240 and saturated keyless safety gates) in the Regression Lane and active frontier-headroom benchmarks below 95% in the Capability Lane. `bun run validate` runs `bun eval/runner/lanes.ts check` to enforce registry integrity, and warns about a suite in the wrong lane for its score; `compareRegressionRun` and `eval/runner/slice-matrix.ts` provide per-slice capability x cost x latency matrices (`n`, `pass@1`, `pass^3`, mean/p95 ms, unit `$/task`, `$/correct`) that flag any per-slice accuracy drop over 2 percentage points, any matched unit cost or latency spike over 20%, or missing/invalid observed metrics.
 
 The artifact manifest checks selected hashes and values; it does not verify every sentence in the docs. Review prose claims and links separately.
 
@@ -115,10 +115,20 @@ anywhere else.
 A check should stop a change only for harm that can't be undone: lost data, a leaked secret or private detail, unplanned
 spending, a wrong published number, missing evidence, or code that doesn't work. A check that only warns is listed in
 [docs/warn-only-checks.json](docs/warn-only-checks.json), which says what it finds, why it warns, what still blocks and
-how to switch it back. The checks read that file, so the entry is both the record and the switch. Today it holds a link
-to a missing heading, a long dash, an internal rule code and a reworded guide sentence. Tests check wording through
-[test/support/wording.ts](test/support/wording.ts), and check spending, private names and evidence with `expect()`, so
-those still fail.
+how to switch it back. The checks read that file, so the entry is both the record and the switch. It holds wording and
+layout, and lists that only describe something. A list that decides what runs still blocks when an entry is missing.
+Tests check wording through [test/support/wording.ts](test/support/wording.ts), and check spending, private names and
+evidence with `expect()`, so those still fail.
+
+A new check may block only when a comment beside it names the permanent harm it prevents. Otherwise it warns, with an
+entry in that file. Tests of what the code does, type checks and builds always block. Existing required checks stay as
+they are. A check on security, data or permissions keeps blocking until someone has read it in full. Fix titles, wording
+and formatting once, before the pull request opens; after that they don't hold it.
+
+A serious review finding stays open in the pull request, and its author can't delete, leave out or downgrade it. It
+closes on a test that failed with the bug and passes with the fix at the exact commit, on a run that shows it doesn't
+happen, or when Garry Tan accepts the risk in his own words. A reviewer confirms a fix only when no test can, in a
+review that is already running.
 
 ### Versions and the changelog
 
@@ -276,6 +286,14 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-22: Lists that only describe something warn (GST-7173)
+
+"Test lanes and CI" says which kinds of check `docs/warn-only-checks.json` holds instead of naming each one. The file
+gains three: descriptions of runner notes, data files and categories, the list a suite sits in, and the wording of
+`CITATION.cff`. Before, each failed CI. The section also gains Garry Tan's rule of
+2026-12-22: a new check blocks only when it names the permanent harm it prevents, and a serious finding closes on a test,
+a run that disproves it, or his own words.
 
 ### 2026-12-22: Dashes, rule codes and reworded guide sentences warn (GST-7173)
 

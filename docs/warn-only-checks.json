@@ -14,8 +14,8 @@
       "on_failure": "warn",
       "what_it_finds": "A long dash in a page, a results file or a report our code writes.",
       "why_it_warns": "It is a style rule. The dash can be taken out at any time and no number or claim depends on it.",
-      "what_still_blocks": "Spending figures, private names, missing disclosures and wrong counts, which the same tests check beside it.",
-      "where": ["test/support/wording.ts"],
+      "what_still_blocks": "Spending figures, private names, missing disclosures and wrong counts, which the same code checks beside it.",
+      "where": ["test/support/wording.ts", "eval/suites/directness-correctness/keyword-control.ts", "eval/runner/harness-loading-registry.ts", "eval/runner/harness-loading-v2.ts"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
     },
@@ -34,6 +34,33 @@
       "why_it_warns": "The sentence explains how the code counts cost. Other tests check the counting itself, so a reworded guide can be fixed later.",
       "what_still_blocks": "A change to how the code counts episodes, spend or cost per correct answer.",
       "where": ["test/support/wording.ts"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "runner-lists": {
+      "on_failure": "warn",
+      "what_it_finds": "A note, data or test file, or a folder of them, under eval/runner/ that no list describes, or a benchmark category that is registered but missing from, or out of order in, the test's own list.",
+      "why_it_warns": "Only a description is out of date. Everything that should run still runs.",
+      "what_still_blocks": "An unlisted code file, or a folder that holds one, a numbered runner no category points to, and a category that disappears from the registry: nothing may run those, so evidence could be missing.",
+      "where": ["test/eval/registry.test.ts", "test/eval/all-and-budget.test.ts"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "suite-lists": {
+      "on_failure": "warn",
+      "what_it_finds": "A suite in eval/lanes/registry.json that sits in the wrong list for its score, or has an id that isn't kebab-case, no name, the wrong status, or no graduation date or reason.",
+      "why_it_warns": "It is bookkeeping. No published number changes, and the suite can be moved later.",
+      "what_still_blocks": "Spending figures, rates that disagree with their counts, missing or repeated ids, missing evidence files, unknown categories and changed thresholds.",
+      "where": ["eval/runner/lanes.ts", "test/eval/eval-lanes.test.ts"],
+      "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
+      "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "citation-style": {
+      "on_failure": "warn",
+      "what_it_finds": "A very short title or message, fewer than four keywords, or an abstract that doesn't mention external memory, in CITATION.cff.",
+      "why_it_warns": "It is wording, and can be fixed at any time.",
+      "what_still_blocks": "Wrong or missing authors, a model named as an author, a wrong license or repository link, and any DOI.",
+      "where": ["test/eval/citation-cff.test.ts"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
     }

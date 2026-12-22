@@ -1,6 +1,9 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
 import {
   compareRegressionRun,
   DEFAULT_LANES_REGISTRY_PATH,
@@ -14,22 +17,30 @@ import {
 
 const REPO_ROOT = join(import.meta.dir, '../..');
 
+/** Settings of this test's own, so it passes whichever way the committed ones are switched. */
+const settingsDir = mkdtempSync(join(tmpdir(), 'lanes-settings-'));
+afterAll(() => rmSync(settingsDir, { recursive: true, force: true }));
+const WARN = { warnOnlySettings: join(settingsDir, 'warn.json') };
+writeFileSync(WARN.warnOnlySettings, JSON.stringify({ checks: { 'suite-lists': { on_failure: 'warn' } } }));
+
 describe('eval/lanes/registry.json committed contract', () => {
   test('committed lane registry validates cleanly with expected Regression and Capability suites', () => {
     const reg = loadLaneRegistry(DEFAULT_LANES_REGISTRY_PATH);
     const result = validateLaneRegistry(reg);
     expect(result.errors).toEqual([]);
     expect(result.valid).toBe(true);
-    expect(result.counts.regression).toBeGreaterThanOrEqual(5);
-    expect(result.counts.capability).toBeGreaterThanOrEqual(5);
+    expect(result.counts.total).toBeGreaterThanOrEqual(10);
 
     const byId = new Map(reg.suites.map(s => [s.id, s]));
+    const inList = (id: string, lane: string, status: string) => {
+      const s = byId.get(id)!;
+      warnOrThrow('suite-lists', 'eval/lanes/registry.json', s.lane === lane && s.status === status ? null : `${id}: expected in the ${lane} list as ${status}, found in ${s.lane} as ${s.status}`);
+    };
 
     // #724 B1 Track 1B paid (240/240) and Track 1A keyless (150/150) graduated cleanly as separate Regression suites
     const b1 = byId.get('b1-standing-question-refresh');
     expect(b1).toBeDefined();
-    expect(b1!.lane).toBe('regression');
-    expect(b1!.status).toBe('graduated');
+    inList('b1-standing-question-refresh', 'regression', 'graduated');
     expect(b1!.keyless_ci).toBe(false);
     expect(b1!.baseline.numerator).toBe(240);
     expect(b1!.baseline.denominator).toBe(240);
@@ -38,7 +49,7 @@ describe('eval/lanes/registry.json committed contract', () => {
 
     const b1Keyless = byId.get('b1-standing-question-keyless-flags');
     expect(b1Keyless).toBeDefined();
-    expect(b1Keyless!.lane).toBe('regression');
+    inList('b1-standing-question-keyless-flags', 'regression', 'graduated');
     expect(b1Keyless!.keyless_ci).toBe(true);
     expect(b1Keyless!.baseline.numerator).toBe(150);
     expect(b1Keyless!.baseline.denominator).toBe(150);
@@ -58,10 +69,8 @@ describe('eval/lanes/registry.json committed contract', () => {
     ]) {
       const suite = byId.get(id);
       expect(suite).toBeDefined();
-      expect(suite!.lane).toBe('capability');
-      expect(suite!.status).toBe('active');
+      inList(id, 'capability', 'active');
       expect(suite!.graduation_threshold).toBe(0.95);
-      expect(suite!.baseline.rate).toBeLessThan(0.95);
     }
 
     const md = formatLanesMarkdown(reg);
@@ -69,22 +78,49 @@ describe('eval/lanes/registry.json committed contract', () => {
     expect(md).toContain('beam-10m-agent');
   });
 
-  test('validator fails closed on saturated capability suite, under-bar regression suite, bad refs, and R79 spend keys', () => {
+  test('validator fails closed on bad refs, wrong rates and R79 spend keys, and reports a suite in the wrong list', () => {
+    // A copy with every suite in its proper list, so a misplaced one in the committed file only warns
     const base = loadLaneRegistry(DEFAULT_LANES_REGISTRY_PATH);
+    for (const s of base.suites) {
+      const top = s.baseline.rate >= s.graduation_threshold;
+      Object.assign(s, top ? { lane: 'regression', status: 'graduated', graduated_at: '2026-12-01', graduation_reason: 'at the bar' } : { lane: 'capability', status: 'active' });
+    }
 
-    // Saturated capability suite (>=95%) must graduate
+    // Saturated capability suite (>=95%) must graduate: a warning, and an error once suite-lists is set to block
     const saturatedCap: LaneRegistry = structuredClone(base);
-    saturatedCap.suites.find(s => s.id === 'beam-10m-agent')!.baseline.rate = 0.95;
-    const satRes = validateLaneRegistry(saturatedCap);
-    expect(satRes.valid).toBe(false);
-    expect(satRes.errors.some(e => e.includes('must graduate'))).toBe(true);
+    Object.assign(saturatedCap.suites.find(s => s.id === 'beam-10m-agent')!, { lane: 'capability', status: 'active' }).baseline.rate = 0.95;
+    const satRes = validateLaneRegistry(saturatedCap, WARN);
+    expect(satRes.valid).toBe(true);
+    expect(satRes.filing.some(e => e.includes('must graduate'))).toBe(true);
+    const satBlocked = validateLaneRegistry(saturatedCap, { warnOnlySettings: 'no-such-settings.json' });
+    expect(satBlocked.valid).toBe(false);
+    expect(satBlocked.filing).toEqual([]);
+    expect(satBlocked.errors.some(e => e.includes('must graduate'))).toBe(true);
 
-    // Regression suite below graduation threshold fails
+    // Regression suite below graduation threshold: the same
     const lowReg: LaneRegistry = structuredClone(base);
-    lowReg.suites.find(s => s.id === 'b1-standing-question-refresh')!.baseline.rate = 0.91;
-    const lowRes = validateLaneRegistry(lowReg);
-    expect(lowRes.valid).toBe(false);
-    expect(lowRes.errors.some(e => e.includes('below graduation_threshold'))).toBe(true);
+    Object.assign(lowReg.suites.find(s => s.id === 'b1-standing-question-refresh')!.baseline, { rate: 0.91, numerator: 91, denominator: 100 });
+    const lowRes = validateLaneRegistry(lowReg, WARN);
+    expect(lowRes.valid).toBe(true);
+    expect(lowRes.filing.some(e => e.includes('below graduation_threshold'))).toBe(true);
+    expect(validateLaneRegistry(lowReg, { warnOnlySettings: 'no-such-settings.json' }).valid).toBe(false);
+
+    // An id that only breaks the naming style warns; one that is missing, repeated or unsafe in the table fails
+    const renamed = (id: unknown) => {
+      const r: LaneRegistry = structuredClone(base);
+      (r.suites[2] as { id: unknown }).id = id;
+      return validateLaneRegistry(r, WARN);
+    };
+    expect(renamed('Role_Permissions')).toMatchObject({ valid: true, filing: expect.arrayContaining(['Role_Permissions: id must be kebab-case ([a-z0-9-]+)']) });
+    for (const id of [undefined, 7, '', 'broken | ID', base.suites[3]!.id]) expect(renamed(id).valid).toBe(false);
+    const twice: LaneRegistry = structuredClone(base);
+    for (const s of twice.suites.slice(2, 4)) s.id = 'Role_Permissions';
+    expect(validateLaneRegistry(twice, WARN).valid).toBe(false);
+
+    // A rate within tolerance of its counts still fails when the table would print another percentage
+    const rounded: LaneRegistry = structuredClone(base);
+    Object.assign(rounded.suites[2]!.baseline, { numerator: 114, denominator: 120, rate: 0.9491 });
+    expect(validateLaneRegistry(rounded, WARN).errors.some(e => e.includes('disagrees with numerator/denominator'))).toBe(true);
 
     // Missing evidence_doc fails
     const missingDoc: LaneRegistry = structuredClone(base);
@@ -271,7 +307,6 @@ describe('lane graduation and per-slice regression comparator', () => {
       cwd: REPO_ROOT,
       encoding: 'utf8',
     });
-    expect(listOut).toContain('b1-standing-question-refresh');
-    expect(listOut).not.toContain('beam-10m-agent');
+    for (const s of loadLaneRegistry(DEFAULT_LANES_REGISTRY_PATH).suites) expect(listOut.includes(`| ${s.id} |`)).toBe(s.lane === 'regression');
   });
 });

@@ -1,7 +1,18 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { REGISTRY, RUNNER_HELPER_DIRS, RUNNER_HELPERS, registryEntry, tiersFor } from '../../eval/registry.ts';
 import { CATEGORIES, parseTier, selectCategories } from '../../eval/runner/all.ts';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
+
+/** Splits unlisted files and folders by whether they hold any code. Code blocks: it may be a runner that nothing dispatches, and the test can't tell. Notes and data only warn. */
+function splitByCode(paths: string[]): { code: string[]; notes: string[] } {
+  const isCode = (path: string): boolean => statSync(path).isDirectory()
+    ? readdirSync(path, { recursive: true, encoding: 'utf8' }).some(f => !statSync(`${path}/${f}`).isDirectory() && isCode(`${path}/${f}`))
+    : !/\.test\.ts$|\.(?:md|json|jsonl|txt|csv)$/.test(path);
+  return { code: paths.filter(isCode), notes: paths.filter(p => !isCode(p)) };
+}
 
 const MATURITY = ['regression-only', 'synthetic-production-path', 'independently-labeled-held-out', 'externally-replicated'];
 
@@ -55,7 +66,7 @@ describe('category registry', () => {
     expect(selectCategories('P').dispatch.map(c => c.id)).toContain('35');
   });
 
-  test('every file under eval/runner/ is a registry script or a classified helper', () => {
+  test('every code file under eval/runner/ is a registry script or a classified helper; an unlisted note or data file warns', () => {
     const scripts = new Set(REGISTRY.map(e => e.script));
     const unclassified: string[] = [];
     for (const name of readdirSync('eval/runner').sort()) {
@@ -67,7 +78,31 @@ describe('category registry', () => {
       if (name.endsWith('.test.ts')) continue;
       if (!scripts.has(path) && !(name in RUNNER_HELPERS)) unclassified.push(path);
     }
-    expect(unclassified).toEqual([]);
+    const { code, notes } = splitByCode(unclassified);
+    expect(code).toEqual([]);
+    for (const path of notes) warnOrThrow('runner-lists', path, 'not listed in eval/registry.ts as a runner or a helper');
+  });
+
+  test('an unlisted file or folder blocks when it holds any code, and only warns when it holds notes, data or tests', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'runner-lists-'));
+    try {
+      const add = (name: string, text: string) => { mkdirSync(dirname(join(dir, name)), { recursive: true }); writeFileSync(join(dir, name), text); return join(dir, name); };
+      const note = add('notes.md', '# Notes\n');
+      add('shared/deep/rows.json', '[]\n');
+      add('shared/deep/rows.test.ts', '');
+      const code = [
+        add('cat99-new.ts', 'if (import.meta.main) await main();\n'),
+        add('direct.ts', 'void runBenchmark();\n'),
+        add('reexport.ts', "export { result } from './direct.ts';\n"),
+        add('library.ts', 'export const half = (n: number) => n / 2;\n'),
+        add('collect.py', 'print(1)\n'),
+        add('no-extension', '#!/bin/sh\n'),
+      ];
+      add('suite/deep/cli.ts', 'void runBenchmark();\n');
+      expect(splitByCode([note, join(dir, 'shared'), ...code, join(dir, 'suite')])).toEqual({ code: [...code, join(dir, 'suite')], notes: [note, join(dir, 'shared')] });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('helper entries exist, are not also registry scripts, and name real registry entries', () => {
