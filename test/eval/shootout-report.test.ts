@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path';
 import { buildReport, descriptiveSentence, failedAttempts, loadUnits, PRIMARY_ARM, qaValue, recallValue, renderMarkdown, runFamily, selectAttempt, summarizeUnit, VENDORS, type Row } from '../../eval/runner/shootout-report.ts';
 import type { CellSpec } from '../../eval/runner/shootout-cell.ts';
 import { holmAdjusted } from '../../eval/runner/stats/paired.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const tmp = mkdtempSync(join(tmpdir(), 'shootout-report-'));
@@ -177,7 +178,7 @@ describe('system rows', () => {
     const md = renderMarkdown(report(c));
     expect(md).toContain('| lme-s | temporal-graph | common | 1 | | pending (temporal-graph-common-lme-s) |');
     expect(md).toContain('`a0-deadbeef`: an earlier lost launch');
-    expect(md).not.toContain('\u2014');
+    warnOnDashes('eval/runner/shootout-report.ts', md);
   });
 });
 

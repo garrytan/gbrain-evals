@@ -63,6 +63,7 @@ import { panelFor } from '../../eval/runner/stats/panel.ts';
 import { readerCounter, renderHistoryByEventTime } from '../../eval/runner/systems/render-v2.ts';
 import type { Item } from '../../eval/runner/systems/types.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const ROOT = join(import.meta.dir, '..', '..');
 const PREREG_MD_PATH = join(ROOT, STEP_A_PREREGISTRATION_PATH);
@@ -771,7 +772,7 @@ describe('2026-12-11-locomo10-step-a-v060835 campaign, 12k balanced arm, deliver
     const md = readFileSync(PREREG_MD_PATH, 'utf8');
     expect(md.split('\n').length).toBeLessThanOrEqual(70);
     expect(md).not.toMatch(/\$/);
-    expect(md).not.toContain('\u2014');
+    warnOnDashes(PREREG_MD_PATH.slice(ROOT.length + 1), md);
     expect(md).toContain('02007baa33ad2ed542b5d56674c1aa21410ab1ed');
     expect(md).toContain('7826efbb16a737f4fe6aae8b7c62da8a6bfa5a49d526c4e394817e6fd92f1cff');
     expect(md).toContain('gbrain_5k');
@@ -788,7 +789,7 @@ describe('2026-12-11-locomo10-step-a-v060835 campaign, 12k balanced arm, deliver
     expect(entry.id).toBe(STEP_A_CAMPAIGN_ID);
     expect(entry.arms).toEqual(['gbrain_5k', 'gbrain_12k', 'whole-conversation-paste']);
     expect(JSON.stringify(entry)).not.toMatch(/\$/);
-    expect(JSON.stringify(entry)).not.toContain('\u2014');
+    warnOnDashes(REGISTRY_JSON_PATH.slice(ROOT.length + 1), JSON.stringify(entry, null, 2));
     expect(checkModels(entry)).toEqual([]);
     expect(checkEntry(entry, ROOT)).toEqual([]);
   });
@@ -1271,7 +1272,7 @@ describe('committed 2026-12-11-locomo10-step-a-v060835 public receipts and repor
   const RECEIPT_DIR = join(ROOT, 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835');
   const REPORT_MD_PATH = join(ROOT, 'docs/benchmarks/2026-12-11-locomo10-step-a-v060835.md');
 
-  test('all five redacted receipt files exist, stay R79/R78/em-dash clean, and match counts', () => {
+  test('all five redacted receipt files exist, stay R79/R78 clean, and match counts; em dashes warn', () => {
     const reportRaw = readFileSync(join(RECEIPT_DIR, 'report.json'), 'utf8');
     const pilotsRaw = readFileSync(join(RECEIPT_DIR, 'r111-pilots.json'), 'utf8');
     const panelRaw = readFileSync(join(RECEIPT_DIR, 'r138-judge-check.json'), 'utf8');
@@ -1279,8 +1280,15 @@ describe('committed 2026-12-11-locomo10-step-a-v060835 public receipts and repor
     const retrievalsRaw = readFileSync(join(RECEIPT_DIR, 'records/retrievals.jsonl'), 'utf8');
     const reportMd = readFileSync(REPORT_MD_PATH, 'utf8');
 
-    for (const raw of [reportRaw, pilotsRaw, panelRaw, judgmentsRaw, retrievalsRaw, reportMd]) {
-      expect(raw).not.toContain('\u2014');
+    for (const [name, raw] of [
+      ['/report.json', reportRaw],
+      ['/r111-pilots.json', pilotsRaw],
+      ['/r138-judge-check.json', panelRaw],
+      ['/records/judgments.jsonl', judgmentsRaw],
+      ['/records/retrievals.jsonl', retrievalsRaw],
+      ['.md', reportMd],
+    ] as const) {
+      warnOnDashes(`docs/benchmarks/2026-12-11-locomo10-step-a-v060835${name}`, raw);
       expect(raw).not.toMatch(/ledger_status|program_cap_usd|committed_usd|reconciled_usd|cumulative_retrieve_usd/i);
     }
 

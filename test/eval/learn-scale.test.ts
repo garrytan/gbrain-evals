@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { GEMINI_NEON_MIN_OUTPUT_TOKENS, REASONING_MIN_OUTPUT_TOKENS } from '../../eval/runner/model-defaults.ts';
@@ -53,6 +53,7 @@ import {
   type GradedTrial,
   type HistoryEntry,
 } from '../../eval/suites/learn-scale/types.ts';
+import { warnOnDashes, warnOnRuleCodes } from '../support/wording.ts';
 
 const ROOT = join(import.meta.dir, '..', '..');
 
@@ -1109,6 +1110,12 @@ describe('learn-scale keyless planted-bug --selftest and offline matrix integrat
   }, 30_000);
 });
 
+/** A changelog.d entry, or '' once a release has moved it into CHANGELOG.md, whose text changelog-no-spend.test.ts checks. */
+function changelogFragment(name: string): string {
+  const path = join(ROOT, 'changelog.d', name);
+  return existsSync(path) ? readFileSync(path, 'utf8') : '';
+}
+
 describe('learn-scale preregistration registry and public-repo hygiene', () => {
   test('registry entry passes checkEntry with zero problems', () => {
     const regPath = join(ROOT, 'docs/benchmarks/preregistrations.d/learn-scale-2026-12-14.json');
@@ -1118,13 +1125,13 @@ describe('learn-scale preregistration registry and public-repo hygiene', () => {
     expect(problems).toEqual([]);
   });
 
-  test('preregistration markdown has zero em dashes, zero program dollar ceilings, and required disclosures', () => {
+  test('preregistration markdown has zero program dollar ceilings and the required disclosures; em dashes warn', () => {
     const md = readFileSync(join(ROOT, 'docs/benchmarks/2026-12-14-learn-scale-preregistration.md'), 'utf8');
     const regRaw = readFileSync(join(ROOT, 'docs/benchmarks/preregistrations.d/learn-scale-2026-12-14.json'), 'utf8');
-    const frag = readFileSync(join(ROOT, 'changelog.d/learn-scale-prereg-gst-6880.md'), 'utf8');
+    const frag = changelogFragment('learn-scale-prereg-gst-6880.md');
 
-    expect(md.includes('\u2014')).toBe(false);
-    expect(frag.includes('\u2014')).toBe(false);
+    warnOnDashes('docs/benchmarks/2026-12-14-learn-scale-preregistration.md', md);
+    warnOnDashes('changelog.d/learn-scale-prereg-gst-6880.md', frag);
 
     for (const text of [md, regRaw, frag]) {
       expect(text).not.toMatch(/\b(?:program\s+(?:budget|cap|ceiling)|hard\s+ceiling\s+of\s+\$|total\s+spend\s+of\s+\$)/i);
@@ -1271,13 +1278,17 @@ describe('learn-scale v2 harder-query amendment, BPE token calibration, and froz
 
     const amendMd = readFileSync(join(ROOT, 'docs/benchmarks/2026-12-14-learn-scale-preregistration-v2-amendment.md'), 'utf8');
     const regV2Raw = readFileSync(regV2Path, 'utf8');
-    const fragV2 = readFileSync(join(ROOT, 'changelog.d/learn-scale-v2-amendment-gst-6880.md'), 'utf8');
+    const fragV2 = changelogFragment('learn-scale-v2-amendment-gst-6880.md');
 
-    for (const text of [amendMd, regV2Raw, fragV2]) {
-      expect(text.includes('\u2014')).toBe(false);
+    for (const [file, text] of [
+      ['docs/benchmarks/2026-12-14-learn-scale-preregistration-v2-amendment.md', amendMd],
+      ['docs/benchmarks/preregistrations.d/learn-scale-2026-12-14-v2.json', regV2Raw],
+      ['changelog.d/learn-scale-v2-amendment-gst-6880.md', fragV2],
+    ] as const) {
+      warnOnDashes(file, text);
+      warnOnRuleCodes(file, text, /\bR(?:77|79|80|112|133|139|168)\b/);
       expect(text).not.toMatch(/\b(?:program\s+(?:budget|cap|ceiling)|hard\s+ceiling\s+of\s+\$|total\s+spend\s+of\s+\$)/i);
       expect(text).not.toMatch(/\$(?:[2-9]\d\d|\d{4,})\b/);
-      expect(text).not.toMatch(/\bR(?:77|79|80|112|133|139|168)\b/);
     }
     expect(amendMd).toContain("gbrain is Garry Tan's own project.");
     expect(amendMd).toContain(

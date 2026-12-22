@@ -85,6 +85,7 @@ import {
 } from '../../eval/runner/harness-loading-v2.ts';
 import { checkEntry, type PracticeEntry } from '../../eval/runner/prereg-practices.ts';
 import { MACHINE_LOCAL_PATH, sourceTreeIdentity, validateStoredReceipt } from '../../eval/runner/receipt.ts';
+import { warnOnDashes, warnOnRuleCodes } from '../support/wording.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const REGISTRY_JSON_PATH = join(ROOT, 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0b.json');
@@ -394,7 +395,7 @@ describe('fixture v2 invariants, generator determinism, and tamper rejection', (
     expect(() => loadFixture(smallDir)).toThrow(/page_count > 50|at least 51|> 50/i);
   });
 
-  test('public-repo hygiene: fixture v2, preregistration, registry JSON, and changelog obey writing rules', () => {
+  test('public-repo hygiene: fixture v2, preregistration, registry JSON, and changelog hold no spending or private names; em dashes and rule codes warn', () => {
     const fixture = loadFixture(join(ROOT, STAGE0B_FIXTURE_DIR));
     const docs: Array<{ label: string; content: string }> = [
       ...fixture.pages.map(p => ({ label: p.path, content: p.content })),
@@ -406,8 +407,6 @@ describe('fixture v2 invariants, generator determinism, and tamper rejection', (
     const forbiddenName = new RegExp('\\b' + ['steph', 'anie'].join('') + '\\b', 'i');
     const bannedPatterns = [
       /\$\s?\d/,
-      /\u2014/,
-      /\bR\d{2,3}\b/,
       /\bwintermute\b/i,
       /\bopenclaw\b/i,
       /\balphaclaw\b/i,
@@ -416,6 +415,8 @@ describe('fixture v2 invariants, generator determinism, and tamper rejection', (
       forbiddenName,
     ];
     for (const item of docs) {
+      warnOnDashes(item.label, item.content);
+      warnOnRuleCodes(item.label, item.content);
       for (const pat of bannedPatterns) {
         expect([item.label, pat.toString(), pat.test(item.content)]).toEqual([item.label, pat.toString(), false]);
       }

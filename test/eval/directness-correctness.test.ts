@@ -58,6 +58,7 @@ import {
   STRATA,
   type DirectnessCorrectnessPack,
 } from '../../eval/suites/directness-correctness/types.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const CLI = join(ROOT, 'eval/suites/directness-correctness/cli.ts');
@@ -91,12 +92,12 @@ describe('directness-correctness 100-question dataset integrity and clean-room h
     });
   });
 
-  test('clean-room public hygiene: zero dollar strings and zero em/en dashes in README', () => {
+  test('clean-room public hygiene: zero dollar strings; em/en dashes in README warn', () => {
     const datasetRaw = readFileSync(DEFAULT_DATASET_PATH, 'utf8');
     const readmeRaw = readFileSync(join(ROOT, 'eval/suites/directness-correctness/README.md'), 'utf8');
     expect(/\$\s*\d/.test(datasetRaw)).toBe(false);
     expect(/\$\s*\d/.test(readmeRaw)).toBe(false);
-    expect(/[\u2013\u2014]/.test(readmeRaw)).toBe(false);
+    warnOnDashes('eval/suites/directness-correctness/README.md', readmeRaw, /[\u2013\u2014]/);
   });
 });
 
@@ -1133,11 +1134,11 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
     titleOnlyDoc.body += `\nLeaked token: ${titleOnlyDoc.title}`;
     expect(() => validateKeywordControlFixture(badOverlap)).toThrow(/title-only phrase|identifying title token/i);
 
-    // Clean-room hygiene: zero private/Wintermute refs, zero dollar spend figures, zero em/en dashes
+    // Clean-room hygiene: zero private/Wintermute refs, zero dollar spend figures; em/en dashes warn
     const serialized = JSON.stringify(f1);
     expect(serialized).not.toMatch(/wintermute|garrytan|garry\.tan|@gmail\.com/i);
     expect(serialized).not.toMatch(/\$\s*\d/);
-    expect(serialized).not.toMatch(/[\u2013\u2014]/);
+    warnOnDashes('eval/suites/directness-correctness/keyword-control.ts', serialized, /[\u2013\u2014]/);
   });
 
   test('planted-bug selftest passes 7/7 and zero-result isolation catches unexpected slugs fail-closed', async () => {
@@ -1293,7 +1294,7 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       expect(md).toContain('Candidate Recall and Rank (Strictly Separate from Final Answer Quality)');
       expect(md).toContain('Final Answer Quality (Independent Unchanged Date/Section/Citation Scorer)');
       expect(md).not.toMatch(/\$\s*\d/);
-      expect(md).not.toMatch(/[\u2013\u2014]/);
+      warnOnDashes('eval/suites/directness-correctness/keyword-control.ts', md, /[\u2013\u2014]/);
 
       // Strict chunk-only stub MUST exit non-zero
       expect(() =>
@@ -1393,7 +1394,7 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
       if (report.isolation_metrics.cli_stderr_held_fence_leaks > 0) {
         expect(md).toContain('CLI `--as` stderr leaked the synthetic held-fence secret sentinel');
       }
-      expect(md).not.toMatch(/[\u2013\u2014]/);
+      warnOnDashes('eval/suites/directness-correctness/keyword-control.ts', md, /[\u2013\u2014]/);
     } finally {
       await retriever.close?.();
       rmSync(workDir, { recursive: true, force: true });

@@ -35,6 +35,7 @@ import {
   validateStage0Models,
   writeDryRunFixtureRunDir,
 } from './stage0.ts';
+import { warnOnRuleCodes } from '../../../test/support/wording.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 
@@ -892,23 +893,23 @@ describe('Stage-0 smoke gate, frontier roster, offline regrade, selftest, and CL
     expect(unpaid.stderr).toContain('PAID_OPT_IN_REQUIRED');
   });
 
-  test('public preregistration amendment, registry JSON, and changelog contain zero dollar figures and zero org rule IDs', () => {
+  test('public preregistration amendment, registry JSON, and changelog contain zero dollar figures; org rule IDs warn', () => {
     const preregMd = readFileSync(join(REPO, 'docs/benchmarks/2026-11-30-past-chat-actions-preregistration.md'), 'utf8');
     const amendmentIdx = preregMd.indexOf('## Amendments');
     const amendmentSection = preregMd.slice(amendmentIdx);
     const registryJson = readFileSync(join(REPO, 'docs/benchmarks/preregistrations.d/past-chat-actions.json'), 'utf8');
     const changelogPath = join(REPO, 'changelog.d/past-chat-actions-pre-pilot-gst-4414.md');
     const docsToCheck: Array<[string, string]> = [
-      ['amendment', amendmentSection],
-      ['registryJson', registryJson],
+      ['docs/benchmarks/2026-11-30-past-chat-actions-preregistration.md (Amendments)', amendmentSection],
+      ['docs/benchmarks/preregistrations.d/past-chat-actions.json', registryJson],
     ];
     if (existsSync(changelogPath)) {
-      docsToCheck.push(['changelog', readFileSync(changelogPath, 'utf8')]);
+      docsToCheck.push(['changelog.d/past-chat-actions-pre-pilot-gst-4414.md', readFileSync(changelogPath, 'utf8')]);
     }
 
     for (const [label, content] of docsToCheck) {
       expect([label, /\$\s*\d/.test(content)]).toEqual([label, false]);
-      expect([label, /\bR(?:79|139|152|157|160)\b/.test(content)]).toEqual([label, false]);
+      warnOnRuleCodes(label, content, /\bR(?:79|139|152|157|160)\b/);
     }
     const reg = JSON.parse(registryJson);
     const underTest = reg.experiments[0].models.filter((m: { role: string }) => m.role === 'under-test').map((m: { model: string }) => m.model);

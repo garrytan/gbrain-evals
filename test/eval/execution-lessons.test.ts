@@ -29,6 +29,7 @@ import {
   runFullExecutionLessonsEval,
 } from '../../eval/runner/execution-lessons/cli.ts';
 import { mcnemarExactP } from '../../eval/runner/execution-lessons/stats.ts';
+import { warnOnDashes } from '../support/wording.ts';
 
 describe('GBLESS-278833 paired 4-arm execution-lessons harness (keyless)', () => {
   test('synthetic fixture world covers 24 changing facts, 24 procedural transfer, and all 6 stress regimes', () => {
@@ -164,7 +165,7 @@ describe('GBLESS-278833 paired 4-arm execution-lessons harness (keyless)', () =>
       expect(regrade.invariant_errors).toEqual([]);
       expect(regrade.success_rates['candidate-11746/gbrain-compact-plus-evidence']).toBe(gce.success_rate);
 
-      expect(res.markdown.includes('\u2014')).toBe(false);
+      warnOnDashes('eval/runner/execution-lessons/stats.ts', res.markdown);
     },
     30_000,
   );

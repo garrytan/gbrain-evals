@@ -13,7 +13,7 @@
  * k, k+n, k+2n, ... of n*TEST_SHARDS, so the n jobs together run every shard exactly once. --junit-dir writes each
  * shard's JUnit report there as tests-<shard>.xml, for CI's tested-tree job, and fails a shard whose report is
  * missing, since Bun exits 0 when it cannot write one. With --job, each line prints as it
- * arrives, led by its shard's number, so a shard that hangs still shows where; otherwise each shard prints whole at the end. Shards split the files by the CI times in
+ * arrives, led by its shard's number unless it is a warning for GitHub, so a shard that hangs still shows where; otherwise each shard prints whole at the end. Shards split the files by the CI times in
  * test/timings.json (scripts/test-timings.ts), and the script runs from the repository root, where Bun resolves that
  * file's relative paths.
  */
@@ -53,7 +53,12 @@ async function runShard(shard: number, shards: number, paths: string[], junitDir
   return { shard, code, output: stdout + stderr };
 }
 
-/** Collects a shard's output and, when live, also prints each line as it arrives with the shard's number in front. */
+/** A shard's output line with the shard's number in front, except a warning, which GitHub shows only when it starts the line. */
+export function liveLine(shard: number, line: string): string {
+  return line.startsWith('::warning ') ? `${line}\n` : `[shard ${shard}] ${line}\n`;
+}
+
+/** Collects a shard's output and, when live, also prints each line as it arrives (liveLine). */
 async function stream(from: ReadableStream<Uint8Array>, shard: number, live: boolean): Promise<string> {
   const decoder = new TextDecoder();
   let all = '';
@@ -64,10 +69,10 @@ async function stream(from: ReadableStream<Uint8Array>, shard: number, live: boo
     if (!live) continue;
     const lines = (partial + text).split('\n');
     partial = lines.pop()!;
-    for (const line of lines) process.stdout.write(`[shard ${shard}] ${line}\n`);
+    for (const line of lines) process.stdout.write(liveLine(shard, line));
   }
   all += decoder.decode();
-  if (live && partial) process.stdout.write(`[shard ${shard}] ${partial}\n`);
+  if (live && partial) process.stdout.write(liveLine(shard, partial));
   return all;
 }
 

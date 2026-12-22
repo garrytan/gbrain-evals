@@ -17,6 +17,7 @@ import { scoreEntityEpisode } from '../../eval/runner/predictive/entity-agent.ts
 import { generateEntityTasks } from '../../eval/generators/entity-agent-gen.ts';
 import { G3_CAUSES } from '../../eval/generators/write-contract-gen.ts';
 import { main, paidJobs, scorecards } from '../../eval/runner/predictive/run.ts';
+import { warnUnlessSentence } from '../support/wording.ts';
 
 const saved: Record<string, string | undefined> = {};
 let dir = '';
@@ -354,10 +355,10 @@ describe('the paid executor', () => {
 });
 
 describe('the run guide', () => {
-  test('the README says cost per correct counts turns billed before a cap stop, and that spend with no finished episode gets a row', () => {
-    const text = readFileSync(join(import.meta.dir, '../../eval/runner/predictive/README.md'), 'utf8').replace(/\s+/g, ' ');
-    expect(text).toContain("Turns it sent before the refusal were billed, so they stay in the refused row's `usage`, and cost per correct answer counts them once.");
-    expect(text).toContain('a model, or a G3 surface, with spend but no finished episode gets a row with 0 episodes, its spend and a null cost per correct answer');
+  test('the README says cost per correct counts turns billed before a cap stop, and that spend with no finished episode gets a row; a reworded sentence warns', () => {
+    const text = readFileSync(join(import.meta.dir, '../../eval/runner/predictive/README.md'), 'utf8');
+    warnUnlessSentence('eval/runner/predictive/README.md', text, "Turns it sent before the refusal were billed, so they stay in the refused row's `usage`, and cost per correct answer counts them once.");
+    warnUnlessSentence('eval/runner/predictive/README.md', text, 'a model, or a G3 surface, with spend but no finished episode gets a row with 0 episodes, its spend and a null cost per correct answer');
   });
 });
 

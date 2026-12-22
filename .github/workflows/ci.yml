@@ -316,9 +316,9 @@ jobs:
           retention-days: 7
           overwrite: true
 
-  # The one check the main branch's ruleset requires. It runs after every job the
-  # merge waits on (.gstack/ship-policy.json required_checks, plus the jobs
-  # tested-tree needs) and fails unless each one succeeded. GitHub counts a
+  # The one check the main branch's ruleset requires. It is the one list of
+  # jobs the merge waits on: it runs after all of them, the jobs tested-tree
+  # needs included, and fails unless each one succeeded. GitHub counts a
   # skipped required check as passing, and tested-tree is skipped whenever a job
   # it needs fails, so this job runs even then (always()) and treats a failed,
   # cancelled or skipped job as a failure. No job in this workflow is
