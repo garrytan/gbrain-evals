@@ -172,43 +172,6 @@ For an intentional dataset revision, choose a new corpus version, update the gen
 
 Save a worthwhile run under a dated path in `docs/benchmarks/`, including its raw results, settings and code identities. Default files under `eval/reports/` may be overwritten by the next run. The [artifact manifest](../docs/receipts-manifest.json) and its tests check selected saved results; they do not validate every documentation claim.
 
-## Turn finished results into findings
-
-Feature finding is meant to turn failures in finished evals into product findings. It is not in regular use, and no finding has been confirmed. Do not schedule it yet, and read its output as unreviewed.
-
-```sh
-bun eval/runner/feature-finding/cli.ts nightly-reconcile
-```
-
-The command reads every finished result of the checkout it is in: each receipt, nightly `night.json` and weekly `settled.json` under `eval/reports/` and `docs/benchmarks/`. It has no options and changes no result. No runner takes part, so an eval saves the same files whether or not anyone looks for findings afterwards. `EVAL_FEATURE_FINDING_DISABLED=1` turns it off: it then prints `switched_off`, reads no results, writes nothing and exits 0.
-
-### What stops a run
-
-Everything the command reads, saves and prints is for maintainers. It does not decide who may read a result. Instead, one file that is not allowed stops the whole run, which then uses nothing, saves nothing and exits 1. Not allowed are:
-
-- an `audience_scopes` label in any data file (`.json`, `.jsonl` or `.ndjson`, also as `.gz`) in the two folders, whatever the label says
-- a link, a pipe or anything else that is no plain file or folder
-- a result, or a row file beside it, that cannot be parsed, and a data file that is not UTF-8 text
-
-The output gives only the number of such files. Run the command in a terminal on that machine to see their paths. A file still being written can stop a run too.
-
-A run also stops when another one is still going after 5 seconds, when its saved state is anything but what this version writes, and when `eval/reports/.feature-finding/state.json` of an earlier version is there. It never reads that file: move or delete it yourself.
-
-### What a run records
-
-- **Clean** needs proof: the result says it passed, lists no errors or findings of its own, has all its rows, and every row says it passed. When it compares gbrain with other systems, only gbrain's rows have to pass. A night's rows must come from the same night, build and suite version, and a row that doesn't name the suite version its night ran isn't proof. A receipt's own counts must agree with its different rows, so a row listed twice counts once, and a receipt without rows or without both counts isn't clean. Neither is a night that lists no suites or whose rows don't fit its item counts, or a week with a harness failure. Anything else without a finding is `unknown`, and `why` says what was missing or which counts disagree.
-- **New or old:** `newly_used_by_age` counts and lists the results this run used first as `new`, `old` or `age_unknown`. New means that the run's `finished_at` is within the last 7 days and that no earlier run used the result, so it is new once. The build plays no part. Age unknown means no finishing time, one without a time zone, or one still to come. A week's `settled.json` records no finishing time, so its age is unknown.
-- **Findings** lists what still stands, over all runs so far. Only a later complete attempt of the same run that doesn't show a finding again withdraws it. A cause is worded as a guess, because no result measures one.
-- **A rewritten result** is reported once as a conflict with exit 1, and what was used first still counts. One that moved with the same bytes is still the same result.
-- **`not_read`** lists nights that didn't finish, nights run with `--fake`, and studies with a `report.json` or `stage0a-outcomes.json`, which are not analyzed. An empty or unfinished night exits 0, so check that the night you expect was used.
-- **What it can't notice:** a result that was deleted, moved out or changed before the first run that would have read it.
-
-The state is `eval/reports/.feature-finding/reconcile.json`. A killed run loses nothing and frees its lock at once.
-
-To read a night copied from its machine, put `night.json` and its outcomes under `eval/reports/`, which git ignores, and remove them afterwards. Copy only a night that maintainers may read, and keep any label it has.
-
-Earlier versions queued each result in `eval/reports/.feature-finding/pending-queue.jsonl` and moved damaged lines to `damaged-queue.jsonl`. Nothing writes, reads, changes or deletes these files any more, and the first run that finds one says so under `notes`. You can delete them.
-
 ## Sealed confirmation set
 
 The [sealed confirmation set](../docs/benchmarks/2026-09-29-sealed-confirmation-protocol.md) is private. `bun eval/runner/sealed-confirmation.ts validate|run|answer` never read labels; `score` and `solvability` take the private labels path, refuse a file that does not match the commitment in `eval/data/sealed-confirmation-v1/manifest.json`, and append to the access log first. Do not run it for development: every run is a release decision and needs a committed preregistration. The unit tests use a small fixture built in code. The [v2 set](../docs/benchmarks/2026-10-01-sealed-confirmation-v2-protocol.md) uses the same runner with `--manifest eval/data/sealed-confirmation-v2/manifest.json`.

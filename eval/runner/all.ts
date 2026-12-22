@@ -149,9 +149,6 @@ interface CategoryRun {
   status: 'pass' | 'fail' | 'skipped' | 'reported';
   statusSource: 'receipt' | 'no-receipt' | 'timeout' | 'spawn-error';
   statusNote?: string;
-  receiptFile?: string;
-  receiptValid?: boolean;
-  receiptCategory?: string;
   output: string;
   exitCode: number;
   elapsedMs: number;
@@ -371,20 +368,10 @@ function runCatSubprocess(cat: DispatchedCategory): Promise<CategoryRun> {
       clearTimeout(timer);
       const elapsedMs = Date.now() - started;
       const exitCode = code ?? -1;
-      const loaded = loadFreshReceipt(receiptFile, started);
-      const derived = deriveStatus(loaded, cat.promotion ?? cat.gate);
+      const derived = deriveStatus(loadFreshReceipt(receiptFile, started), cat.promotion ?? cat.gate);
       // eslint-disable-next-line no-console
       console.log(`  [done ] Cat ${cat.id}: ${derived.status.toUpperCase()} [${derived.statusSource}] (${Math.round(elapsedMs / 1000)}s) ${derived.statusNote}`);
-      resolve({
-        ...base,
-        ...derived,
-        receiptFile,
-        receiptValid: loaded.kind === 'ok',
-        receiptCategory: loaded.kind === 'ok' ? loaded.receipt.category : undefined,
-        output,
-        exitCode,
-        elapsedMs,
-      });
+      resolve({ ...base, ...derived, output, exitCode, elapsedMs });
     });
 
     child.on('error', err => {
