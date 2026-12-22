@@ -31,13 +31,14 @@ function write(root: string, file: string, text: string) {
   writeFileSync(join(root, file), text);
 }
 
-/** A repository both scripts read in full, whose tracked Markdown is docs/page.md, holding `page`, and docs/result.md. */
+/** A repository both scripts read in full, whose tracked Markdown is docs/page.md, holding `page`, and docs/result.md. The check warns there, whichever way the committed settings are switched. */
 function repo(name: string, page: string): string {
   const root = join(tmp, name);
   for (const file of COPIED) {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     cpSync(join(ROOT, file), join(root, file));
   }
+  setting(root, 'warn');
   write(root, 'docs/page.md', page);
   write(root, 'docs/result.md', '# Result\n\n## What we found\n');
   write(root, 'docs/receipt.json', '{"correct": 451}\n');

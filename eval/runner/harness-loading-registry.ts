@@ -31,6 +31,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
 import { budgetOptionsFrom, type RunSummary } from './budget-ledger.ts';
 import { runAgent, type AgentRun, type ScriptedModel, type ToolCallEvent } from './cat40/loop.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from './gbrain-under-test.ts';
@@ -1361,7 +1362,7 @@ export function renderStage0Summary(opts: {
     throw new Error('public summary must not contain dollar figures');
   }
   if (out.includes('\u2014')) {
-    throw new Error('public summary must not contain em dashes');
+    warnOrThrow('dashes', 'eval/runner/harness-loading-registry.ts', 'long dash in the public summary');
   }
   if (/\b\d+(?:\.\d+)?%/.test(out)) {
     throw new Error('quick-look public summary must not publish percentage rates');

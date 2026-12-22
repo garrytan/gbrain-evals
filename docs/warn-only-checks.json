@@ -14,8 +14,8 @@
       "on_failure": "warn",
       "what_it_finds": "A long dash in a page, a results file or a report our code writes.",
       "why_it_warns": "It is a style rule. The dash can be taken out at any time and no number or claim depends on it.",
-      "what_still_blocks": "Spending figures, private names, missing disclosures and wrong counts, which the same tests check beside it.",
-      "where": ["test/support/wording.ts"],
+      "what_still_blocks": "Spending figures, private names, missing disclosures and wrong counts, which the same code checks beside it.",
+      "where": ["test/support/wording.ts", "eval/suites/directness-correctness/keyword-control.ts", "eval/runner/harness-loading-registry.ts", "eval/runner/harness-loading-v2.ts"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
     },

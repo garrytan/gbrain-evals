@@ -1,5 +1,7 @@
-import { describe, expect, test } from 'bun:test';
+import { afterAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   compareRegressionRun,
@@ -13,6 +15,12 @@ import {
 } from '../../eval/runner/lanes.ts';
 
 const REPO_ROOT = join(import.meta.dir, '../..');
+
+/** Settings of this test's own, so it passes whichever way the committed ones are switched. */
+const settingsDir = mkdtempSync(join(tmpdir(), 'lanes-settings-'));
+afterAll(() => rmSync(settingsDir, { recursive: true, force: true }));
+const WARN = { warnOnlySettings: join(settingsDir, 'warn.json') };
+writeFileSync(WARN.warnOnlySettings, JSON.stringify({ checks: { 'suite-lists': { on_failure: 'warn' } } }));
 
 describe('eval/lanes/registry.json committed contract', () => {
   test('committed lane registry validates cleanly with expected Regression and Capability suites', () => {
@@ -75,7 +83,7 @@ describe('eval/lanes/registry.json committed contract', () => {
     // Saturated capability suite (>=95%) must graduate: a warning, and an error once suite-lists is set to block
     const saturatedCap: LaneRegistry = structuredClone(base);
     saturatedCap.suites.find(s => s.id === 'beam-10m-agent')!.baseline.rate = 0.95;
-    const satRes = validateLaneRegistry(saturatedCap);
+    const satRes = validateLaneRegistry(saturatedCap, WARN);
     expect(satRes.valid).toBe(true);
     expect(satRes.filing.some(e => e.includes('must graduate'))).toBe(true);
     const satBlocked = validateLaneRegistry(saturatedCap, { warnOnlySettings: 'no-such-settings.json' });
@@ -86,7 +94,7 @@ describe('eval/lanes/registry.json committed contract', () => {
     // Regression suite below graduation threshold: the same
     const lowReg: LaneRegistry = structuredClone(base);
     Object.assign(lowReg.suites.find(s => s.id === 'b1-standing-question-refresh')!.baseline, { rate: 0.91, numerator: 91, denominator: 100 });
-    const lowRes = validateLaneRegistry(lowReg);
+    const lowRes = validateLaneRegistry(lowReg, WARN);
     expect(lowRes.valid).toBe(true);
     expect(lowRes.filing.some(e => e.includes('below graduation_threshold'))).toBe(true);
     expect(validateLaneRegistry(lowReg, { warnOnlySettings: 'no-such-settings.json' }).valid).toBe(false);

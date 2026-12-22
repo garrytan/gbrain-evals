@@ -4,7 +4,8 @@
  * no model authorship, matching MIT license and repository URL). Keyless.
  */
 import { describe, expect, spyOn, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
 import { warnOrThrow } from '../../scripts/warn-only.ts';
@@ -55,18 +56,16 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-/** A short title or a missing keyword warns (docs/warn-only-checks.json); authors, license, links and DOIs throw. */
-function style(ok: boolean, problem: string): void {
-  warnOrThrow('citation-style', 'CITATION.cff', ok ? null : problem);
-}
-
 function validateCff(
   raw: string,
   expected: { license: string; repoUrl: string } = {
     license: PKG.license,
     repoUrl: 'https://github.com/garrytan/gbrain-evals',
   },
+  settings?: string,
 ): CffDocument {
+  /** A short title or a missing keyword warns (docs/warn-only-checks.json); authors, license, links and DOIs throw. */
+  const style = (ok: boolean, problem: string) => warnOrThrow('citation-style', 'CITATION.cff', ok ? null : problem, settings);
   const parsed = yaml.load(raw, { schema: yaml.JSON_SCHEMA });
   if (!isPlainObject(parsed)) {
     throw new Error('CITATION.cff root must be a YAML mapping, not an array or scalar');
@@ -164,16 +163,24 @@ describe('CITATION.cff conforms to CFF 1.2.0 and project attribution policy', ()
     expect(PKG.repository.url).toContain('garrytan/gbrain-evals');
   });
 
-  test('a short title or an off-topic abstract passes with a warning, and a wrong license or author beside them does not', () => {
+  test('a short title or an off-topic abstract passes with a warning, and a wrong license or author beside them does not; set to "block", they fail', () => {
     const plain = readFileSync(CFF_PATH, 'utf8').replace(/^title: .*$/m, 'title: Eval').replace(/external memory/gi, 'memory');
+    const dir = mkdtempSync(join(tmpdir(), 'citation-'));
+    const check = (raw: string, on_failure = 'warn') => {
+      const settings = join(dir, 'settings.json');
+      writeFileSync(settings, JSON.stringify({ checks: { 'citation-style': { on_failure } } }));
+      return validateCff(raw, undefined, settings);
+    };
     const printed = spyOn(console, 'error').mockImplementation(() => {});
     try {
-      expect(() => validateCff(plain)).not.toThrow();
+      expect(() => check(plain, 'block')).toThrow(/title is 5 characters or shorter/);
+      expect(() => check(plain)).not.toThrow();
       expect(printed.mock.calls.flat().join('\n')).toMatch(/title is 5 characters or shorter[\s\S]*abstract does not mention external memory/);
-      expect(() => validateCff(plain.replace(/^license: .*$/m, 'license: GPL-3.0-only'))).toThrow(/License mismatch/);
-      expect(() => validateCff(plain.replace('family-names: Tan', 'family-names: Nobody'))).toThrow(/Garry Tan/);
+      expect(() => check(plain.replace(/^license: .*$/m, 'license: GPL-3.0-only'))).toThrow(/License mismatch/);
+      expect(() => check(plain.replace('family-names: Tan', 'family-names: Nobody'))).toThrow(/Garry Tan/);
     } finally {
       printed.mockRestore();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

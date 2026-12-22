@@ -115,9 +115,9 @@ describe('synthetic fixture integrity and public-repo safety', () => {
   test('fixture, preregistration, registry JSON, and changelog contain no banned words or dollar figures; org rule ids warn', () => {
     const fixture = loadFixture(join(ROOT, DEFAULT_FIXTURE_DIR));
     const texts: Array<{ label: string; content: string }> = [
-      ...fixture.pages.map(p => ({ label: p.path, content: p.content })),
+      ...fixture.pages.map(p => ({ label: `${DEFAULT_FIXTURE_DIR}/${p.path}`, content: p.content })),
       { label: HARNESS_LOADING_PREREGISTRATION_PATH, content: readFileSync(PREREG_ABS_PATH, 'utf8') },
-      { label: 'preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
+      { label: 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
       ...(existsSync(CHANGELOG_ABS_PATH) ? [{ label: 'changelog.d/harness-loading-registry-stage0.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') }] : []),
     ];
     const bannedPatterns = [

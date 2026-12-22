@@ -1110,10 +1110,21 @@ describe('learn-scale keyless planted-bug --selftest and offline matrix integrat
   }, 30_000);
 });
 
-/** A changelog.d entry, or '' once a release has moved it into CHANGELOG.md, whose text changelog-no-spend.test.ts checks. */
-function changelogFragment(name: string): string {
-  const path = join(ROOT, 'changelog.d', name);
-  return existsSync(path) ? readFileSync(path, 'utf8') : '';
+/**
+ * The changelog entry that links `registryEntry`: its changelog.d fragment, or every paragraph of CHANGELOG.md with that
+ * link once a release has moved it there. Throws when neither holds one, so a renamed or lost entry can't skip its checks.
+ */
+function changelogEntry(fragment: string, registryEntry: string, root = ROOT): string {
+  const path = join(root, 'changelog.d', fragment);
+  if (existsSync(path)) return readFileSync(path, 'utf8');
+  const released = readFileSync(join(root, 'CHANGELOG.md'), 'utf8').split(/\n\s*\n/).filter(p => p.includes(registryEntry));
+  if (!released.length) throw new Error(`no changelog entry links ${registryEntry} in changelog.d/${fragment} or CHANGELOG.md`);
+  return released.join('\n\n');
+}
+
+function expectNoProgramSpend(text: string): void {
+  expect(text).not.toMatch(/\b(?:program\s+(?:budget|cap|ceiling)|hard\s+ceiling\s+of\s+\$|total\s+spend\s+of\s+\$)/i);
+  expect(text).not.toMatch(/\$(?:[2-9]\d\d|\d{4,})\b/);
 }
 
 describe('learn-scale preregistration registry and public-repo hygiene', () => {
@@ -1125,17 +1136,37 @@ describe('learn-scale preregistration registry and public-repo hygiene', () => {
     expect(problems).toEqual([]);
   });
 
+  test('a released changelog entry gets the same spending checks as its fragment, and a missing one fails', () => {
+    const root = mkdtempSync(join(tmpdir(), 'learn-scale-changelog-'));
+    try {
+      const link = 'preregistrations.d/learn-scale-2026-12-14.json';
+      const read = () => changelogEntry('learn-scale-prereg-gst-6880.md', link, root);
+      const released = (extra: string) => writeFileSync(join(root, 'CHANGELOG.md'), `# Changelog\n\n## [0.10.294] - 2026-12-22\n\n- Another entry.\n\n- Added the plan ([entry](docs/benchmarks/${link})).${extra}\n\n## [0.10.293] - 2026-12-21\n\n- Older.\n`);
+      released('');
+      expect(read()).toContain('Added the plan');
+      expect(read()).not.toContain('Another entry');
+      expectNoProgramSpend(read());
+      for (const planted of [' The `program cap` is `$' + '900`.', '\n- Total spend of $' + '12.']) {
+        released(planted);
+        expect(() => expectNoProgramSpend(read())).toThrow();
+      }
+      writeFileSync(join(root, 'CHANGELOG.md'), '# Changelog\n\n- Another entry.\n');
+      expect(read).toThrow(/no changelog entry links/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('preregistration markdown has zero program dollar ceilings and the required disclosures; em dashes warn', () => {
     const md = readFileSync(join(ROOT, 'docs/benchmarks/2026-12-14-learn-scale-preregistration.md'), 'utf8');
     const regRaw = readFileSync(join(ROOT, 'docs/benchmarks/preregistrations.d/learn-scale-2026-12-14.json'), 'utf8');
-    const frag = changelogFragment('learn-scale-prereg-gst-6880.md');
+    const frag = changelogEntry('learn-scale-prereg-gst-6880.md', 'preregistrations.d/learn-scale-2026-12-14.json');
 
     warnOnDashes('docs/benchmarks/2026-12-14-learn-scale-preregistration.md', md);
     warnOnDashes('changelog.d/learn-scale-prereg-gst-6880.md', frag);
 
     for (const text of [md, regRaw, frag]) {
-      expect(text).not.toMatch(/\b(?:program\s+(?:budget|cap|ceiling)|hard\s+ceiling\s+of\s+\$|total\s+spend\s+of\s+\$)/i);
-      expect(text).not.toMatch(/\$(?:[2-9]\d\d|\d{4,})\b/);
+      expectNoProgramSpend(text);
     }
 
     expect(md).toContain("gbrain is Garry Tan's own project.");
@@ -1278,7 +1309,7 @@ describe('learn-scale v2 harder-query amendment, BPE token calibration, and froz
 
     const amendMd = readFileSync(join(ROOT, 'docs/benchmarks/2026-12-14-learn-scale-preregistration-v2-amendment.md'), 'utf8');
     const regV2Raw = readFileSync(regV2Path, 'utf8');
-    const fragV2 = changelogFragment('learn-scale-v2-amendment-gst-6880.md');
+    const fragV2 = changelogEntry('learn-scale-v2-amendment-gst-6880.md', 'preregistrations.d/learn-scale-2026-12-14-v2.json');
 
     for (const [file, text] of [
       ['docs/benchmarks/2026-12-14-learn-scale-preregistration-v2-amendment.md', amendMd],
@@ -1287,8 +1318,7 @@ describe('learn-scale v2 harder-query amendment, BPE token calibration, and froz
     ] as const) {
       warnOnDashes(file, text);
       warnOnRuleCodes(file, text, /\bR(?:77|79|80|112|133|139|168)\b/);
-      expect(text).not.toMatch(/\b(?:program\s+(?:budget|cap|ceiling)|hard\s+ceiling\s+of\s+\$|total\s+spend\s+of\s+\$)/i);
-      expect(text).not.toMatch(/\$(?:[2-9]\d\d|\d{4,})\b/);
+      expectNoProgramSpend(text);
     }
     expect(amendMd).toContain("gbrain is Garry Tan's own project.");
     expect(amendMd).toContain(
