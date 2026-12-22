@@ -49,7 +49,7 @@ import {
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
 import { enqueueRunResults, type CategoryRun } from '../../all.ts';
-import { BENCHMARK_VERSION, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
+import { BENCHMARK_VERSION, isPlainFileOrMissing, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -3765,6 +3765,25 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       receiptOf(a, 'run-new');
       expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
     }));
+  });
+
+  test('40. a queue file that reconcile is replacing at that moment is not mistaken for an unsafe path', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ff-replace-'));
+    const file = join(dir, 'pending-queue.jsonl');
+    writeFileSync(file, '');
+    const replacer = Bun.spawn([process.execPath, '-e',
+      `const fs = require('fs'); for (;;) { fs.writeFileSync(${JSON.stringify(`${file}.tmp`)}, ''); fs.renameSync(${JSON.stringify(`${file}.tmp`)}, ${JSON.stringify(file)}); }`]);
+    try {
+      const { ino } = statSync(file);
+      while (statSync(file).ino === ino) await Bun.sleep(5);
+      let refused = 0;
+      for (const end = Date.now() + 500; Date.now() < end; ) if (!isPlainFileOrMissing(file)) refused += 1;
+      expect(refused).toBe(0);
+    } finally {
+      replacer.kill();
+      await replacer.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test('32. inventory prints and never writes a file', () => {
