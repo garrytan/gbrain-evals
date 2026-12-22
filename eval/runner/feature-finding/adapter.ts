@@ -1280,10 +1280,10 @@ export function reconcileNightlyMissingResults(options: {
   for (const q of queued) {
     if (q.file) continue;
     const { envelope, study_rel_path: path } = q.entry;
-    const key = claimKeyOf(envelope.run_id, envelope.authoritative_revision);
+    const claimId = claimKeyOf(envelope.run_id, envelope.authoritative_revision);
     const gap = (reason: string) => {
-      coordinator.recordLocalGap({ claim_key: key, scope, reason: `${reason}:${envelope.evidence_digest}`, at_utc: nowUtc });
-      report(path, `gap:${reason}`, key);
+      coordinator.recordLocalGap({ claim_key: claimId, scope, reason: `${reason}:${envelope.evidence_digest}`, at_utc: nowUtc });
+      report(path, `gap:${reason}`, claimId);
       drain(q);
     };
     if (claimWithBytes(envelope.evidence_digest)) {
@@ -1307,18 +1307,18 @@ export function reconcileNightlyMissingResults(options: {
         });
         gap('evidence_rewritten_before_analysis');
       } else {
-        fail(path, `failed:${claim.reason ?? claim.status}`, key);
+        fail(path, `failed:${claim.reason ?? claim.status}`, claimId);
         if (claim.status === 'quarantined') drain(q);
       }
     } else if (now && now.run_id === envelope.run_id && isNewerRevision(now.revision, envelope.authoritative_revision)) {
-      report(path, 'superseded_before_analysis', key);
+      report(path, 'superseded_before_analysis', claimId);
       drain(q);
     } else if (now) {
       gap('evidence_overwritten_before_analysis');
     } else if (Date.parse(envelope.retention_expires_at_utc) < Date.parse(nowUtc)) {
       gap('evidence_not_found_before_expiry');
     } else if (!unreadable.has(resolve(repoRoot, path))) {
-      fail(path, 'error:evidence_not_found', key);
+      fail(path, 'error:evidence_not_found', claimId);
     }
   }
 
