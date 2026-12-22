@@ -154,6 +154,31 @@ describe('the diff against an earlier night', () => {
     expect(summary.harness_rows).toBe(19);
   });
 
+  test('outside-commit retries are totalled beside the previous night\'s, harness rows included, and never flag by themselves', () => {
+    const root = mkdtempSync(join(tmpdir(), 'nightly-report-'));
+    const write = (night: string, retries: Array<number | null>, failed = -1) => {
+      const dir = join(root, night, 'master');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'night.json'), JSON.stringify(manifest([{ id: 'concurrent-writers', k: 1, readers: [null] }], { night })));
+      writeFileSync(join(dir, 'outcomes.jsonl'), retries.map((n, i) => JSON.stringify(row({ suite: 'concurrent-writers', arm: 'concurrent-writers@master', reader: null, item: `postgres:${5001 + i}`, trial: 1, pass: i !== failed, score: 1, cost_usd: null,
+        evidence: { kind: 'trials', failure_classes: [], ...(n === null ? {} : { outside_commit_retries: n }) }, harness: i === failed ? { error: 'harness_error' } : null }))).join('\n') + '\n');
+      return dir;
+    };
+    const report = (dir: string) => readFileSync(join(dir, 'report.md'), 'utf8');
+    const before = write('2026-11-07', [null, null]), quiet = write('2026-11-08', [0, 0, 0, 0]), busy = write('2026-11-09', [0, 2, 0, 1]), stuck = write('2026-11-10', [0, 5, 0, 1], 1);
+    expect(writeReport({ dir: before }).outside_commit_retries).toEqual([]);
+    expect(report(before)).not.toContain('Outside commits');
+    writeReport({ dir: quiet, previous: before });
+    expect(report(quiet)).toContain('Outside commits retried on a locked HEAD: concurrent-writers 0 retries in 0 of 4 trials (previous master night: not recorded).');
+    const summary = writeReport({ dir: busy, previous: quiet });
+    expect(summary.flags).toEqual([]);
+    expect(summary.outside_commit_retries).toEqual([{ suite: 'concurrent-writers', retries: 3, trials_retried: 2, trials: 4, items: ['postgres:5002', 'postgres:5004'] }]);
+    expect(report(busy)).toContain('Outside commits retried on a locked HEAD: concurrent-writers 3 retries in 2 of 4 trials: postgres:5002, postgres:5004 (previous master night: 0 retries in 0 of 4 trials).');
+    const exhausted = writeReport({ dir: stuck, previous: busy });
+    expect(exhausted.outside_commit_retries).toMatchObject([{ retries: 6, trials_retried: 2, trials: 4 }]);
+    expect(exhausted.flags).toEqual([expect.objectContaining({ kind: 'signal', detail: expect.stringContaining('harness errors rose from 0') })]);
+  });
+
   test('an item whose cited gold sessions don\'t support the answer stays in the pass-rate and strong-flip flags, counts as item_unsupported and gets its own line', () => {
     const root = mkdtempSync(join(tmpdir(), 'nightly-report-'));
     const unsupported = ['1m-2:contradiction_resolution:0', '1m-24:knowledge_update:1', '1m-25:temporal_reasoning:1'];

@@ -399,7 +399,8 @@ export function trialRows(run: SuiteRun, ctx: NightContext, engine: string, dir:
     const ids = (cls: string) => ops.filter(o => o[cls] === true).map(o => String(o.request_id ?? `w${o.writer}.${o.op}`));
     return outcome(run, ctx, { item: `${engine}:${f.slice(0, -5)}`, pass: classes.length === 0, score: classes.length === 0 ? 1 : 0, stop: classes.join(',') || 'ok', harness,
       writes: { lost: ids('lost'), stuck: ids('stuck'), overwritten: ids('overwritten'), duplicated: ids('duplicated') },
-      evidence: { kind: 'trials', engine, failure_classes: classes.filter(c => c !== 'harness_error') } });
+      evidence: { kind: 'trials', engine, failure_classes: classes.filter(c => c !== 'harness_error'),
+        ...(typeof t.flags?.foreign_commit_head_retries === 'number' ? { outside_commit_retries: t.flags.foreign_commit_head_retries } : {}) } });
   });
 }
 
