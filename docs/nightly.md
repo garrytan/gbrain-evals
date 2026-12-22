@@ -112,6 +112,13 @@ Each night writes `report.md`, `summary.json` and `outcomes.jsonl.gz` into its n
   too, whatever the judge gave it, because it measured our limit and not gbrain. Rows from older nights that record only
   the finish reason are read the same way. Items the night scheduled and didn't run are shown as not run, with the
   reason, and left out of every rate.
+- **Outside commits retried on a locked HEAD.** In some `concurrent-writers` trials the harness makes its own plain
+  `git commit` in the checkout gbrain writes to, as a cron job would. When gbrain moves HEAD first, Git refuses that
+  commit with `cannot lock ref 'HEAD'`, and the harness tries again up to five times, 250 ms apart. It retries no other
+  error this way; it already waits for a held index lock. The report gives the retries, the trials that needed them and
+  the previous master night's count, so a rise shows even while every trial passes. `summary.json` has them as
+  `outside_commit_retries`. The count never flags by itself. A commit that never lands is still a harness error, and
+  the same error in a gbrain writer's answer is never retried and fails the trial.
 - **Write-agent rows you can read without a rerun.** A fact counts as saved when a page holds it or, with no page, a
   live row of gbrain's facts table does: `remember` with no entity page stores the fact there alone and recall finds it,
   so that fact is neither lost nor missing; two live rows of it, with no page, are a duplicate. A fact a page holds
@@ -413,6 +420,13 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-22: The concurrent-writers trials retry their own commit when HEAD is locked
+
+On 2026-12-22 one of 200 trials ended as a harness error, and the night with exit 5, because the harness's own
+`git commit` lost a race for HEAD to a gbrain writer. Git was right to refuse it, and no write was lost. That commit is
+now retried up to five times, and the report adds a line with the retry count. Earlier nights keep their results and
+read as not recorded in the comparison.
 
 ### 2026-12-22: Move nightly/matrix frontier Opus reader and OpenAI-row judge to claude-opus-5-6
 

@@ -15,7 +15,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PROVIDER_KEYS, brainPaths, countedRunIn, createRepos, gitHead, harnessDigest, hermeticGit, loadGbrain, registerBrain } from './fixture.ts';
-import { KNOWN_SYNC_STATUSES, KNOWN_TICK_STATUSES, foreignCommit, jsonlLogger, logSwitch, pushTick, runConverge, runSync, runTick, runWriter, sleep, sourceLastCommit, tickSourceCommits, type Session } from './runtime.ts';
+import { KNOWN_SYNC_STATUSES, KNOWN_TICK_STATUSES, foreignCommitFlags, jsonlLogger, logForeignCommit, logSwitch, pushTick, runConverge, runSync, runTick, runWriter, sleep, sourceLastCommit, tickSourceCommits, type Session } from './runtime.ts';
 import { failureClasses } from './analyze.ts';
 import { generateSchedule, type Engine, type TrialSchedule } from './schedule.ts';
 import { readEvents, verifyTrial } from './verify.ts';
@@ -187,7 +187,7 @@ export async function runTrial(a: TrialArgs): Promise<Record<string, unknown>> {
     })();
     const foreignLine = Promise.all(schedule.foreign.map(async (f, i) => {
       await sleep(t0 + f.at_ms - Date.now());
-      try { log({ ev: 'foreign_commit', index: i, ...await foreignCommit(paths, f) }); } catch (error) { log({ ev: 'foreign_commit_error', index: i, message: String(error).slice(0, 400) }); }
+      await logForeignCommit(paths, f, i, log);
       await sleep(f.sync_after_ms);
       await timed(() => withDeadline(spawnChild(`sync${i}`, ['sync', 'alpha']), TICK_SLACK_MS));
     }));
@@ -235,7 +235,7 @@ export async function runTrial(a: TrialArgs): Promise<Record<string, unknown>> {
     })();
     const foreignLine = Promise.all(schedule.foreign.map(async (f, i) => {
       await sleep(t0 + f.at_ms - Date.now());
-      try { log({ ev: 'foreign_commit', index: i, ...await foreignCommit(paths, f) }); } catch (error) { log({ ev: 'foreign_commit_error', index: i, message: String(error).slice(0, 400) }); }
+      await logForeignCommit(paths, f, i, log);
       await sleep(f.sync_after_ms);
       try { const r = await timed(() => runSync(session, 'alpha')); log({ ev: 'sync_result', source: 'alpha', source_id: ids.alpha, status: (r as any).status ?? null, last_commit: await sourceLastCommit(engine, ids.alpha) }); }
       catch (error) { log({ ev: 'child_error', role: 'sync', code: (error as any)?.code ?? null, message: String((error as any)?.message ?? error).slice(0, 400) }); }
@@ -296,7 +296,7 @@ export async function runTrial(a: TrialArgs): Promise<Record<string, unknown>> {
     pauses_planned: pausesPlanned, pause_misses: pauseMisses, pause_skipped_current: pauseSkippedCurrent, refresh_windows: refreshWindows,
     writers: schedule.writers.length, ticks_planned: schedule.ticks.length, max_wait_ms: schedule.max_wait_ms,
     flags: { ...flags, deadlocks, deadlock_mentions: deadlockMentions, child_errors: childErrors.length,
-      push_errors: events.filter(e => e.ev === 'push_error').length, foreign_commit_errors: events.filter(e => e.ev === 'foreign_commit_error').length },
+      push_errors: events.filter(e => e.ev === 'push_error').length, ...foreignCommitFlags(events) },
     child_errors: childErrors.slice(0, 20).map(e => ({ role: e.role, code: e.code, message: String(e.message ?? '').slice(0, 300) })),
     ticks, pauses: events.filter(e => e.ev === 'tick_paused').map(e => ({ tick: e.tick, t: e.t, point: e.point, pause_ms: e.pause_ms })),
     refresh_rows: refreshRows, effects, open_effects: openEffects, upstream: verdict.upstream, ledger_present: verdict.ledger_present,

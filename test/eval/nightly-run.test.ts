@@ -453,6 +453,16 @@ describe('the fields the failure-cause adapter reads', () => {
     expect(failure.tool_calls!.every(c => !('args' in c))).toBe(true);
   });
 
+  test('concurrency trials: the row carries how often the outside commit was retried on a locked HEAD, and a trial that ran out of retries is a harness row', () => {
+    const dir = tmp();
+    const trial = (flags: Record<string, unknown>) => JSON.stringify({ flags: { converge: { ok: true }, quiesce: { ok: true }, ...flags }, switches: [{ refresh_barrier: true }], arm: 'on', faults: {}, upstream: { missing_head: 0 }, ops: [{ state: 'committed' }] });
+    writeFileSync(join(dir, '5005.json'), trial({ foreign_commit_errors: 0, foreign_commit_head_retries: 2 }));
+    writeFileSync(join(dir, '5006.json'), trial({ foreign_commit_errors: 1, foreign_commit_head_retries: 5 }));
+    writeFileSync(join(dir, '5007.json'), trial({ foreign_commit_errors: 0 }));
+    const rows = trialRows(suiteRun('concurrent-writers', ['5005', '5006', '5007']), ctx(), 'postgres', dir);
+    expect(rows.map(r => [r.item, r.pass, r.harness !== null, r.evidence.outside_commit_retries])).toEqual([['postgres:5005', true, false, 2], ['postgres:5006', false, true, 5], ['postgres:5007', true, false, undefined]]);
+  });
+
   test('concurrency trials: write ids by class from Part A\'s per-op flags', () => {
     const dir = tmp();
     const base = { flags: { converge: { ok: true }, quiesce: { ok: true } }, switches: [{ refresh_barrier: true }], arm: 'on', faults: {}, upstream: { missing_head: 0 } };

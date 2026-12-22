@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { BudgetExceededError, closeLedgers, initLedger, readLedger } from '../../eval/runner/budget-ledger.ts';
@@ -10,7 +10,7 @@ import { isCapStop, openBudgetItem } from '../../eval/runner/refresh-barrier/led
 import { B_KINDS, planJobs, runBlock, type RunArgs } from '../../eval/runner/refresh-barrier/run.ts';
 import { allOps, generateSchedule } from '../../eval/runner/refresh-barrier/schedule.ts';
 import { B2_BUDGET, CELLS, MARGIN, compare, compareLatency, ledgerEnv, runnerArgs } from '../../eval/runner/refresh-barrier/retrieval.ts';
-import { POLL_LIMIT_MS, classifyResult, foreignCommit, importHoldAt, runWriter, sourceLastCommit, tickSourceCommits } from '../../eval/runner/refresh-barrier/runtime.ts';
+import { HEAD_LOCK_RETRIES, POLL_LIMIT_MS, classifyResult, foreignCommit, foreignCommitFlags, importHoldAt, logForeignCommit, runWriter, sourceLastCommit, tickSourceCommits } from '../../eval/runner/refresh-barrier/runtime.ts';
 import { cliWrapperScript, quiesce } from '../../eval/runner/refresh-barrier/trial.ts';
 import { allowedCode, clientView, ledgerCommits, pendingImportWrongExpiry, removedByBlindPut, removerOf, verifyTrial } from '../../eval/runner/refresh-barrier/verify.ts';
 
@@ -679,6 +679,110 @@ describe('refresh-barrier Amendment 2', () => {
       for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('refresh-barrier outside commit against a moving HEAD', () => {
+  const cron = { at_ms: 0, path: 'alpha/notes/cron.md', marker: 'FCM1f0q', sync_after_ms: 0 };
+  const passing = { flags: { quiesce: { ok: true }, quiesce_final: { ok: true }, converge: { ok: true } }, upstream: { missing_head: 0 }, child_errors: [], ops: [{ lost: false }] };
+
+  /**
+   * A checkout whose first `races` commits lose HEAD the way gbrain's writer takes it: a pre-commit hook runs after git has
+   * read HEAD, stages another file, commits it with commit-tree and moves HEAD with update-ref.
+   */
+  const withRacingCheckout = async (races: number, fn: (root: string, paths: ReturnType<typeof brainPaths>, hookRuns: () => number) => Promise<void>) => {
+    const dir = mkdtempSync(join(tmpdir(), 'rb-head-')), root = join(dir, 'brain'), hooks = join(dir, 'hooks'), runs = join(dir, 'runs');
+    const saved = { GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: process.env.GIT_CONFIG_NOSYSTEM };
+    hermeticGit(join(dir, 'git'));
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'main', root]);
+      commitFile(root, 'README.md', 'seed\n', 'seed');
+      mkdirSync(hooks);
+      writeFileSync(runs, '');
+      writeFileSync(join(hooks, 'pre-commit'), `#!/bin/sh
+set -e
+echo run >> '${runs}'
+n=$(wc -l < '${runs}' | tr -d ' ')
+[ "$n" -le ${races} ] || exit 0
+unset GIT_INDEX_FILE
+echo "write $n" > "rival-$n.md"
+git add "rival-$n.md"
+blob=$(git hash-object "rival-$n.md")
+head=$(git rev-parse HEAD)
+export GIT_INDEX_FILE='${join(dir, 'scratch-index')}'
+git read-tree "$head"
+git update-index --add --cacheinfo "100644,$blob,rival-$n.md"
+git update-ref HEAD "$(git commit-tree "$(git write-tree)" -p "$head" -m "rival $n")" "$head"
+`);
+      chmodSync(join(hooks, 'pre-commit'), 0o755);
+      execFileSync('git', ['-C', root, 'config', 'core.hooksPath', hooks]);
+      await fn(root, { ...brainPaths(dir), root }, () => readFileSync(runs, 'utf8').split('\n').filter(Boolean).length);
+    } finally {
+      for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const subjects = (root: string) => execFileSync('git', ['-C', root, 'log', '--format=%s'], { encoding: 'utf8' }).trim().split('\n');
+
+  test('a commit that loses HEAD to another commit retries, lands once on top of it and records the retry', async () => {
+    await withRacingCheckout(1, async (root, paths) => {
+      const events: Array<Record<string, any>> = [];
+      await logForeignCommit(paths, cron, 0, e => { events.push(e); });
+      expect(events).toMatchObject([{ ev: 'foreign_commit', index: 0, attempts: 2, head_lock_retries: 1 }]);
+      expect(subjects(root)).toEqual(['cron FCM1f0q', 'rival 1', 'seed']);
+      expect(execFileSync('git', ['-C', root, 'show', '--format=', '--name-only', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(cron.path);
+      expect(execFileSync('git', ['-C', root, 'show', 'HEAD:rival-1.md'], { encoding: 'utf8' })).toBe('write 1\n');
+      const flags = foreignCommitFlags(events);
+      expect(flags).toEqual({ foreign_commit_errors: 0, foreign_commit_head_retries: 1 });
+      expect(failureClasses({ ...passing, flags: { ...passing.flags, ...flags } }, 'trial')).toEqual([]);
+    });
+  });
+
+  test('a commit that loses HEAD every time is still a harness error, with its retries recorded', async () => {
+    await withRacingCheckout(1_000, async (root, paths, hookRuns) => {
+      const events: Array<Record<string, any>> = [];
+      await logForeignCommit(paths, cron, 0, e => { events.push(e); });
+      expect(events).toMatchObject([{ ev: 'foreign_commit_error', index: 0, head_lock_retries: HEAD_LOCK_RETRIES, message: expect.stringContaining("cannot lock ref 'HEAD'") }]);
+      expect(hookRuns()).toBe(HEAD_LOCK_RETRIES + 1);
+      expect(subjects(root)).not.toContain('cron FCM1f0q');
+      const flags = foreignCommitFlags(events);
+      expect(flags).toEqual({ foreign_commit_errors: 1, foreign_commit_head_retries: HEAD_LOCK_RETRIES });
+      expect(failureClasses({ ...passing, flags: { ...passing.flags, ...flags } }, 'trial')).toEqual(['harness_error']);
+    });
+  });
+
+  test('a different git error is not retried', async () => {
+    await withRacingCheckout(0, async (root, paths, hookRuns) => {
+      writeFileSync(join(root, '..', 'hooks', 'pre-commit'), `#!/bin/sh\necho run >> '${join(root, '..', 'runs')}'\necho 'fatal: cannot lock ref refs/heads/other' >&2\nexit 1\n`);
+      const events: Array<Record<string, any>> = [];
+      await logForeignCommit(paths, cron, 0, e => { events.push(e); });
+      expect(events).toMatchObject([{ ev: 'foreign_commit_error', index: 0, head_lock_retries: 0 }]);
+      expect(hookRuns()).toBe(1);
+      expect(failureClasses({ ...passing, flags: { ...passing.flags, ...foreignCommitFlags(events) } }, 'trial')).toEqual(['harness_error']);
+    });
+  });
+
+  test('the same error from a gbrain writer is not retried and still counts against gbrain', async () => {
+    const message = "fatal: cannot lock ref 'HEAD': is at d27fd182 but expected d5841872";
+    const events: Array<Record<string, any>> = [];
+    let calls = 0;
+    const session = {
+      g: { dispatch: { dispatchToolCall: async () => { calls++; return { isError: true, content: [{ text: JSON.stringify({ code: 'internal_error', message }) }] }; } } },
+      engine: {}, ids: { alpha: 'alpha-1', beta: 'beta-1' }, paths: { root: '' }, log: (e: Record<string, unknown>) => { events.push(e); }, stopped: () => false,
+    };
+    const op = { writer: 0, index: 0, at_ms: 0, kind: 'remember_unattributed' as const, source: 'alpha' as const, slug: null, marker: 'RBM1w0o0q', request_id: '00000000-0000-4000-8000-000000000001' };
+    await runWriter(session as unknown as Parameters<typeof runWriter>[0], 0, [op], Date.now());
+    expect(calls).toBe(1);
+    expect(events).toMatchObject([{ ev: 'response', cls: 'refused', code: 'internal_error', message }]);
+    expect(allowedCode('internal_error', { expiryPossible: true, heldForRefresh: true, heldForImport: true, final: false })).toBe(false);
+    expect(foreignCommitFlags(events)).toEqual({ foreign_commit_errors: 0, foreign_commit_head_retries: 0 });
+    expect(failureClasses({ ...passing, ops: [{ unexpected_outcome: true }] }, 'trial')).toEqual(['unexpected_outcome']);
+    expect(failureClasses({ ...passing, child_errors: [{ role: 'writer', code: null, message }] }, 'trial')).toEqual(['harness_error']);
+  });
+
+  test('retries never hide a lost or overwritten write', () => {
+    const flags = { ...passing.flags, foreign_commit_errors: 0, foreign_commit_head_retries: 2 };
+    expect(failureClasses({ ...passing, flags, ops: [{ lost: true }, { overwritten: true }] }, 'trial')).toEqual(['lost', 'overwritten']);
   });
 });
 
