@@ -1093,11 +1093,13 @@ export function narrowToCurrentReaders(options: {
     try {
       const p = known.get(pointer) ?? parseRepoStudyArtifact(pointer, options.repoRoot);
       known.set(pointer, p);
+      // A label decides alone, even when another file of the study is gone. A label nobody knows is for no one.
+      if (p.audience_labelled) return p.audiences ?? [];
       // A study is published only while all its files are, not just the report that names it.
       const others = pointers.filter((path) => !p.safe_source_pointers.includes(path)).map((path) => ({ path, bytes: readFileSync(join(realRoot, path)) }));
-      if (!p.audience_labelled && others.length > 0 && !committedAsIs(realRoot, others)) return [DEFAULT_AUDIENCES[0]];
-      // A label nobody knows is for no one. A queued result without a label was recorded for maintainers, wherever it is.
-      return p.audience_labelled ? (p.audiences ?? []) : (options.audiences ?? p.audiences ?? [DEFAULT_AUDIENCES[0]]);
+      if (others.length > 0 && !committedAsIs(realRoot, others)) return [DEFAULT_AUDIENCES[0]];
+      // A queued result without a label was recorded for maintainers, wherever it is.
+      return options.audiences ?? p.audiences ?? [DEFAULT_AUDIENCES[0]];
     } catch {
       return [DEFAULT_AUDIENCES[0]];
     }

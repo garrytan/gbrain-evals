@@ -378,7 +378,7 @@ describe('feature-finding reconcile', () => {
       git('init', '-q');
       git('add', '-A');
       git('commit', '-qm', 'publish');
-      const kindForLeads = (edit: () => void) => {
+      const kindFor = (audience: string, edit: () => void) => {
         const coordinator = new GBrainFeatureFindingCoordinator();
         process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
         try {
@@ -390,13 +390,23 @@ describe('feature-finding reconcile', () => {
         coordinator.saveToFile(join(home(tmp), 'state.json'));
         edit();
         reconcile(tmp);
-        return [...stateOf(tmp).consumerState].filter(([k]) => k.startsWith('gbrain-evals-leads')).map(([, d]) => d.kind);
+        return [...stateOf(tmp).consumerState].filter(([k]) => k.startsWith(audience)).map(([, d]) => d.kind);
       };
-      expect(kindForLeads(() => {})).toEqual(['upsert']);
+      expect(kindFor('gbrain-evals-leads', () => {})).toEqual(['upsert']);
       const records = join(dir, 'records/retrievals.jsonl');
-      expect(kindForLeads(() => writeFileSync(records, `${readFileSync(records, 'utf8')}\n`))).not.toContain('upsert');
+      expect(kindFor('gbrain-evals-leads', () => writeFileSync(records, `${readFileSync(records, 'utf8')}\n`))).not.toContain('upsert');
       git('checkout', '-q', '--', '.');
-      expect(kindForLeads(() => unlinkSync(records))).not.toContain('upsert');
+      expect(kindFor('gbrain-evals-leads', () => unlinkSync(records))).not.toContain('upsert');
+
+      // The report's own label still decides when another file of the study is gone.
+      const report = join(dir, 'report.json');
+      for (const label of ['gbrain-evals-leads', 'unknown-reader']) {
+        git('checkout', '-q', '--', '.');
+        expect(kindFor('eval-maintainers', () => {
+          writeFileSync(report, JSON.stringify({ ...JSON.parse(readFileSync(report, 'utf8')), audience_scopes: [label] }));
+          unlinkSync(records);
+        })).not.toContain('upsert');
+      }
     });
   });
 
