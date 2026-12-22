@@ -56,7 +56,7 @@ const REFUSALS = [
   ['invalid_state_file:', 'not a feature-finding state file, which is always a .json file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
-  [`${HELD_BY_OTHERS}:`, 'another scope or suite queued or handled it, or may have; nothing from it is shown'],
+  [`${HELD_BY_OTHERS}:`, 'another scope or suite holds it or may; nightly-reconcile says which file to look at'],
   ['state_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['link_not_followed:', 'name the result file itself'],
   ['not_a_regular_file:', 'a pipe or directory'],

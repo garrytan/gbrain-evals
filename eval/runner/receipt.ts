@@ -970,6 +970,19 @@ export function pendingQueueFile(repoRoot: string, queueDir = process.env.EVAL_F
   return resolve(repoRoot, queueDir || 'eval/reports/.feature-finding', PENDING_QUEUE_NAME);
 }
 
+/** The entry on a queue line, or null for a damaged line: one cut off when its writer was killed, or without its full identity. */
+export function parseQueueLine(line: string): PendingQueueEntry | null {
+  try {
+    const entry = JSON.parse(line) as Partial<PendingQueueEntry> | null;
+    const { scope, suite, run_id, authoritative_revision, manifest_digest, evidence_digest, verdict_digest } = entry?.envelope ?? {};
+    const identity = [entry?.study_rel_path, scope, suite, run_id, authoritative_revision, manifest_digest, evidence_digest, verdict_digest];
+    const whole = identity.every((v) => typeof v === 'string' && v.length > 0);
+    return whole ? (entry as PendingQueueEntry) : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Tells checkouts that share one queue folder apart without writing a machine path into the queue. */
 export function checkoutId(repoRoot: string): string {
   return createHash('sha256').update(realpathSync(repoRoot)).digest('hex').slice(0, 16);
@@ -1029,6 +1042,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   }
 
   const realRoot = realpathSync(repoRoot);
+  // The files beside a link can restrict who may read the result, and they would be lost.
+  if (lstatSync(absReceipt).isSymbolicLink()) return { enqueued: false, reason: 'link_not_followed' };
   const realReceipt = isRealPathWithinRoot(absReceipt, realRoot);
   if (!realReceipt) {
     return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
@@ -1077,21 +1092,17 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const outcome = tryWithFileLock<PostResultHookOutcome>(`${queueFile}.lock`, () => {
     // Deduplicate identical (checkout, scope, suite, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
     const queued = existsSync(queueFile) ? readFileSync(queueFile, 'utf8') : '';
-    for (const line of queued.split('\n').filter(Boolean)) {
-      try {
-        const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
-        if (
-          prev.study_rel_path === studyRef &&
-          prev.checkout === checkout &&
-          prev.envelope?.scope === envelope.scope &&
-          prev.envelope?.suite === envelope.suite &&
-          prev.envelope?.evidence_digest === envelope.evidence_digest &&
-          prev.envelope?.run_id === envelope.run_id
-        ) {
-          return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
-        }
-      } catch {
-        // A damaged line stays queued until a person has looked at it.
+    // A damaged line is no duplicate. It stays queued until a person has looked at it.
+    for (const prev of queued.split('\n').filter(Boolean).map(parseQueueLine)) {
+      if (
+        prev?.study_rel_path === studyRef &&
+        prev.checkout === checkout &&
+        prev.envelope.scope === envelope.scope &&
+        prev.envelope.suite === envelope.suite &&
+        prev.envelope.evidence_digest === envelope.evidence_digest &&
+        prev.envelope.run_id === envelope.run_id
+      ) {
+        return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
       }
     }
 

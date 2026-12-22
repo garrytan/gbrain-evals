@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import {
   DEFAULT_SCOPE,
+  commitQueueDrain,
   defaultAuthPolicy,
   discoverTerminalReceiptPaths,
   parseRepoStudyArtifact,
@@ -269,7 +270,7 @@ describe('feature-finding reconcile', () => {
       const renamed = { ...entry, envelope: { ...entry.envelope, run_id: 'run-1', authoritative_revision: 'rev-0002' } };
       put(queueOf(tmp), lines([{ ...renamed, envelope: { ...renamed.envelope, producer_id: 'someone-else' } }]));
       const before = readFileSync(join(home(tmp), 'state.json'), 'utf8');
-      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:invalid_queue_entry', 'already_claimed', 'skipped:waiting_for_its_queue_entry'], out: { queue_drained: 0 } });
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:invalid_queue_entry'], out: { queue_drained: 0 } });
       expect(readFileSync(join(home(tmp), 'state.json'), 'utf8')).toBe(before);
       put(queueOf(tmp), lines([renamed]));
       reconcile(tmp);
@@ -472,13 +473,13 @@ describe('feature-finding reconcile', () => {
     }
   });
 
-  test('another suite\'s queue entry is listed and left alone', () => {
+  test('another suite\'s queue entry stops the run and is left alone', () => {
     withRepo((tmp) => {
       enqueue(tmp, put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking })));
       const [entry] = queued(queueOf(tmp));
       const theirs = lines([{ ...entry, envelope: { ...entry.envelope, suite: 'gstack-evals', producer_id: 'gstack-evals-runner' } }]);
       put(queueOf(tmp), theirs);
-      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['skipped:queued_for_another_suite', 'skipped:waiting_for_its_queue_entry'], out: { queue_drained: 0 } });
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:queued_for_another_suite'], out: { stopped: true, queue_drained: 0 } });
       expect(readFileSync(queueOf(tmp), 'utf8')).toBe(theirs);
       expect(stateOf(tmp).claims.size).toBe(0);
     });
@@ -492,7 +493,7 @@ describe('feature-finding reconcile', () => {
       handleForOtherScope(tmp);
       put(path, JSON.stringify(body, null, 2));
       const after = reconcile(tmp);
-      expect(after.statuses).toEqual([]);
+      expect(after).toMatchObject({ exit: 1, statuses: ['error:handled_for_another_scope'], out: { stopped: true } });
       expect(after.text).not.toContain('eval/reports/cat');
       expect([...stateOf(tmp).findings.values()].map((f) => f.scope)).toEqual(['other-scope']);
     });
@@ -538,7 +539,7 @@ describe('feature-finding reconcile', () => {
       const foreign = put(join(tmp, 'copied/pending-queue.jsonl'), lines([{ ...entry, checkout: '0123456789abcdef', envelope: { ...entry.envelope, scope: 'other-scope' } }]));
       put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines(rows.slice(0, 1)));
       const run = reconcile(tmp, '--queue-file', foreign, '--state-file', join(tmp, 'copied/state.json'));
-      expect(run).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
+      expect(run).toMatchObject({ exit: 1, statuses: ['error:queued_for_another_scope'], out: { stopped: true } });
     });
   });
 
@@ -1016,7 +1017,7 @@ describe('feature-finding reconcile', () => {
     });
   });
 
-  test('another scope\'s queue entries are only counted, and its deliveries are never made', () => {
+  test('another scope\'s queue entries stop the run, and its deliveries are never made', () => {
     withRepo((tmp) => {
       const path = put(join(tmp, 'eval/reports/secret-name/receipt.json'), receipt({ run_id: 'run-other', verdict: 'fail', data: leaking }));
       enqueue(tmp, path);
@@ -1024,18 +1025,19 @@ describe('feature-finding reconcile', () => {
       entry.envelope.scope = 'other-scope';
       put(queueOf(tmp), `${JSON.stringify(entry)}\n`);
       const own = reconcile(tmp);
-      expect(own).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
+      expect(own).toMatchObject({ exit: 1, statuses: ['error:queued_for_another_scope'], out: { stopped: true } });
       expect(own.text).not.toContain('secret-name');
       // The same holds for a copy whose entry came from another machine, whether or not the queue is taken over.
       const foreign = put(join(tmp, 'copied/pending-queue.jsonl'), lines([{ ...entry, checkout: '0123456789abcdef' }]));
       for (const flags of [[], ['--take-over-queue']]) {
         const copied = reconcile(tmp, '--queue-file', foreign, '--state-file', join(tmp, 'copied/state.json'), ...flags);
-        expect(copied).toMatchObject({ exit: 0, statuses: [], out: { queued_for_other_scopes: 1 } });
+        expect(copied).toMatchObject({ exit: 1, statuses: ['error:queued_for_another_scope', 'error:queued_for_another_scope'], out: { stopped: true } });
+        expect(copied.text).not.toContain('secret-name');
       }
       const bytes = readFileSync(path, 'utf8');
       put(path, '{broken');
       const unreadable = reconcile(tmp);
-      expect(unreadable).toMatchObject({ exit: 0, statuses: [], out: { failed: 0, queued_for_other_scopes: 1 } });
+      expect(unreadable).toMatchObject({ exit: 1, statuses: ['error:queued_for_another_scope'], out: { failed: 1, stopped: true } });
       expect(unreadable.text).not.toContain('secret-name');
       put(path, bytes);
       const mine = put(join(tmp, 'eval/reports/mine/receipt.json'), receipt({ run_id: 'run-mine' }));
@@ -1045,8 +1047,9 @@ describe('feature-finding reconcile', () => {
       heldBack(() => handleForOtherScope(tmp));
       enqueue(tmp, mine);
       const later = reconcile(tmp);
-      expect(later).toMatchObject({ exit: 0, statuses: [CLEAN] });
+      expect(later).toMatchObject({ exit: 1, statuses: ['error:handled_for_another_scope'], out: { stopped: true, queue_drained: 0, outbox_replayed: 0 } });
       expect(later.text).not.toContain('secret-name');
+      expect(queued(queueOf(tmp)).map((e) => e.envelope.run_id)).toEqual(['run-mine']);
 
       const coordinator = stateOf(tmp);
       const other = { studyPath: 'eval/reports/secret-name/receipt.json', coordinator, repoRoot: tmp, scope: 'other-scope' };
@@ -1054,11 +1057,11 @@ describe('feature-finding reconcile', () => {
       expect(coordinator.outbox.map((o) => o.scope)).toContain('other-scope');
       const auth = defaultAuthPolicy();
       const both = { ...auth, allowedAudiencesByScope: { ...auth.allowedAudiencesByScope, 'other-scope': new Set(['eval-maintainers']) } };
-      // A default-scope finding of its own: a result the other scope holds is refused here.
+      // Not even a default-scope result of its own is used while the other scope holds one.
       enqueue(tmp, put(join(tmp, 'eval/reports/own/receipt.json'), receipt({ run_id: 'run-own', verdict: 'fail', data: leaking })));
       expect(runAdapterOnStudy({ ...other, scope: DEFAULT_SCOPE, auth: both }).status).toBe('held_by_another_scope_or_suite');
-      runAdapterOnStudy({ ...other, studyPath: 'eval/reports/own/receipt.json', scope: DEFAULT_SCOPE, auth: both });
-      expect([...coordinator.consumerState.values()].map((d) => d.finding_id.split('::')[0])).toEqual([DEFAULT_SCOPE]);
+      expect(runAdapterOnStudy({ ...other, studyPath: 'eval/reports/own/receipt.json', scope: DEFAULT_SCOPE, auth: both }).status).toBe('held_by_another_scope_or_suite');
+      expect([...coordinator.consumerState.values()]).toEqual([]);
     });
   });
 
@@ -1240,7 +1243,7 @@ test('probe', () => {
           const { out, sent } = deliveries(() => command(tmp, 'analyze', '--study', path!, ...flags));
           expect({ holder, attempt, exit: out.exit, text: out.text, sent }).toEqual({
             holder, attempt, exit: 1, sent: [],
-            text: `held_by_another_scope_or_suite:${path} (another scope or suite queued or handled it, or may have; nothing from it is shown; left unchanged)`,
+            text: `held_by_another_scope_or_suite:${path} (another scope or suite holds it or may; nightly-reconcile says which file to look at; left unchanged)`,
           });
         });
       }
@@ -1252,7 +1255,7 @@ test('probe', () => {
       enqueue(tmp, join(tmp, publicCopy));
       handleForOtherScope(tmp);
       expect(command(tmp, 'analyze', '--study', study)).toMatchObject({ exit: 1, text: expect.stringContaining('held_by_another_scope_or_suite') });
-      expect(deliveries(() => reconcile(tmp))).toMatchObject({ out: { exit: 0, statuses: [] }, sent: [] });
+      expect(deliveries(() => reconcile(tmp))).toMatchObject({ out: { exit: 1, statuses: ['error:handled_for_another_scope'] }, sent: [] });
     });
     // An unreadable one is refused before it is read, and a result nobody else holds is still analyzed.
     withRepo((tmp) => {
@@ -1286,7 +1289,7 @@ test('probe', () => {
       enqueue(tmp, join(tmp, study));
       handleForOtherScope(tmp);
       const { out, sent } = deliveries(() => reconcile(tmp, '--state-file', join(tmp, 'trial/state.json')));
-      expect({ statuses: out.statuses, sent }).toEqual({ statuses: [], sent: [] });
+      expect({ statuses: out.statuses, sent }).toEqual({ statuses: ['error:handled_for_another_scope'], sent: [] });
       expect(out.text).not.toContain('eval/reports/cat');
     });
   });
@@ -1548,13 +1551,28 @@ test('probe', () => {
         }
       }
     }
-    // Reconcile says how many it left alone for that reason, and a result that was queued for us is still analyzed.
+    // While another suite's contribution is on file, reconcile counts what nothing gives to us, and handles what was queued for us.
     withRepo((tmp) => {
       put(join(tmp, study), failing());
-      giveTo(tmp, { scope: 'other-scope' });
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      addAsPeer(tmp, study, coordinator);
+      saveState(tmp, coordinator);
       put(join(tmp, moved), receipt());
       enqueue(tmp, put(join(tmp, 'eval/reports/own/receipt.json'), receipt({ run_id: 'run-own' })));
-      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { may_belong_to_others: 2, newly_reconciled: 1, others_may_hold_results: true } });
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { stopped: false, may_belong_to_others: 2, newly_reconciled: 1, others_may_hold_results: true } });
+      // Our entry doesn't reach a result of theirs with other names, and isn't dropped because theirs lies beside it.
+      const beside = put(join(tmp, publicCopy), failing({ redacted: true }));
+      enqueue(tmp, beside);
+      const [entry] = queued(queueOf(tmp));
+      enqueue(tmp, join(tmp, study));
+      const wrong = queued(queueOf(tmp)).at(-1);
+      put(queueOf(tmp), lines([entry, { ...wrong, envelope: { ...wrong.envelope, run_id: 'run-b' } }]));
+      const run = deliveries(() => reconcile(tmp));
+      expect(run.out.out).toMatchObject({ newly_reconciled: 1, queue_drained: 1 });
+      expect([...stateOf(tmp).claims.values()].map((c) => [c.suite, c.run_id, c.manifest_digest]).sort()).toEqual([
+        ['gbrain-evals', 'run-1', entry.envelope.manifest_digest], ['gbrain-evals', 'run-own', expect.any(String)], ['gstack-evals', 'run-1', wrong.envelope.manifest_digest],
+      ]);
+      expect(queued(queueOf(tmp)).map((e) => e.envelope.run_id)).toEqual(['run-b']);
     });
   });
 
@@ -1575,6 +1593,7 @@ test('probe', () => {
       expect(() => reconcileNightlyMissingResults(theirs)).toThrow('scope_not_supported:other-scope');
       expect(readFileSync(queueOf(tmp), 'utf8')).toBe(before);
       enqueue(tmp, put(join(tmp, 'eval/reports/own/receipt.json'), failing({ run_id: 'run-own' })));
+      put(queueOf(tmp), lines(queued(queueOf(tmp)).slice(1)));
       const own = { studyPath: 'eval/reports/own/receipt.json', repoRoot: tmp, coordinator: new GBrainFeatureFindingCoordinator() };
       expect([runAdapterOnStudy({ ...own, scope: 'other-scope' }).status, runAdapterOnStudy(own).status]).toEqual(['held_by_another_scope_or_suite', 'committed']);
     });
@@ -1797,76 +1816,75 @@ test('probe', () => {
     }
   });
 
-  test('while a queue line is damaged, a result is used only when a claim or an entry says it is ours', () => {
+  test('a damaged, incomplete or invalid queue line stops both commands and stays until a person deletes it', () => {
     const study = 'eval/reports/cat/receipt.json';
     const cutShort = (line: string) => line.slice(0, -60);
-    const without = (field: string) => (line: string) => {
+    const change = (over: Json) => (line: string) => {
       const entry = JSON.parse(line) as { envelope: Json };
-      delete entry.envelope[field];
-      return JSON.stringify(entry);
+      return JSON.stringify({ ...entry, envelope: { ...entry.envelope, ...over } });
     };
-    const damages: Array<[string, (line: string) => string]> = [
-      ['pending-queue.jsonl', cutShort], ['damaged-queue.jsonl', cutShort],
-      ...['scope', 'suite', 'run_id', 'authoritative_revision', 'evidence_digest', 'manifest_digest', 'verdict_digest'].map((f): [string, (line: string) => string] => ['pending-queue.jsonl', without(f)]),
+    const identity = ['scope', 'suite', 'run_id', 'authoritative_revision', 'evidence_digest', 'manifest_digest', 'verdict_digest'];
+    const damages: Array<[string, string, (line: string) => string]> = [
+      ['pending-queue.jsonl', 'error:corrupt_queue_entry', cutShort],
+      ['damaged-queue.jsonl', 'error:corrupt_queue_entry', cutShort],
+      ...identity.map((field): (typeof damages)[number] => ['pending-queue.jsonl', 'error:corrupt_queue_entry', change({ [field]: undefined })]),
+      ['pending-queue.jsonl', 'error:invalid_queue_entry', change({ producer_id: 'someone-else' })],
+      ['pending-queue.jsonl', 'error:invalid_queue_entry', change({ manifest_digest: 'not-a-digest' })],
     ];
-    for (const [file, damage] of damages) {
-      withRepo((tmp) => {
-        const damaged = join(home(tmp), file);
-        put(join(tmp, 'eval/reports/claimed/receipt.json'), failing({ run_id: 'run-claimed' }));
-        expect(reconcile(tmp).statuses).toEqual(['committed']);
-        enqueue(tmp, put(join(tmp, study), failing()));
-        queueForOtherScope(tmp);
-        const cut = damage(readFileSync(queueOf(tmp), 'utf8').trim());
-        rmSync(queueOf(tmp));
-        put(damaged, `${cut}\n`);
-        for (const flags of [[], ['--state-file', join(tmp, 'trial/state.json')]]) {
-          const refused = deliveries(() => command(tmp, 'analyze', '--study', study, ...flags));
-          expect([refused.out.exit, refused.out.text.split(':')[0], refused.sent]).toEqual([1, 'held_by_another_scope_or_suite', []]);
-        }
-        // It is reported on every run, and nobody's result is lost: the line stays, and our own results are still handled.
-        enqueue(tmp, put(join(tmp, 'eval/reports/ours/receipt.json'), failing({ run_id: 'run-ours' })));
-        for (const newly_reconciled of [1, 0]) {
-          const run = reconcile(tmp);
-          expect(run).toMatchObject({ exit: 1, out: { failed: 1, newly_reconciled, may_belong_to_others: 1, damaged_queue_entries: 1 } });
-          expect(run.out.results).toContainEqual({ path: damaged, status: 'error:corrupt_queue_entry' });
-          expect(run.text).not.toContain('eval/reports/cat');
-        }
-        expect(readFileSync(damaged, 'utf8')).toBe(`${cut}\n`);
-        expect([...stateOf(tmp).claims.values()].map((c) => c.run_id).sort()).toEqual(['run-claimed', 'run-ours']);
-        expect(command(tmp, 'analyze', '--study', 'eval/reports/ours/receipt.json').exit).toBe(0);
-        // Once a person has deleted the line, the result is ours like any other that nobody queued.
-        writeFileSync(damaged, '');
-        expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { newly_reconciled: 1, may_belong_to_others: 0, damaged_queue_entries: 0 } });
-      });
-      // Equal bytes don't make a run that doesn't name itself ours, also when our own copy is gone.
-      for (const gone of [false, true]) {
+    for (const [file, status, damage] of damages) {
+      for (const line of ['theirs', 'ours']) {
         withRepo((tmp) => {
-          const [theirs, mine] = ['theirs', 'mine'].map((dir) => put(join(tmp, 'eval/reports', dir, 'receipt.json'), failing({ run_id: undefined })));
-          enqueue(tmp, theirs!);
-          queueForOtherScope(tmp);
+          const damaged = join(home(tmp), file);
+          enqueue(tmp, put(join(tmp, 'eval/reports/cat/receipt.json'), failing()));
+          if (line === 'theirs') queueForOtherScope(tmp);
           const cut = damage(readFileSync(queueOf(tmp), 'utf8').trim());
           rmSync(queueOf(tmp));
-          enqueue(tmp, mine!);
-          put(join(home(tmp), file), `${file === 'pending-queue.jsonl' ? readFileSync(queueOf(tmp), 'utf8') : ''}${cut}\n`);
-          if (gone) rmSync(mine!);
-          const run = reconcile(tmp);
-          expect([run.exit, run.out.newly_reconciled, run.text.includes('theirs')]).toEqual([1, gone ? 0 : 1, false]);
-          expect(command(tmp, 'analyze', '--study', 'eval/reports/theirs/receipt.json')).toMatchObject({ exit: 1, text: expect.stringContaining('held_by_another_scope_or_suite') });
+          put(damaged, `${cut}\n`);
+          // The hook still queues, also a result whose own entry is the damaged one.
+          expect(enqueue(tmp, join(tmp, 'eval/reports/cat/receipt.json')).reason).toBe(status.includes('corrupt') || line === 'theirs' ? 'enqueued' : 'already_queued_duplicate');
+          enqueue(tmp, put(join(tmp, 'eval/reports/two/receipt.json'), failing({ run_id: 'run-2' })));
+          const files = () => readdirSync(home(tmp)).filter((f) => f.endsWith('.jsonl') || f === 'state.json').sort().map((f) => [f, readFileSync(join(home(tmp), f), 'utf8')]);
+          const before = files();
+          for (const flags of [[], ['--state-file', join(tmp, 'trial/state.json')]]) {
+            for (const study of ['cat', 'two']) {
+              const refused = deliveries(() => command(tmp, 'analyze', '--study', `eval/reports/${study}/receipt.json`, ...flags));
+              expect([refused.out.exit, refused.out.text.split(':')[0], refused.sent]).toEqual([1, 'held_by_another_scope_or_suite', []]);
+            }
+            const { out, sent } = deliveries(() => reconcile(tmp, ...flags));
+            expect([out.exit, out.out.stopped, out.out.results, out.out.scanned, sent]).toEqual([1, true, [{ path: damaged, status: status.includes('invalid') && line === 'theirs' ? 'error:queued_for_another_scope' : status }], 0, []]);
+          }
+          expect(files()).toEqual(before);
+          // Once a person has deleted the line, everything that was queued meanwhile is handled.
+          put(damaged, readFileSync(damaged, 'utf8').replace(`${cut}\n`, ''));
+          expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { stopped: false, newly_reconciled: 2, failed: 0 } });
+          expect(readFileSync(queueOf(tmp), 'utf8')).toBe('');
         });
       }
     }
   });
 
-  test('a result queued for us and for another suite is handled for us, and the other entry stays', () => {
+  test('a drain removes exactly the entries that were handled', () => {
     withRepo((tmp) => {
-      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), failing());
-      enqueue(tmp, path);
+      enqueue(tmp, put(join(tmp, 'eval/reports/cat/receipt.json'), failing()));
       const [entry] = queued(queueOf(tmp));
-      const theirs = { ...entry, envelope: { ...entry.envelope, suite: 'gstack-evals', producer_id: 'gstack-evals-runner' } };
-      put(queueOf(tmp), lines([theirs]));
-      expect(enqueue(tmp, path).reason).toBe('enqueued');
-      expect(reconcile(tmp)).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-      expect(queued(queueOf(tmp))).toEqual([theirs]);
+      const others = [{ suite: 'gstack-evals' }, { scope: 'other-scope' }, { authoritative_revision: 'rev-0002' }, { manifest_digest: undefined }, { producer_id: 'someone-else' }]
+        .map((over) => ({ ...entry, envelope: { ...entry.envelope, ...over } }));
+      const { drained_entries } = reconcileNightlyMissingResults({ manifestPaths: [], repoRoot: tmp, coordinator: new GBrainFeatureFindingCoordinator(), queueFile: queueOf(tmp), deferQueueCommit: true });
+      // Other lines for the same result arrive before the drain.
+      put(queueOf(tmp), lines([others[0], entry, ...others.slice(1)] as Json[]));
+      expect(commitQueueDrain(queueOf(tmp), drained_entries)).toBe(1);
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe(lines(others));
+    });
+  });
+
+  test('the hook queues no link, because what lies beside it can restrict its readers', () => {
+    withRepo((tmp) => {
+      put(join(tmp, 'eval/reports/store/actual.json'), failing({ audience_scopes: BOTH }));
+      put(join(tmp, 'eval/reports/x/receipt-public.json'), failing({ redacted: true, audience_scopes: ['nobody-knows-this'] }));
+      symlinkSync('../store/actual.json', join(tmp, 'eval/reports/x/receipt.json'));
+      expect(enqueue(tmp, join(tmp, 'eval/reports/x/receipt.json'))).toMatchObject({ enqueued: false, reason: 'link_not_followed' });
+      expect(existsSync(queueOf(tmp))).toBe(false);
+      expect(deliveries(() => reconcile(tmp)).sent).toEqual([]);
     });
   });
 

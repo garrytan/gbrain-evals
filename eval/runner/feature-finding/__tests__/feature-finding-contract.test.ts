@@ -1996,8 +1996,13 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         started_at: '2026-12-22T03:31:00Z',
         data: { rows: [{ id: 'c1', pass: true }] },
       }));
-      // Inject a corrupt line before reconciling cleanNightPath
+      // A corrupt line stops the run before it handles anything
+      const whole = readFileSync(queueFile, 'utf8');
       appendFileSync(queueFile, '{not-valid-json\n');
+      const recStopped = reconcileNightlyMissingResults({ manifestPaths: [], coordinator: new GBrainFeatureFindingCoordinator(), repoRoot: tmp, queueFile });
+      expect(recStopped).toMatchObject({ stopped: true, failed: 1, newly_reconciled: 0, queue_drained: 0 });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${whole}{not-valid-json\n`);
+      writeFileSync(queueFile, whole);
       const recDeferred = reconcileNightlyMissingResults({
         manifestPaths: [],
         coordinator: new GBrainFeatureFindingCoordinator(),
@@ -2006,7 +2011,9 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         deferQueueCommit: true,
       });
       expect(recDeferred.newly_reconciled).toBe(1);
-      expect(recDeferred.failed).toBe(1); // corrupt queue line counted, not silently ignored
+      expect(recDeferred.failed).toBe(0);
+      // One that arrives before the drain is not removed by it
+      appendFileSync(queueFile, '{not-valid-json\n');
       // Simulate concurrent hook append arriving BEFORE commitQueueDrain runs
       const concHook = enqueuePostResultHook({
         receiptPath: r2Path,
@@ -3082,6 +3089,10 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       sharedCoord.saveToFile(sharedState);
       writeFileSync(sharedState, readFileSync(sharedState, 'utf8').replaceAll(DEFAULT_SCOPE, 'other-scope'));
       sharedCoord = GBrainFeatureFindingCoordinator.loadFromFile(sharedState);
+      // A state with another scope's claims stops the run. Without them, a custom audience still does not wedge it.
+      const stoppedCross = reconcileNightlyMissingResults({ manifestPaths: [], coordinator: sharedCoord, repoRoot: tmp, allowOfflinePinFallback: true });
+      expect(stoppedCross).toMatchObject({ stopped: true, failed: 1, newly_reconciled: 0, outbox_replayed: 0 });
+      for (const [key, c] of sharedCoord.claims) if (c.scope !== DEFAULT_SCOPE) sharedCoord.claims.delete(key);
       expect(runAdapterOnStudy({
         studyPath: 'eval/reports/cat-pin/receipt.json',
         coordinator: sharedCoord,
@@ -3125,7 +3136,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         repoRoot: tmp,
         scope: DEFAULT_SCOPE,
         queueFile: hPin.queue_file,
-        auth: { available: true, allowedProducers: new Set(['gbrain-evals-nightly']), allowedAudiencesByScope: {} },
+        auth: { available: true, allowedProducers: new Set(['gbrain-evals-nightly', hPin.envelope!.producer_id]), allowedAudiencesByScope: {} },
         allowOfflinePinFallback: true,
       });
       expect(unauthOutboxRes.failed).toBeGreaterThan(0);
@@ -3397,14 +3408,17 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       const theirs = JSON.stringify(other) + '\n';
 
       writeFileSync(queueFile, theirs);
-      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
+      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(1);
       expect(readFileSync(queueFile, 'utf8')).toBe(theirs);
       expect(claimScopes()).toEqual([]);
 
-      // The same run queued for both scopes: only the entry of its own scope is claimed and drained.
+      // The same run queued for both scopes: nothing is claimed or drained until the other scope's entry is gone.
       appendFileSync(queueFile, queued);
+      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(1);
+      expect(readFileSync(queueFile, 'utf8')).toBe(theirs + queued);
+      expect(claimScopes()).toEqual([]);
+      writeFileSync(queueFile, queued);
       expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
-      expect(readFileSync(queueFile, 'utf8')).toBe(theirs);
       expect(claimScopes()).toEqual([DEFAULT_SCOPE]);
     });
   });
@@ -3581,7 +3595,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     return { exit, out: JSON.parse(text) };
   };
 
-  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, reconciles, and the damage stays reported until a person deletes it', async () => {
+  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, and all of them reconcile once a person has deleted the damage', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ff-cutoff-'));
     try {
       const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
@@ -3623,23 +3637,19 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(queueRun(tmp, 'next').reason).toBe('enqueued');
       expect(JSON.parse(readFileSync(queueFile, 'utf8').trim().split('\n').at(-1)!).envelope.run_id).toBe('run-next');
 
-      const first = reconcile(tmp, '--reports-dir', 'no-scan');
-      expect(first.out.results.map((r: { status: string }) => r.status).sort()).toEqual([
-        ...[...before, 'next'].map(() => 'committed_true_zero'), 'error:corrupt_queue_entry',
-      ]);
-      expect(first.out.damaged_queue_entries).toBe(1);
-      expect(first.exit).toBe(1);
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${partial}\n`);
+      const damaged = readFileSync(queueFile, 'utf8');
+      for (let i = 0; i < 2; i += 1) {
+        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({
+          exit: 1, out: { stopped: true, failed: 1, newly_reconciled: 0, queue_drained: 0, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] },
+        });
+        expect(readFileSync(queueFile, 'utf8')).toBe(damaged);
+      }
+      writeFileSync(queueFile, damaged.replace(`${partial}\n`, ''));
+      const run = reconcile(tmp, '--reports-dir', 'no-scan');
+      expect(run).toMatchObject({ exit: 0, out: { stopped: false, failed: 0, queue_drained: before.length + 1 } });
       const claimed = [...GBrainFeatureFindingCoordinator.loadFromFile(join(queueFile, '../state.json')).claims.values()].map((c) => c.run_id);
       expect(claimed.sort()).toEqual([...before, 'next'].map((c) => `run-${c}`).sort());
-
-      expect(queueRun(tmp, 'later').reason).toBe('enqueued');
-      const second = reconcile(tmp, '--reports-dir', 'no-scan');
-      expect(second.exit).toBe(1);
-      expect(second.out).toMatchObject({ newly_reconciled: 1, failed: 1, queue_drained: 1, damaged_queue_entries: 1 });
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${partial}\n`);
-      writeFileSync(queueFile, '');
-      expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { failed: 0, damaged_queue_entries: 0 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe('');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -3712,7 +3722,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         spy.mockRestore();
       }
       for (let i = 0; i < 2; i += 1) {
-        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { failed: 1, damaged_queue_entries: 1, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] } });
+        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { stopped: true, failed: 1, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] } });
         expect(readFileSync(queueFile, 'utf8').trim()).toBe(cut);
       }
     });
@@ -3774,15 +3784,17 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(sweepA()).toMatchObject({ exit: 0, out: { queue_drained: 0 } });
       expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(legacy)}\n`);
 
-      // B's entry for another scope does not hide A's own receipt at the same path, once A has queued it.
+      // B's entry for another scope stops A, which handles its own receipt at the same path once that entry is gone.
       const otherScope = JSON.parse(fromB!);
       otherScope.envelope.scope = 'other-scope';
       writeFileSync(queueFile, `${JSON.stringify(otherScope)}\n`);
       receiptOf(a, 'run-new');
-      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 0, may_belong_to_others: 1 } });
       expect(enqueue(a)).toBe('enqueued');
+      const [, fromA] = readFileSync(queueFile, 'utf8').split('\n');
+      expect(sweepA()).toMatchObject({ exit: 1, out: { stopped: true, newly_reconciled: 0, queue_drained: 0 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(otherScope)}\n${fromA}\n`);
+      writeFileSync(queueFile, `${fromA}\n`);
       expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(otherScope)}\n`);
     }));
   });
 
@@ -3831,8 +3843,12 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         expect(queueRun(tmp, 'cat-dir').reason).toBe('enqueued');
         expect(queueRun(tmp, 'cat-dir').reason).toBe('already_queued_duplicate');
 
+        const both = readFileSync(queueFile, 'utf8');
+        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { stopped: true, newly_reconciled: 0, queue_drained: 0 } });
+        expect(readFileSync(queueFile, 'utf8')).toBe(both);
+        writeFileSync(queueFile, both.replace(`${JSON.stringify(entry)}\n`, ''));
         expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-        expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(entry)}\n`);
+        expect(readFileSync(queueFile, 'utf8')).toBe('');
 
         // A trial state file never drains the hook's queue.
         expect(queueRun(tmp, 'cat-trial').reason).toBe('enqueued');
