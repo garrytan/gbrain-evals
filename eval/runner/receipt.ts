@@ -748,6 +748,25 @@ function hookSanitizeRevision(raw: string): string {
  * eval/runner/feature-finding/adapter.ts so queued envelopes and reconciled
  * claims always produce matching (run_id, authoritative_revision) claim keys.
  */
+/**
+ * Returns false for in-progress or mid-run crashed `nightly-night/1` manifests
+ * (missing `finished_at`, missing explicit `exit`, or still carrying `pending` suites)
+ * so discovery and post-result hooks never claim mid-run `attempt-N` artifacts and
+ * permanently quarantine the completed nightly run.
+ */
+export function isTerminalNightlyManifest(json: Record<string, unknown>): boolean {
+  if (json.schema !== 'nightly-night/1') return true;
+  if (typeof json.finished_at !== 'string' || json.finished_at.trim().length === 0) return false;
+  if (!Object.prototype.hasOwnProperty.call(json, 'exit') || json.exit === undefined) return false;
+  if (
+    Array.isArray(json.suites) &&
+    json.suites.some((s) => s && typeof s === 'object' && (s as { status?: unknown }).status === 'pending')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export function deriveTerminalArtifactIdentity(
   filePath: string,
   json: Record<string, unknown>,
@@ -824,12 +843,11 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
   mkdirSync(dirname(lockPath), { recursive: true });
   const deadline = Date.now() + timeoutMs;
   const token = randomBytes(12).toString('hex');
-  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
   while (true) {
     try {
       const fd = openSync(lockPath, 'wx');
       try {
-        writeFileSync(fd, payload);
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, at: Date.now(), token }));
       } finally {
         closeSync(fd);
       }
@@ -837,30 +855,60 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
       let stale = false;
+      let staleToken: string | null = null;
+      let staleMtimeMs: number | null = null;
       try {
+        const st = statSync(lockPath);
+        staleMtimeMs = st.mtimeMs;
         const raw = readFileSync(lockPath, 'utf8');
         if (raw.trim().length === 0) {
-          const st = statSync(lockPath);
           stale = Date.now() - st.mtimeMs > 1_000;
         } else {
-          const info = JSON.parse(raw) as { pid?: number; at?: number };
-          stale =
-            (typeof info.pid === 'number' && !isLockPidAlive(info.pid)) ||
-            (typeof info.at === 'number' && Date.now() - info.at > 60_000);
+          const info = JSON.parse(raw) as { pid?: number; at?: number; token?: string };
+          staleToken = typeof info.token === 'string' ? info.token : null;
+          // Never steal a lock held by a live PID; only reclaim dead-PID locks or corrupt locks missing a valid PID.
+          if (typeof info.pid === 'number') {
+            stale = !isLockPidAlive(info.pid);
+          } else {
+            stale = Date.now() - st.mtimeMs > 1_000;
+          }
         }
       } catch {
         try {
           const st = statSync(lockPath);
+          staleMtimeMs = st.mtimeMs;
           stale = Date.now() - st.mtimeMs > 1_000;
         } catch {
           stale = false;
         }
       }
       if (stale) {
+        // Re-verify lock identity right before atomic rename-to-tombstone so a slower waiter
+        // never unlinks a fresh lock acquired by another process after the stale lock disappeared.
+        const tombstone = `${lockPath}.reclaim.${process.pid}.${randomBytes(6).toString('hex')}`;
         try {
-          unlinkSync(lockPath);
+          let stillMatches = true;
+          try {
+            const stNow = statSync(lockPath);
+            if (staleToken !== null) {
+              const cur = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string; pid?: number };
+              stillMatches = cur.token === staleToken && (typeof cur.pid !== 'number' || !isLockPidAlive(cur.pid));
+            } else if (staleMtimeMs !== null) {
+              stillMatches = stNow.mtimeMs === staleMtimeMs;
+            }
+          } catch {
+            stillMatches = false;
+          }
+          if (stillMatches) {
+            renameSync(lockPath, tombstone);
+            try {
+              unlinkSync(tombstone);
+            } catch {
+              // best-effort tombstone cleanup
+            }
+          }
         } catch {
-          // another waiter removed it
+          // another waiter already reclaimed or lock disappeared
         }
         continue;
       }
@@ -1014,6 +1062,10 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     }
   } catch {
     return { enqueued: false, reason: 'invalid_json_artifact' };
+  }
+
+  if (!isTerminalNightlyManifest(parsedJson)) {
+    return { enqueued: false, reason: 'non_terminal_nightly_manifest' };
   }
 
   const identity = deriveTerminalArtifactIdentity(realReceipt, parsedJson, input.category);

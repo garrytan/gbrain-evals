@@ -19,6 +19,7 @@ import {
   computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
+  isTerminalNightlyManifest,
   withFileLock,
   type PendingQueueEntry,
   type PostResultHookInput,
@@ -53,6 +54,7 @@ import { GBrainFeatureFindingCoordinator, type WeeklySynthesisRow } from './coor
 
 export {
   deriveTerminalArtifactIdentity,
+  isTerminalNightlyManifest,
   enqueuePostResultHook,
   type PendingQueueEntry,
   type PostResultHookInput,
@@ -205,6 +207,7 @@ const NIGHTLY_INCOMPLETE_STOPS: ReadonlySet<string> = new Set([
   'no_tool_call',
   'error',
   'timeout',
+  'smoke_timeout',
   'harness_error',
   'skipped',
   'early_stop',
@@ -258,6 +261,9 @@ function parseDirectArtifactFile(
 
   // Subcase A1: Nightly manifest (night.json + sibling outcomes.jsonl per nightly/outcome.ts)
   if (identity.artifact_kind === 'nightly_manifest') {
+    if (!isTerminalNightlyManifest(json)) {
+      throw new Error('non_terminal_nightly_manifest');
+    }
     const dir = dirname(absTarget);
     const outcomesPath = join(dir, 'outcomes.jsonl');
     const pointers = [relTarget];
@@ -1276,6 +1282,26 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
+  const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])].sort();
+  const effectiveAuth = options.auth ?? defaultAuthPolicy(scope, options.audiences ?? DEFAULT_AUDIENCES);
+  if (!effectiveAuth.available) {
+    failed = Math.max(1, failed + Math.max(1, allPaths.length));
+    results.push({
+      path: options.queueFile ?? repoRoot,
+      status: 'failed:failed_closed_auth_unavailable',
+    });
+    return {
+      scanned: allPaths.length,
+      newly_reconciled: 0,
+      already_claimed: 0,
+      failed,
+      queue_drained: 0,
+      outbox_replayed: 0,
+      drained_entries: [],
+      results,
+    };
+  }
+
   const pinForGen = verifyCanonicalSkillPin({
     canonicalDir: options.canonicalDir,
     allowOfflinePinFallback: options.allowOfflinePinFallback ?? true,
@@ -1284,8 +1310,24 @@ export function reconcileNightlyMissingResults(options: {
     pinForGen.ok && pinForGen.skill_sha256
       ? formatAnalysisGeneration(GBRAIN_EVALS_ADAPTER_VERSION, pinForGen.skill_sha256)
       : null;
+  if (!pinForGen.ok || !currentGeneration) {
+    failed = Math.max(1, failed + Math.max(1, allPaths.length));
+    results.push({
+      path: options.canonicalDir ?? repoRoot,
+      status: `failed:${pinForGen.reason ?? 'failed_closed_skill_pin'}`,
+    });
+    return {
+      scanned: allPaths.length,
+      newly_reconciled: 0,
+      already_claimed: 0,
+      failed,
+      queue_drained: 0,
+      outbox_replayed: 0,
+      drained_entries: [],
+      results,
+    };
+  }
 
-  const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])].sort();
   const drainedEntries: DrainedQueueKey[] = [];
   let newlyReconciled = 0;
   let alreadyClaimed = 0;
@@ -1305,19 +1347,27 @@ export function reconcileNightlyMissingResults(options: {
       const parsed = parseRepoStudyArtifact(p, repoRoot);
       const claimKey = `${scope}::claim::${GBRAIN_EVALS_SUITE}::${parsed.run_id}::${parsed.authoritative_revision}`;
       const existing = options.coordinator.claims.get(claimKey);
+      const digestsMatch =
+        Boolean(existing) &&
+        existing!.evidence_digest === parsed.evidence_digest &&
+        existing!.verdict_digest === parsed.verdict_digest &&
+        existing!.manifest_digest === parsed.manifest_digest;
+      if (existing && digestsMatch && existing.invalidated) {
+        alreadyClaimed += 1;
+        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        results.push({ path: p, status: 'already_invalidated', claim_key: claimKey });
+        continue;
+      }
+      if (existing && digestsMatch && existing.superseded_by_revision !== null) {
+        alreadyClaimed += 1;
+        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        results.push({ path: p, status: 'already_superseded', claim_key: claimKey });
+        continue;
+      }
       const alreadyProcessedAtGen =
         existing &&
-        (existing.active_generation !== null ||
-          (currentGeneration !== null && existing.unknown_generations.includes(currentGeneration)));
-      if (
-        existing &&
-        alreadyProcessedAtGen &&
-        !existing.invalidated &&
-        existing.superseded_by_revision === null &&
-        existing.evidence_digest === parsed.evidence_digest &&
-        existing.verdict_digest === parsed.verdict_digest &&
-        existing.manifest_digest === parsed.manifest_digest
-      ) {
+        (existing.active_generation !== null || existing.unknown_generations.includes(currentGeneration));
+      if (existing && alreadyProcessedAtGen && digestsMatch) {
         alreadyClaimed += 1;
         recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
         results.push({ path: p, status: 'already_claimed', claim_key: claimKey });
@@ -1334,7 +1384,7 @@ export function reconcileNightlyMissingResults(options: {
         scope,
         producerId: 'gbrain-evals-nightly',
         audiences: options.audiences,
-        auth: options.auth,
+        auth: effectiveAuth,
         nowUtc: options.nowUtc,
         enqueuedAtUtcOverride: matchingQueued?.enqueued_at_utc,
         canonicalDir: options.canonicalDir,
@@ -1357,16 +1407,22 @@ export function reconcileNightlyMissingResults(options: {
 
   // Always sync consumer rollback state and replay pending outbox entries once rollback ends,
   // even if all studies were already claimed while rollback was active.
-  const effectiveAuth = options.auth ?? defaultAuthPolicy(scope, options.audiences ?? DEFAULT_AUDIENCES);
   const rolledBack = isConsumerRolledBack();
   options.coordinator.consumerEnabled = !rolledBack;
   let outboxReplayed = 0;
+  let outboxFailedClosed = 0;
   if (!rolledBack) {
-    outboxReplayed = options.coordinator.drainPendingOutbox(effectiveAuth).applied;
+    const drainRes = options.coordinator.drainPendingOutbox(effectiveAuth);
+    outboxReplayed = drainRes.applied;
+    outboxFailedClosed = drainRes.failed_closed;
+    if (outboxFailedClosed > 0) {
+      failed += outboxFailedClosed;
+      drainedEntries.length = 0;
+    }
   }
 
   let queueDrained = 0;
-  if (!options.deferQueueCommit && options.queueFile && drainedEntries.length > 0) {
+  if (!options.deferQueueCommit && options.queueFile && drainedEntries.length > 0 && outboxFailedClosed === 0) {
     queueDrained = commitQueueDrain(options.queueFile, drainedEntries);
   }
 
@@ -1488,6 +1544,22 @@ export function discoverTerminalReceiptPaths(reportsDir: string, repoRoot: strin
           ent.name === 'night.json' ||
           ent.name === 'settled.json')
       ) {
+        if (ent.name === 'night.json') {
+          try {
+            const parsed = JSON.parse(readFileSync(full, 'utf8')) as unknown;
+            if (
+              !parsed ||
+              typeof parsed !== 'object' ||
+              Array.isArray(parsed) ||
+              !isTerminalNightlyManifest(parsed as Record<string, unknown>)
+            ) {
+              continue;
+            }
+          } catch {
+            // Skip mid-write / unreadable night.json rather than claiming a partial nightly run.
+            continue;
+          }
+        }
         found.push(relative(repoRoot, full));
       }
     }

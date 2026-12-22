@@ -31,7 +31,8 @@ function flag(argv: readonly string[], name: string): string | undefined {
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
   const [cmd, ...rest] = argv;
   if (cmd === 'inventory') {
-    const inv = buildRepoBackfillInventory(process.cwd());
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const inv = buildRepoBackfillInventory(repoRoot);
     const out = flag(rest, '--out');
     const json = JSON.stringify(inv, null, 2) + '\n';
     if (out) {
@@ -51,8 +52,8 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
       console.error('usage: analyze --study <path> [--state-file <path>] [--scope <scope>] [--repo-root <dir>]');
       return 2;
     }
-    const repoRoot = flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
-    const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
@@ -64,9 +65,9 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   }
 
   if (cmd === 'nightly-reconcile') {
-    const repoRoot = flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
-    const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
+    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
     const queueFile = flag(rest, '--queue-file') ?? join(dirname(stateFile), 'pending-queue.jsonl');
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
@@ -90,14 +91,15 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
           coord.consumerEnabled !== consumerBefore,
       };
     });
-    // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted.
-    out.queue_drained = commitQueueDrain(queueFile, out.drained_entries);
+    // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
+    out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
     console.log(JSON.stringify(out, null, 2));
     return out.failed === 0 ? 0 : 1;
   }
 
   if (cmd === 'weekly-synthesis') {
-    const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
+    const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
+    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const audience = flag(rest, '--audience') ?? DEFAULT_AUDIENCES[0];
     if (!isValidScope(scope)) {

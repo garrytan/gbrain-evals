@@ -38,6 +38,7 @@ import {
   defaultAuthPolicy,
   discoverTerminalReceiptPaths,
   enqueuePostResultHook,
+  isTerminalNightlyManifest,
   parseRepoStudyArtifact,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
@@ -1663,6 +1664,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         JSON.stringify({
           schema: 'nightly-night/1',
           night: '2026-12-22',
+          finished_at: '2026-12-22T02:00:00Z',
           tier: 'matrix',
           ref: 'master',
           sha: '1234567890abcdef',
@@ -1877,6 +1879,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(join(nightDir, 'night.json'), JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -1903,6 +1906,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(extNight, JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -1927,6 +1931,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(cleanNightPath, JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2026,6 +2031,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(join(nightDir, 'night.json'), JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2059,6 +2065,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(join(onlySkipDir, 'night.json'), JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2596,6 +2603,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(join(cleanNight, 'night.json'), JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2630,6 +2638,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(join(truncNight, 'night.json'), JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2703,6 +2712,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(resumeNight, JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2723,6 +2733,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(resumeNight, JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2763,6 +2774,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       writeFileSync(symNightPath, JSON.stringify({
         schema: 'nightly-night/1',
         night: '2026-12-22',
+        finished_at: '2026-12-22T02:00:00Z',
         tier: 'dev',
         ref: 'master',
         sha: '1798513af32df6ea',
@@ -2821,6 +2833,239 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     } finally {
       rmSync(tmp, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test('19. step-11 regressions: fail-closed reconcile on tampered pin/auth, non-terminal night.json gate, smoke_timeout, terminal invalidated/superseded skip, live-PID lock preservation, and cli --repo-root', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-step11-reg-'));
+    const prevRb = process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+    try {
+      // 1. Tampered canonical SKILL.md fails closed in reconcileNightlyMissingResults even when all studies are already claimed
+      const fakeCanon = join(tmp, 'fake-canonical');
+      mkdirSync(join(fakeCanon, 'schemas'), { recursive: true });
+      writeFileSync(join(fakeCanon, 'SKILL.md'), '# tampered skill\n');
+      writeFileSync(join(fakeCanon, 'schemas', 'feature-finding-contract.schema.json'), '{}');
+
+      const studyDir = join(tmp, 'eval/reports/cat-pin');
+      mkdirSync(studyDir, { recursive: true });
+      const recPath = join(studyDir, 'receipt.json');
+      writeFileSync(recPath, JSON.stringify({
+        category: 'cat-pin',
+        run_id: 'pin-run-1',
+        revision: 'rev-0001',
+        run_status: 'completed',
+        verdict: 'fail',
+        n_total: 1,
+        n_scored: 1,
+        data: {
+          rows: [{ id: 'r1', task_id: 't1', pass: false, privacy_leaks: ['acl-leak-1'] }],
+        },
+      }));
+      const qDir = join(tmp, 'eval/reports/.feature-finding');
+      const hPin = enqueuePostResultHook({
+        receiptPath: recPath,
+        category: 'cat-pin',
+        runStatus: 'completed',
+        sourceHook: 'receipt',
+        repoRoot: tmp,
+        queueDir: qDir,
+      });
+      expect(hPin.enqueued).toBe(true);
+
+      // Seed an already-claimed study + pending outbox record while rollback is enabled
+      process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+      const coord = new GBrainFeatureFindingCoordinator();
+      const firstRun = runAdapterOnStudy({
+        studyPath: 'eval/reports/cat-pin/receipt.json',
+        coordinator: coord,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(firstRun.ok).toBe(true);
+      expect(coord.outbox.length).toBeGreaterThan(0);
+      expect(coord.consumerState.size).toBe(0);
+
+      // Lift rollback and call reconcileNightlyMissingResults with tampered canonicalDir
+      delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+      const pinFailRes = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-pin/receipt.json'],
+        coordinator: coord,
+        repoRoot: tmp,
+        queueFile: hPin.queue_file,
+        canonicalDir: fakeCanon,
+        allowOfflinePinFallback: false,
+      });
+      expect(pinFailRes.failed).toBeGreaterThan(0);
+      expect(pinFailRes.outbox_replayed).toBe(0);
+      expect(pinFailRes.queue_drained).toBe(0);
+      expect(pinFailRes.drained_entries).toEqual([]);
+      expect(coord.consumerState.size).toBe(0);
+
+      // 2. Unavailable AuthPolicy also fails closed before already_claimed fast path, outbox replay, or queue drain
+      const authFailRes = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-pin/receipt.json'],
+        coordinator: coord,
+        repoRoot: tmp,
+        queueFile: hPin.queue_file,
+        auth: { available: false, allowedProducers: new Set(), allowedAudiencesByScope: {} },
+        allowOfflinePinFallback: true,
+      });
+      expect(authFailRes.failed).toBeGreaterThan(0);
+      expect(authFailRes.outbox_replayed).toBe(0);
+      expect(authFailRes.queue_drained).toBe(0);
+      expect(authFailRes.drained_entries).toEqual([]);
+      expect(coord.consumerState.size).toBe(0);
+
+      // 3. In-progress / mid-run night.json (no finished_at, no exit, pending suite) is skipped by discovery & refused by hook/parser,
+      //    and then cleanly claimed once finished without conflicting_evidence_digest quarantine!
+      const liveNightDir = join(tmp, 'eval/reports/nightly/live-in-progress');
+      mkdirSync(liveNightDir, { recursive: true });
+      const liveNightPath = join(liveNightDir, 'night.json');
+      const inProgressManifest = {
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'nightly',
+        ref: 'master',
+        sha: 'abcdef0123456789',
+        attempts: 1,
+        started_at: '2026-12-22T01:00:00Z',
+        suites: [{ id: 'tool-contract-replay', items: 2, status: 'pending' }],
+      };
+      writeFileSync(liveNightPath, JSON.stringify(inProgressManifest));
+      expect(isTerminalNightlyManifest(inProgressManifest)).toBe(false);
+      expect(discoverTerminalReceiptPaths('eval/reports', tmp)).not.toContain('eval/reports/nightly/live-in-progress/night.json');
+      const hookMid = enqueuePostResultHook({
+        receiptPath: liveNightPath,
+        category: 'nightly-nightly-master',
+        runStatus: 'completed',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+      });
+      expect(hookMid.enqueued).toBe(false);
+      expect(hookMid.reason).toBe('non_terminal_nightly_manifest');
+      expect(() => parseRepoStudyArtifact('eval/reports/nightly/live-in-progress/night.json', tmp)).toThrow(
+        /non_terminal_nightly_manifest/,
+      );
+
+      // Now finish the SAME attempt-1 night.json cleanly and verify reconcile claims it with 0 quarantine conflicts
+      const finishedManifest = {
+        ...inProgressManifest,
+        finished_at: '2026-12-22T01:15:00Z',
+        exit: null,
+        suites: [{ id: 'tool-contract-replay', items: 2, status: 'ok' }],
+      };
+      writeFileSync(liveNightPath, JSON.stringify(finishedManifest));
+      writeFileSync(join(liveNightDir, 'outcomes.jsonl'), JSON.stringify({
+        schema: 'nightly-outcome/1', suite: 'tool-contract-replay', item: 'i1', reader: null, trial: 1, pass: true, score: null, stop: 'replayed', harness: null,
+      }) + '\n');
+      expect(isTerminalNightlyManifest(finishedManifest)).toBe(true);
+      const discoveredAfter = discoverTerminalReceiptPaths('eval/reports', tmp);
+      expect(discoveredAfter).toContain('eval/reports/nightly/live-in-progress/night.json');
+      const nightCoord = new GBrainFeatureFindingCoordinator();
+      const nightRec = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/nightly/live-in-progress/night.json'],
+        coordinator: nightCoord,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(nightRec.failed).toBe(0);
+      expect(nightRec.newly_reconciled).toBe(1);
+      expect(nightCoord.quarantine.length).toBe(0);
+
+      // 4. smoke_timeout is treated as an incomplete stop so it never commits true_zero
+      const smokeDir = join(tmp, 'eval/reports/nightly/smoke-timeout');
+      mkdirSync(smokeDir, { recursive: true });
+      writeFileSync(join(smokeDir, 'night.json'), JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'nightly',
+        ref: 'master',
+        sha: '1122334455667788',
+        attempts: 1,
+        finished_at: '2026-12-22T01:20:00Z',
+        exit: null,
+        suites: [{ id: 'system-smokes', items: 1, status: 'ok' }],
+      }));
+      writeFileSync(join(smokeDir, 'outcomes.jsonl'), JSON.stringify({
+        schema: 'nightly-outcome/1', suite: 'system-smokes', item: 's1', reader: null, trial: 1, pass: false, score: null, stop: 'smoke_timeout', harness: null,
+      }) + '\n');
+      const smokeRes = runAdapterOnStudy({
+        studyPath: 'eval/reports/nightly/smoke-timeout/night.json',
+        coordinator: new GBrainFeatureFindingCoordinator(),
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(smokeRes.ok).toBe(true);
+      expect(smokeRes.status).toBe('unknown_trace_preserved_prior_support');
+      expect(smokeRes.record?.coverage.status).not.toBe('true_zero');
+
+      // 5. Reconcile skips already-invalidated and already-superseded claims with matching digests without failing or growing quarantine
+      const invCoord = new GBrainFeatureFindingCoordinator();
+      const claimRes = runAdapterOnStudy({
+        studyPath: 'eval/reports/cat-pin/receipt.json',
+        coordinator: invCoord,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(claimRes.ok).toBe(true);
+      const invClaimKey = claimRes.claim_key!;
+      const invOut = invCoord.invalidateSource(
+        invClaimKey,
+        'explicit_test_invalidation',
+        defaultAuthPolicy(DEFAULT_SCOPE, DEFAULT_AUDIENCES),
+        '2026-12-22T02:00:00Z',
+      );
+      expect(invOut.ok).toBe(true);
+      const qBeforeInv = invCoord.quarantine.length;
+      const recAfterInv = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-pin/receipt.json'],
+        coordinator: invCoord,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(recAfterInv.failed).toBe(0);
+      expect(recAfterInv.already_claimed).toBe(1);
+      expect(recAfterInv.results[0]?.status).toBe('already_invalidated');
+      expect(invCoord.quarantine.length).toBe(qBeforeInv);
+
+      // 6. withFileLock never steals a lock held by a live PID even if 'at' is > 60s old, and atomically reclaims dead-PID locks
+      const lockPath = join(tmp, 'live.lock');
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 120_000, token: 'live-holder' }));
+      expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
+      // Dead PID lock is cleanly reclaimed via rename tombstone
+      writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, at: Date.now(), token: 'dead-holder' }));
+      expect(withFileLock(lockPath, () => 'reclaimed-ok', 500)).toBe('reclaimed-ok');
+      expect(existsSync(lockPath)).toBe(false);
+
+      // 7. cli.ts nightly-reconcile honors --repo-root for default stateFile & queueFile resolution
+      const cliRoot = join(tmp, 'cli-repo');
+      mkdirSync(join(cliRoot, 'eval/reports/cat-cli'), { recursive: true });
+      const cliRec = join(cliRoot, 'eval/reports/cat-cli/receipt.json');
+      writeFileSync(cliRec, JSON.stringify({
+        category: 'cat-cli',
+        run_id: 'cli-run-1',
+        revision: 'rev-0001',
+        run_status: 'completed',
+        verdict: 'pass',
+        rows: [{ id: 'r1', passed: true }],
+      }));
+      const cliHook = enqueuePostResultHook({
+        receiptPath: cliRec,
+        category: 'cat-cli',
+        runStatus: 'completed',
+        sourceHook: 'receipt',
+        repoRoot: cliRoot,
+      });
+      expect(cliHook.enqueued).toBe(true);
+      const rc = cliMain(['nightly-reconcile', '--repo-root', cliRoot]);
+      expect(rc).toBe(0);
+      expect(existsSync(join(cliRoot, 'eval/reports/.feature-finding/state.json'))).toBe(true);
+      const remainingQueue = readFileSync(cliHook.queue_file!, 'utf8').trim();
+      expect(remainingQueue).toBe('');
+    } finally {
+      if (prevRb === undefined) delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+      else process.env.EVAL_FEATURE_FINDING_ROLLBACK = prevRb;
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

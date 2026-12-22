@@ -491,10 +491,11 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
     });
   }
 
+  const stoppedOrCensored = Boolean(input.stopped_or_censored || metrics.stopped_or_censored_trials > 0);
   let coverageStatus: RunCoverage['status'];
   if (metrics.eligible_trials === 0 || metrics.inspected_traces === 0) {
     coverageStatus = 'no_evidence';
-  } else if (metrics.missing_evidence > 0) {
+  } else if (metrics.missing_evidence > 0 || stoppedOrCensored) {
     coverageStatus = 'partial_unknown';
   } else if (findings.length === 0) {
     coverageStatus = 'true_zero';
@@ -525,7 +526,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       inspected_traces: metrics.inspected_traces,
       missing_evidence: metrics.missing_evidence,
       status: coverageStatus,
-      stopped_or_censored: Boolean(input.stopped_or_censored || metrics.stopped_or_censored_trials > 0),
+      stopped_or_censored: stoppedOrCensored,
     },
     urgent_flags: urgentFlags,
     findings,
