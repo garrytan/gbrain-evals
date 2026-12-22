@@ -72,7 +72,6 @@ import { requireWeeklyLineLaunch, type weeklyLineLaunchProblems } from './launch
 import { plannedFor, questionsFromRecords, readRecordDirs, type WlQuestion } from './records.ts';
 import { recordDigests, SETTLED_FILE, SETTLED_SCHEMA, type SettledMarker } from './settled.ts';
 import type { CostCell } from './stats.ts';
-import { enqueuePostResultHook } from '../receipt.ts';
 
 export class WeeklyRunnerError extends Error {}
 const refuse = (code: string, m: string): never => { throw new WeeklyRunnerError(`${code}: ${m}`); };
@@ -471,18 +470,6 @@ export function settleWeek(dir: string, o: { costs?: CostCell[]; gbrainFailed?: 
     records: recordDigests(dir) };
   writeJson(join(dir, META_FILE), meta);
   writeJson(join(dir, SETTLED_FILE), marker);
-  try {
-    enqueuePostResultHook({
-      receiptPath: join(dir, SETTLED_FILE),
-      category: `weekly-line-${run.week}`,
-      runStatus: no_point ? 'skipped' : 'completed',
-      verdict: no_point ? 'partial' : 'pass',
-      sourceHook: 'weekly-line',
-      isDiscoveryOutput: false,
-    });
-  } catch {
-    // Discovery hook runs strictly outside scoring and never alters weekly settlement.
-  }
   return marker;
 }
 
