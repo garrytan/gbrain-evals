@@ -1111,15 +1111,16 @@ describe('learn-scale keyless planted-bug --selftest and offline matrix integrat
 });
 
 /**
- * The changelog entry that links `registryEntry`: its changelog.d fragment, or every paragraph of CHANGELOG.md with that
- * link once a release has moved it there. Throws when neither holds one, so a renamed or lost entry can't skip its checks.
+ * The changelog text that links `registryEntry`: its changelog.d fragment, or, once a release has moved it into
+ * CHANGELOG.md, all of that release's notes, because nothing there marks where a fragment ended. Throws when neither
+ * has the link, so a renamed or lost entry can't skip its checks.
  */
 function changelogEntry(fragment: string, registryEntry: string, root = ROOT): string {
   const path = join(root, 'changelog.d', fragment);
   if (existsSync(path)) return readFileSync(path, 'utf8');
-  const released = readFileSync(join(root, 'CHANGELOG.md'), 'utf8').split(/\n\s*\n/).filter(p => p.includes(registryEntry));
+  const released = readFileSync(join(root, 'CHANGELOG.md'), 'utf8').split(/^(?=## \[)/m).filter(notes => notes.includes(registryEntry));
   if (!released.length) throw new Error(`no changelog entry links ${registryEntry} in changelog.d/${fragment} or CHANGELOG.md`);
-  return released.join('\n\n');
+  return released.join('');
 }
 
 function expectNoProgramSpend(text: string): void {
@@ -1144,9 +1145,9 @@ describe('learn-scale preregistration registry and public-repo hygiene', () => {
       const released = (extra: string) => writeFileSync(join(root, 'CHANGELOG.md'), `# Changelog\n\n## [0.10.294] - 2026-12-22\n\n- Another entry.\n\n- Added the plan ([entry](docs/benchmarks/${link})).${extra}\n\n## [0.10.293] - 2026-12-21\n\n- Older.\n`);
       released('');
       expect(read()).toContain('Added the plan');
-      expect(read()).not.toContain('Another entry');
+      expect(read()).not.toContain('Older.');
       expectNoProgramSpend(read());
-      for (const planted of [' The `program cap` is `$' + '900`.', '\n- Total spend of $' + '12.']) {
+      for (const planted of [' The `program cap` is `$' + '900`.', '\n- Total spend of $' + '12.', '\n\n- Total spend of $' + '12.', '\n\n  A later paragraph: `program cap`.', '\n\nA later paragraph: $' + '900.']) {
         released(planted);
         expect(() => expectNoProgramSpend(read())).toThrow();
       }
