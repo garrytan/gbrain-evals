@@ -56,6 +56,7 @@ import {
   SUPPORTED_JUDGES as LIVE_RECALL_SUPPORTED_JUDGES,
   SUPPORTED_MODELS as LIVE_RECALL_SUPPORTED_MODELS,
 } from '../../eval/runner/live-recall/task-judge.ts';
+import { SPECS as LIVE_RECALL_SPECS } from '../../eval/runner/live-recall/task-scorecard.ts';
 import { provider as cat40Provider, runAgentText } from '../../eval/runner/cat40/loop.ts';
 import { hasChatRoute, hasJudgeRoute, judgeKeyEnvFor } from '../../eval/runner/memory-qa/qa-v2.ts';
 
@@ -202,6 +203,15 @@ describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOT
     expect(panelFor('openai:gpt-6.3-astra', 'family', { panel: ACTIVE_PANEL, backupVoters: ACTIVE_BACKUP_PANEL }).map(m => m.model)).toContain(
       'anthropic:claude-opus-5-6',
     );
+    expect(() => panelFor('openai:gpt-6.3-astra', 'family', { panel: R192_PANEL, minFamilies: 2 })).toThrow(
+      /at least 3 distinct provider families/,
+    );
+    const customOpus56Panel = [
+      { model: 'gemini:gemini-4-neon', family: 'google' },
+      { model: 'openai:gpt-6.2-astra', family: 'openai' },
+      { model: 'anthropic:claude-opus-5-6', family: 'anthropic' },
+    ];
+    expect(panelFor('openai:gpt-6.2-astra', 'family', { panel: customOpus56Panel }).map(m => m.model)).toContain('xai:grok-4.7');
 
     // Frozen historical panels keep Opus 5.5
     expect(R160_PANEL.map(m => m.model)).toContain('anthropic:claude-opus-5-5');
@@ -240,6 +250,11 @@ describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOT
     expect(LIVE_RECALL_SUPPORTED_MODELS).toContain('claude-opus-5-5');
     expect(LIVE_RECALL_SUPPORTED_JUDGES).toContain('claude-opus-5-6');
     expect(LIVE_RECALL_SUPPORTED_JUDGES).toContain('claude-opus-5-5');
+    const specIds = LIVE_RECALL_SPECS.map(s => s.id);
+    expect(new Set(specIds).size).toBe(specIds.length);
+    const opus56Specs = LIVE_RECALL_SPECS.filter(s => s.model === 'claude-opus-5-6');
+    expect(opus56Specs.length).toBeGreaterThan(0);
+    expect(opus56Specs.every(s => s.id.endsWith('_opus56'))).toBe(true);
     await expect(runAgentText('gemini-4-neon', 's', 'u')).rejects.toThrow(/claude-opus-5-6/);
   });
 
