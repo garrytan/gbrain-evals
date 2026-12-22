@@ -3071,13 +3071,14 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       const theirQueue = enqueuePostResultHook({ receiptPath: theirs, category: 'cat-their-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp }).queue_file!;
       const asTheirs = (line: string) => line.includes('their-run-1') ? line.replace(`"scope":"${DEFAULT_SCOPE}"`, '"scope":"other-scope"') : line;
       writeFileSync(theirQueue, readFileSync(theirQueue, 'utf8').split('\n').map(asTheirs).join('\n'));
-      expect(runAdapterOnStudy({
-        studyPath: 'eval/reports/cat-their-scope/receipt.json',
+      expect(reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-their-scope/receipt.json'],
         coordinator: sharedCoord,
         repoRoot: tmp,
         scope: 'other-scope',
+        queueFile: theirQueue,
         allowOfflinePinFallback: true,
-      }).ok).toBe(true);
+      })).toMatchObject({ newly_reconciled: 1, failed: 0 });
       expect(runAdapterOnStudy({
         studyPath: 'eval/reports/cat-pin/receipt.json',
         coordinator: sharedCoord,

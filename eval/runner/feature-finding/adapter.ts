@@ -1430,27 +1430,16 @@ class HeldByOthers {
   private readonly digests = new Set<string>();
   private readonly runs = new Set<string>();
   private readonly paths = new Set<string>();
-  /** Digests of what this checkout's own state and queues give to this scope. */
-  private readonly ours = new Set<string>();
   private readonly realRoot: string;
 
   /** Reads the checkout's own state and queues, whichever files a caller works with, so a trial never hides an owner. */
   constructor(private readonly scope: string, private readonly repoRoot: string, claims: Iterable<ClaimRecord>, queueFiles: readonly string[] = []) {
     this.realRoot = realpathSync(repoRoot);
-    for (const c of claims) if (!this.isOurs(c)) this.hold(c);
-    for (const c of savedClaims(repoRoot)) {
-      if (this.isOurs(c)) this.ours.add(c.evidence_digest);
-      else this.hold(c);
-    }
-    const ownQueues = ownQueueFiles(repoRoot);
-    for (const queueFile of new Set([...ownQueues, ...queueFiles.map((f) => resolve(f))])) {
+    for (const c of [...claims, ...savedClaims(repoRoot)]) if (!this.isOurs(c)) this.hold(c);
+    for (const queueFile of new Set([...ownQueueFiles(repoRoot), ...queueFiles.map((f) => resolve(f))])) {
       for (const line of readQueueLines(queueFile)) {
         const entry = parseQueueLine(line);
-        if (!entry) continue;
-        if (this.isOurs(entry.envelope)) {
-          if (ownQueues.includes(queueFile)) this.ours.add(entry.envelope.evidence_digest);
-          continue;
-        }
+        if (!entry || this.isOurs(entry.envelope)) continue;
         if (queuedHere(entry, queueFile, repoRoot)) this.paths.add(resolve(this.realRoot, entry.study_rel_path));
         this.hold(entry.envelope);
       }
@@ -1481,8 +1470,9 @@ class HeldByOthers {
     return this.runs.size > 0 && (p.named_by_path || p.public_copy);
   }
 
-  /** A study of this repository, or null when they hold it or may hold it. */
+  /** A study of this repository, or null when they hold it or may hold it. Another scope gets its results only from the queue. */
   readStudy(studyPath: string): ParsedStudyArtifact | null {
+    if (this.scope !== DEFAULT_SCOPE) return null;
     if (this.holdsPath(resolve(this.repoRoot, studyPath))) return null;
     let parsed: ParsedStudyArtifact;
     try {
@@ -1493,8 +1483,6 @@ class HeldByOthers {
       throw err;
     }
     const files = parsed.safe_source_pointers.map((path) => join(this.realRoot, path));
-    // What nobody queued belongs to the default scope.
-    if (this.scope !== DEFAULT_SCOPE && !this.ours.has(parsed.evidence_digest)) return null;
     if (this.holdsResult(parsed) || this.mayHold(parsed) || files.some((path) => this.holdsPath(path))) return null;
     const sibling = siblingOf(files[0]!);
     if (sibling === null || !existsSync(sibling)) return parsed;

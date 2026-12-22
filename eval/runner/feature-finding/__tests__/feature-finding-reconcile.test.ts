@@ -9,6 +9,7 @@ import {
   DEFAULT_SCOPE,
   defaultAuthPolicy,
   discoverTerminalReceiptPaths,
+  parseRepoStudyArtifact,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
@@ -52,8 +53,8 @@ const receipt = (over: Json = {}): Json => {
   return { category: 'cat', run_status: 'completed', verdict: 'pass', errors: [], data: passing, n_total: rows?.length, n_scored: rows?.length, ...over };
 };
 const night = (over: Json = {}): Json => ({
-  schema: 'nightly-night/1', night: '2026-12-22', tier: 'nightly', ref: 'master', sha: '9da4261fde5d7480', version: '0.60.881.0', attempts: 1,
-  finished_at: '2026-12-22T09:25:48.578Z', exit: null, suites: [{ id: 'writers', items: 2, status: 'ran' }], ...over,
+  schema: 'nightly-night/1', night: '2026-12-20', tier: 'nightly', ref: 'master', sha: '1234567890abcdef', version: '1.0.0.0', attempts: 1,
+  finished_at: '2026-12-20T03:00:00.000Z', exit: null, suites: [{ id: 'writers', items: 2, status: 'ran' }], ...over,
 });
 const outcome = (item: string, over: Json = {}): Json => ({
   schema: 'nightly-outcome/1', suite: 'writers', item, reader: null, trial: 1, pass: true, score: null, stop: 'ok', harness: null, ...over,
@@ -118,8 +119,8 @@ describe('feature-finding reconcile', () => {
         ['every reader and trial passed', night({ suites: [{ id: 'writers', items: 1, k: 2, readers: ['r1', 'r2'], status: 'ran' }] }), ['r1', 'r2'].flatMap((reader) => [1, 2].map((trial) => outcome('1', { reader, trial }))), CLEAN],
         ['a suite with no rows', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }, { id: 'smokes', items: 7, status: 'ran' }] }), [outcome('1')], UNKNOWN],
         ['a row with no result', night(), [outcome('1'), outcome('2', { pass: undefined })], UNKNOWN],
-        ['rows of its own', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1', { night: '2026-12-22', sha: '9da4261fde5d7480', suite_digest: 'd1' })], CLEAN],
-        ['a row from another night', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { night: '2026-12-21' })], UNKNOWN],
+        ['rows of its own', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1', { night: '2026-12-20', sha: '1234567890abcdef', suite_digest: 'd1' })], CLEAN],
+        ['a row from another night', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { night: '2026-12-19' })], UNKNOWN],
         ['a row from another build', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { sha: '0000000000000000' })], UNKNOWN],
         ['a row from another version of the suite', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1', { suite_digest: 'd2' })], UNKNOWN],
         ['a row that names no version of the suite', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1')], UNKNOWN],
@@ -162,26 +163,26 @@ describe('feature-finding reconcile', () => {
 
   test('a queue and result copied from a nightly\'s machine reconcile only when taken over, and the night is neither clean nor cut short', () => {
     withRepo((tmp) => {
-      // The shape of the 2026-12-22 nightly: 219 rows, one harness error, results kept only as .gz, paths from a machine that is gone.
-      const suites = [{ id: 'writers', items: 100, status: 'ran' }, { id: 'smokes', items: 19, status: 'ran' }];
+      // An invented night: one harness error, results kept only as .gz, paths from a machine that is gone.
+      const suites = [{ id: 'writers', items: 6, status: 'ran' }, { id: 'smokes', items: 5, status: 'ran' }];
       const rows = [
-        ...Array.from({ length: 199 }, (_, i) => outcome(`w${i}`)),
-        outcome('w199', { pass: false, stop: 'harness_error', harness: { error: 'connection closed' } }),
-        ...Array.from({ length: 19 }, (_, i) => outcome(`s${i}`, { suite: 'smokes' })),
+        ...Array.from({ length: 11 }, (_, i) => outcome(`w${i}`)),
+        outcome('w11', { pass: false, stop: 'harness_error', harness: { error: 'connection closed' } }),
+        ...Array.from({ length: 5 }, (_, i) => outcome(`s${i}`, { suite: 'smokes' })),
       ];
       const manifest = JSON.stringify(night({ exit: 'NIGHTLY_HARNESS', suites }), null, 2) + '\n';
-      const copy = join(tmp, 'drive/2026-12-22/master');
+      const copy = join(tmp, 'drive/2026-12-20/master');
       const repo = join(tmp, 'repo');
       put(join(copy, 'night.json'), manifest);
       writeFileSync(join(copy, 'outcomes.jsonl.gz'), gzipSync(lines(rows)));
       const digest = sha(manifest);
       const line = JSON.stringify({
         envelope: {
-          contract_version: '1.0.0', suite: 'gbrain-evals', scope: DEFAULT_SCOPE, run_id: 'nightly-2026-12-22-nightly-master-9da4261f',
+          contract_version: '1.0.0', suite: 'gbrain-evals', scope: DEFAULT_SCOPE, run_id: 'nightly-2026-12-20-nightly-master-12345678',
           authoritative_revision: 'attempt-1', trigger_kind: 'early_stop', manifest_digest: digest, evidence_digest: sha(`${manifest}\n${lines(rows)}`),
-          verdict_digest: digest, producer_id: 'gbrain-evals-nightly', enqueued_at_utc: '2026-12-22T09:25:48Z', retention_expires_at_utc: '2999-12-29T09:25:48Z', is_discovery_output: false,
+          verdict_digest: digest, producer_id: 'gbrain-evals-nightly', enqueued_at_utc: '2026-12-20T03:00:00Z', retention_expires_at_utc: '2999-12-29T03:00:00Z', is_discovery_output: false,
         },
-        study_rel_path: 'vout/nights/2026-12-22/master/night.json', queued_by: 'nightly', enqueued_at_utc: '2026-12-22T09:25:48Z',
+        study_rel_path: 'vout/nights/2026-12-20/master/night.json', queued_by: 'nightly', enqueued_at_utc: '2026-12-20T03:00:00Z',
       });
       const withCheckout = JSON.stringify({ ...JSON.parse(line), checkout: '0123456789abcdef' });
       for (const [i, entry] of [line, withCheckout].entries()) {
@@ -198,9 +199,9 @@ describe('feature-finding reconcile', () => {
         const taken = reconcile(root, ...argv, '--take-over-queue');
         expect(taken).toMatchObject({ exit: 0, statuses: [UNKNOWN], out: { newly_reconciled: 1, queue_drained: 1 } });
         expect(taken.out.results[0].path).toBe('night.json');
-        expect(taken.out.results[0].why.join('\n')).toContain('missing_evidence: 1/219');
+        expect(taken.out.results[0].why.join('\n')).toContain('missing_evidence: 1/17');
         expect([...stateOf(root).claims.values()].map((c) => [c.run_id, c.evidence_digest, c.enqueued_at_utc])).toEqual([
-          ['nightly-2026-12-22-nightly-master-9da4261f', sha(`${manifest}\n${lines(rows)}`), '2026-12-22T09:25:48Z'],
+          ['nightly-2026-12-20-nightly-master-12345678', sha(`${manifest}\n${lines(rows)}`), '2026-12-20T03:00:00Z'],
         ]);
         expect(readFileSync(queueFile, 'utf8')).toBe('');
         expect(reconcile(root, ...argv, '--take-over-queue')).toMatchObject({ exit: 0, statuses: ['already_claimed'] });
@@ -212,7 +213,7 @@ describe('feature-finding reconcile', () => {
       }
       const direct = runAdapterOnStudy({ studyPath: 'night.json', repoRoot: copy, coordinator: new GBrainFeatureFindingCoordinator() });
       expect(direct.envelope!.trigger_kind).toBe('durable_completion');
-      expect(direct.record!.coverage).toMatchObject({ eligible_trials: 219, inspected_traces: 218, missing_evidence: 1, status: 'partial_unknown' });
+      expect(direct.record!.coverage).toMatchObject({ eligible_trials: 17, inspected_traces: 16, missing_evidence: 1, status: 'partial_unknown' });
     });
   });
 
@@ -1043,7 +1044,10 @@ describe('feature-finding reconcile', () => {
       const other = { studyPath: 'eval/reports/secret-name/receipt.json', coordinator, repoRoot: tmp, scope: 'other-scope' };
       process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
       try {
-        runAdapterOnStudy(other);
+        // Another scope gets a result only from its queue entry.
+        expect(runAdapterOnStudy(other).status).toBe('held_by_another_scope_or_suite');
+        put(queueOf(tmp), lines([entry]));
+        expect(reconcileNightlyMissingResults({ ...other, manifestPaths: [other.studyPath], queueFile: queueOf(tmp) }).newly_reconciled).toBe(1);
       } finally {
         delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
       }
@@ -1497,7 +1501,21 @@ test('probe', () => {
       coordinator.saveToFile(trial);
       expect(readFileSync(queueOf(tmp), 'utf8')).toBe(before);
       expect(command(tmp, 'analyze', '--study', study).text).toStartWith('held_by_another_scope_or_suite:');
-      // What nobody queued for it is not another scope's.
+      // A direct call never gives a result to another scope, also not one with the same rows as what was queued for it.
+      const twins = ['queued-study', 'twin-study'].map((id) => {
+        put(join(tmp, 'eval/reports', id, 'report.json'), { experiment_id: id });
+        put(join(tmp, 'eval/reports', id, 'records/results.jsonl'), lines([{ arm: 'gbrain', score: { success: false, output_leak: true }, run: { stop: 'submitted', tool_calls: [] } }]));
+        return parseRepoStudyArtifact(`eval/reports/${id}`, tmp);
+      });
+      expect(twins[0]!.evidence_digest).toBe(twins[1]!.evidence_digest);
+      const { run_id, authoritative_revision, evidence_digest, manifest_digest, verdict_digest } = twins[0]!;
+      const [first] = queued(queueOf(tmp));
+      put(queueOf(tmp), lines([first, { ...first, study_rel_path: 'eval/reports/queued-study', envelope: { ...first.envelope, run_id, authoritative_revision, evidence_digest, manifest_digest, verdict_digest } }]));
+      expect(reconcile(tmp, '--scope', 'other-scope').out).toMatchObject({ newly_reconciled: 2, queue_drained: 2 });
+      for (const id of ['queued-study', 'twin-study']) {
+        const direct = deliveries(() => runAdapterOnStudy({ studyPath: `eval/reports/${id}`, repoRoot: tmp, coordinator: stateOf(tmp), scope: 'other-scope' }));
+        expect([direct.out.status, direct.out.record, direct.sent]).toEqual(['held_by_another_scope_or_suite', undefined, []]);
+      }
       put(join(tmp, 'eval/reports/own/receipt.json'), failing({ run_id: 'run-own' }));
       const own = { studyPath: 'eval/reports/own/receipt.json', repoRoot: tmp, coordinator: new GBrainFeatureFindingCoordinator() };
       expect([runAdapterOnStudy({ ...own, scope: 'other-scope' }).status, runAdapterOnStudy(own).status]).toEqual(['held_by_another_scope_or_suite', 'committed']);
