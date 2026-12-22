@@ -3,7 +3,7 @@
  * repository attribution policy (responsible human/project attribution, no DOI minting,
  * no model authorship, matching MIT license and repository URL). Keyless.
  */
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import yaml from 'js-yaml';
@@ -164,11 +164,17 @@ describe('CITATION.cff conforms to CFF 1.2.0 and project attribution policy', ()
     expect(PKG.repository.url).toContain('garrytan/gbrain-evals');
   });
 
-  test('a short title, one keyword or an off-topic abstract passes, and a wrong license or author beside them does not', () => {
+  test('a short title or an off-topic abstract passes with a warning, and a wrong license or author beside them does not', () => {
     const plain = readFileSync(CFF_PATH, 'utf8').replace(/^title: .*$/m, 'title: Eval').replace(/external memory/gi, 'memory');
-    expect(() => validateCff(plain)).not.toThrow();
-    expect(() => validateCff(plain.replace(/^license: .*$/m, 'license: GPL-3.0-only'))).toThrow(/License mismatch/);
-    expect(() => validateCff(plain.replace('family-names: Tan', 'family-names: Nobody'))).toThrow(/Garry Tan/);
+    const printed = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      expect(() => validateCff(plain)).not.toThrow();
+      expect(printed.mock.calls.flat().join('\n')).toMatch(/title is 5 characters or shorter[\s\S]*abstract does not mention external memory/);
+      expect(() => validateCff(plain.replace(/^license: .*$/m, 'license: GPL-3.0-only'))).toThrow(/License mismatch/);
+      expect(() => validateCff(plain.replace('family-names: Tan', 'family-names: Nobody'))).toThrow(/Garry Tan/);
+    } finally {
+      printed.mockRestore();
+    }
   });
 
   test('validator rejects array roots, whitespace authors, model authors, and case-insensitive/nested DOIs', () => {
