@@ -115,10 +115,15 @@ anywhere else.
 A check should stop a change only for harm that can't be undone: lost data, a leaked secret or private detail, unplanned
 spending, a wrong published number, missing evidence, or code that doesn't work. A check that only warns is listed in
 [docs/warn-only-checks.json](docs/warn-only-checks.json), which says what it finds, why it warns, what still blocks and
+<<<<<<< HEAD
 how to switch it back. The checks read that file, so the entry is both the record and the switch. Today it holds a link
 to a missing heading, a long dash, an internal rule code and a reworded guide sentence. Tests check wording through
 [test/support/wording.ts](test/support/wording.ts), and check spending, private names and evidence with `expect()`, so
 those still fail.
+=======
+how to switch it back. The checks read that file, so the entry is both the record and the switch. Today it holds one: a
+link to a missing heading. A link to a missing file still fails.
+>>>>>>> origin/main
 
 ### Versions and the changelog
 
@@ -277,12 +282,15 @@ When a claim changes, keep the old result identifiable and explain the new evide
 
 ## Changelog
 
+<<<<<<< HEAD
 ### 2026-12-22: Dashes, rule codes and reworded guide sentences warn (GST-7173)
 
 "Test lanes and CI" lists them among the checks that only warn and names `test/support/wording.ts`, the helper tests use
 for wording. Before, each failed the test that found it. Spending figures, private names and evidence beside them still
 fail.
 
+=======
+>>>>>>> origin/main
 ### 2026-12-22: A link to a missing heading warns instead of failing CI (GST-7173)
 
 "Test lanes and CI" says when a check may stop a change and names
