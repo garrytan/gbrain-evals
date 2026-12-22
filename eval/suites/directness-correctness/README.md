@@ -158,7 +158,7 @@ Clean-room synthetic example of a minimal private opt-in pack:
   1. **Candidate discovery:** 4 title-only target pages whose title-phrase tokens have zero occurrences in body or chunks, surrounded by title-matching decoys across isolation classes.
   2. **Truncation resistance:** 310 recurring-title pages (`Weekly Platform Sync`) with tiered body term frequency placing target documents past unconstrained ranks 67, 244, and 287.
   3. **Isolation:** 5-dimension filter binding (source, present and absent type including the `reconcileTypeFilter` absent-type drop regression, date range, `visibility: private` and `readable_by` ACLs, `min_trust`) plus content-sanity quarantined, soft-deleted, archived-source, and private facts-fence held records.
-  4. **Answer correctness:** Unchanged [scorer.ts](scorer.ts) `scoreAnswer()` grades answer, date, section, and citation strictly from naturally retrieved candidates with an enforced zero-gold-injection choke point. Candidate recall and rank are reported strictly separately from final answer quality in both JSON and Markdown.
+  4. **Answer correctness:** Unchanged [scorer.ts](scorer.ts) `scoreAnswer()` grades answer, date, section, and citation strictly from naturally retrieved candidates with an enforced zero-gold-injection choke point. The answer is the first line of page text in the top result: gbrain's own leading `[observed DATE]` line is skipped. Candidate recall and rank are reported strictly separately from final answer quality in both JSON and Markdown.
 
 ```bash
 # Run the 7-check planted-bug keyword-control self-test
@@ -185,6 +185,10 @@ bun eval/suites/directness-correctness/cli.ts \
 - **Nightly keyless check:** Registered in [eval/runner/nightly/select-devset.ts](../../runner/nightly/select-devset.ts) and [eval/runner/nightly/run.ts](../../runner/nightly/run.ts) (`TIERS.nightly`) as `directness-correctness`, running `--selftest` and `--mode release-check --install-path fresh` against the nightly `gbrain` overlay under strict `keylessEnv` isolation.
 
 ## Changelog
+
+### 2026-12-22: Keyword control skips gbrain's date line when it builds an answer (GST-6987)
+
+Since 0.60.872.0 gbrain puts a line such as `[observed 2026-06-12]` first in each search result by default. The keyword control's answer builder copied that line instead of the fact below it, so all 11 answer checks failed on gbrain 0.60.879.0 while every search and leak check passed. `composeAnswerFromRetrievedHits` in [keyword-control.ts](keyword-control.ts) now skips that one line, only when it opens the result. The scorer, expected facts, questions and search checks are unchanged.
 
 ### 2026-12-18: Add separated clean-room synthetic keyword and title-prefix candidate-selection control (GST-6987)
 

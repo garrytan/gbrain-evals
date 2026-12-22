@@ -172,6 +172,53 @@ For an intentional dataset revision, choose a new corpus version, update the gen
 
 Save a worthwhile run under a dated path in `docs/benchmarks/`, including its raw results, settings and code identities. Default files under `eval/reports/` may be overwritten by the next run. The [artifact manifest](../docs/receipts-manifest.json) and its tests check selected saved results; they do not validate every documentation claim.
 
+## Finished results are queued for feature finding
+
+Feature finding is meant to turn failures in finished evals into product findings. It is not in regular use: one nightly has queued a result by itself, but nothing has been turned into a finding automatically. Do not schedule `nightly-reconcile` or `weekly-synthesis` yet, and read their output as unreviewed.
+
+When a runner saves a receipt, a nightly `night.json` or a weekly `settled.json`, a hook adds one line to `eval/reports/.feature-finding/pending-queue.jsonl`. The line holds the result's path, checkout, run identity, hashes and time, never its contents. The hook runs after the result is saved, changes no receipt, verdict, score or exit code, and skips the entry instead of waiting when another process holds the queue or the queue path is a link, pipe or directory. Without a queue folder of its own, it ignores receipts saved outside `eval/reports/` and `docs/benchmarks/`.
+
+| Setting | Effect |
+|---|---|
+| `EVAL_FEATURE_FINDING_DISABLED=1` | Turns the hook off. Nothing is written. Tests set it |
+| `EVAL_FEATURE_FINDING_QUEUE_DIR=<dir>` | Moves the queue. `nightly-reconcile` reads the same setting |
+
+Run the commands by hand from the repository root:
+
+```sh
+bun eval/runner/feature-finding/cli.ts inventory
+bun eval/runner/feature-finding/cli.ts analyze --study <receipt or study folder>
+bun eval/runner/feature-finding/cli.ts nightly-reconcile
+bun eval/runner/feature-finding/cli.ts weekly-synthesis
+```
+
+`inventory` prints the committed studies. `analyze` reads one result. `nightly-reconcile` reads the queue and every result under `eval/reports/`, then removes the entries it handled. `weekly-synthesis` prints findings that more than one eval suite supports. None of the four edits a result.
+
+### What reconcile records
+
+- **Clean** needs proof: the result says it passed, lists no errors or findings of its own, has all its rows, and every row says it passed. When it compares gbrain with other systems, only gbrain's rows have to pass. A night's rows must come from the same night, build and suite version, and a row that doesn't name the suite version its night ran isn't proof. Anything else without a finding is recorded as unknown, and `why` in the output says what was missing.
+- **A rewritten result** is reported once as a conflict. Reconcile analyzes a queued result only from a file with exactly the bytes that were queued, so it also finds one that moved within the folder it reads. A result that names its own run keeps that name whatever its queue entry says.
+- **A missing result** stays queued and fails the run until its entry expires after 7 days, then is recorded as a gap. So is an attempt first found after a later attempt of the same run was recorded. An older version of the same result, copied without the newer one, is analyzed on its own and doesn't replace it.
+- **What it could not read** is listed under `not_scanned`: links, hidden folders, unfinished nights, nights run with `--fake`, unreadable folders and study folders that need `analyze`.
+- **Who may read a finding** comes from the result's `audience_scopes`. Without one, findings go to `eval-maintainers` only. Findings from a published benchmark also go to `gbrain-evals-leads`: its files must be in `docs/benchmarks/`, all committed as they are on disk, with no redacted public copy beside the receipt. An audience it doesn't know gets nothing, and neither does an unqueued result from any other folder. Before anything is delivered or printed, every finding on file is narrowed to who may read its source now. If the source can't be read, only `eval-maintainers` can keep it.
+- **Another scope's or suite's results** are left alone. A queue entry for another suite is listed as `skipped:queued_for_another_suite`, and one for another scope is only counted. A run handled for another scope stays there even if its file is rewritten.
+- **A cause nobody measured** is worded as a guess.
+
+### State files, trials and copied queues
+
+`analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. A second run that starts while one is still going waits up to 5 seconds, then gives up with `state_lock_timeout` and changes nothing, however long the first one takes. A killed run frees the lock at once.
+
+For a trial, pass `--state-file <file>.json` in a folder of its own: `nightly-reconcile` then reads a queue in that folder and leaves the hook's queue alone, unless you also pass `--queue-file`. A state file must end in `.json`, and a queue file is always named `pending-queue.jsonl`.
+
+Reconcile leaves entries from another checkout or machine queued and lists them as `skipped:queued_by_another_checkout`. The same happens to your own entries after you move or rename the checkout. `--take-over-queue` handles them too, for results in the folder it reads: add `--reports-dir docs/benchmarks` for published ones. Until an entry is handled, the result file it belongs to is reported as `skipped:waiting_for_its_queue_entry` and not analyzed. To read a night copied from its machine, work on a copy of its queue file, because reconcile removes the lines it handles:
+
+```sh
+bun eval/runner/feature-finding/cli.ts nightly-reconcile --take-over-queue \
+  --reports-dir <folder holding night.json> --queue-file <copy>/pending-queue.jsonl --state-file <copy>/state.json
+```
+
+If a process dies while writing to the queue, the next `nightly-reconcile` reports `error:corrupt_queue_entry`, exits 1 and moves the damaged line to `damaged-queue.jsonl` beside the queue. Later runs no longer fail on it and keep printing how many damaged lines are on file.
+
 ## Sealed confirmation set
 
 The [sealed confirmation set](../docs/benchmarks/2026-09-29-sealed-confirmation-protocol.md) is private. `bun eval/runner/sealed-confirmation.ts validate|run|answer` never read labels; `score` and `solvability` take the private labels path, refuse a file that does not match the commitment in `eval/data/sealed-confirmation-v1/manifest.json`, and append to the access log first. Do not run it for development: every run is a release decision and needs a committed preregistration. The unit tests use a small fixture built in code. The [v2 set](../docs/benchmarks/2026-10-01-sealed-confirmation-v2-protocol.md) uses the same runner with `--manifest eval/data/sealed-confirmation-v2/manifest.json`.

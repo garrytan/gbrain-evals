@@ -24,7 +24,7 @@ import { assertNoSealedIds } from './sealed-guard.ts';
 
 export const SCORECARD_SCHEMA = 'sota-scorecard/1';
 export const MARGIN = 3.5;
-export const READERS = ['claude-opus-5-5', 'gemini-4-neon', 'particle-1'] as const;
+export const READERS = ['claude-opus-5-6', 'gemini-4-neon', 'particle-1'] as const;
 export const RS1_FROZEN_READERS = ['claude-opus-5-5', 'gpt-6.1-sol', 'particle-1'] as const;
 const REPO = resolve(import.meta.dir, '../../..');
 

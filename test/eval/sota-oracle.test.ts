@@ -37,7 +37,7 @@ function stubFetch(cutQuestion: string) {
     const first = body.messages[0]!.content;
     const prompt = typeof first === 'string' ? first : first.map(p => p.text).join('');
     const json = (x: unknown) => new Response(JSON.stringify(x), { status: 200, headers: { 'content-type': 'application/json' } });
-    if (url.includes('anthropic')) return json({ id: 'msg', type: 'message', role: 'assistant', model: 'claude-opus-5-5', content: [{ type: 'text', text: 'yes' }], stop_reason: 'end_turn', usage: { input_tokens: 50, output_tokens: 1 } });
+    if (url.includes('anthropic')) return json({ id: 'msg', type: 'message', role: 'assistant', model: 'claude-opus-5-6', content: [{ type: 'text', text: 'yes' }], stop_reason: 'end_turn', usage: { input_tokens: 50, output_tokens: 1 } });
     if (!prompt.startsWith(READER)) throw new Error(`unexpected call to ${url}`);
     prompts.push(prompt);
     const cut = prompt.includes(`Question: ${cutQuestion}\n`);
@@ -71,7 +71,7 @@ describe('the oracle reader', () => {
         const hit = cache.lookup(spec, q.id, sha256(expected));
         expect(hit.status).toBe('hit');
         const row = (hit as { row: { finish_reason: string; pass: boolean | null; score: number | null; judge: string; max_tokens: number } }).row;
-        expect(row).toMatchObject({ judge: 'anthropic:claude-opus-5-5', max_tokens: 1024 });
+        expect(row).toMatchObject({ judge: 'anthropic:claude-opus-5-6', max_tokens: 1024 });
         expect(row).toMatchObject(q.id === cutQ.id ? { finish_reason: 'max_tokens', pass: null, score: null } : { finish_reason: 'stop', pass: true, score: 1 });
       }
       const calls = stub.prompts.length;
@@ -104,7 +104,7 @@ describe('the oracle work directory', () => {
 describe('oracle specs', () => {
   test('judges with the nightly\'s QA judge for the reader\'s family: GPT-6.3 Astra grades Claude and particle-1 answers, Opus grades GPT answers', () => {
     const readers = ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', 'gemini:gemini-4-neon', 'particle:particle-1'];
-    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.3-astra', 'anthropic:claude-opus-5-5', 'openai:gpt-6.3-astra', 'openai:gpt-6.3-astra']);
+    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.3-astra', 'anthropic:claude-opus-5-6', 'openai:gpt-6.3-astra', 'openai:gpt-6.3-astra']);
     expect(readers.map(oracleJudge)).toEqual(readers.map(judgeFor));
   });
 
@@ -121,12 +121,12 @@ describe('oracle specs', () => {
 
   test('Opus and OpenAI take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, gemini-4-neon its 32,768-token floor, and the pool is the nightly suites\' items', () => {
     expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: 'openai:gpt-6.3-astra', system: 'oracle' });
-    expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5', system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
-    expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-5' });
+    expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-6', system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
+    expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-6' });
     expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 32_768, judge: 'openai:gpt-6.3-astra' });
     expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.3-astra' });
     expect(ORACLE_READERS).toEqual([...FRONTIER_READERS, 'particle:particle-1']);
-    expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon', 'particle:particle-1']);
+    expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon', 'particle:particle-1']);
     expect(EXPORT_READER).toBe('openai:gpt-6.1-sol');
     expect([poolItems('beam-1m').length, poolItems('lme-s').length]).toEqual([126, 50]);
   });

@@ -74,7 +74,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'fs';
 import shardWeights from './brainbench-shard-weights.json' with { type: 'json' };
 import { basename, join } from 'path';
-import { loadReceipt, receiptPath, type Receipt } from './receipt.ts';
+import { enqueuePostResultHook, loadReceipt, receiptPath, type Receipt } from './receipt.ts';
 import { REGISTRY, registryEntry, tiersFor, type CategoryEntry, type GateStatus, type PromotionRules, type RegistryTier, type TierSelection } from '../registry.ts';
 import { PaidArmRefusal, requirePaidArm } from './paid-arm.ts';
 import { budgetOptionsFrom } from './budget-ledger.ts';
@@ -149,6 +149,9 @@ interface CategoryRun {
   status: 'pass' | 'fail' | 'skipped' | 'reported';
   statusSource: 'receipt' | 'no-receipt' | 'timeout' | 'spawn-error';
   statusNote?: string;
+  receiptFile?: string;
+  receiptValid?: boolean;
+  receiptCategory?: string;
   output: string;
   exitCode: number;
   elapsedMs: number;
@@ -368,10 +371,20 @@ function runCatSubprocess(cat: DispatchedCategory): Promise<CategoryRun> {
       clearTimeout(timer);
       const elapsedMs = Date.now() - started;
       const exitCode = code ?? -1;
-      const derived = deriveStatus(loadFreshReceipt(receiptFile, started), cat.promotion ?? cat.gate);
+      const loaded = loadFreshReceipt(receiptFile, started);
+      const derived = deriveStatus(loaded, cat.promotion ?? cat.gate);
       // eslint-disable-next-line no-console
       console.log(`  [done ] Cat ${cat.id}: ${derived.status.toUpperCase()} [${derived.statusSource}] (${Math.round(elapsedMs / 1000)}s) ${derived.statusNote}`);
-      resolve({ ...base, ...derived, output, exitCode, elapsedMs });
+      resolve({
+        ...base,
+        ...derived,
+        receiptFile,
+        receiptValid: loaded.kind === 'ok',
+        receiptCategory: loaded.kind === 'ok' ? loaded.receipt.category : undefined,
+        output,
+        exitCode,
+        elapsedMs,
+      });
     });
 
     child.on('error', err => {
@@ -533,6 +546,25 @@ export function paidGuard(argv: readonly string[], dispatch: readonly Dispatched
   return { BRAINBENCH_BUDGET_RUN_ID: budgetRunId, BRAINBENCH_BUDGET_LEDGER: ledgerPath };
 }
 
+/** Queues each run's receipt for feature finding. One failed entry never drops the ones after it. */
+export function enqueueRunResults(runs: readonly CategoryRun[]): void {
+  for (const r of runs) {
+    if (r.statusSource !== 'receipt' || !r.receiptValid || !r.receiptFile) continue;
+    try {
+      enqueuePostResultHook({
+        receiptPath: r.receiptFile,
+        category: r.receiptCategory ?? r.id,
+        runStatus: r.status === 'skipped' ? 'skipped' : 'completed',
+        verdict: r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'fail' : 'partial',
+        sourceHook: 'all',
+        isDiscoveryOutput: false,
+      });
+    } catch {
+      // Discovery hook runs strictly outside scoring and never alters exit codes or receipts.
+    }
+  }
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const started = Date.now();
@@ -560,6 +592,7 @@ async function main() {
   if (!existsSync(reportDir)) mkdirSync(reportDir, { recursive: true });
   const reportPath = join(reportDir, `${new Date().toISOString().slice(0, 10)}-brainbench.md`);
   writeFileSync(reportPath, buildReport(tier, runs, notRun));
+  enqueueRunResults(runs);
 
   const skippedRuns = runs.filter(r => r.status === 'skipped');
   // eslint-disable-next-line no-console

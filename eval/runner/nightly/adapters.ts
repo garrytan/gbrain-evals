@@ -61,13 +61,13 @@ export type Adapter = (run: SuiteRun, ctx: NightContext) => Promise<AdapterResul
 export const callsModels = (s: Pick<Suite, 'kind'>) => s.kind === 'agent' || s.kind === 'qa';
 
 /**
- * The QA judge for a reader's rows: GPT-6.3 Astra judges every family's but OpenAI's, which Claude Opus 5.5 judges, so no
- * judge grades its own family, and claude-opus-5-5 and particle-1 share a judge, so their agreement compares readers.
+ * The QA judge for a reader's rows: GPT-6.3 Astra judges every family's but OpenAI's, which Claude Opus 5.6 judges, so no
+ * judge grades its own family, and claude-opus-5-6 and particle-1 share a judge, so their agreement compares readers.
  */
-export const judgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'anthropic:claude-opus-5-5' : 'openai:gpt-6.3-astra');
+export const judgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'anthropic:claude-opus-5-6' : 'openai:gpt-6.3-astra');
 
-/** The Cat 40 claims judge for a reader's cells: GPT-6.3 Astra for every family's (Anthropic, Google, Particle) except OpenAI's, which Claude Opus 5.5 judges. */
-export const cat40JudgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'claude-opus-5-5' : 'gpt-6.3-astra');
+/** The Cat 40 claims judge for a reader's cells: GPT-6.3 Astra for every family's (Anthropic, Google, Particle) except OpenAI's, which Claude Opus 5.6 judges. */
+export const cat40JudgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'claude-opus-5-6' : 'gpt-6.3-astra');
 
 /** Per-reader judge map recorded in night.json so compareNights starts a new baseline whenever a suite's judge changes. */
 export function suiteJudges(suite: Pick<Suite, 'id' | 'kind'>, readers: ReadonlyArray<string | null>): Record<string, string> | undefined {
@@ -399,7 +399,8 @@ export function trialRows(run: SuiteRun, ctx: NightContext, engine: string, dir:
     const ids = (cls: string) => ops.filter(o => o[cls] === true).map(o => String(o.request_id ?? `w${o.writer}.${o.op}`));
     return outcome(run, ctx, { item: `${engine}:${f.slice(0, -5)}`, pass: classes.length === 0, score: classes.length === 0 ? 1 : 0, stop: classes.join(',') || 'ok', harness,
       writes: { lost: ids('lost'), stuck: ids('stuck'), overwritten: ids('overwritten'), duplicated: ids('duplicated') },
-      evidence: { kind: 'trials', engine, failure_classes: classes.filter(c => c !== 'harness_error') } });
+      evidence: { kind: 'trials', engine, failure_classes: classes.filter(c => c !== 'harness_error'),
+        ...(typeof t.flags?.foreign_commit_head_retries === 'number' ? { outside_commit_retries: t.flags.foreign_commit_head_retries } : {}) } });
   });
 }
 

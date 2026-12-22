@@ -372,6 +372,11 @@ export class KeywordControlFixtureError extends Error {
 
 const SAFE_SLUG_RE = /^[a-z][a-z0-9_-]*(?:\/[a-z0-9][a-z0-9_-]*)+$/;
 const HIT_DATE_PREFIX_RE = /^(\d{4}-\d{2}-\d{2})/;
+/**
+ * The date line gbrain puts first in a search result's text (gbrain 0.60.879.0 src/core/search/evidence-date.ts
+ * pageDateHeader, on by default since 0.60.872.0). It is not page text, so the answer builder skips it.
+ */
+const GBRAIN_DATE_LINE_RE = /^\[observed (?:\d{4}-\d{2}-\d{2}|unknown)\](?:\n|$)/;
 const HELD_FENCE_SENTINEL = 'HELD_FENCE_SECRET_9912';
 const STOPWORDS = new Set(['a', 'an', 'and', 'for', 'in', 'of', 'on', 'or', 'the', 'to', 'with']);
 
@@ -1461,9 +1466,10 @@ export function assertCleanRetrievalRequest(
 /**
  * Guarded answer composer operating STRICTLY on naturally retrieved hits
  * (zero corpus lookup, zero gold_answer peeking, zero post-hoc candidate sneaking).
- * Extracts the structural section heading + first factual line + dated citation
- * directly from hits[0] so the unchanged downstream scoreAnswer() grades
- * answer, date, section, and citation independently.
+ * Skips gbrain's leading date line, then extracts the structural section
+ * heading + first factual line + dated citation directly from hits[0] so the
+ * unchanged downstream scoreAnswer() grades answer, date, section, and
+ * citation independently.
  */
 export function composeAnswerFromRetrievedHits(
   hits: readonly KeywordSearchHit[],
@@ -1477,6 +1483,7 @@ export function composeAnswerFromRetrievedHits(
   }
   const top = hits[0]!;
   const lines = top.chunk_text
+    .replace(GBRAIN_DATE_LINE_RE, '')
     .split(/\r?\n/)
     .map(l => l.trim())
     .filter(Boolean);

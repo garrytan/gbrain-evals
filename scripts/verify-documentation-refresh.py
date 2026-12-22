@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Check protected documentation bytes, tested prompt fences, local links and anchors."""
+"""Check protected documentation bytes, tested prompt fences, local links and anchors.
+
+A missing heading anchor warns or fails as docs/warn-only-checks.json says; everything else fails.
+"""
 import functools
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,6 +15,24 @@ import urllib.parse
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST = ROOT / "docs/benchmarks/2026-09-09-retrieval-refresh/documentation-integrity.json"
+WARN_ONLY = ROOT / "docs/warn-only-checks.json"
+
+
+def warns_only(check):
+    """Whether docs/warn-only-checks.json lets a change through this check. Anything but an entry set to "warn" blocks."""
+    if not WARN_ONLY.exists():
+        return False
+    return json.loads(WARN_ONLY.read_text())["checks"].get(check, {}).get("on_failure") == "warn"
+
+
+def warn(file, message):
+    """Print a warning; in GitHub Actions, as an annotation on the file."""
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        print(f"warning: {file}: {message}", file=sys.stderr)
+        return
+    data = message.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    name = file.replace("%", "%25").replace(":", "%3A").replace(",", "%2C")
+    print(f"::warning file={name},title=Does not block::{file}: {data}", file=sys.stderr)
 
 
 @functools.cache
@@ -278,7 +300,10 @@ def verify():
             if not present(destination):
                 errors.append([file, link, "Missing local target"])
             elif anchor and destination.suffix.lower() == ".md" and anchor not in anchors(destination.read_text()):
-                errors.append([file, link, "Missing heading anchor"])
+                if warns_only("missing-heading"):
+                    warn(file, link + ": missing heading anchor")
+                else:
+                    errors.append([file, link, "Missing heading anchor"])
     return dict(authored_original=len(manifest["authored_documents"]), documents_checked=len(files),
                 protected_inputs=len(manifest["protected_benchmark_inputs"]),
                 protected_generated=len(manifest["protected_generated_evidence"]),

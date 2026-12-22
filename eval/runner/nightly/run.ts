@@ -68,12 +68,13 @@ import { closeOwnedNightRun, NIGHTLY_RUNNER_PREFIX, NightlyCapStop, openNightRun
 import { appendOutcome, outcomeKey, qualifiedModel, readOutcomes, resumable, type Outcome } from './outcome.ts';
 import { findPreviousMatrixNight, findPreviousNight, writeReport, type NightManifest, type StableLeg, type StableResolution, type SuiteStatus } from './report.ts';
 import { OLD_RELEASE } from './smokes/upgrade-from-old.ts';
+import { enqueuePostResultHook } from '../receipt.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 export const EXIT = { NIGHTLY_CAP_STOP: 3, NIGHTLY_VM_LOST: 4, NIGHTLY_HARNESS: 5 } as const;
 /** Retries of one night (resumes after the first invocation). */
 export const MAX_RETRIES = 2;
-const FRONTIER = ['claude-opus-5-5', 'gemini-4-neon'];
+const FRONTIER = ['claude-opus-5-6', 'gemini-4-neon'];
 
 export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | null; k: number | null }> = {
   nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'directness-correctness'], readers: ['gemini-4-neon'], k: null },
@@ -344,6 +345,18 @@ export async function main(argv: readonly string[]): Promise<number> {
       };
       writeFileSync(join(dir, 'night.json'), JSON.stringify(manifest, null, 2) + '\n');
       writeReport({ dir });
+      try {
+        enqueuePostResultHook({
+          receiptPath: join(dir, 'night.json'),
+          category: `nightly-${a.tier}-${a.ref}`,
+          runStatus: 'skipped',
+          verdict: 'partial',
+          sourceHook: 'nightly',
+          isDiscoveryOutput: false,
+        });
+      } catch {
+        // Discovery hook runs strictly outside scoring and never alters nightly exit codes.
+      }
       console.log(JSON.stringify({ night: dir, sha, exit: null, flags: 0, stable_leg: leg, report: join(dir, 'report.md') }));
       return 0;
     }
@@ -447,6 +460,18 @@ export async function main(argv: readonly string[]): Promise<number> {
     const stableLeg: StableLeg | null = !stableDir || (stableNight && !stableNight.stable_leg) ? null
       : stableNight?.stable_leg ?? { skipped: true, reason: 'no stable night ran before master tonight', stable_version: null, newer_releases: [] };
     const summary = writeReport({ dir, previous: previousDir, stable: stableLeg ? null : stableDir, lastWeek: stableLeg ? findPreviousMatrixNight(outRoot, a.night) : null, stableLeg, gbrainClone: a.clone });
+    try {
+      enqueuePostResultHook({
+        receiptPath: join(dir, 'night.json'),
+        category: `nightly-${a.tier}-${a.ref}`,
+        runStatus: exit ? 'error' : 'completed',
+        verdict: exit ? 'partial' : 'pass',
+        sourceHook: 'nightly',
+        isDiscoveryOutput: false,
+      });
+    } catch {
+      // Discovery hook runs strictly outside scoring and never alters nightly exit codes.
+    }
     console.log(JSON.stringify({ night: dir, sha, exit, flags: (summary.flags as unknown[]).length, report: join(dir, 'report.md') }));
     if (!exit) return 0;
     const what = exit === 'NIGHTLY_VM_LOST' ? `stopped by ${signalled}; running suites were killed`

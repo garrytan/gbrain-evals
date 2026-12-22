@@ -21,6 +21,7 @@ export const REASONING_MIN_OUTPUT_TOKENS = 20_480;
 export const GEMINI_NEON_MIN_OUTPUT_TOKENS = 32_768;
 
 export type FrontierReasoningModelId =
+  | 'claude-opus-5-6'
   | 'claude-opus-5-5'
   | 'gemini-4-neon'
   | 'gemini-4-carbon'
@@ -47,6 +48,16 @@ export interface ReasoningLoopDefaults {
 }
 
 export const FRONTIER_REASONING_DEFAULTS: Readonly<Record<FrontierReasoningModelId, ReasoningLoopDefaults>> = {
+  'claude-opus-5-6': {
+    model: 'claude-opus-5-6',
+    timeout_ms: 300_000,
+    min_timeout_ms: REASONING_TIMEOUT_FLOOR_MS,
+    max_output_tokens: 24_576,
+    min_output_tokens: REASONING_MIN_OUTPUT_TOKENS,
+    max_output_tokens_ceiling: 64_000,
+    thinking_budget: 16_384,
+    thinking_budget_ceiling: 48_000,
+  },
   'claude-opus-5-5': {
     model: 'claude-opus-5-5',
     timeout_ms: 300_000,
@@ -251,9 +262,9 @@ export function defaultReasoningLoopConfig(model: string): ReasoningLoopConfig |
   };
 }
 
-/** Current-generation ids, without provider prefix or dated snapshot suffix (checked 2026-11-21). */
+/** Current-generation ids, without provider prefix or dated snapshot suffix (checked 2026-12-22). */
 export const CURRENT_GENERATION: readonly string[] = [
-  'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
+  'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
   'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-luna',
   'gemini-4-neon', 'particle-1',
 ];

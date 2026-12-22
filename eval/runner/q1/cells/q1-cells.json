@@ -9664,7 +9664,7 @@
           "budget": null,
           "questions": null,
           "readers": [
-            "anthropic:claude-opus-5-5",
+            "anthropic:claude-opus-5-6",
             "gemini:gemini-4-neon"
           ],
           "reader_replicates": {},
@@ -9680,7 +9680,7 @@
               "max_tokens": 8000
             },
             "judge_by_reader": {
-              "anthropic:claude-opus-5-5": "openai:gpt-6.3-astra",
+              "anthropic:claude-opus-5-6": "openai:gpt-6.3-astra",
               "gemini:gemini-4-neon": "openai:gpt-6.3-astra"
             }
           },
@@ -9702,7 +9702,7 @@
           "reader_replicates": {},
           "frontier": {
             "judges": [
-              "anthropic:claude-opus-5-5"
+              "anthropic:claude-opus-5-6"
             ],
             "readers": null,
             "sample": null,
@@ -9712,7 +9712,7 @@
               "max_tokens": 8000
             },
             "judge_by_reader": {
-              "particle:particle-1": "anthropic:claude-opus-5-5"
+              "particle:particle-1": "anthropic:claude-opus-5-6"
             }
           },
           "judge_repeats": null,
@@ -9837,7 +9837,7 @@
           "budget": null,
           "questions": null,
           "readers": [
-            "anthropic:claude-opus-5-5",
+            "anthropic:claude-opus-5-6",
             "gemini:gemini-4-neon"
           ],
           "reader_replicates": {},
@@ -9853,7 +9853,7 @@
               "max_tokens": 8000
             },
             "judge_by_reader": {
-              "anthropic:claude-opus-5-5": "openai:gpt-6.3-astra",
+              "anthropic:claude-opus-5-6": "openai:gpt-6.3-astra",
               "gemini:gemini-4-neon": "openai:gpt-6.3-astra"
             }
           },
@@ -9875,7 +9875,7 @@
           "reader_replicates": {},
           "frontier": {
             "judges": [
-              "anthropic:claude-opus-5-5"
+              "anthropic:claude-opus-5-6"
             ],
             "readers": null,
             "sample": null,
@@ -9885,7 +9885,7 @@
               "max_tokens": 8000
             },
             "judge_by_reader": {
-              "particle:particle-1": "anthropic:claude-opus-5-5"
+              "particle:particle-1": "anthropic:claude-opus-5-6"
             }
           },
           "judge_repeats": null,
@@ -10006,7 +10006,7 @@
           "budget": null,
           "questions": null,
           "readers": [
-            "anthropic:claude-opus-5-5"
+            "anthropic:claude-opus-5-6"
           ],
           "reader_replicates": {},
           "frontier": {
@@ -10022,7 +10022,7 @@
             }
           },
           "judge_repeats": null,
-          "label": "file agent, uncapped grep, 40 turns (anthropic:claude-opus-5-5)"
+          "label": "file agent, uncapped grep, 40 turns (anthropic:claude-opus-5-6)"
         },
         {
           "id": "whole-agent-neon",
@@ -10149,7 +10149,7 @@
           "budget": null,
           "questions": null,
           "readers": [
-            "anthropic:claude-opus-5-5"
+            "anthropic:claude-opus-5-6"
           ],
           "reader_replicates": {},
           "frontier": {
@@ -10165,7 +10165,7 @@
             }
           },
           "judge_repeats": null,
-          "label": "whole history (anthropic:claude-opus-5-5)"
+          "label": "whole history (anthropic:claude-opus-5-6)"
         },
         {
           "id": "whole-full-context-neon",
@@ -10197,10 +10197,10 @@
         }
       ],
       "estimate": {
-        "usd": 68.9,
+        "usd": 68.58,
         "lines": {
           "frontier_judges": 0.2,
-          "full_context": 68.7
+          "full_context": 68.38
         }
       }
     }

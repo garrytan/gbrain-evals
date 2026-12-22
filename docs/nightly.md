@@ -68,7 +68,7 @@ the commit the night started on, even if the tag has moved since.
 
 ## Readers and k
 
-A reader is the model that answers or acts in a suite. The matrix and smoke tiers read with `claude-opus-5-5` and
+A reader is the model that answers or acts in a suite. The matrix and smoke tiers read with `claude-opus-5-6` and
 `gemini-4-neon`, the nightly tier defaults to `gemini-4-neon` when a paid suite is selected, and keyless suites have no
 reader. The dev set file still names `claude-opus-5-5` and `gpt-6.1-sol`, the readers its items were selected from,
 and a run with no tier readers (a bisect without `--reader`) falls back to them.
@@ -77,10 +77,10 @@ k is the number of trials per item. Agent suites run each item 3 times; QA suite
 smokes and `directness-correctness` run once, and the smoke tier runs everything once. One exception: Cat 40 world M's stable leg runs each item
 once (`stable_trials` in its suite config) while master keeps 3, so master and stable are compared at pass^1 over all
 trials and no strong flip is filed between them. The QA suites are judged across model families, so no judge
-grades its own family: GPT-6.3 Astra judges every family's answers except OpenAI's, which Claude Opus 5.5 judges (so
-Google never judges `gemini-4-neon`). Thus `claude-opus-5-5`, `gemini-4-neon` and `particle-1` share a cross-family
+grades its own family: GPT-6.3 Astra judges every family's answers except OpenAI's, which Claude Opus 5.6 judges (so
+Google never judges `gemini-4-neon`). Thus `claude-opus-5-6`, `gemini-4-neon` and `particle-1` share a cross-family
 judge. Cat 40 world M follows the same rule with one cells run per reader: `gpt-6.3-astra` grades the claims of Claude's,
-Gemini's and `particle-1`'s rows, and Claude Opus 5.5 grades OpenAI rows, so no family judges itself. QA judgments and
+Gemini's and `particle-1`'s rows, and Claude Opus 5.6 grades OpenAI rows, so no family judges itself. QA judgments and
 provider calls are cached by content, so a resumed night repeats none of them.
 
 The QA reader may write up to 8,192 output tokens per answer. The limit is `qa_max_tokens` in each QA suite's config,
@@ -112,6 +112,14 @@ Each night writes `report.md`, `summary.json` and `outcomes.jsonl.gz` into its n
   too, whatever the judge gave it, because it measured our limit and not gbrain. Rows from older nights that record only
   the finish reason are read the same way. Items the night scheduled and didn't run are shown as not run, with the
   reason, and left out of every rate.
+- **Outside commits retried on a locked HEAD.** In some `concurrent-writers` trials the harness makes its own plain
+  `git commit` in the checkout gbrain writes to, as a cron job would. When gbrain moves HEAD first, Git refuses that
+  commit with `cannot lock ref 'HEAD'`, and the harness tries again up to five times, 250 ms apart. It retries no other
+  error this way; it already waits for a held index lock. The report gives the retries, the trials that needed them and
+  the previous master night's count, so a rise shows even while every trial passes. `summary.json` has them as
+  `outside_commit_retries`. The count never flags by itself. A commit that never lands is still a harness error. The
+  retry covers only the harness's own commit: a gbrain writer that answers with the same error is scored by the usual
+  rules for its answers.
 - **Write-agent rows you can read without a rerun.** A fact counts as saved when a page holds it or, with no page, a
   live row of gbrain's facts table does: `remember` with no entity page stores the fact there alone and recall finds it,
   so that fact is neither lost nor missing; two live rows of it, with no page, are a duplicate. A fact a page holds
@@ -294,8 +302,10 @@ provider and memory-qa's fake system. It makes no paid call and refuses `--paid`
 release tags (`--gbrain-clone`, or `GBRAIN_REPO`, or `../gbrain` by default):
 
 ```bash
-bun eval/runner/nightly/run.ts --ref master --tier matrix --fake --out eval/reports/nightly --gbrain-clone ../gbrain
+bun eval/runner/nightly/run.ts --ref master --tier matrix --fake --out /tmp/nightly-fake --gbrain-clone ../gbrain
 ```
+
+Keep a fake night out of `eval/reports/`, where real results go. Reconcile never counts one as evidence, wherever it is.
 
 The runner builds the commit into a verified copy of gbrain and runs each suite in its own child processes. The
 Postgres trials need `--pg-admin <url>`; without it they are skipped and the suite is marked partial. The Postgres 15
@@ -413,6 +423,25 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-22: The keyless example writes outside eval/reports
+
+"Run a night without keys" wrote its fake night to `eval/reports/nightly`, which `nightly-reconcile` reads as real
+results. The example now writes to `/tmp/nightly-fake`, and the hook and reconcile both refuse a fake night.
+
+### 2026-12-22: The concurrent-writers trials retry their own commit when HEAD is locked
+
+On 2026-12-22 one of 200 trials ended as a harness error, and the night with exit 5, because the harness's own
+`git commit` lost a race for HEAD to a gbrain writer. Git was right to refuse it, and no write was lost. That commit is
+now retried up to five times, and the report adds a line with the retry count. Earlier nights keep their results and
+read as not recorded in the comparison.
+
+### 2026-12-22: Move nightly/matrix frontier Opus reader and OpenAI-row judge to claude-opus-5-6
+
+Updates the matrix and smoke frontier Opus reader, particle-1 agreement reference (`AGREEMENT.reference`), nightly QA
+and Cat 40 world M OpenAI-row judge (`judgeFor`, `cat40JudgeFor`), and SOTA scorecard/leader/oracle active frontier
+Opus reader from `claude-opus-5-5` to `claude-opus-5-6`. Historical nights, cached 5.5 outcomes, and RS1 frozen
+readers stay unchanged; `compareNights` starts a new baseline automatically for `claude-opus-5-6`.
 
 ### 2026-12-15: Add keyless directness-correctness suite to the nightly tier
 

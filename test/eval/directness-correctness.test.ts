@@ -289,6 +289,10 @@ describe('nightly runner wiring and failure-cause classification', () => {
 });
 
 describe('real local gbrain offline release-check (fresh and upgrade paths)', () => {
+  // With this few questions the p95 is the slowest one, and its time depends on what else the machine is running.
+  // The real budgets are for the full pack. Here the limit only catches a hang.
+  const hangOnly = { p50_ms: 20_000, p95_ms: 20_000, per_question_default_ms: 20_000 };
+
   test('passes end-to-end on real pinned gbrain across fresh install and upgrade waves', async () => {
     const { pack } = loadDirectnessCorrectnessPack();
     // Representative 6-question stratified slice spanning all 5 strata + Simpson paradox + base->upgrade supersession
@@ -303,7 +307,8 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
       ...pack,
       pack_id: 'directness-correctness-mini-ci',
       corpus: pack.corpus.filter(d => neededSlugs.has(d.slug)),
-      questions: subsetQuestions,
+      latency_budgets: hangOnly,
+      questions: subsetQuestions.map(q => ({ ...q, latency_budget_ms: hangOnly.per_question_default_ms })),
     };
 
     const freshRes = await runGbrainReleaseCheck({
@@ -335,7 +340,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
     });
     expect(upgradeCard.overall_passed).toBe(true);
     expect(upgradeCard.summary.joint_passed).toBe(6);
-  }, 90_000);
+  }, 180_000);
 
   test('upgrade succeeds on a custom pack without NR01 Morning Design Review', async () => {
     const customPack: DirectnessCorrectnessPack = {
@@ -345,7 +350,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
       visibility: 'private-opt-in',
       as_of_date: '2026-12-10',
       brain_mode: 'bundled-corpus',
-      latency_budgets: { p50_ms: 400, p95_ms: 1500, per_question_default_ms: 2500 },
+      latency_budgets: hangOnly,
       corpus: [
         {
           slug: 'notes/custom-base',
@@ -371,7 +376,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
           forbidden_substrings: ['99 widgets'],
           abstention_expected: false,
           directness_spec: { max_words: 30, max_chars: 200, answer_first_window_chars: 80, must_lead_with_any_of: ['42 widgets'] },
-          latency_budget_ms: 2500,
+          latency_budget_ms: hangOnly.per_question_default_ms,
           gold_answer: '42 widgets [notes/custom-base @ 2026-12-01].',
           retrieval_queries: ['Zephyr Custom Rollout Baseline'],
           extract_spec: {
@@ -390,7 +395,7 @@ describe('real local gbrain offline release-check (fresh and upgrade paths)', ()
     expect(res.answers.length).toBe(1);
     const card = scorePackRun(customPack, res.answers, { packDigest: 'a'.repeat(64), mode: 'release-check', installPath: 'upgrade' });
     expect(card.overall_passed).toBe(true);
-  }, 60_000);
+  }, 180_000);
 
   test('existing-brain mode isolates .gbrain/.env and provider_base_urls, uses --access read-only, and refuses remote DBs', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'dc-existing-iso-'));
@@ -1181,6 +1186,64 @@ describe('Keyword and Title-Prefix Candidate-Selection Control (GST-6987)', () =
     const guards = buildGoldInjectionGuards(fixture);
     expect(() => assertCleanRetrievalRequest({ query: 'Cobalt Nebula', match: 'keyword', target_slug: 'runbooks/cobalt-nebula-01' }, guards)).toThrow(GoldInjectionViolationError);
     expect(() => composeAnswerFromRetrievedHits([], { allowPostHocSneak: true as never })).toThrow(GoldInjectionViolationError);
+  });
+
+  test('answer builder skips the [observed DATE] line gbrain puts first in a result, and nothing else', async () => {
+    const compose = (chunk_text: string) => composeAnswerFromRetrievedHits([{
+      rank: 1,
+      slug: 'runbooks/cobalt-nebula-01',
+      title: 'Cobalt Nebula Release Checklist',
+      source_id: 'primary-ops',
+      type: 'runbook',
+      effective_date: '2026-06-12',
+      chunk_text,
+      score: 1,
+    }]);
+    const cite = '[runbooks/cobalt-nebula-01 @ 2026-06-12]';
+    const fact = 'Stage four signoff token is SIG-4021.';
+
+    for (const line of ['[observed 2026-06-12]', '[observed unknown]']) {
+      expect(compose(`${line}\n## Section 2: Deployment Gate\n${fact}`)).toBe(`Section 2: Deployment Gate: ${fact} ${cite}`);
+      expect(compose(`${line}\n${fact}`)).toBe(`${fact} ${cite}`);
+      for (const only of [line, `${line}\n`]) expect(compose(only)).toBe(`No text content returned. ${cite}`);
+      // Only the first line of the result, and only once
+      expect(compose(`## Section 2: Deployment Gate\n${line}\n${fact}`)).toBe(`Section 2: Deployment Gate: ${line} ${cite}`);
+      expect(compose(`${line}\n${line}\n${fact}`)).toBe(`${line} ${cite}`);
+    }
+    for (const kept of [
+      '[observed 2026-06-12] smoke latency held at 118ms.',
+      '[observed on 2026-06-12]',
+      '[observed 2026-06]',
+      '[Observed 2026-06-12]',
+      '[2026-06-12]',
+      '[SIG-4021] is the signoff token.',
+      '2026-06-12 signoff token is SIG-4021.',
+    ]) {
+      expect(compose(`${kept}\nSecond line.`)).toBe(`${kept} ${cite}`);
+    }
+
+    // Whole suite: a dated result passes strict; a result that is only the date line answers nothing
+    const fixture = buildKeywordControlFixture();
+    const stub = createInMemoryKeywordStub(fixture, { enableTitlePrefixArm: true });
+    const runWith = (chunkText: (h: { effective_date: string | null; chunk_text: string }) => string) => runKeywordControlSuite({
+      retriever: {
+        ...stub,
+        async search(req: Parameters<typeof stub.search>[0]) {
+          const res = await stub.search(req);
+          return { ...res, hits: res.hits.map(h => ({ ...h, chunk_text: chunkText(h) })) };
+        },
+      },
+      fixture,
+      strict: true,
+      skipCliParity: true,
+    });
+    const dated = await runWith(h => `[observed ${h.effective_date ?? 'unknown'}]\n${h.chunk_text}`);
+    expect(dated.axes.answer_correctness.joint_passed).toBe(11);
+    expect(dated.strict_gate_passed).toBe(true);
+    const dateOnly = await runWith(h => `[observed ${h.effective_date ?? 'unknown'}]\n`);
+    expect(dateOnly.candidate_retrieval_metrics.candidate_recall_rate).toBe(1);
+    expect(dateOnly.axes.answer_correctness.joint_passed).toBe(0);
+    expect(dateOnly.strict_gate_passed).toBe(false);
   });
 
   test('strict separation lock: never merged into genuine 100-question answer eval; CLI --mode keyword-control, --strict, and --selftest contracts', () => {

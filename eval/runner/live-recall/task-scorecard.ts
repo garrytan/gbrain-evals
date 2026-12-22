@@ -190,7 +190,15 @@ const DESCRIPTIVE: Array<Pick<Spec, 'a' | 'b' | 'metric'>> = [
   { a: 'B', b: 'D', metric: 'correct' }, { a: 'B', b: 'D', metric: 'correct_grounded' },
   { a: 'grep', b: 'B', metric: 'correct' }, { a: 'grep', b: 'B', metric: 'correct_grounded' }, { a: 'A', b: 'grep', metric: 'correct' },
 ];
-const shortModel = (m: string) => (m === 'claude-opus-5-5' ? 'opus' : m === 'gpt-6.1-sol' ? 'sol' : m === 'gpt-6.2-sol' ? 'sol62' : m === 'gemini-4-neon' ? 'neon' : 'particle');
+const shortModel = (m: string) => {
+  if (m === 'claude-opus-5-6') return 'opus56';
+  if (m === 'claude-opus-5-5') return 'opus';
+  if (m === 'gpt-6.1-sol') return 'sol';
+  if (m === 'gpt-6.2-sol') return 'sol62';
+  if (m === 'gemini-4-neon') return 'neon';
+  if (m === 'particle-1') return 'particle';
+  throw new Error(`unknown live-recall model for scorecard id: ${m}`);
+};
 export const SPECS: Spec[] = [
   ...PRIMARIES,
   ...SUPPORTED_MODELS.flatMap(model => [...FORMS, POOLED].flatMap(form => DESCRIPTIVE.map(d => ({ ...d, model, form: form as Spec['form'], id: d.b.toLowerCase() + '_vs_' + d.a.toLowerCase() + '_' + d.metric + '_' + form + '_' + shortModel(model) })))),

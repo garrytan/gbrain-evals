@@ -268,7 +268,7 @@ export const NEGATIVE_CONTROL_RATIO = 0.5;
 
 // ─── Models ──────────────────────────────────────────────────────────
 
-export const DEFAULT_THINK_MODEL = 'claude-opus-5-5';
+export const DEFAULT_THINK_MODEL = 'claude-opus-5-6';
 const THINK_MODEL = process.env.CAT25_MODEL ?? DEFAULT_THINK_MODEL;
 export const JUDGE_MODEL = 'claude-haiku-5-5';
 export const THINK_TEMPERATURE = 0;

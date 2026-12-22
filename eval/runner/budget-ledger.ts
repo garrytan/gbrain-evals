@@ -1203,6 +1203,8 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   'anthropic:claude-opus-4-6': { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
   'anthropic:claude-opus-5': { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
   'anthropic:claude-opus-5-5': { input: 4, output: 20, cache_read: 0.2, cache_write: 5 },
+  // claude-opus-5-6: Anthropic frontier Opus standard pricing ($4/$20/$0.20 cache read, 1.25x cache write = $5), checked 2026-12-22.
+  'anthropic:claude-opus-5-6': { input: 4, output: 20, cache_read: 0.2, cache_write: 5 },
   'anthropic:claude-fable-5-1': { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5 },
   'anthropic:claude-fable-5-2': { input: 8, output: 40, cache_read: 0.2, cache_write: 10 },
   // OpenAI standard rates from developers.openai.com/api/docs/pricing.md ("Standard pricing data"), checked 2026-11-09

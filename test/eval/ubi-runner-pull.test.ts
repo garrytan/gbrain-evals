@@ -188,8 +188,10 @@ describe('ubi-runner detached commands', () => {
   test('stop forwards SIGTERM to the command, which records its own status', async () => {
     const v = local();
     writeFileSync(join(v.home, '.ubirun-env'), '');
-    expect(await v.ubi(['detach', v.name, v.home, 'trap "echo stopping; exit 7" TERM; sleep 60 & wait']).exited).toBe(0);
-    await Bun.sleep(1000);
+    const trapSet = join(v.home, 'trap-set');
+    expect(await v.ubi(['detach', v.name, v.home, `trap "echo stopping; exit 7" TERM; touch ${trapSet}; sleep 60 & wait`]).exited).toBe(0);
+    for (let i = 0; i < 200 && !existsSync(trapSet); i++) await Bun.sleep(100);
+    expect(existsSync(trapSet)).toBe(true);
     expect(await v.ubi(['stop', v.name]).exited).toBe(0);
     expect(readFileSync(join(v.home, '.ubirun-cmd.rc'), 'utf8').trim()).toBe('7');
     expect(readFileSync(join(v.home, '.ubirun-cmd.log'), 'utf8')).toBe('stopping\n');

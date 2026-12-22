@@ -31,10 +31,10 @@ export const workloadModelsNotRun = (routed: readonly string[] = ROUTED_PROVIDER
 
 export const MODEL_CONFIG = {
   status: 'placeholder: confirm newest models and freeze in the preregistration before any paid cell',
-  checked: '2026-12-06',
-  fixed_reader: { id: 'anthropic:claude-opus-5-5', family: 'opus' } as ModelRef,
+  checked: '2026-12-22',
+  fixed_reader: { id: 'anthropic:claude-opus-5-6', family: 'opus' } as ModelRef,
   frontier_sweep: [
-    { id: 'anthropic:claude-opus-5-5', family: 'opus' },
+    { id: 'anthropic:claude-opus-5-6', family: 'opus' },
     { id: 'gemini:gemini-4-neon', family: 'gemini' },
     { id: 'particle:particle-1', family: 'particle' },
   ] as ModelRef[],
@@ -67,7 +67,7 @@ export const MODEL_CONFIG = {
 } as const;
 
 /** Model ids the project rule excludes: older generations and gpt-5.4-mini. */
-const EXCLUDED = [/gpt-5\.4-mini/, /claude-(?:sonnet|opus)-4/, /claude-haiku/, /gpt-5(?:\.|-|$)/, /gpt-4/, /claude-sonnet-5(?!-5)/, /claude-opus-5(?!-5)/, /claude-fable-5(?!-1)/];
+const EXCLUDED = [/gpt-5\.4-mini/, /claude-(?:sonnet|opus)-4/, /claude-haiku/, /gpt-5(?:\.|-|$)/, /gpt-4/, /claude-sonnet-5(?!-5)/, /claude-opus-5(?!-[56])/, /claude-fable-5(?!-1)/];
 
 export function modelRuleViolations(config: { fixed_reader: ModelRef; frontier_sweep: readonly ModelRef[]; alternate_readers?: readonly ModelRef[]; judge: ModelRef } = MODEL_CONFIG): string[] {
   const out: string[] = [];

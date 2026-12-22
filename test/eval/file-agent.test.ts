@@ -756,7 +756,7 @@ describe('gemini-4-neon reader and file agent (keyless local mock server)', () =
   const prompt = readerPrompt(q, conv.sessions, '2026-04-01');
 
   test('gemini:gemini-4-neon is in FRONTIER_READERS with window, price, parseReader, and proxiedFetch support while judge-only Gemini is refused and explicit gpt-6.2-sol support stays intact', () => {
-    expect(FRONTIER_READERS).toEqual(['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon']);
+    expect(FRONTIER_READERS).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon']);
     expect(READER_WINDOWS['openai:gpt-6.2-sol']).toBeDefined();
     expect(CHAT_PRICE_OVERRIDES['openai:gpt-6.2-sol']).toBeDefined();
     expect(READER_WINDOWS['gemini:gemini-4-neon']).toMatchObject({ context_window: 1_048_576, max_input_tokens: 1_048_576, max_output_tokens: 65_536 });
