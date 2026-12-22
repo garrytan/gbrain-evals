@@ -14,6 +14,7 @@ import {
   DEFAULT_SCOPE,
   commitQueueDrain,
   defaultAuthPolicy,
+  narrowToCurrentReaders,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
@@ -77,6 +78,7 @@ function run(argv: readonly string[]): number {
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
+      narrowToCurrentReaders({ coordinator: coord, repoRoot, scope, auth: defaultAuthPolicy(scope) });
       const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope });
       return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
     });
@@ -146,6 +148,7 @@ function run(argv: readonly string[]): number {
       return 1;
     }
     const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
+    narrowToCurrentReaders({ coordinator: coord, repoRoot, scope, auth });
     const out = runWeeklyCrossSuiteSynthesis({
       coordinator: coord,
       scope,

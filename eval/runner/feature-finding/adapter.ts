@@ -363,6 +363,7 @@ function extractInspectableReceiptRows(data: unknown): Array<Record<string, unkn
 function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTrial[] {
   const trials: GBrainLifecycleTrial[] = [];
   const runOf = (suite: string, reader: unknown, trial: unknown) => JSON.stringify([suite, reader ?? '', trial ?? 1]);
+  const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
   const seen = new Map<string, number>();
   // As nightly/outcome.ts readOutcomes() does, the last row for a key wins, so a resumed trial counts once.
   const latest = new Map<string, { row: Record<string, unknown>; idx: number }>();
@@ -382,7 +383,9 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
       : harness
         ? rawStop && !COMPLETED_STOP_REASONS.has(rawStop) ? rawStop : 'harness_error'
         : rawStop && NIGHTLY_INCOMPLETE_STOPS.has(rawStop) ? rawStop : 'completed';
-    const outcome = skipped || harness ? undefined : rowOutcome(row);
+    const planned = suites.find((s) => s.id === suite);
+    const foreign = [[row.night, json.night], [row.sha, json.sha], [row.suite_digest, planned?.digest]].some(([a, b]) => a !== undefined && b !== undefined && a !== b);
+    const outcome = skipped || harness || foreign ? undefined : rowOutcome(row);
     trials.push({
       trial_id: String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`),
       task_id: suite,
@@ -395,7 +398,7 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
     });
   }
   // Every item a suite planned needs a row for each reader and trial. The ones without count as missing evidence.
-  for (const s of Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : []) {
+  for (const s of suites) {
     const suite = String(s.id ?? 'suite');
     const status = String(s.status ?? 'unknown');
     const stop = ['ok', 'ran', 'done', 'completed'].includes(status) ? 'submitted' : status;
@@ -558,6 +561,8 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
       ? []
       : [json.verdict === 'fail' ? 'run_verdict: the receipt failed and no trial says why' : 'run_verdict: the receipt does not say it passed'];
   if (Array.isArray(json.errors) ? json.errors.length > 0 : Boolean(json.errors)) gaps.push('run_errors: the receipt lists errors');
+  const listed = (json.data as { findings?: unknown } | null | undefined)?.findings;
+  if (Array.isArray(listed) && listed.length > 0) gaps.push(`run_findings: the receipt lists ${listed.length} of its own`);
   return parsed('ws0_receipt', trials, pin, gaps);
 }
 
@@ -1058,6 +1063,38 @@ export function runAdapterOnStudy(options: {
   };
 }
 
+/**
+ * Narrows every finding on file to who may read its source now, before anything pending is delivered. The source is read
+ * again even when this run did not scan it or its bytes changed. One that cannot be read is for maintainers at most.
+ */
+export function narrowToCurrentReaders(options: {
+  coordinator: GBrainFeatureFindingCoordinator;
+  repoRoot: string;
+  scope: string;
+  audiences?: readonly string[];
+  auth: AuthPolicy;
+  nowUtc?: string;
+  /** Results this run already read. */
+  read?: readonly ParsedStudyArtifact[];
+}): void {
+  const known = new Map((options.read ?? []).map((p) => [p.safe_source_pointers[0]!, p]));
+  const readersOf = (pointer: string): readonly string[] => {
+    try {
+      const p = known.get(pointer) ?? parseRepoStudyArtifact(pointer, options.repoRoot);
+      known.set(pointer, p);
+      return (p.audience_labelled ? p.audiences : (options.audiences ?? p.audiences)) ?? [];
+    } catch {
+      return [DEFAULT_AUDIENCES[0]];
+    }
+  };
+  options.coordinator.narrowAudiences(
+    options.scope,
+    (c) => (c.suite === GBRAIN_EVALS_SUITE ? readersOf(c.safe_source_pointers[0]!) : c.audience_scopes),
+    options.auth,
+    isoUtcNow(options.nowUtc),
+  );
+}
+
 export interface DrainedQueueKey {
   scope: string;
   checkout?: string;
@@ -1313,7 +1350,7 @@ export function reconcileNightlyMissingResults(options: {
    */
   const renamedClaim = (f: ScannedResult) =>
     [...coordinator.claims.values()].find((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && sameBytes(c, f.parsed) &&
-      !(f.parsed.named_by_path && [...files.values()].some((o) => claimKeyOf(o.parsed.run_id, o.parsed.authoritative_revision) === c.claim_key)));
+      !(f.parsed.named_by_path && [...files.values()].some((o) => sameBytes(c, o.parsed) && claimKeyOf(o.parsed.run_id, o.parsed.authoritative_revision) === c.claim_key)));
   const newerClaimed = (runId: string, revision: string) =>
     [...coordinator.claims.values()].some((c) => c.scope === scope && c.suite === GBRAIN_EVALS_SUITE && c.run_id === runId && isNewerRevision(c.authoritative_revision, revision));
   /** Why a claim needs no more analysis, or null when its analysis never finished. */
@@ -1380,17 +1417,13 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  // A finding still waiting to be delivered goes only to who may read its source now.
-  for (const { parsed } of files.values()) {
-    const readers = (parsed.audience_labelled ? parsed.audiences : (options.audiences ?? parsed.audiences)) ?? [DEFAULT_AUDIENCES[0]];
-    for (const c of coordinator.claims.values()) if (c.scope === scope && sameBytes(c, parsed)) coordinator.narrowAudiences(c.claim_key, parsed.safe_source_pointers[0]!, readers, effectiveAuth, nowUtc);
-  }
+  narrowToCurrentReaders({ coordinator, repoRoot, scope, audiences: options.audiences, auth: effectiveAuth, nowUtc, read: [...files.values()].map((f) => f.parsed) });
 
   // 5. Results on disk, each run's earlier attempts first, so folder names never decide which attempt counts. Within an
-  // attempt, what was queued comes before anything that took its place.
+  // attempt, what was queued first comes before anything that took its place.
   const attempt = (f: ScannedResult) => revisionNumber(f.parsed.authoritative_revision);
-  const unqueued = (f: ScannedResult) => Number(!queued.some((q) => q.file === f));
-  for (const file of [...files.values()].sort((a, b) => attempt(a) - attempt(b) || unqueued(a) - unqueued(b))) {
+  const place = (f: ScannedResult) => (queued.findIndex((q) => q.file === f) + 1) || queued.length + 1;
+  for (const file of [...files.values()].sort((a, b) => attempt(a) - attempt(b) || place(a) - place(b))) {
     const { path, abs, parsed: found } = file;
     const entries = queued.filter((q) => q.file?.abs === abs);
     const drainEntries = () => entries.forEach(drain);

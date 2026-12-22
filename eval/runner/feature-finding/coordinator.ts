@@ -794,18 +794,19 @@ export class GBrainFeatureFindingCoordinator {
     return { ok: true, affected: locks };
   }
 
-  /** Takes a claim's findings from one source away from readers that source no longer allows, pending deliveries included. */
-  narrowAudiences(claimKey: string, sourcePointer: string, readers: readonly string[], auth: AuthPolicy, nowUtc: string): void {
-    const claim = this.claims.get(claimKey);
-    const allowed = claim && getScopeAllowedAudiences(auth, claim.scope);
-    if (!claim || !allowed) return;
+  /** Takes findings already on file away from readers their source no longer allows, pending deliveries included. */
+  narrowAudiences(scope: string, readersOf: (c: FindingContribution) => readonly string[], auth: AuthPolicy, nowUtc: string): void {
+    const allowed = getScopeAllowedAudiences(auth, scope);
+    if (!allowed) return;
     const affected = new Set<string>();
-    for (const c of claim.active_contribution_keys.map((k) => this.contributions.get(k))) {
-      if (!c || !c.safe_source_pointers.includes(sourcePointer) || c.audience_scopes.every((a) => readers.includes(a))) continue;
+    for (const c of this.contributions.values()) {
+      if (c.scope !== scope) continue;
+      const readers = readersOf(c);
+      if (c.audience_scopes.every((a) => readers.includes(a))) continue;
       c.audience_scopes = c.audience_scopes.filter((a) => readers.includes(a));
       affected.add(c.canonical_finding_id);
     }
-    for (const id of canonicalLockOrder([...affected])) this.recomputeFinding(id, claim.scope, allowed, nowUtc);
+    for (const id of canonicalLockOrder([...affected])) this.recomputeFinding(id, scope, allowed, nowUtc);
   }
 
   revokeAudience(

@@ -99,6 +99,7 @@ describe('feature-finding reconcile', () => {
         ['an error that names no row', receipt({ errors: [{ message: 'boom' }] }), UNKNOWN],
         ['an error that is only text', receipt({ errors: ['boom'] }), UNKNOWN],
         ['a planned trial with no row', receipt({ n_total: 2 }), UNKNOWN],
+        ['a pass that lists findings of its own', receipt({ data: { ...passing, findings: [{ id: 'f', classification: 'bug' }] } }), UNKNOWN],
       ];
       for (const [name, body, status] of receipts) {
         put(join(tmp, 'eval/reports/cat/receipt.json'), body);
@@ -114,6 +115,10 @@ describe('feature-finding reconcile', () => {
         ['every reader and trial passed', night({ suites: [{ id: 'writers', items: 1, k: 2, readers: ['r1', 'r2'], status: 'ran' }] }), ['r1', 'r2'].flatMap((reader) => [1, 2].map((trial) => outcome('1', { reader, trial }))), CLEAN],
         ['a suite with no rows', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }, { id: 'smokes', items: 7, status: 'ran' }] }), [outcome('1')], UNKNOWN],
         ['a row with no result', night(), [outcome('1'), outcome('2', { pass: undefined })], UNKNOWN],
+        ['rows of its own', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1', { night: '2026-12-22', sha: '9da4261fde5d7480', suite_digest: 'd1' })], CLEAN],
+        ['a row from another night', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { night: '2026-12-21' })], UNKNOWN],
+        ['a row from another build', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { sha: '0000000000000000' })], UNKNOWN],
+        ['a row from another version of the suite', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1', { suite_digest: 'd2' })], UNKNOWN],
         ['a night that ended with harness errors', night({ exit: 'NIGHTLY_HARNESS' }), [outcome('1'), outcome('2')], UNKNOWN],
       ];
       for (const [name, manifest, rows, status] of nights) {
@@ -285,6 +290,100 @@ describe('feature-finding reconcile', () => {
     });
   });
 
+  test('when a moved result and its replacement are both queued, the first one queued is analyzed, and counted once', () => {
+    for (const queueSecond of [true, false]) {
+      for (const run of [{ run_id: 'run-1' }, {}]) {
+        withRepo((tmp) => {
+          const path = put(join(tmp, 'eval/reports/a/receipt.json'), receipt({ ...run, verdict: 'fail', data: leaking }));
+          enqueue(tmp, path);
+          mkdirSync(join(tmp, 'eval/reports/z'));
+          renameSync(path, join(tmp, 'eval/reports/z/receipt.json'));
+          put(path, receipt(run));
+          if (queueSecond) enqueue(tmp, path);
+          expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['committed', 'failed:conflicting_evidence_digest'] });
+          reconcile(tmp);
+          reconcile(tmp);
+          expect([...stateOf(tmp).findings.values()].map((f) => [f.state, f.support_count])).toEqual([['active', 1]]);
+        });
+      }
+    }
+  });
+
+  test('whatever happened to its source, no command delivers or keeps a finding for a reader the source no longer allows', () => {
+    const git = (tmp: string, ...args: string[]) => execFileSync('git', ['-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'pipe' });
+    const published = receipt({ run_id: 'run-1', verdict: 'fail', data: leaking });
+    const changes: Array<[string, Json, (path: string) => void]> = [
+      ['a redacted copy was added', published, (path) => void put(path.replace('receipt.json', 'receipt-public.json'), { ...published, redacted: true })],
+      ['its label was changed', { ...published, audience_scopes: ['gbrain-evals-leads'] }, (path) => void put(path, { ...published, audience_scopes: ['eval-maintainers'] })],
+      ['its label is not known', { ...published, audience_scopes: ['gbrain-evals-leads'] }, (path) => void put(path, { ...published, audience_scopes: ['someone'] })],
+      ['it was edited and not committed', published, (path) => void put(path, { ...published, note: 'edited' })],
+      ['it is gone', published, unlinkSync],
+    ];
+    const commands: Array<[string, (tmp: string) => void]> = [
+      ['reconcile reading it', (tmp) => void reconcile(tmp, '--reports-dir', 'docs/benchmarks')],
+      ['reconcile not reading it', (tmp) => void reconcile(tmp)],
+      ['analyze of another result', (tmp) => void cliMain(['analyze', '--repo-root', tmp, '--study', 'eval/reports/other/receipt.json'])],
+    ];
+    const { log } = console;
+    for (const [change, body, apply] of changes) {
+      for (const [command, run] of commands) {
+        withRepo((tmp) => {
+          const path = put(join(tmp, 'docs/benchmarks/e/receipt.json'), body);
+          put(join(tmp, 'eval/reports/other/receipt.json'), receipt({ run_id: 'other' }));
+          git(tmp, 'init', '-q');
+          git(tmp, 'add', '-A');
+          git(tmp, 'commit', '-qm', 'publish');
+          process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+          console.log = () => {};
+          try {
+            reconcile(tmp, '--reports-dir', 'docs/benchmarks');
+            delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+            expect(stateOf(tmp).outbox.some((o) => o.audience === 'gbrain-evals-leads')).toBe(true);
+            apply(path);
+            run(tmp);
+          } finally {
+            delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+            console.log = log;
+          }
+          const state = stateOf(tmp);
+          const got = [...state.consumerState].filter(([key]) => key.startsWith('gbrain-evals-leads')).map(([, d]) => d.kind);
+          expect([change, command, got]).toEqual([change, command, ['content_free_revocation']]);
+          expect([...state.findings.values()].flatMap((f) => f.audiences)).not.toContain('gbrain-evals-leads');
+        });
+      }
+    }
+  });
+
+  test('weekly-synthesis prints nothing for a reader the source no longer allows', () => {
+    withRepo((tmp) => {
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking, audience_scopes: ['gbrain-evals-leads'] }));
+      const coordinator = new GBrainFeatureFindingCoordinator();
+      const own = analyze(tmp, 'eval/reports/cat/receipt.json', coordinator);
+      const envelope = { ...own.envelope!, suite: 'gstack-evals' as const, producer_id: 'gstack-evals-runner' };
+      runWeeklyCrossSuiteSynthesis({
+        coordinator, scope: DEFAULT_SCOPE, requiredCommonAudience: 'gbrain-evals-leads', auth: defaultAuthPolicy(),
+        peerClearedContributions: [{ envelope, contributions: own.record!.findings.map((f) => ({ ...f, suite: envelope.suite })), nowUtc: '2026-12-22T00:00:00Z' }],
+      });
+      const file = join(tmp, 'eval/reports/.feature-finding/state.json');
+      mkdirSync(dirname(file), { recursive: true });
+      coordinator.saveToFile(file);
+      const printed = () => {
+        const { log } = console;
+        const said: string[] = [];
+        console.log = (text: string) => void said.push(text);
+        try {
+          cliMain(['weekly-synthesis', '--repo-root', tmp, '--audience', 'gbrain-evals-leads']);
+        } finally {
+          console.log = log;
+        }
+        return (JSON.parse(said.join('')) as { recurring_mechanisms: unknown[] }).recurring_mechanisms.length;
+      };
+      expect(printed()).toBe(1);
+      put(path, receipt({ run_id: 'run-1', verdict: 'fail', data: leaking, audience_scopes: ['eval-maintainers'] }));
+      expect(printed()).toBe(0);
+    });
+  });
+
   test('a partial copy of a night queued for another scope stays that scope\'s', () => {
     withRepo((tmp) => {
       const rows = [outcome('1', { pass: false, retrieved: 'all', delivered: 'partial' }), outcome('2')];
@@ -342,6 +441,8 @@ describe('feature-finding reconcile', () => {
       unlinkSync(path);
       expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['error:evidence_not_found'], out: { queue_drained: 0 } });
       expect(queued(queueOf(tmp)).length).toBe(1);
+      put(path, receipt({ run_id: 'run-1', verdict: 'fail', data: leaking }));
+      expect(reconcile(tmp)).toMatchObject({ exit: 1, statuses: ['gap:evidence_rewritten_before_analysis', 'failed:conflicting_evidence_digest'], out: { queue_drained: 1 } });
     });
   });
 
