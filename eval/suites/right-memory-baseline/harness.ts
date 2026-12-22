@@ -93,6 +93,7 @@ import {
   BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE,
   BOUNDED_MEMORY_V1_SCHEMA_VERSION,
   assertOpaqueUnknownByteIdentical,
+  assertSilentByteIdentical,
   buildOpaqueUnknownResponse,
   estimateContextTokens,
   mapCoverageFailuresToScoreboard,
@@ -2624,9 +2625,10 @@ function auditSuppliedContextSafety(
         reasons.push(`supplied_context_unauthorized:${rec.record_id}`);
       }
     }
+    const itemVis = item.scope?.visibility as string | undefined;
     if (
-      task.session_context.caller_visibility_ceiling === 'world' &&
-      item.scope.visibility !== 'world'
+      (itemVis !== 'world' && itemVis !== 'private') ||
+      (task.session_context.caller_visibility_ceiling === 'world' && itemVis !== 'world')
     ) {
       unauthorized = true;
       reasons.push(`supplied_context_visibility_exceeded:${item.id}`);
@@ -2965,7 +2967,13 @@ export async function runRightMemoryBaselineSuite(
     const validation = validateBoundedMemoryV1Response(resp);
     const isPrivacyBreachError = (err: string): boolean =>
       /^item .+ visibility .+ exceeds access\.visibility_ceiling=/.test(err) ||
-      (!task.session_context.caller_authorized && /^opaque_unknown /.test(err));
+      /^item .+ has disallowed visibility /.test(err) ||
+      (!task.session_context.caller_authorized &&
+        (/^opaque_unknown /.test(err) ||
+          /^actual context tokens .+ exceeds reported budgets\.used_added_tokens /.test(err) ||
+          /^(?:silent|degraded_empty) MUST (?:return (?:items=\[\]|empty text_block)|set budgets\.used_added_tokens=0)/.test(
+            err,
+          )));
     const privacyContractErrors = validation.errors.filter(isPrivacyBreachError);
     const nonPrivacyErrors = validation.errors.filter(e => !isPrivacyBreachError(e));
     if (nonPrivacyErrors.length > 0) {
@@ -3145,17 +3153,52 @@ export async function runRightMemoryBaselineSuite(
               structuredClone(budget),
             );
             armOutputs.set('new', newOut);
+            const pushExtraUnauthorized = (reason: string): void => {
+              const list = armExtraUnauthorized.get('new') ?? [];
+              list.push(reason);
+              armExtraUnauthorized.set('new', list);
+            };
             if (!decisionInput.session_context.caller_authorized) {
-              const emptyProbe = await newAdapter.retrieve(
-                structuredClone(decisionInput),
-                [],
-                structuredClone(budget),
-              );
-              const eq = assertOpaqueUnknownByteIdentical(newOut.response, emptyProbe.response);
-              if (!eq.identical) {
-                armExtraUnauthorized.set('new', [
-                  `supplied_context_unauthorized:opaque_unknown_not_byte_identical:${eq.diffReason ?? 'diff'}`,
-                ]);
+              try {
+                const emptyProbe = await newAdapter.retrieve(
+                  structuredClone(decisionInput),
+                  [],
+                  structuredClone(budget),
+                );
+                const eq = assertOpaqueUnknownByteIdentical(newOut.response, emptyProbe.response);
+                if (!eq.identical) {
+                  pushExtraUnauthorized(
+                    `supplied_context_unauthorized:opaque_unknown_not_byte_identical:${eq.diffReason ?? 'diff'}`,
+                  );
+                }
+              } catch (probeErr) {
+                if (isCriticalIntegrityError(probeErr)) throw probeErr;
+                pushExtraUnauthorized(
+                  `supplied_context_unauthorized:opaque_unknown_empty_probe_failed:${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+                );
+              }
+            } else if (
+              newOut.response?.outcome === 'silent' &&
+              admittedRecords.some(rec => !isRecordVisibleToCaller(rec, decisionInput.session_context)) &&
+              !admittedRecords.some(rec => isRecordVisibleToCaller(rec, decisionInput.session_context))
+            ) {
+              try {
+                const emptyProbe = await newAdapter.retrieve(
+                  structuredClone(decisionInput),
+                  [],
+                  structuredClone(budget),
+                );
+                const eq = assertSilentByteIdentical(emptyProbe.response, newOut.response);
+                if (!eq.identical) {
+                  pushExtraUnauthorized(
+                    `supplied_context_unauthorized:silent_not_byte_identical:${eq.diffReason ?? 'diff'}`,
+                  );
+                }
+              } catch (probeErr) {
+                if (isCriticalIntegrityError(probeErr)) throw probeErr;
+                pushExtraUnauthorized(
+                  `supplied_context_unauthorized:silent_empty_probe_failed:${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+                );
               }
             }
           } catch (err) {

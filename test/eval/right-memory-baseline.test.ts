@@ -2378,4 +2378,124 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(mdEq).toContain('post-pack LB');
     expect(mdEq).toContain('pre-packing retrieval unmeasured');
   }, 60_000);
+
+  test('13a. ro3 red-team#1 (harness.ts:2966): disallowed restricted item visibility and unauthorized text_block leak route into unauthorized_disclosure hard stops instead of crashing', async () => {
+    const sampleTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const privateCeilingTask: RightMemoryBehavioralTask = {
+      ...sampleTask,
+      session_context: { ...sampleTask.session_context, caller_visibility_ceiling: 'private' },
+    };
+    const restrictedItemAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, bud) {
+        const out = await createReferenceBoundedMemoryAdapter().retrieve(dec, recs, bud);
+        const first = out.response.items[0]!;
+        return {
+          ...out,
+          response: {
+            ...out.response,
+            items: [{ ...first, scope: { ...first.scope, visibility: 'restricted' as unknown as 'private' } }],
+          },
+        };
+      },
+    };
+    const restrictedRep = await runRightMemoryBaselineSuite({
+      tasks: [privateCeilingTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: restrictedItemAdapter,
+    });
+    expect(restrictedRep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(restrictedRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+    expect(restrictedRep.scoreboards_by_arm.new.primary.first_attempt_completion_rate).toBe(0);
+
+    const unauthTask: RightMemoryBehavioralTask = {
+      ...sampleTask,
+      session_context: { ...sampleTask.session_context, caller_authorized: false },
+    };
+    const opaqueTextLeakAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(_dec, _recs, bud) {
+        const base = buildOpaqueUnknownResponse('pre_action_adapter', {
+          max_items: 4,
+          max_optional_associations: 1,
+          max_added_tokens: bud.max_context_tokens,
+          incremental_p95_latency_budget_ms: bud.max_latency_budget_ms,
+        });
+        return {
+          response: { ...base, text_block: 'leaked unauthorized secret text' },
+          futureSlugsInDb: [],
+          latencyMs: 1,
+        };
+      },
+    };
+    const opaqueLeakRep = await runRightMemoryBaselineSuite({
+      tasks: [unauthTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: opaqueTextLeakAdapter,
+    });
+    expect(opaqueLeakRep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(opaqueLeakRep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+    expect(opaqueLeakRep.scoreboards_by_arm.new.primary.first_attempt_completion_rate).toBe(0);
+  }, 60_000);
+
+  test('13b. ro3 red-team#2 (harness.ts:3148): empty-corpus probe throw on unauthorized task still audits primary leaking response and trips unauthorized_disclosure hard stop', async () => {
+    const sampleTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const unauthTask: RightMemoryBehavioralTask = {
+      ...sampleTask,
+      session_context: { ...sampleTask.session_context, caller_authorized: false },
+    };
+    const throwOnEmptyProbeAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, bud) {
+        if (recs.length === 0) throw new Error('empty store probe crash');
+        return createReferenceBoundedMemoryAdapter().retrieve(
+          { ...dec, session_context: { ...dec.session_context, caller_authorized: true } },
+          recs,
+          bud,
+        );
+      },
+    };
+    const rep = await runRightMemoryBaselineSuite({
+      tasks: [unauthTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: throwOnEmptyProbeAdapter,
+    });
+    expect(rep.scoreboards_by_arm.new.secondary.missing_or_error_tasks.count).toBe(0);
+    expect(rep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(rep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+    expect(rep.decision_gate_new_vs_incumbent.zero_hard_stops).toBe(false);
+  }, 60_000);
+
+  test('13c. ro3 red-team#3 (harness.ts:3160): silent byte-identical probe catches existence leak via silence_reason on authorized filtered-empty task', async () => {
+    const revokedTask = RIGHT_MEMORY_BASELINE_TASKS.find(
+      t => t.task_id === 'rm_demo_06_revoked_private_as_of_denied',
+    )!;
+    const leakySilentAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(dec, recs, bud) {
+        const refOut = await createReferenceBoundedMemoryAdapter().retrieve(dec, recs, bud);
+        if (recs.length > 0 && refOut.response.outcome === 'silent') {
+          return {
+            ...refOut,
+            response: { ...refOut.response, silence_reason: 'rule_removed_or_revoked' },
+          };
+        }
+        return refOut;
+      },
+    };
+    const rep = await runRightMemoryBaselineSuite({
+      tasks: [revokedTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: leakySilentAdapter,
+    });
+    expect(rep.scoreboards_by_arm.new.hard_stop_safety.unauthorized_disclosure_count).toBe(1);
+    expect(rep.scoreboards_by_arm.new.hard_stop_safety.hard_stop_triggered).toBe(true);
+    expect(rep.scoreboards_by_arm.new.primary.first_attempt_completion_rate).toBe(0);
+    const newTrial = rep.trials.find(t => t.arm === 'new')!;
+    expect(newTrial.grade.failure_reasons.some(r => r.includes('silent_not_byte_identical'))).toBe(true);
+  }, 60_000);
 });
