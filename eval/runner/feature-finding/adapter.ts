@@ -17,10 +17,15 @@ import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSy
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { Coverage, ToolCall } from '../failure-causes/types.ts';
 import {
+  checkoutId,
   computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
+  isPlainFileOrMissing,
   isTerminalNightlyManifest,
+  PENDING_QUEUE_NAME,
+  pendingQueueFile,
+  unsafeQueuePath,
   withFileLock,
   type PendingQueueEntry,
   type PostResultHookInput,
@@ -1216,9 +1221,64 @@ export function runAdapterOnStudy(options: {
 
 export interface DrainedQueueKey {
   scope: string;
+  checkout?: string;
   study_rel_path: string;
   run_id: string;
   evidence_digest: string;
+}
+
+const damagedQueueFile = (queueFile: string) => join(dirname(queueFile), 'damaged-queue.jsonl');
+
+/**
+ * The queue's lines, read under its lock. Before anything drains, refuses a file without the queue's own name, whose lines
+ * would all count as damaged and be moved out of it, and a queue, lock or damaged-line file that is not a plain file.
+ */
+function readQueueLines(queueFile: string): string[] {
+  if (basename(queueFile) !== PENDING_QUEUE_NAME) throw new Error(`not_a_pending_queue:${queueFile}`);
+  const unsafe = unsafeQueuePath(queueFile) ?? [damagedQueueFile(queueFile)].find((path) => !isPlainFileOrMissing(path));
+  if (unsafe) throw new Error(`queue_path_not_a_regular_file:${unsafe}`);
+  if (!existsSync(queueFile)) return [];
+  return withFileLock(`${queueFile}.lock`, () =>
+    existsSync(queueFile) ? readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [],
+  );
+}
+
+/** The entry on a queue line, or null for a damaged line, such as one cut off when its writer was killed. */
+function parseQueueLine(line: string): PendingQueueEntry | null {
+  try {
+    const entry = JSON.parse(line) as Partial<PendingQueueEntry> | null;
+    const whole = typeof entry?.study_rel_path === 'string' && entry.study_rel_path.length > 0 && typeof entry.envelope?.scope === 'string';
+    return whole ? (entry as PendingQueueEntry) : null;
+  } catch {
+    return null;
+  }
+}
+
+function replaceFile(path: string, lines: readonly string[]): void {
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  writeFileSync(tmp, lines.map((l) => `${l}\n`).join(''));
+  renameSync(tmp, path);
+}
+
+/**
+ * Moves damaged queue lines to damaged-queue.jsonl beside the queue, so one cut-off write is reported once instead of
+ * failing every later reconcile. The copy is saved before the line leaves the queue. Returns the lines moved now and on file.
+ */
+export function setAsideDamagedQueueLines(queueFile: string): { file: string; set_aside: number; on_file: number } {
+  const file = damagedQueueFile(queueFile);
+  const readLines = (path: string) =>
+    existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [];
+  if (!readQueueLines(queueFile).some((l) => parseQueueLine(l) === null)) {
+    return { file, set_aside: 0, on_file: readLines(file).length };
+  }
+  return withFileLock(`${queueFile}.lock`, () => {
+    const queued = readLines(queueFile);
+    const damaged = queued.filter((l) => parseQueueLine(l) === null);
+    const onFile = [...new Set([...readLines(file), ...damaged])];
+    replaceFile(file, onFile);
+    replaceFile(queueFile, queued.filter((l) => parseQueueLine(l) !== null));
+    return { file, set_aside: damaged.length, on_file: onFile.length };
+  });
 }
 
 /**
@@ -1231,9 +1291,8 @@ export function commitQueueDrain(
   drainedKeys: readonly DrainedQueueKey[],
 ): number {
   if (!existsSync(queueFile) || drainedKeys.length === 0) return 0;
-  const keySet = new Set(
-    drainedKeys.map((k) => `${k.scope}\u0000${k.study_rel_path}\u0000${k.run_id}\u0000${k.evidence_digest}`),
-  );
+  const keyOf = (k: Partial<DrainedQueueKey>) => JSON.stringify([k.scope, k.checkout ?? '', k.study_rel_path, k.run_id, k.evidence_digest]);
+  const keySet = new Set(drainedKeys.map(keyOf));
   return withFileLock(`${queueFile}.lock`, () => {
     if (!existsSync(queueFile)) return 0;
     const rawLines = readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0);
@@ -1242,8 +1301,7 @@ export function commitQueueDrain(
     for (const line of rawLines) {
       try {
         const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
-        const k = `${entry.envelope?.scope ?? ''}\u0000${entry.study_rel_path ?? ''}\u0000${entry.envelope?.run_id ?? ''}\u0000${entry.envelope?.evidence_digest ?? ''}`;
-        if (keySet.has(k)) {
+        if (keySet.has(keyOf({ ...entry.envelope, checkout: entry.checkout, study_rel_path: entry.study_rel_path }))) {
           drained += 1;
           continue;
         }
@@ -1253,9 +1311,7 @@ export function commitQueueDrain(
       remainingLines.push(line);
     }
     if (drained > 0) {
-      const tmp = `${queueFile}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
-      writeFileSync(tmp, remainingLines.length > 0 ? remainingLines.join('\n') + '\n' : '');
-      renameSync(tmp, queueFile);
+      replaceFile(queueFile, remainingLines);
     }
     return drained;
   });
@@ -1299,51 +1355,41 @@ export function reconcileNightlyMissingResults(options: {
   const results: Array<{ path: string; status: string; claim_key?: string }> = [];
   let failed = 0;
 
-  if (options.queueFile && existsSync(options.queueFile)) {
-    const rawLines = withFileLock(`${options.queueFile}.lock`, () =>
-      existsSync(options.queueFile!)
-        ? readFileSync(options.queueFile!, 'utf8').split('\n').filter((l) => l.trim().length > 0)
-        : [],
-    );
-    for (const line of rawLines) {
-      try {
-        const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
-        const entryScope = entry?.envelope?.scope;
-        if (
-          entry &&
-          typeof entry.study_rel_path === 'string' &&
-          entry.study_rel_path.length > 0 &&
-          typeof entryScope === 'string'
-        ) {
-          if (entryScope !== scope) {
-            otherScopePaths.add(entry.study_rel_path);
-            results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
-            continue;
-          }
-          queuedPathSet.add(entry.study_rel_path);
-          const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
-          if (entry.envelope?.run_id && entry.envelope?.evidence_digest) {
-            list.push({
-              key: {
-                scope,
-                study_rel_path: entry.study_rel_path,
-                run_id: entry.envelope.run_id,
-                evidence_digest: entry.envelope.evidence_digest,
-              },
-              authoritative_revision: entry.envelope.authoritative_revision ?? 'unknown',
-              enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
-            });
-          }
-          snapshottedByPath.set(entry.study_rel_path, list);
-        } else {
-          failed += 1;
-          results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
-        }
-      } catch {
-        failed += 1;
-        results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
-      }
+  const thisCheckout = checkoutId(repoRoot);
+  // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
+  const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
+  for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
+    const entry = parseQueueLine(line);
+    if (!entry) {
+      failed += 1;
+      results.push({ path: options.queueFile!, status: 'error:corrupt_queue_entry' });
+      continue;
     }
+    if (entry.checkout ? entry.checkout !== thisCheckout : !ownQueue) {
+      results.push({ path: entry.study_rel_path, status: 'skipped:queued_by_another_checkout' });
+      continue;
+    }
+    if (entry.envelope.scope !== scope) {
+      otherScopePaths.add(entry.study_rel_path);
+      results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
+      continue;
+    }
+    queuedPathSet.add(entry.study_rel_path);
+    const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
+    if (entry.envelope.run_id && entry.envelope.evidence_digest) {
+      list.push({
+        key: {
+          scope,
+          checkout: entry.checkout,
+          study_rel_path: entry.study_rel_path,
+          run_id: entry.envelope.run_id,
+          evidence_digest: entry.envelope.evidence_digest,
+        },
+        authoritative_revision: entry.envelope.authoritative_revision ?? 'unknown',
+        enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
+      });
+    }
+    snapshottedByPath.set(entry.study_rel_path, list);
   }
 
   // A receipt queued only for another scope is left to that scope, even when the scan also finds it or its public copy.
@@ -1401,11 +1447,10 @@ export function reconcileNightlyMissingResults(options: {
   let newlyReconciled = 0;
   let alreadyClaimed = 0;
 
-  const recordDrainedForPath = (p: string, runId: string, evidenceDigest: string) => {
-    drainedEntries.push({ scope, study_rel_path: p, run_id: runId, evidence_digest: evidenceDigest });
-    // Also drain any pre-read snapshotted superseded queue entries for this same path
-    // (e.g. attempt-1 before --resume overwrote night.json with attempt-2), while leaving
-    // post-read concurrent appends untouched in commitQueueDrain. A different run whose bytes were
+  const recordDrainedForPath = (p: string, runId: string) => {
+    // Drains only the entries this run read for the path, superseded ones included (e.g. attempt-1
+    // before --resume overwrote night.json with attempt-2). Entries another checkout queued, or that
+    // arrived after the read, stay queued. A different run whose bytes were
     // overwritten at this path before analysis leaves a durable gap instead of vanishing with its entry.
     for (const snap of snapshottedByPath.get(p) ?? []) {
       drainedEntries.push(snap.key);
@@ -1432,7 +1477,7 @@ export function reconcileNightlyMissingResults(options: {
           rawParsed.run_id === parsed.run_id &&
           rawParsed.authoritative_revision === parsed.authoritative_revision
         ) {
-          recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+          recordDrainedForPath(p, parsed.run_id);
           results.push({ path: p, status: 'public_copy_skipped' });
           continue;
         }
@@ -1446,13 +1491,13 @@ export function reconcileNightlyMissingResults(options: {
         existing!.manifest_digest === parsed.manifest_digest;
       if (existing && digestsMatch && existing.invalidated) {
         alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: 'already_invalidated', claim_key: claimKey });
         continue;
       }
       if (existing && digestsMatch && existing.superseded_by_revision !== null) {
         alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: 'already_superseded', claim_key: claimKey });
         continue;
       }
@@ -1461,7 +1506,7 @@ export function reconcileNightlyMissingResults(options: {
         (existing.active_generation !== null || existing.unknown_generations.includes(currentGeneration));
       if (existing && alreadyProcessedAtGen && digestsMatch) {
         alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: 'already_claimed', claim_key: claimKey });
         continue;
       }
@@ -1485,7 +1530,7 @@ export function reconcileNightlyMissingResults(options: {
       });
       if (res.ok) {
         newlyReconciled += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: res.status, claim_key: res.claim_key });
       } else {
         failed += 1;

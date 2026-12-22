@@ -713,6 +713,8 @@ export interface PendingQueueEnvelope {
 export interface PendingQueueEntry {
   envelope: PendingQueueEnvelope;
   study_rel_path: string;
+  /** checkoutId of the checkout study_rel_path is relative to; absent on entries queued before it was recorded. */
+  checkout?: string;
   queued_by: string;
   enqueued_at_utc: string;
 }
@@ -1007,6 +1009,30 @@ export function computeTerminalArtifactEvidenceDigest(
   return baseDigest;
 }
 
+export const PENDING_QUEUE_NAME = 'pending-queue.jsonl';
+
+/** The queue every hook writes and every command reads: EVAL_FEATURE_FINDING_QUEUE_DIR when set, else under eval/reports. */
+export function pendingQueueFile(repoRoot: string, queueDir = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR): string {
+  return resolve(repoRoot, queueDir || 'eval/reports/.feature-finding', PENDING_QUEUE_NAME);
+}
+
+/** Tells checkouts that share one queue folder apart without writing a machine path into the queue. */
+export function checkoutId(repoRoot: string): string {
+  return createHash('sha256').update(realpathSync(repoRoot)).digest('hex').slice(0, 16);
+}
+
+/** False for a symlink, hard link, pipe or directory: writing through one could change a receipt or block forever. */
+export function isPlainFileOrMissing(path: string): boolean {
+  const st = lstatSync(path, { throwIfNoEntry: false });
+  // A count of 0 is a plain file that another process replaced or removed during this call.
+  return st === undefined || (st.isFile() && st.nlink <= 1);
+}
+
+/** The first of the queue file and its two lock files that is not a plain file. */
+export function unsafeQueuePath(queueFile: string): string | undefined {
+  return [queueFile, `${queueFile}.lock`, `${queueFile}.lock.guard`].find((path) => !isPlainFileOrMissing(path));
+}
+
 export function enqueuePostResultHook(input: PostResultHookInput): PostResultHookOutcome {
   if (input.isDiscoveryOutput === true) {
     return { enqueued: false, reason: 'recursive_discovery_output_forbidden' };
@@ -1034,7 +1060,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     return { enqueued: false, reason: 'external_study_path_outside_repo_skipped' };
   }
 
-  const explicitQueueDir = input.queueDir ?? process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
+  const explicitQueueDir = input.queueDir || process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
   const inEvalReports = relReceipt.startsWith('eval/reports/');
   const inBenchmarks = relReceipt.startsWith('docs/benchmarks/');
   const underTmp = absReceipt === sysTmp || absReceipt.startsWith(`${sysTmp}/`);
@@ -1104,39 +1130,45 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     is_discovery_output: false,
   };
 
-  const queueDir = resolve(repoRoot, explicitQueueDir ?? 'eval/reports/.feature-finding');
-  mkdirSync(queueDir, { recursive: true });
-  const queueFile = join(queueDir, 'pending-queue.jsonl');
+  const queueFile = pendingQueueFile(repoRoot, explicitQueueDir);
+  mkdirSync(dirname(queueFile), { recursive: true });
   const studyRef = relative(realRoot, realReceipt);
+  const checkout = checkoutId(realRoot);
+  if (unsafeQueuePath(queueFile)) {
+    return { enqueued: false, reason: 'queue_path_not_a_regular_file', envelope };
+  }
 
   // Runs inside timed eval processes, so a busy queue skips this entry instead of waiting for it.
   const outcome = tryWithFileLock<PostResultHookOutcome>(`${queueFile}.lock`, () => {
-    // Deduplicate identical (study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
-    if (existsSync(queueFile)) {
-      const existingLines = readFileSync(queueFile, 'utf8').split('\n').filter(Boolean);
-      for (const line of existingLines) {
-        try {
-          const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
-          if (
-            prev.study_rel_path === studyRef &&
-            prev.envelope?.evidence_digest === evidenceDigest &&
-            prev.envelope?.run_id === envelope.run_id
-          ) {
-            return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
-          }
-        } catch {
-          // ignore corrupt historical line
+    // Deduplicate identical (checkout, scope, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
+    const queued = existsSync(queueFile) ? readFileSync(queueFile, 'utf8') : '';
+    for (const line of queued.split('\n').filter(Boolean)) {
+      try {
+        const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
+        if (
+          prev.study_rel_path === studyRef &&
+          prev.checkout === checkout &&
+          prev.envelope?.scope === envelope.scope &&
+          prev.envelope?.evidence_digest === evidenceDigest &&
+          prev.envelope?.run_id === envelope.run_id
+        ) {
+          return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
         }
+      } catch {
+        // A damaged line stays queued until reconcile reports it and sets it aside.
       }
     }
 
     const entry: PendingQueueEntry = {
       envelope,
       study_rel_path: studyRef,
+      checkout,
       queued_by: input.sourceHook,
       enqueued_at_utc: nowUtc,
     };
-    appendFileSync(queueFile, JSON.stringify(entry) + '\n');
+    // A write cut off by a crash or a full disk leaves a line with no newline. Ending it first keeps this entry whole.
+    const cutOff = queued.length > 0 && !queued.endsWith('\n');
+    appendFileSync(queueFile, (cutOff ? '\n' : '') + JSON.stringify(entry) + '\n');
     return { enqueued: true, reason: 'enqueued', queue_file: queueFile, envelope };
   });
   return outcome ?? { enqueued: false, reason: 'queue_busy_skipped', queue_file: queueFile, envelope };

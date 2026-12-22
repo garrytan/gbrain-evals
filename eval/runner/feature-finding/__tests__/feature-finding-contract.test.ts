@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -44,6 +44,7 @@ import {
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
+  type PostResultHookInput,
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
@@ -3503,7 +3504,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         const queued = readFileSync(queueFile, 'utf8');
         const entries = queued.trim().split('\n').map((l) => JSON.parse(l));
         expect(entries.length).toBe(1);
-        expect(Object.keys(entries[0]).sort()).toEqual(['enqueued_at_utc', 'envelope', 'queued_by', 'study_rel_path']);
+        expect(Object.keys(entries[0]).sort()).toEqual(['checkout', 'enqueued_at_utc', 'envelope', 'queued_by', 'study_rel_path']);
         expect(validateContractRecord('TriggerEnvelope', entries[0].envelope).valid).toBe(true);
         expect(queued).not.toContain('RAW-RECEIPT-MARKER');
         rmSync(join(queueFile, '..'), { recursive: true });
@@ -3547,4 +3548,292 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(queued.map((l) => JSON.parse(l).study_rel_path)).toEqual(['eval/reports/cat-after/receipt.json']);
     });
   });
+
+  const queueRun = (tmp: string, category: string, extra: Partial<PostResultHookInput> = {}) =>
+    enqueuePostResultHook({
+      receiptPath: putReceipt(tmp, category, { run_id: `run-${category}`, data: { rows: [{ id: 'a', pass: true }] } }),
+      category, runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp, ...extra,
+    });
+  /** Runs the command line and returns its exit code with the text it printed. */
+  const cli = (...argv: string[]) => {
+    const printed: string[] = [];
+    const { log, error } = console;
+    console.log = console.error = (...a: unknown[]) => void printed.push(a.join(' '));
+    try {
+      return { exit: cliMain(argv), text: printed.join('\n') };
+    } finally {
+      Object.assign(console, { log, error });
+    }
+  };
+  const reconcile = (tmp: string, ...argv: string[]) => {
+    const { exit, text } = cli('nightly-reconcile', '--repo-root', tmp, ...argv);
+    return { exit, out: JSON.parse(text) };
+  };
+
+  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, reconciles, and the damage is reported once', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-cutoff-'));
+    try {
+      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+      // The kernel stops a write at the file-size limit, which bash sets in 1024-byte steps. Queue whole entries until one step lands mid-entry.
+      const room = () => 1024 - (statSync(queueFile).size % 1024);
+      const before: string[] = [];
+      do before.push(`before-${before.length}`); while (queueRun(tmp, before.at(-1)!) && (room() < 100 || room() > 500));
+      const whole = readFileSync(queueFile, 'utf8');
+
+      const cut = putReceipt(tmp, 'cut', { run_id: 'run-cut', data: { rows: [{ id: 'a', pass: true }] } });
+      const worker = join(tmp, 'worker.ts');
+      writeFileSync(worker, `
+        import { mock } from 'bun:test';
+        import * as realFs from 'node:fs';
+        const fs = { ...realFs };
+        const dieMidWrite = (write: (...a: any[]) => unknown) => (...a: any[]) => {
+          try { return write(...a); } catch (err) {
+            if ((err as { code?: string }).code === 'EFBIG') process.kill(process.pid, 'SIGKILL');
+            throw err;
+          }
+        };
+        const patched = { ...fs, appendFileSync: dieMidWrite(fs.appendFileSync), writeFileSync: dieMidWrite(fs.writeFileSync), writeSync: dieMidWrite(fs.writeSync) };
+        mock.module('fs', () => patched);
+        mock.module('node:fs', () => patched);
+        const { enqueuePostResultHook } = await import(${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))});
+        enqueuePostResultHook({ receiptPath: ${JSON.stringify(cut)}, category: 'cut', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} });
+      `);
+      const limit = (whole.length + room()) / 1024;
+      const killed = Bun.spawn(['bash', '-c', `ulimit -f ${limit}; exec "$0" "$1"`, process.execPath, worker], { cwd: tmp, stdout: 'ignore', stderr: 'ignore' });
+      await killed.exited;
+      expect(killed.signalCode).not.toBeNull();
+      const partial = readFileSync(queueFile, 'utf8').slice(whole.length);
+      expect(readFileSync(queueFile, 'utf8').startsWith(whole)).toBe(true);
+      expect(partial.length).toBe(limit * 1024 - whole.length);
+      expect(() => JSON.parse(partial)).toThrow();
+
+      // Delete the cut-off run's receipt so only the queue can account for it.
+      rmSync(cut);
+      expect(queueRun(tmp, 'next').reason).toBe('enqueued');
+      expect(JSON.parse(readFileSync(queueFile, 'utf8').trim().split('\n').at(-1)!).envelope.run_id).toBe('run-next');
+
+      const first = reconcile(tmp, '--reports-dir', 'no-scan');
+      expect(first.out.results.map((r: { status: string }) => r.status).sort()).toEqual([
+        ...[...before, 'next'].map(() => 'committed_true_zero'), 'error:corrupt_queue_entry',
+      ]);
+      expect(first.out.damaged_queue_entries).toMatchObject({ set_aside: 1, on_file: 1 });
+      expect(first.exit).toBe(1);
+      expect(readFileSync(first.out.damaged_queue_entries.file, 'utf8')).toBe(`${partial}\n`);
+      const claimed = [...GBrainFeatureFindingCoordinator.loadFromFile(join(queueFile, '../state.json')).claims.values()].map((c) => c.run_id);
+      expect(claimed.sort()).toEqual([...before, 'next'].map((c) => `run-${c}`).sort());
+
+      expect(queueRun(tmp, 'later').reason).toBe('enqueued');
+      const second = reconcile(tmp, '--reports-dir', 'no-scan');
+      expect(second.exit).toBe(0);
+      expect(second.out).toMatchObject({ newly_reconciled: 1, failed: 0, queue_drained: 1, damaged_queue_entries: { set_aside: 0, on_file: 1 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe('');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('31. a queue path that is a link, a pipe or a directory is refused at once and its target left alone', () => {
+    const prepare: Record<string, (path: string, victim: string) => void> = {
+      symlink: (path, victim) => symlinkSync(victim, path),
+      'hard link': (path, victim) => linkSync(victim, path),
+      pipe: (path) => void execFileSync('mkfifo', [path]),
+      directory: (path) => mkdirSync(path),
+    };
+    for (const [kind, make] of Object.entries(prepare)) {
+      for (const suffix of ['', '.lock', '.lock.guard']) {
+        withTempRepo('ff-queue-path-', (tmp) => {
+          const victim = putReceipt(tmp, 'victim', { run_id: 'run-victim', data: { rows: [{ id: 'a', pass: true }] } });
+          const bytes = readFileSync(victim, 'utf8');
+          const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+          mkdirSync(join(queueFile, '..'), { recursive: true });
+          make(`${queueFile}${suffix}`, victim);
+          // A child with a time limit, because opening a pipe can block forever.
+          const hook = Bun.spawnSync([process.execPath, '-e', `
+            const { enqueuePostResultHook } = await import(${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))});
+            console.log(enqueuePostResultHook({ receiptPath: ${JSON.stringify(victim)}, category: 'victim', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} }).reason);
+          `], { timeout: 5_000 });
+          expect([kind, suffix, hook.stdout.toString().trim()]).toEqual([kind, suffix, 'queue_path_not_a_regular_file']);
+          expect(cli('nightly-reconcile', '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('queue_path_not_a_regular_file') });
+          expect(readFileSync(victim, 'utf8')).toBe(bytes);
+        });
+      }
+    }
+    // A linked damaged-line file is refused before the queue drains.
+    withTempRepo('ff-damaged-path-', (tmp) => {
+      const queueFile = queueRun(tmp, 'waiting').queue_file!;
+      const queued = readFileSync(queueFile, 'utf8');
+      symlinkSync(join(tmp, 'elsewhere'), join(queueFile, '../damaged-queue.jsonl'));
+      expect(cli('nightly-reconcile', '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringMatching(/queue_path_not_a_regular_file:\S*damaged-queue\.jsonl/) });
+      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
+      expect(existsSync(join(queueFile, '../state.json'))).toBe(false);
+    });
+  }, 60_000);
+
+  test('35. a receipt or state file passed as --queue-file is refused and keeps its bytes', () => {
+    withTempRepo('ff-queue-flag-', (tmp) => {
+      const receipt = putReceipt(tmp, 'cat-flag', { run_id: 'run-flag', data: { rows: [{ id: 'a', pass: true }, { id: 'a', pass: true }] } });
+      expect(cliMain(['analyze', '--study', receipt, '--repo-root', tmp])).toBe(0);
+      for (const path of [receipt, join(tmp, 'eval/reports/.feature-finding/state.json')]) {
+        const before = readFileSync(path, 'utf8');
+        expect(cli('nightly-reconcile', '--repo-root', tmp, '--reports-dir', 'no-scan', '--queue-file', path)).toMatchObject({ exit: 1, text: expect.stringContaining('not_a_pending_queue') });
+        expect(readFileSync(path, 'utf8')).toBe(before);
+        expect(existsSync(join(path, '../damaged-queue.jsonl'))).toBe(false);
+      }
+    });
+  });
+
+  test('36. a queue write cut off while reconcile runs is reported by that run, which is the only one that sees it', () => {
+    withTempRepo('ff-late-cutoff-', (tmp) => {
+      const queueFile = queueRun(tmp, 'early').queue_file!;
+      const withStateLock = GBrainFeatureFindingCoordinator.withStateLock;
+      const spy = spyOn(GBrainFeatureFindingCoordinator, 'withStateLock').mockImplementation(((...args: Parameters<typeof withStateLock>) => {
+        const out = withStateLock.apply(GBrainFeatureFindingCoordinator, args);
+        appendFileSync(queueFile, '{"study_rel_path":"eval/repo');
+        return out;
+      }) as typeof withStateLock);
+      try {
+        const run = reconcile(tmp, '--reports-dir', 'no-scan');
+        expect(run).toMatchObject({ exit: 1, out: { failed: 1, newly_reconciled: 1, damaged_queue_entries: { set_aside: 1 } } });
+        expect(run.out.results.at(-1)).toEqual({ path: queueFile, status: 'error:corrupt_queue_entry' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { damaged_queue_entries: { set_aside: 0, on_file: 1 } } });
+    });
+  });
+
+  test('38. a state file named like the queue is refused before anything is written', () => {
+    withTempRepo('ff-state-alias-', (tmp) => {
+      const receipt = putReceipt(tmp, 'cat-alias', { run_id: 'run-alias', data: { rows: [{ id: 'a', pass: true }] } });
+      for (const name of ['pending-queue.jsonl', 'damaged-queue.jsonl']) {
+        const alias = join(tmp, 'trial', name);
+        expect(cli('analyze', '--study', receipt, '--state-file', alias, '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('invalid_state_file') });
+        expect(cli('nightly-reconcile', '--state-file', alias, '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('invalid_state_file') });
+      }
+      expect(existsSync(join(tmp, 'trial'))).toBe(false);
+    });
+  });
+
+  test('39. two checkouts sharing a queue folder each reconcile only their own entries', () => {
+    withTempRepo('ff-shared-a-', (a) => withTempRepo('ff-shared-b-', (b) => {
+      const shared = join(a, 'shared');
+      const enqueue = (root: string, run: string) => enqueuePostResultHook({
+        receiptPath: putReceipt(root, 'cat', { run_id: run, data: { rows: [{ id: 'a', pass: true }] } }),
+        category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: root, queueDir: shared,
+      }).queue_file!;
+      const queueFile = enqueue(a, 'run-a');
+      enqueue(b, 'run-b');
+      const runs = () => readFileSync(queueFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).envelope.run_id);
+      const first = reconcile(a, '--reports-dir', 'no-scan', '--queue-file', queueFile);
+      expect(first).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
+      expect(first.out.results.map((r: { status: string }) => r.status).sort()).toEqual(['committed_true_zero', 'skipped:queued_by_another_checkout']);
+      expect(runs()).toEqual(['run-b']);
+      expect(reconcile(b, '--reports-dir', 'no-scan', '--queue-file', queueFile)).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
+      expect(runs()).toEqual([]);
+    }));
+  });
+
+  test('37. in a shared queue folder a checkout never drops or hides another checkout\'s work', () => {
+    withTempRepo('ff-shared-a-', (a) => withTempRepo('ff-shared-b-', (b) => {
+      const shared = join(b, 'shared');
+      const queueFile = join(shared, 'pending-queue.jsonl');
+      const receiptOf = (root: string, run: string) => putReceipt(root, 'cat', { run_id: run, data: { rows: [{ id: 'a', pass: true }] } });
+      const enqueue = (root: string) => enqueuePostResultHook({
+        receiptPath: join(root, 'eval/reports/cat/receipt.json'), category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: root, queueDir: shared,
+      }).reason;
+      const sweepA = () => reconcile(a, '--queue-file', queueFile);
+
+      // Both hold the same receipt at the same path: each queues it, and A's scan of its own copy drains only A's entry.
+      receiptOf(a, 'run-same');
+      receiptOf(b, 'run-same');
+      expect([enqueue(b), enqueue(a), enqueue(a)]).toEqual(['enqueued', 'enqueued', 'already_queued_duplicate']);
+      const [fromB] = readFileSync(queueFile, 'utf8').split('\n');
+      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${fromB}\n`);
+
+      // An entry queued before checkouts were recorded could be anyone's, so it stays.
+      const { checkout: _checkout, ...legacy } = JSON.parse(fromB!);
+      legacy.envelope.run_id = 'run-legacy';
+      writeFileSync(queueFile, `${JSON.stringify(legacy)}\n`);
+      expect(sweepA()).toMatchObject({ exit: 0, out: { queue_drained: 0 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(legacy)}\n`);
+
+      // B's entry for another scope does not hide A's own receipt at the same path.
+      const otherScope = JSON.parse(fromB!);
+      otherScope.envelope.scope = 'other-scope';
+      writeFileSync(queueFile, `${JSON.stringify(otherScope)}\n`);
+      receiptOf(a, 'run-new');
+      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
+    }));
+  });
+
+  test('40. a queue file that reconcile is replacing at that moment is not mistaken for an unsafe path', async () => {
+    const { isPlainFileOrMissing } = await import('../../receipt.ts');
+    const dir = mkdtempSync(join(tmpdir(), 'ff-replace-'));
+    const file = join(dir, 'pending-queue.jsonl');
+    writeFileSync(file, '');
+    const replacer = Bun.spawn([process.execPath, '-e',
+      `const fs = require('fs'); for (;;) { fs.writeFileSync(${JSON.stringify(`${file}.tmp`)}, ''); fs.renameSync(${JSON.stringify(`${file}.tmp`)}, ${JSON.stringify(file)}); }`]);
+    try {
+      const { ino } = statSync(file);
+      while (statSync(file).ino === ino) await Bun.sleep(5);
+      let refused = 0;
+      for (const end = Date.now() + 500; Date.now() < end; ) if (!isPlainFileOrMissing(file)) refused += 1;
+      expect(refused).toBe(0);
+    } finally {
+      replacer.kill();
+      await replacer.exited;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('32. inventory prints and never writes a file', () => {
+    withTempRepo('ff-inventory-', (tmp) => {
+      const receipt = putReceipt(tmp, 'cat-out', { run_id: 'run-out', data: { rows: [{ id: 'a', pass: true }] } });
+      const before = readFileSync(receipt, 'utf8');
+      expect(cli('inventory', '--out', receipt, '--repo-root', tmp)).toMatchObject({ exit: 2, text: expect.stringContaining('prints to stdout') });
+      expect(readFileSync(receipt, 'utf8')).toBe(before);
+      const printed = cli('inventory', '--repo-root', tmp);
+      expect(printed.exit).toBe(0);
+      expect(JSON.parse(printed.text).suite).toBe(GBRAIN_EVALS_SUITE);
+    });
+  });
+
+  test('33. the duplicate check includes scope, and the command line reads the queue folder the hook writes', () => {
+    withTempRepo('ff-queue-dir-', (tmp) => {
+      const prev = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
+      try {
+        process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = 'shared-queue';
+        const queueFile = join(tmp, 'shared-queue/pending-queue.jsonl');
+        expect(queueRun(tmp, 'cat-dir')).toMatchObject({ reason: 'enqueued', queue_file: queueFile });
+        const entry = JSON.parse(readFileSync(queueFile, 'utf8'));
+        entry.envelope.scope = 'other-scope';
+        writeFileSync(queueFile, `${JSON.stringify(entry)}\n`);
+        expect(queueRun(tmp, 'cat-dir').reason).toBe('enqueued');
+        expect(queueRun(tmp, 'cat-dir').reason).toBe('already_queued_duplicate');
+
+        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+        expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(entry)}\n`);
+
+        // A trial state file never drains the hook's queue.
+        expect(queueRun(tmp, 'cat-trial').reason).toBe('enqueued');
+        const before = readFileSync(queueFile, 'utf8');
+        expect(reconcile(tmp, '--reports-dir', 'no-scan', '--state-file', join(tmp, 'trial/state.json'))).toMatchObject({ exit: 0, out: { newly_reconciled: 0 } });
+        expect(readFileSync(queueFile, 'utf8')).toBe(before);
+      } finally {
+        process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = prev;
+      }
+    });
+  });
+
+  test('34. tests leave a queue folder configured in the shell untouched', () => {
+    withTempRepo('ff-shell-queue-', (tmp) => {
+      const queueDir = join(tmp, 'operator-queue');
+      const run = Bun.spawnSync([process.execPath, 'test', import.meta.path, '-t', '26. reconcile leaves queue entries'], {
+        cwd: join(import.meta.dir, '../../../..'), env: { ...process.env, EVAL_FEATURE_FINDING_QUEUE_DIR: queueDir },
+      });
+      expect(existsSync(queueDir)).toBe(false);
+      expect(run.exitCode).toBe(0);
+    });
+  }, 30_000);
 });

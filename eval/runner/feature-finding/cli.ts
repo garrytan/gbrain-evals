@@ -1,14 +1,14 @@
 #!/usr/bin/env bun
 /**
  * CLI for garrytan/gbrain-evals eval-feature-finding workflow:
- *   bun eval/runner/feature-finding/cli.ts inventory [--out <path>]
+ *   bun eval/runner/feature-finding/cli.ts inventory
  *   bun eval/runner/feature-finding/cli.ts analyze --study <path> [--state-file <path>] [--scope <scope>]
  *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>] [--queue-file <path>]
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { pendingQueueFile } from '../receipt.ts';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
@@ -18,6 +18,7 @@ import {
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
+  setAsideDamagedQueueLines,
 } from './adapter.ts';
 import { isValidScope } from './contract.ts';
 import { GBrainFeatureFindingCoordinator } from './coordinator.ts';
@@ -28,12 +29,26 @@ function flag(argv: readonly string[], name: string): string | undefined {
   return idx >= 0 ? argv[idx + 1] : undefined;
 }
 
+const REFUSALS = [
+  ['invalid_state_file:', 'not a feature-finding state file'],
+  ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
+  ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
+] as const;
+
+/** The state file to use. Refuses the queue's own file names, where saving state would replace the queue. */
+function stateFileFor(argv: readonly string[], repoRoot: string): string {
+  const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+  if (stateFile.endsWith('.jsonl')) throw new Error(`invalid_state_file:${stateFile}`);
+  return stateFile;
+}
+
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
   try {
     return run(argv);
   } catch (err) {
-    if (!(err instanceof Error) || !err.message.startsWith('invalid_state_file:')) throw err;
-    console.error(`${err.message} (not a feature-finding state file; left unchanged)`);
+    const known = err instanceof Error && REFUSALS.find(([code]) => err.message.startsWith(code));
+    if (!known) throw err;
+    console.error(`${err.message} (${known[1]}; left unchanged)`);
     return 1;
   }
 }
@@ -42,17 +57,11 @@ function run(argv: readonly string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === 'inventory') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const inv = buildRepoBackfillInventory(repoRoot);
-    const out = flag(rest, '--out');
-    const json = JSON.stringify(inv, null, 2) + '\n';
-    if (out) {
-      const abs = resolve(out);
-      mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, json);
-      console.log(`wrote inventory (${inv.backfill_summary.total_benchmark_dirs} dirs) to ${out}`);
-    } else {
-      console.log(json);
+    if (rest.includes('--out')) {
+      console.error('inventory has no --out: it prints to stdout');
+      return 2;
     }
+    console.log(JSON.stringify(buildRepoBackfillInventory(repoRoot), null, 2));
     return 0;
   }
 
@@ -63,7 +72,7 @@ function run(argv: readonly string[]): number {
       return 2;
     }
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const stateFile = stateFileFor(rest, repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const quarantineBefore = coord.quarantine.length;
@@ -77,8 +86,10 @@ function run(argv: readonly string[]): number {
   if (cmd === 'nightly-reconcile') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
-    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
-    const queueFile = flag(rest, '--queue-file') ?? join(dirname(stateFile), 'pending-queue.jsonl');
+    const trialState = flag(rest, '--state-file');
+    const stateFile = stateFileFor(rest, repoRoot);
+    // A trial state file in its own folder reads the queue there, so it never drains the hook's queue into a state nobody else reads.
+    const queueFile = flag(rest, '--queue-file') ?? (trialState ? pendingQueueFile(repoRoot, dirname(resolve(trialState))) : pendingQueueFile(repoRoot));
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
@@ -105,13 +116,19 @@ function run(argv: readonly string[]): number {
     });
     // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
     out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
-    console.log(JSON.stringify(out, null, 2));
+    const damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
+    // A write cut off after reconcile read the queue is set aside too, so it has to be reported now: no later run will see it.
+    for (let seen = out.results.filter((r) => r.status === 'error:corrupt_queue_entry').length; seen < damaged_queue_entries.set_aside; seen += 1) {
+      out.failed += 1;
+      out.results.push({ path: queueFile, status: 'error:corrupt_queue_entry' });
+    }
+    console.log(JSON.stringify({ ...out, damaged_queue_entries }, null, 2));
     return out.failed === 0 ? 0 : 1;
   }
 
   if (cmd === 'weekly-synthesis') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+    const stateFile = stateFileFor(rest, repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const audience = flag(rest, '--audience') ?? DEFAULT_AUDIENCES[0];
     if (!isValidScope(scope)) {
