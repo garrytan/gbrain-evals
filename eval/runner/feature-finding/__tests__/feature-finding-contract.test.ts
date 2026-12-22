@@ -47,7 +47,6 @@ import {
   type PostResultHookInput,
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
-import * as inventoryModule from '../inventory.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
 import { enqueueRunResults, type CategoryRun } from '../../all.ts';
 import { BENCHMARK_VERSION, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
@@ -3703,20 +3702,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     });
   });
 
-  test('37. inventory --out keeps a file that another process saves there during the scan', () => {
-    withTempRepo('ff-inventory-race-', (tmp) => {
-      mkdirSync(join(tmp, 'docs/benchmarks'), { recursive: true });
-      const out = join(tmp, 'out.json');
-      const spy = spyOn(inventoryModule, 'buildRepoBackfillInventory').mockImplementation((root) => {
-        spy.mockRestore();
-        writeFileSync(out, '{"receipt":true}');
-        return buildRepoBackfillInventory(root);
-      });
-      expect(cli('inventory', '--out', out, '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('output_file_exists') });
-      expect(readFileSync(out, 'utf8')).toBe('{"receipt":true}');
-    });
-  });
-
   test('38. a state file named like the queue is refused before anything is written', () => {
     withTempRepo('ff-state-alias-', (tmp) => {
       const receipt = putReceipt(tmp, 'cat-alias', { run_id: 'run-alias', data: { rows: [{ id: 'a', pass: true }] } });
@@ -3748,23 +3733,49 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     }));
   });
 
-  test('32. inventory --out only writes a new file', () => {
+  test('37. in a shared queue folder a checkout never drops or hides another checkout\'s work', () => {
+    withTempRepo('ff-shared-a-', (a) => withTempRepo('ff-shared-b-', (b) => {
+      const shared = join(b, 'shared');
+      const queueFile = join(shared, 'pending-queue.jsonl');
+      const receiptOf = (root: string, run: string) => putReceipt(root, 'cat', { run_id: run, data: { rows: [{ id: 'a', pass: true }] } });
+      const enqueue = (root: string) => enqueuePostResultHook({
+        receiptPath: join(root, 'eval/reports/cat/receipt.json'), category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: root, queueDir: shared,
+      }).reason;
+      const sweepA = () => reconcile(a, '--queue-file', queueFile);
+
+      // Both hold the same receipt at the same path: each queues it, and A's scan of its own copy drains only A's entry.
+      receiptOf(a, 'run-same');
+      receiptOf(b, 'run-same');
+      expect([enqueue(b), enqueue(a), enqueue(a)]).toEqual(['enqueued', 'enqueued', 'already_queued_duplicate']);
+      const [fromB] = readFileSync(queueFile, 'utf8').split('\n');
+      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${fromB}\n`);
+
+      // An entry queued before checkouts were recorded could be anyone's, so it stays.
+      const { checkout: _checkout, ...legacy } = JSON.parse(fromB!);
+      legacy.envelope.run_id = 'run-legacy';
+      writeFileSync(queueFile, `${JSON.stringify(legacy)}\n`);
+      expect(sweepA()).toMatchObject({ exit: 0, out: { queue_drained: 0 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(legacy)}\n`);
+
+      // B's entry for another scope does not hide A's own receipt at the same path.
+      const otherScope = JSON.parse(fromB!);
+      otherScope.envelope.scope = 'other-scope';
+      writeFileSync(queueFile, `${JSON.stringify(otherScope)}\n`);
+      receiptOf(a, 'run-new');
+      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
+    }));
+  });
+
+  test('32. inventory prints and never writes a file', () => {
     withTempRepo('ff-inventory-', (tmp) => {
       const receipt = putReceipt(tmp, 'cat-out', { run_id: 'run-out', data: { rows: [{ id: 'a', pass: true }] } });
-      expect(cliMain(['analyze', '--study', receipt, '--repo-root', tmp])).toBe(0);
-      const out = join(tmp, 'out/inventory.json');
-      expect(cli('inventory', '--out', out, '--repo-root', tmp).exit).toBe(0);
-      expect(JSON.parse(readFileSync(out, 'utf8')).suite).toBe(GBRAIN_EVALS_SUITE);
-      writeFileSync(join(tmp, 'empty.json'), '');
-      for (const path of [receipt, join(tmp, 'eval/reports/.feature-finding/state.json'), join(tmp, 'empty.json'), out]) {
-        const before = readFileSync(path, 'utf8');
-        expect(cli('inventory', '--out', path, '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('output_file_exists') });
-        expect(readFileSync(path, 'utf8')).toBe(before);
-      }
-      const link = join(tmp, 'link.json');
-      symlinkSync(join(tmp, 'missing.json'), link);
-      expect(cli('inventory', '--out', link, '--repo-root', tmp).exit).toBe(1);
-      expect(existsSync(join(tmp, 'missing.json'))).toBe(false);
+      const before = readFileSync(receipt, 'utf8');
+      expect(cli('inventory', '--out', receipt, '--repo-root', tmp)).toMatchObject({ exit: 2, text: expect.stringContaining('prints to stdout') });
+      expect(readFileSync(receipt, 'utf8')).toBe(before);
+      const printed = cli('inventory', '--repo-root', tmp);
+      expect(printed.exit).toBe(0);
+      expect(JSON.parse(printed.text).suite).toBe(GBRAIN_EVALS_SUITE);
     });
   });
 

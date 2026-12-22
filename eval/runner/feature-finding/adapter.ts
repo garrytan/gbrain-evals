@@ -24,6 +24,7 @@ import {
   isPlainFileOrMissing,
   isTerminalNightlyManifest,
   PENDING_QUEUE_NAME,
+  pendingQueueFile,
   unsafeQueuePath,
   withFileLock,
   type PendingQueueEntry,
@@ -1220,6 +1221,7 @@ export function runAdapterOnStudy(options: {
 
 export interface DrainedQueueKey {
   scope: string;
+  checkout?: string;
   study_rel_path: string;
   run_id: string;
   evidence_digest: string;
@@ -1289,9 +1291,8 @@ export function commitQueueDrain(
   drainedKeys: readonly DrainedQueueKey[],
 ): number {
   if (!existsSync(queueFile) || drainedKeys.length === 0) return 0;
-  const keySet = new Set(
-    drainedKeys.map((k) => `${k.scope}\u0000${k.study_rel_path}\u0000${k.run_id}\u0000${k.evidence_digest}`),
-  );
+  const keyOf = (k: Partial<DrainedQueueKey>) => JSON.stringify([k.scope, k.checkout ?? '', k.study_rel_path, k.run_id, k.evidence_digest]);
+  const keySet = new Set(drainedKeys.map(keyOf));
   return withFileLock(`${queueFile}.lock`, () => {
     if (!existsSync(queueFile)) return 0;
     const rawLines = readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0);
@@ -1300,8 +1301,7 @@ export function commitQueueDrain(
     for (const line of rawLines) {
       try {
         const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
-        const k = `${entry.envelope?.scope ?? ''}\u0000${entry.study_rel_path ?? ''}\u0000${entry.envelope?.run_id ?? ''}\u0000${entry.envelope?.evidence_digest ?? ''}`;
-        if (keySet.has(k)) {
+        if (keySet.has(keyOf({ ...entry.envelope, checkout: entry.checkout, study_rel_path: entry.study_rel_path }))) {
           drained += 1;
           continue;
         }
@@ -1356,6 +1356,8 @@ export function reconcileNightlyMissingResults(options: {
   let failed = 0;
 
   const thisCheckout = checkoutId(repoRoot);
+  // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
+  const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
     const entry = parseQueueLine(line);
     if (!entry) {
@@ -1363,13 +1365,13 @@ export function reconcileNightlyMissingResults(options: {
       results.push({ path: options.queueFile!, status: 'error:corrupt_queue_entry' });
       continue;
     }
+    if (entry.checkout ? entry.checkout !== thisCheckout : !ownQueue) {
+      results.push({ path: entry.study_rel_path, status: 'skipped:queued_by_another_checkout' });
+      continue;
+    }
     if (entry.envelope.scope !== scope) {
       otherScopePaths.add(entry.study_rel_path);
       results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
-      continue;
-    }
-    if (entry.checkout && entry.checkout !== thisCheckout) {
-      results.push({ path: entry.study_rel_path, status: 'skipped:queued_by_another_checkout' });
       continue;
     }
     queuedPathSet.add(entry.study_rel_path);
@@ -1378,6 +1380,7 @@ export function reconcileNightlyMissingResults(options: {
       list.push({
         key: {
           scope,
+          checkout: entry.checkout,
           study_rel_path: entry.study_rel_path,
           run_id: entry.envelope.run_id,
           evidence_digest: entry.envelope.evidence_digest,
@@ -1444,11 +1447,10 @@ export function reconcileNightlyMissingResults(options: {
   let newlyReconciled = 0;
   let alreadyClaimed = 0;
 
-  const recordDrainedForPath = (p: string, runId: string, evidenceDigest: string) => {
-    drainedEntries.push({ scope, study_rel_path: p, run_id: runId, evidence_digest: evidenceDigest });
-    // Also drain any pre-read snapshotted superseded queue entries for this same path
-    // (e.g. attempt-1 before --resume overwrote night.json with attempt-2), while leaving
-    // post-read concurrent appends untouched in commitQueueDrain. A different run whose bytes were
+  const recordDrainedForPath = (p: string, runId: string) => {
+    // Drains only the entries this run read for the path, superseded ones included (e.g. attempt-1
+    // before --resume overwrote night.json with attempt-2). Entries another checkout queued, or that
+    // arrived after the read, stay queued. A different run whose bytes were
     // overwritten at this path before analysis leaves a durable gap instead of vanishing with its entry.
     for (const snap of snapshottedByPath.get(p) ?? []) {
       drainedEntries.push(snap.key);
@@ -1475,7 +1477,7 @@ export function reconcileNightlyMissingResults(options: {
           rawParsed.run_id === parsed.run_id &&
           rawParsed.authoritative_revision === parsed.authoritative_revision
         ) {
-          recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+          recordDrainedForPath(p, parsed.run_id);
           results.push({ path: p, status: 'public_copy_skipped' });
           continue;
         }
@@ -1489,13 +1491,13 @@ export function reconcileNightlyMissingResults(options: {
         existing!.manifest_digest === parsed.manifest_digest;
       if (existing && digestsMatch && existing.invalidated) {
         alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: 'already_invalidated', claim_key: claimKey });
         continue;
       }
       if (existing && digestsMatch && existing.superseded_by_revision !== null) {
         alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: 'already_superseded', claim_key: claimKey });
         continue;
       }
@@ -1504,7 +1506,7 @@ export function reconcileNightlyMissingResults(options: {
         (existing.active_generation !== null || existing.unknown_generations.includes(currentGeneration));
       if (existing && alreadyProcessedAtGen && digestsMatch) {
         alreadyClaimed += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: 'already_claimed', claim_key: claimKey });
         continue;
       }
@@ -1528,7 +1530,7 @@ export function reconcileNightlyMissingResults(options: {
       });
       if (res.ok) {
         newlyReconciled += 1;
-        recordDrainedForPath(p, parsed.run_id, parsed.evidence_digest);
+        recordDrainedForPath(p, parsed.run_id);
         results.push({ path: p, status: res.status, claim_key: res.claim_key });
       } else {
         failed += 1;

@@ -1,13 +1,12 @@
 #!/usr/bin/env bun
 /**
  * CLI for garrytan/gbrain-evals eval-feature-finding workflow:
- *   bun eval/runner/feature-finding/cli.ts inventory [--out <path>]
+ *   bun eval/runner/feature-finding/cli.ts inventory
  *   bun eval/runner/feature-finding/cli.ts analyze --study <path> [--state-file <path>] [--scope <scope>]
  *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>] [--queue-file <path>]
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { pendingQueueFile } from '../receipt.ts';
 import {
@@ -32,7 +31,6 @@ function flag(argv: readonly string[], name: string): string | undefined {
 
 const REFUSALS = [
   ['invalid_state_file:', 'not a feature-finding state file'],
-  ['output_file_exists:', 'inventory --out only writes a new file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
 ] as const;
@@ -59,20 +57,11 @@ function run(argv: readonly string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === 'inventory') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const out = flag(rest, '--out');
-    const inv = buildRepoBackfillInventory(repoRoot);
-    const json = JSON.stringify(inv, null, 2) + '\n';
-    if (out) {
-      mkdirSync(dirname(resolve(out)), { recursive: true });
-      try {
-        writeFileSync(out, json, { flag: 'wx' });
-      } catch (err) {
-        throw (err as NodeJS.ErrnoException).code === 'EEXIST' ? new Error(`output_file_exists:${out}`) : err;
-      }
-      console.log(`wrote inventory (${inv.backfill_summary.total_benchmark_dirs} dirs) to ${out}`);
-    } else {
-      console.log(json);
+    if (rest.includes('--out')) {
+      console.error('inventory has no --out: it prints to stdout');
+      return 2;
     }
+    console.log(JSON.stringify(buildRepoBackfillInventory(repoRoot), null, 2));
     return 0;
   }
 

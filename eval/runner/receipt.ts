@@ -1132,19 +1132,21 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const queueFile = pendingQueueFile(repoRoot, explicitQueueDir);
   mkdirSync(dirname(queueFile), { recursive: true });
   const studyRef = relative(realRoot, realReceipt);
+  const checkout = checkoutId(realRoot);
   if (unsafeQueuePath(queueFile)) {
     return { enqueued: false, reason: 'queue_path_not_a_regular_file', envelope };
   }
 
   // Runs inside timed eval processes, so a busy queue skips this entry instead of waiting for it.
   const outcome = tryWithFileLock<PostResultHookOutcome>(`${queueFile}.lock`, () => {
-    // Deduplicate identical (scope, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
+    // Deduplicate identical (checkout, scope, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
     const queued = existsSync(queueFile) ? readFileSync(queueFile, 'utf8') : '';
     for (const line of queued.split('\n').filter(Boolean)) {
       try {
         const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
         if (
           prev.study_rel_path === studyRef &&
+          prev.checkout === checkout &&
           prev.envelope?.scope === envelope.scope &&
           prev.envelope?.evidence_digest === evidenceDigest &&
           prev.envelope?.run_id === envelope.run_id
@@ -1159,7 +1161,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     const entry: PendingQueueEntry = {
       envelope,
       study_rel_path: studyRef,
-      checkout: checkoutId(realRoot),
+      checkout,
       queued_by: input.sourceHook,
       enqueued_at_utc: nowUtc,
     };

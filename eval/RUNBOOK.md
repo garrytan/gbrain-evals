@@ -181,18 +181,18 @@ When a runner saves a receipt, a nightly `night.json` or a weekly `settled.json`
 | Setting | Effect |
 |---|---|
 | `EVAL_FEATURE_FINDING_DISABLED=1` | Turns the hook off. Nothing is written |
-| `EVAL_FEATURE_FINDING_QUEUE_DIR=<dir>` | Moves the queue. `nightly-reconcile` reads the same setting and leaves other checkouts' entries queued |
+| `EVAL_FEATURE_FINDING_QUEUE_DIR=<dir>` | Moves the queue. `nightly-reconcile` reads the same setting and leaves other checkouts' entries queued, so it does not yet handle a queue copied from another machine |
 
 Run the commands by hand from the repository root:
 
 ```sh
-bun eval/runner/feature-finding/cli.ts inventory [--out <file>]
+bun eval/runner/feature-finding/cli.ts inventory
 bun eval/runner/feature-finding/cli.ts analyze --study <receipt or study folder>
 bun eval/runner/feature-finding/cli.ts nightly-reconcile
 bun eval/runner/feature-finding/cli.ts weekly-synthesis
 ```
 
-`inventory` lists the committed studies; `--out` only writes a new file. `analyze` reads one result. `nightly-reconcile` reads the queue and `eval/reports/`, then removes the entries it handled. `weekly-synthesis` prints findings that more than one eval suite supports. `analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. For a trial, pass `--state-file <file>` in a folder of its own: `nightly-reconcile` then reads a queue in that folder and leaves the hook's queue alone, unless you also pass `--queue-file`. It refuses a `--queue-file` that is not named `pending-queue.jsonl`. None of the four edits a result.
+`inventory` prints the committed studies. `analyze` reads one result. `nightly-reconcile` reads the queue and `eval/reports/`, then removes the entries it handled. `weekly-synthesis` prints findings that more than one eval suite supports. `analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. For a trial, pass `--state-file <file>` in a folder of its own: `nightly-reconcile` then reads a queue in that folder and leaves the hook's queue alone, unless you also pass `--queue-file`. It refuses a `--queue-file` that is not named `pending-queue.jsonl`. None of the four edits a result.
 
 If a process dies while writing to the queue, the next `nightly-reconcile` reports `error:corrupt_queue_entry`, exits 1 and moves the damaged line to `damaged-queue.jsonl` beside the queue. Later runs no longer fail on it and keep printing how many damaged lines are on file.
 
