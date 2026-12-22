@@ -299,22 +299,41 @@ export async function logSwitch(s: Session, role: string): Promise<void> {
 
 /**
  * A plain-git commit straight into the managed checkout (a cron that bypasses gbrain), then later a scheduled sync. When
- * gbrain's own git holds the index lock, the cron tries again shortly, as its next run would.
+ * gbrain's own git holds the index lock, the cron tries again shortly, as its next run would. A commit git refuses because
+ * another one moved or locked HEAD first is also tried again, at most HEAD_LOCK_RETRIES times; the count rides on the
+ * result, or on the error when they run out. Any other git error is thrown at once.
  */
 export const FOREIGN_LOCK_ATTEMPTS = 40;
 export const FOREIGN_LOCK_RETRY_MS = 250;
+export const HEAD_LOCK_RETRIES = 5;
 
-export async function foreignCommit(paths: BrainPaths, f: ForeignCommit): Promise<{ head: string; attempts: number }> {
+export async function foreignCommit(paths: BrainPaths, f: ForeignCommit): Promise<{ head: string; attempts: number; head_lock_retries: number }> {
   insertTopLine(paths.root, f.path, `Cron note ${f.marker}.`, () => notePage('Cron note', `Committed by a cron with plain git. ${f.marker}`));
+  let headLockRetries = 0;
   for (let attempt = 1; ; attempt++) {
     try {
       git(paths.root, 'add', '--', f.path); git(paths.root, 'commit', '-qm', `cron ${f.marker}`);
-      return { head: git(paths.root, 'rev-parse', 'HEAD'), attempts: attempt };
+      return { head: git(paths.root, 'rev-parse', 'HEAD'), attempts: attempt, head_lock_retries: headLockRetries };
     } catch (error) {
-      if (attempt >= FOREIGN_LOCK_ATTEMPTS || !String(error).includes("index.lock': File exists")) throw error;
+      const headLocked = String(error).includes("cannot lock ref 'HEAD'");
+      const retry = headLocked ? headLockRetries < HEAD_LOCK_RETRIES : attempt < FOREIGN_LOCK_ATTEMPTS && String(error).includes("index.lock': File exists");
+      if (!retry) throw Object.assign(error as object, { head_lock_retries: headLockRetries });
+      if (headLocked) headLockRetries++;
       await sleep(FOREIGN_LOCK_RETRY_MS);
     }
   }
+}
+
+/** Runs one cron commit and logs how it ended; a commit that never landed is a foreign_commit_error. */
+export async function logForeignCommit(paths: BrainPaths, f: ForeignCommit, index: number, log: Logger): Promise<void> {
+  try { log({ ev: 'foreign_commit', index, ...await foreignCommit(paths, f) }); }
+  catch (error) { log({ ev: 'foreign_commit_error', index, head_lock_retries: (error as { head_lock_retries?: number }).head_lock_retries ?? 0, message: String(error).slice(0, 400) }); }
+}
+
+/** A trial's cron-commit flags: commits that never landed (a harness_error), and retries on a locked HEAD, those of failed commits included. */
+export function foreignCommitFlags(events: Array<Record<string, any>>): { foreign_commit_errors: number; foreign_commit_head_retries: number } {
+  return { foreign_commit_errors: events.filter(e => e.ev === 'foreign_commit_error').length,
+    foreign_commit_head_retries: events.filter(e => e.ev === 'foreign_commit' || e.ev === 'foreign_commit_error').reduce((n, e) => n + Number(e.head_lock_retries ?? 0), 0) };
 }
 
 export async function runSync(s: Session, source: 'alpha' | 'beta'): Promise<Record<string, unknown>> {

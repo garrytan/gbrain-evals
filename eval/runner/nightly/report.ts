@@ -140,6 +140,20 @@ export function signalsOf(rows: Outcome[]): Signals {
   return s;
 }
 
+export interface OutsideRetries { suite: string; retries: number; trials_retried: number; trials: number; items: string[] }
+
+/**
+ * Per suite, how often the trials' own outside commit was retried because another commit held or moved HEAD (adapters.ts
+ * trialRows). Harness rows count, so a commit that ran out of retries is in the total. Rows that record no count are left out.
+ */
+export function outsideCommitRetries(rows: Outcome[]): OutsideRetries[] {
+  const recorded = rows.filter(r => typeof r.evidence.outside_commit_retries === 'number');
+  return [...new Set(recorded.map(r => r.suite))].map(suite => {
+    const mine = recorded.filter(r => r.suite === suite), retried = mine.filter(r => Number(r.evidence.outside_commit_retries) > 0);
+    return { suite, retries: retried.reduce((n, r) => n + Number(r.evidence.outside_commit_retries), 0), trials_retried: retried.length, trials: mine.length, items: retried.map(r => r.item).sort() };
+  });
+}
+
 export interface CellStats {
   suite: string; reader: string | null; items: number; trials: number; k: number;
   pass1: number | null; passk: number | null; passes: number;
@@ -440,12 +454,15 @@ export function buildReport(o: { dir: string; previous?: string | null; stable?:
   const unsupported = rows.filter(r => !r.skipped && !(r.pass && !r.harness) && classify(nightlyFailure(r, `nightly-${r.suite}`, [])).cause === 'item_unsupported');
   const unsupportedItems = [...new Set(unsupported.map(r => `${r.suite} ${r.item}`))].sort();
   const agreement = nightAgreement(m, rows);
+  const outsideRetries = outsideCommitRetries(rows);
+  const outsideRetriesBefore = prev ? outsideCommitRetries(loadNight(o.previous!).rows) : [];
   const summary = {
     schema: 'nightly-summary/1', night: m.night, ref: m.ref, sha: m.sha, version: m.version, tier: m.tier, fake: m.fake, devset: m.devset,
     taxonomy_version: TAXONOMY_VERSION,
     suites: m.suites.map(s => ({ ...s, cells: cells.filter(c => c.suite === s.id).map(({ per_item: _items, ...c }) => c) })),
     harness_rows: rows.filter(r => r.harness).length,
     item_unsupported: { rows: unsupported.length, items: unsupportedItems },
+    outside_commit_retries: outsideRetries,
     flags, watches, comparisons: comparisons.map(({ watches: _watches, ...c }) => c), commit_range: prev ? { from: prev.sha, to: m.sha, commits } : null, fixes, agreement,
     ...(stableLeg ? { stable_leg: stableLeg } : {}),
   };
@@ -470,6 +487,11 @@ export function buildReport(o: { dir: string; previous?: string | null; stable?:
       const causes = [...CAUSE_IDS, UNCLASSIFIED].filter(x => c.failures_by_cause[x]).map(x => `${x} ${c.failures_by_cause[x]}`).join(', ') || 'none';
       lines.push(`| ${s.id}${s.status === 'partial' ? ' (partial)' : ''}${s.dev_set ? ' (dev set)' : ''} | ${c.reader ?? 'keyless'} | ${c.items} | ${c.trials} | ${pct(c.pass1)} | ${c.k > 1 ? pct(c.passk) : 'n/a'} | ${c.harness} | ${usd(c.cost_per_correct)} | ${causes}${c.skipped ? `; ${c.skipped} not run` : ''} |`);
     }
+  }
+  const retryCount = (r: OutsideRetries) => `${r.retries} retr${r.retries === 1 ? 'y' : 'ies'} in ${r.trials_retried} of ${r.trials} trials`;
+  for (const r of outsideRetries) {
+    const before = outsideRetriesBefore.find(b => b.suite === r.suite);
+    lines.push('', `Outside commits retried on a locked HEAD: ${r.suite} ${retryCount(r)}${r.items.length ? `: ${r.items.join(', ')}` : ''}${prev ? ` (previous master night: ${before ? retryCount(before) : 'not recorded'})` : ''}.`);
   }
   const devSets = m.suites.filter(s => s.dev_set);
   if (devSets.length) lines.push('', '## Dev-set runs', '');
