@@ -238,7 +238,7 @@ function argFlag(name: string): string | undefined {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : undefined;
 }
-export const DEFAULT_THINK_MODEL = 'claude-opus-5-5';
+export const DEFAULT_THINK_MODEL = 'claude-opus-5-6';
 export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
 /** `--model` / `--judge-model` override the env vars, which override the defaults. */
 const THINK_MODEL = anthropicModelId(argFlag('--model') ?? process.env.CAT14_MODEL ?? DEFAULT_THINK_MODEL);

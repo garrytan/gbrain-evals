@@ -66,7 +66,7 @@ export const PINS = { claude_code: '2.1.285', codex: '0.160.0', bun: '1.4.2', no
  * Default pinned harness models: Opus 5.5 for Claude Code, and gpt-6.2-sol for Codex CLI
  * (explicit Codex harness exception under R54, replacing legacy gpt-6.1-sol).
  */
-export const DEFAULT_MODELS: Record<Harness, string> = { claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' };
+export const DEFAULT_MODELS: Record<Harness, string> = { claude: 'claude-opus-5-6', codex: 'gpt-6.2-sol' };
 /** Optional CLI model config for Gemini CLI sessions (R54/R150 active frontier roster). */
 export const OPTIONAL_CLI_MODELS = { gemini: 'gemini-4-neon' } as const;
 /**

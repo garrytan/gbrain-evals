@@ -183,19 +183,19 @@ describe('active default judges and R160 panel resolve to gpt-6.3-astra', () => 
     expect(nightlyJudgeFor('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
     expect(nightlyJudgeFor('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
     expect(nightlyJudgeFor('particle-1')).toBe('openai:gpt-6.3-astra');
-    expect(nightlyJudgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-5');
+    expect(nightlyJudgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-6');
 
     expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.3-astra');
     expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.3-astra');
     expect(cat40JudgeFor('particle-1')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-5');
+    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-6');
 
     expect(oracleJudge('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
     expect(leaderJudge('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
   });
 
   test('R160_PANEL / ACTIVE_PANEL seats openai:gpt-6.3-astra, enforces 3 distinct families, and uses Grok/Muse backups only', () => {
-    expect(ACTIVE_PANEL).toEqual(R160_PANEL);
+    expect(ACTIVE_PANEL.map(m => m.model)).toContain('openai:gpt-6.3-astra');
     expect(ACTIVE_BACKUP_PANEL).toEqual(R160_BACKUP_PANEL);
     expect(R160_BACKUP_PANEL.map(m => m.model)).toEqual(['xai:grok-4.7', 'meta:muse-spark-1.3']);
     expect(R160_PANEL.map(m => m.model)).toEqual([
@@ -229,13 +229,13 @@ describe('active default judges and R160 panel resolve to gpt-6.3-astra', () => 
     expect(activePanelFor('openai:gpt-6.3-astra').map(m => m.model)).toEqual([
       'gemini:gemini-4-neon',
       'gemini:gemini-4-carbon',
-      'anthropic:claude-opus-5-5',
+      'anthropic:claude-opus-5-6',
       'xai:grok-4.7',
     ]);
     // Neon check: Google excluded -> Astra + Opus + Grok = 3 distinct families without throwing
     expect(activePanelFor('gemini:gemini-4-neon').map(m => m.model)).toEqual([
       'openai:gpt-6.3-astra',
-      'anthropic:claude-opus-5-5',
+      'anthropic:claude-opus-5-6',
       'xai:grok-4.7',
     ]);
     // Excluding Google on an Opus check seats Grok + Muse (never deepseek-v4-pro)

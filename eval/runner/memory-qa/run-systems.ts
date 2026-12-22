@@ -96,7 +96,7 @@ import { armHash, armsDir, ContextStore, contextKey, expandArms, loadArms, recip
 export const READER_ONLY = 'none';
 
 /** The model gbrain `think` answers with in `--qa think` when `--think-model` is absent: the newest frontier Opus (CLAUDE.md "Choose models"). */
-export const DEFAULT_THINK_MODEL = 'anthropic:claude-opus-5-5';
+export const DEFAULT_THINK_MODEL = 'anthropic:claude-opus-5-6';
 
 /** A recipe context packed for one question: the prompt and its frozen meta. */
 interface RecipeBuild { prompt: string; meta: Record<string, unknown> }

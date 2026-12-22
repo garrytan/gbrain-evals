@@ -73,7 +73,7 @@ const REPO = resolve(import.meta.dir, '../../..');
 export const EXIT = { NIGHTLY_CAP_STOP: 3, NIGHTLY_VM_LOST: 4, NIGHTLY_HARNESS: 5 } as const;
 /** Retries of one night (resumes after the first invocation). */
 export const MAX_RETRIES = 2;
-const FRONTIER = ['claude-opus-5-5', 'gemini-4-neon'];
+const FRONTIER = ['claude-opus-5-6', 'gemini-4-neon'];
 
 export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | null; k: number | null }> = {
   nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'directness-correctness'], readers: ['gemini-4-neon'], k: null },

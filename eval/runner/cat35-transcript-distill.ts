@@ -51,7 +51,7 @@
 
 // First import: the budget ledger replaces globalThis.fetch with its
 // delegating fetch before any gbrain or SDK module can capture fetch.
-import { BudgetExceededError, budgetOptionsFrom, receiptCost, reservationUsd, startPaidRun, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
+import { BudgetExceededError, CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost, reservationUsd, startPaidRun, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -483,7 +483,7 @@ const HARD_STOP_USD = (() => {
 })();
 const DREAM_CONCURRENCY = 2;
 /** Dream synthesis, dream triage and facts extraction in both modes: gbrain's distill pipeline on the newest frontier Opus. */
-export const DISTILL_MODEL = 'anthropic:claude-opus-5-5';
+export const DISTILL_MODEL = 'anthropic:claude-opus-5-6';
 // Worst-case pre-flight cost model (per-call bounds; deliberately pessimistic).
 const EST = {
   dreamPerTranscriptFull: 1.2, // Opus 5.5 subagent, ≤16 turns, 600s cap
@@ -583,6 +583,7 @@ async function makeEngine(scaffold: Array<{ slug: string; body: string }>): Prom
   const engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  await engine.setConfig('pricing.overrides', JSON.stringify(CHAT_PRICE_OVERRIDES));
   for (const p of scaffold) {
     await importFromContent(engine, p.slug, p.body, { noEmbed: true, sourceId: SOURCE_ID });
   }

@@ -136,8 +136,8 @@ const paidReq = (ts: number): ProviderRequest => ({
 });
 
 describe('Cat 41 model config & container resource floor vs ~3x burst ceiling', () => {
-  test('updates DEFAULT_MODELS.codex to gpt-6.2-sol, keeps Opus 5.5, and configures optional Gemini CLI model', () => {
-    expect(DEFAULT_MODELS).toEqual({ claude: 'claude-opus-5-5', codex: 'gpt-6.2-sol' });
+  test('updates DEFAULT_MODELS.claude to claude-opus-5-6, keeps codex gpt-6.2-sol, and configures optional Gemini CLI model', () => {
+    expect(DEFAULT_MODELS).toEqual({ claude: 'claude-opus-5-6', codex: 'gpt-6.2-sol' });
     expect(OPTIONAL_CLI_MODELS).toEqual({ gemini: 'gemini-4-neon' });
 
     // Confirm codexUsd pricing works cleanly for gpt-6.2-sol

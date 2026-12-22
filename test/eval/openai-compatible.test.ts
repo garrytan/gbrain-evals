@@ -545,7 +545,7 @@ describe('the budget ledger prices every table host', () => {
 
 describe('PRIMARY_MODELS and models_not_run', () => {
   test('the primary models are claude-opus-5-5 and particle-1', () => {
-    expect([...PRIMARY_MODELS]).toEqual(['anthropic:claude-opus-5-5', 'particle:particle-1']);
+    expect([...PRIMARY_MODELS]).toEqual(['anthropic:claude-opus-5-6', 'particle:particle-1']);
   });
 
   test('a lane lists each primary model it cannot route, with the reason, and nothing when it routes both', () => {

@@ -235,7 +235,7 @@ export class PlainHybridSystem implements MemorySystem {
  * only (Garry, 2026-10-07): it never reads a counted cell, practice round or held-out run, so it is not in this list.
  * Its window stays in READER_WINDOWS for labeled smoke cells.
  */
-export const FRONTIER_READERS = ['anthropic:claude-opus-5-5', 'gemini:gemini-4-neon'] as const;
+export const FRONTIER_READERS = ['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon'] as const;
 /** Readers allowed only in a labeled smoke cell, never in a counted one. */
 export const SMOKE_ONLY_READERS = ['anthropic:claude-fable-5-1'] as const;
 
@@ -253,6 +253,7 @@ const GEMINI_4_NEON = COMPAT_PROVIDERS.gemini.models['gemini-4-neon'];
 
 /** Every reader's context window, in one place. Checked on the providers' model pages; particle-1 and gemini-4-neon from their rows in COMPAT_PROVIDERS. */
 export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = {
+  'anthropic:claude-opus-5-6': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-22' },
   'anthropic:claude-opus-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'anthropic:claude-sonnet-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'anthropic:claude-fable-5-1': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },

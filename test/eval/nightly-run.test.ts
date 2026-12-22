@@ -54,10 +54,10 @@ describe('tiers and the ancestor check', () => {
   test('matrix: every suite, both frontier readers, k = 3 on agent suites and 1 on QA; smoke: every item once; nightly tier defaults to gemini-4-neon', () => {
     const m = plan('--tier', 'matrix');
     expect(m.length).toBe(devset.suites.length);
-    expect(m.find(r => r.suite.id === 'cat40-hard-m')).toMatchObject({ readers: ['claude-opus-5-5', 'gemini-4-neon'], k: 3, items: devset.suites.find(s => s.id === 'cat40-hard-m')!.items });
-    expect(m.find(r => r.suite.id === 'lme-s-hard')).toMatchObject({ readers: ['claude-opus-5-5', 'gemini-4-neon'], k: 1 });
+    expect(m.find(r => r.suite.id === 'cat40-hard-m')).toMatchObject({ readers: ['claude-opus-5-6', 'gemini-4-neon'], k: 3, items: devset.suites.find(s => s.id === 'cat40-hard-m')!.items });
+    expect(m.find(r => r.suite.id === 'lme-s-hard')).toMatchObject({ readers: ['claude-opus-5-6', 'gemini-4-neon'], k: 1 });
     expect(plan('--tier', 'smoke').every(r => r.k === 1)).toBe(true);
-    expect(plan('--tier', 'smoke', '--suites', 'cat40-hard-m')[0]?.readers).toEqual(['claude-opus-5-5', 'gemini-4-neon']);
+    expect(plan('--tier', 'smoke', '--suites', 'cat40-hard-m')[0]?.readers).toEqual(['claude-opus-5-6', 'gemini-4-neon']);
     expect(TIERS.nightly.readers).toEqual(['gemini-4-neon']);
     expect(runsReader({ kind: 'agent' }, 'gemini-4-neon')).toBe(true);
     expect(runsReader({ kind: 'agent' }, 'particle-1')).toBe(false);
@@ -143,12 +143,12 @@ describe('adapter commands', () => {
     expect(judgeFor('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
     expect(judgeFor('particle-1')).toBe('openai:gpt-6.3-astra');
     expect(judgeFor('particle:particle-1')).toBe('openai:gpt-6.3-astra');
-    expect(judgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-5');
+    expect(judgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-6');
     expect(qualifiedModel('gemini-4-neon')).toBe('gemini:gemini-4-neon');
     expect(judgeFor('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
     expect(judgeFor('gemini:gemini-4-neon')).toBe('openai:gpt-6.3-astra');
     expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-5');
+    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-6');
     expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.3-astra');
   });
 
@@ -201,7 +201,7 @@ describe('adapter commands', () => {
     expect(qualGroups[0]!.cmd).toContain('--compact-context');
     expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
     const solGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gpt-6.2-sol'] }), ctx(), '/w', dirs);
-    expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-5');
+    expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-6');
     const fake = cat40CellGroups(run, ctx({ fake: true, paid: null }), '/w', dirs);
     expect(fake).toHaveLength(1);
     expect(fake[0]!.cells).toBe('/c');
@@ -220,7 +220,7 @@ describe('adapter commands', () => {
   test('QA: gbrain\'s own defaults, real embeddings, one reader and its cross-family judge, the --ids filter; the fake night uses the fake system', () => {
     const run = suiteRun('beam-1m-hard');
     const cmd = qaCommand(run, ctx(), 'gpt-6.1-sol', '/ids.txt', '/out').join(' ');
-    expect(cmd).toContain('--benchmark beam-1m --split dev --gbrain /g@' + 'c'.repeat(40) + ' --gbrain-defaults --embed real --qa reader --reader openai:gpt-6.1-sol --judge anthropic:claude-opus-5-5 --ids /ids.txt --paid --budget-run-id');
+    expect(cmd).toContain('--benchmark beam-1m --split dev --gbrain /g@' + 'c'.repeat(40) + ' --gbrain-defaults --embed real --qa reader --reader openai:gpt-6.1-sol --judge anthropic:claude-opus-5-6 --ids /ids.txt --paid --budget-run-id');
     expect(qaCommand(run, ctx({ fake: true, paid: null }), 'fake', '/ids.txt', '/out').slice(3)).toEqual(['--benchmark', 'beam-1m', '--system', 'fake', '--ids', '/ids.txt', '--output', '/out']);
   });
 

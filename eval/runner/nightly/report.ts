@@ -275,7 +275,7 @@ export function compareNights(tonight: { manifest: NightManifest; rows: Outcome[
   return { against, night: other.manifest.night, ref: other.manifest.ref, sha: other.manifest.sha, version: other.manifest.version ?? null, suites, flags, watches };
 }
 
-export const AGREEMENT = { candidate: 'particle-1', reference: 'claude-opus-5-5', min_kappa: 0.6, min_raw: 0.85, min_suite_items: 20, min_items: 40, max_unpaired: 0.1 } as const;
+export const AGREEMENT = { candidate: 'particle-1', reference: 'claude-opus-5-6', min_kappa: 0.6, min_raw: 0.85, min_suite_items: 20, min_items: 40, max_unpaired: 0.1 } as const;
 /** Why an item is unpaired: a shared stage failed, a run-level stop cut it off, Opus has no counted trial, or particle-1 never ran it. */
 export const UNPAIRED_CAUSES = [...UPSTREAM_CAUSES, 'run', 'no_reference_trial', 'not_run'] as const;
 export type UnpairedCause = (typeof UNPAIRED_CAUSES)[number];

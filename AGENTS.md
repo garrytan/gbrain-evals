@@ -6,16 +6,16 @@ selection and how to match a change to a useful test.
 
 Model selection, in short (full rules in [CLAUDE.md, "Choose models"](CLAUDE.md#choose-models)): gbrain and gstack are
 built for frontier models, so every new model-comparison run tests them on the newest frontier Opus and Gemini Neon
-(today `claude-opus-5-5` and `gemini-4-neon`, replacing `gpt-6.2-sol` for new/upcoming evals per Garry's 2026-12-06
-direction), plus `particle-1` as the primary low-cost model. The primary models are `claude-opus-5-5` and `particle-1`,
-and a run's first table shows both with cost per correct answer. Sonnet and Haiku are no longer required, and they are
-never models under test (agents, readers, optimization targets) or stand-ins for a frontier model, unless a run asks a
-question about that tier and says so. Judges are separate: a protocol's judge stays, and a cheaper judge is fine where
-the protocol allows one, as long as no model judges its own family's rows (so no Google model judges `gemini-4-neon`'s
-counted rows — use a non-Google judge such as `openai:gpt-6.3-astra` or `anthropic:claude-opus-5-5`, and R138 blind
-3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). `gpt-6.2-sol`
-stays priced and routable only for explicit OpenAI/Codex harness tests, frozen or in-flight preregistrations, and
-published historical rows, which keep their original models.
+(today `claude-opus-5-6` and `gemini-4-neon`, replacing `claude-opus-5-5` as active frontier Opus and `gpt-6.2-sol`
+for new/upcoming evals), plus `particle-1` as the primary low-cost model. The primary models are `claude-opus-5-6` and
+`particle-1`, and a run's first table shows both with cost per correct answer. Sonnet and Haiku are no longer required,
+and they are never models under test (agents, readers, optimization targets) or stand-ins for a frontier model, unless
+a run asks a question about that tier and says so. Judges are separate: a protocol's judge stays, and a cheaper judge is
+fine where the protocol allows one, as long as no model judges its own family's rows (so no Google model judges
+`gemini-4-neon`'s counted rows — use a non-Google judge such as `openai:gpt-6.3-astra` or `anthropic:claude-opus-5-6`,
+and blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks).
+`claude-opus-5-5` and `gpt-6.2-sol` stay priced and routable for explicit control comparisons, OpenAI/Codex harness
+tests, frozen or in-flight preregistrations, and published historical rows, which keep their original models.
 particle-1 never judges a counted cell, and it reads for development loops that it has passed an agreement test
 for. Fable runs only in smoke tests, never in counted cells. A run drops older generations unless one is the single link
 to the previous eval's results (`gpt-4.1-mini` only as that bridge to earlier BEAM runs), and it never runs
@@ -35,6 +35,13 @@ claim instead of appending an update beside it, and add the changelog entry in t
 README's current state is three parts: what gbrain does, current results, and how gbrain compares with other systems.
 
 ## Changelog
+
+### 2026-12-22: Wire anthropic:claude-opus-5-6 as the active frontier Opus model
+
+The model summary updates the active frontier Opus model from `claude-opus-5-5` to `claude-opus-5-6` (and the primary
+pair to `claude-opus-5-6` and `particle-1`, plus `anthropic:claude-opus-5-6` for active cross-family judging) for new
+runs, while keeping `claude-opus-5-5` priced and routable for frozen preregistrations, historical receipts, and explicit
+5.5 controls.
 
 ### 2026-12-11: Wire openai:gpt-6.3-astra as the active OpenAI frontier judge (R160)
 
