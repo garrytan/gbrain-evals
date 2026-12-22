@@ -798,6 +798,7 @@ export class GBrainFeatureFindingCoordinator {
   narrowAudiences(scope: string, readersOf: (c: FindingContribution) => readonly string[], auth: AuthPolicy, nowUtc: string): void {
     const allowed = getScopeAllowedAudiences(auth, scope);
     if (!allowed) return;
+    this.readersAsked?.add(scope);
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {
       if (c.scope !== scope) continue;
@@ -1143,6 +1144,7 @@ export class GBrainFeatureFindingCoordinator {
     const last = this.consumerAppliedVersion.get(key) ?? 0;
     if (rec.finding_version <= last) return 'ignored_stale_or_duplicate';
     if (rec.event_kind === 'upsert') {
+      if (!this.readersKnown(rec.scope)) return 'failed_closed';
       // An upsert that waited is sent only while the finding is still what it announces, for a reader it still has.
       const now = this.findings.get(rec.canonical_finding_id);
       if (!now || now.state === 'retracted' || now.material_digest !== rec.payload_hash || !now.audiences.includes(rec.audience)) return 'ignored_cancelled';
@@ -1198,7 +1200,7 @@ export class GBrainFeatureFindingCoordinator {
     requiredCommonAudience: string,
     auth: AuthPolicy,
   ): WeeklySynthesisRow[] {
-    if (!auth || !auth.available) return [];
+    if (!auth || !auth.available || !this.readersKnown(scope)) return [];
     const allowed = getScopeAllowedAudiences(auth, scope);
     if (!allowed || !allowed.has(requiredCommonAudience) || this.isAudienceRevoked(scope, requiredCommonAudience)) {
       return [];
@@ -1282,6 +1284,18 @@ export class GBrainFeatureFindingCoordinator {
     return GBrainFeatureFindingCoordinator.fromSnapshot(structuredClone(this.toSnapshot()));
   }
 
+  /** Scopes whose findings were narrowed to their present readers, or null while nothing here came from anywhere else. */
+  private readersAsked: Set<string> | null = null;
+
+  /** From now on nothing is delivered or synthesized from a scope until narrowAudiences has asked who may read it. */
+  forgetReaders(): void {
+    this.readersAsked = new Set();
+  }
+
+  private readersKnown(scope: string): boolean {
+    return this.readersAsked === null || this.readersAsked.has(scope);
+  }
+
   private static fromSnapshot(snap: Partial<CoordinatorSnapshot>): GBrainFeatureFindingCoordinator {
     const coord = new GBrainFeatureFindingCoordinator();
     coord.stateRevision = snap.state_revision ?? 0;
@@ -1302,6 +1316,7 @@ export class GBrainFeatureFindingCoordinator {
     coord.consumerAppliedVersion = new Map(snap.consumer_applied_version ?? []);
     coord.consumerState = new Map(snap.consumer_state ?? []);
     coord.latestRevisionByRun = new Map(snap.latest_revision_by_run ?? []);
+    coord.forgetReaders();
     return coord;
   }
 

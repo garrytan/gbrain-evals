@@ -3065,9 +3065,11 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
 
       // 5b. Cross-scope & custom-audience already-applied outbox records do NOT wedge default-scope nightly-reconcile,
       //     while genuine unapplied in-scope outbox records with unauthorized audience DO fail closed and preserve queue
+      //     (the two scopes hold different results: one scope's result is refused in the other)
       const sharedCoord = new GBrainFeatureFindingCoordinator();
+      putReceipt(tmp, 'cat-their-scope', { run_id: 'their-run-1', data: { rows: [{ id: 't1', pass: false, privacy_leaks: ['doc'] }] } });
       expect(runAdapterOnStudy({
-        studyPath: 'eval/reports/cat-pin/receipt.json',
+        studyPath: 'eval/reports/cat-their-scope/receipt.json',
         coordinator: sharedCoord,
         repoRoot: tmp,
         scope: 'other-scope',

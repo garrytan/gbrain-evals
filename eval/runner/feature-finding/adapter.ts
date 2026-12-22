@@ -78,6 +78,7 @@ export {
 };
 
 export const DEFAULT_SCOPE = 'gbrain-evals-internal';
+export const DEFAULT_STATE_FILE = 'eval/reports/.feature-finding/state.json';
 export const DEFAULT_PRODUCER_ID = 'gbrain-evals-runner';
 export const DEFAULT_AUDIENCES = ['eval-maintainers', 'gbrain-evals-leads'] as const;
 
@@ -199,6 +200,8 @@ export interface ParsedStudyArtifact {
   audiences: readonly string[] | null;
   /** The result names its own audiences, which a caller cannot widen. */
   audience_labelled: boolean;
+  /** A redacted copy of another result. */
+  public_copy: boolean;
   trials: GBrainLifecycleTrial[];
   study_kind:
     | 'permissions_cat40'
@@ -306,15 +309,16 @@ function committedAsIs(realRoot: string, sources: readonly SourceFile[]): boolea
   }
 }
 
+/** The readers a label names, or null for a label nobody knows. */
+const labelReaders = (label: unknown): readonly string[] | null =>
+  Array.isArray(label) && label.length > 0 && label.every((a) => (DEFAULT_AUDIENCES as readonly unknown[]).includes(a)) ? (label as string[]) : null;
+
 /**
  * A result's own audience_scopes label wins, and an unknown label withholds. Without one, only maintainers may read it,
  * unless it is a published benchmark: a folder name alone does not publish it, its files must be committed.
  */
 function sourceAudiences(realRoot: string, sources: readonly SourceFile[], label: unknown): readonly string[] | null {
-  if (label !== undefined) {
-    const known = Array.isArray(label) && label.length > 0 && label.every((a) => (DEFAULT_AUDIENCES as readonly unknown[]).includes(a));
-    return known ? (label as string[]) : null;
-  }
+  if (label !== undefined) return labelReaders(label);
   const inFolder = (dir: string) => sources.every(({ path }) => path.startsWith(dir));
   if (inFolder('eval/reports/')) return [DEFAULT_AUDIENCES[0]];
   if (!inFolder('docs/benchmarks/')) return null;
@@ -652,6 +656,7 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
     affected_pins: [pin],
     stopped_or_censored: artifact.stopped_or_censored || stopped,
     run_gaps,
+    public_copy: publicCopyOf(absTarget) !== null || Boolean(json.redacted),
     finished_at: typeof json.finished_at === 'string' ? json.finished_at : null,
     trials,
     study_kind,
@@ -797,6 +802,7 @@ export function parseRepoStudyArtifact(
       stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
       run_gaps: [],
       finished_at: null,
+      public_copy: false,
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -882,6 +888,7 @@ export function parseRepoStudyArtifact(
       stopped_or_censored: false,
       run_gaps: [],
       finished_at: null,
+      public_copy: false,
       trials,
       study_kind: 'locomo_date_repack',
     };
@@ -907,6 +914,7 @@ export function parseRepoStudyArtifact(
       stopped_or_censored: true,
       run_gaps: [],
       finished_at: null,
+      public_copy: false,
       trials: [],
       study_kind: 'early_stop_stage0a',
     };
@@ -936,6 +944,7 @@ export function parseRepoStudyArtifact(
       stopped_or_censored: false,
       run_gaps: [],
       finished_at: null,
+      public_copy: false,
       trials: [],
       study_kind: 'generic_report',
     };
@@ -944,24 +953,16 @@ export function parseRepoStudyArtifact(
   throw new Error(`unsupported_study_layout:${realRel}`);
 }
 
-/**
- * Full end-to-end runner adapter execution on a permitted gbrain-evals study/receipt.
- * Guarantees unchanged research verdict SHA-256, validates all emitted records against
- * the shared canonical JSON schema before committing/dispatching, and commits through
- * the scoped coordinator.
- */
-export function runAdapterOnStudy(options: {
+export interface AnalyzeStudyOptions {
   studyPath: string;
-  /** The study already read by the caller, so its files are not read a second time. */
-  parsed?: ParsedStudyArtifact;
-  /** Folder parsed was read from, when it is outside the repository. */
-  parsedRoot?: string;
-  read?: ResultsRead;
   coordinator: GBrainFeatureFindingCoordinator;
   repoRoot?: string;
   scope?: string;
   producerId?: string;
+  /** Narrows who may read the findings. It never adds a reader the source does not allow. */
   audiences?: readonly string[];
+  /** Queues to ask, besides the checkout's own, whether another scope or suite holds the study. */
+  queueFiles?: readonly string[];
   auth?: AuthPolicy;
   nowUtc?: string;
   canonicalDir?: string;
@@ -970,7 +971,24 @@ export function runAdapterOnStudy(options: {
   revisionSeq?: number;
   triggerKindOverride?: TriggerKind;
   enqueuedAtUtcOverride?: string;
-}): AdapterAnalyzeResult {
+}
+
+/**
+ * Full end-to-end runner adapter execution on a permitted gbrain-evals study/receipt.
+ * Guarantees unchanged research verdict SHA-256, validates all emitted records against
+ * the shared canonical JSON schema before committing/dispatching, and commits through
+ * the scoped coordinator.
+ */
+export function runAdapterOnStudy(options: AnalyzeStudyOptions): AdapterAnalyzeResult {
+  try {
+    return analyzeStudy(options);
+  } finally {
+    options.coordinator.forgetReaders();
+  }
+}
+
+/** done is what reconcile already read and checked: the study, the folder it is in, and everything else it read. */
+function analyzeStudy(options: AnalyzeStudyOptions, done?: { parsed: ParsedStudyArtifact; root: string; read: ResultsRead }): AdapterAnalyzeResult {
   const repoRoot = options.repoRoot ?? process.cwd();
   const scope = options.scope ?? DEFAULT_SCOPE;
   const auth = options.auth ?? defaultAuthPolicy(scope, options.audiences);
@@ -998,12 +1016,22 @@ export function runAdapterOnStudy(options: {
     };
   }
 
-  const parsed = options.parsed ?? parseRepoStudyArtifact(options.studyPath, repoRoot);
-  const labelled = parsed.audience_labelled ? parsed.audiences : (options.audiences ?? parsed.audiences);
+  const parsed = done?.parsed ?? new HeldByOthers(scope, repoRoot, options.coordinator.claims.values(), options.queueFiles).readStudy(options.studyPath);
+  if (!parsed) {
+    return {
+      ok: false,
+      status: HELD_BY_OTHERS,
+      pin_verification: pinVerification,
+      schema_checks: { envelope_valid: false, record_valid: false, outbox_valid: false, validated_against_canonical_schema: false, errors: [HELD_BY_OTHERS] },
+      outbox_emitted: 0,
+      consumer_dispatched: 0,
+    };
+  }
   // Later runs cannot look up who may read a result outside the repository, so it is for maintainers at most.
-  const outside = options.parsedRoot !== undefined && realpathSync(options.parsedRoot) !== realpathSync(repoRoot);
-  const forNobody = outside && labelled !== null && mayRead(labelled, MAINTAINERS).length === 0;
-  const audiences = labelled === null || forNobody ? null : outside ? mayRead(labelled, MAINTAINERS) : labelled;
+  const outside = done !== undefined && realpathSync(done.root) !== realpathSync(repoRoot);
+  const limits = [...(outside ? [MAINTAINERS] : []), ...(options.audiences ? [options.audiences] : [])];
+  const allowed = limits.reduce(mayRead, parsed.audiences ?? []);
+  const audiences = allowed.length > 0 ? allowed : null;
   const verdictDigest = parsed.verdict_digest;
 
   const envelope: TriggerEnvelope = {
@@ -1117,7 +1145,7 @@ export function runAdapterOnStudy(options: {
       claim_key: claimRes.claim_key,
       envelope,
       record: analysis.record,
-      metrics: analysis.metrics,
+      metrics: audiences ? analysis.metrics : undefined,
       audiences: audiences ?? [],
       pin_verification: pinVerification,
       schema_checks: {
@@ -1142,7 +1170,7 @@ export function runAdapterOnStudy(options: {
   if (withheld) {
     options.coordinator.recordLocalGap({ claim_key: claimRes.claim_key!, scope, reason: 'findings_withheld:audience_unknown', at_utc: nowUtc });
   }
-  narrowToCurrentReaders({ coordinator: options.coordinator, repoRoot, scope, audiences: options.audiences, auth, nowUtc, read: options.read });
+  narrowToCurrentReaders({ coordinator: options.coordinator, repoRoot, scope, auth, nowUtc, read: done?.read });
   const commitRes = options.coordinator.commitAnalysis({
     claim_key: claimRes.claim_key!,
     analysis_generation: generation,
@@ -1181,7 +1209,7 @@ export function runAdapterOnStudy(options: {
     claim_key: claimRes.claim_key,
     envelope,
     record: analysis.record,
-    metrics: analysis.metrics,
+    metrics: audiences ? analysis.metrics : undefined,
     audiences: audiences ?? [],
     pin_verification: pinVerification,
     schema_checks: {
@@ -1198,43 +1226,61 @@ export function runAdapterOnStudy(options: {
   };
 }
 
-/** The results a run has read, kept by file and by run, so one file's label never stands in for another's. */
-export class ResultsRead {
+/** What a run has read, kept by file, so one file's label never stands in for another's. */
+class ResultsRead {
   private readonly byFile = new Map<string, ParsedStudyArtifact>();
-  private readonly labelled = new Map<string, ParsedStudyArtifact[]>();
+  private readonly limits = new Map<string, Array<readonly string[]>>();
+
+  private limit(keys: readonly string[], readers: readonly string[] | null): void {
+    for (const key of keys) this.limits.set(key, [...(this.limits.get(key) ?? []), readers ?? []]);
+  }
 
   add(root: string, parsed: ParsedStudyArtifact): ParsedStudyArtifact {
-    this.byFile.set(join(realpathSync(root), parsed.safe_source_pointers[0]!), parsed);
-    if (parsed.audience_labelled) {
-      // A name taken from a folder says nothing about a file in another one, so only equal bytes make those the same run.
-      const keys = [`digest:${parsed.manifest_digest}`, ...(parsed.named_by_path ? [] : [`run:${parsed.run_id}`])];
-      for (const key of keys) this.labelled.set(key, [...(this.labelled.get(key) ?? []), parsed]);
-    }
+    const pointer = parsed.safe_source_pointers[0]!;
+    this.byFile.set(join(realpathSync(root), pointer), parsed);
+    if (parsed.audience_labelled) this.limit([`path:${pointer}`, `digest:${parsed.manifest_digest}`, `run:${parsed.run_id}`], parsed.audiences);
     return parsed;
+  }
+
+  /** A result that cannot be used, such as one with damaged rows, may still say who may read it. */
+  addUnusable(root: string, path: string): readonly string[] | undefined {
+    try {
+      const abs = realpathSync(resolve(root, path));
+      const label = (JSON.parse(readFileSync(abs, 'utf8')) as { audience_scopes?: unknown } | null)?.audience_scopes;
+      if (label === undefined) return undefined;
+      const readers = labelReaders(label) ?? [];
+      this.limit([`path:${relative(realpathSync(root), abs)}`], readers);
+      return readers;
+    } catch {
+      return undefined;
+    }
   }
 
   at(root: string, pointer: string): ParsedStudyArtifact {
     return this.byFile.get(join(realpathSync(root), pointer)) ?? this.add(root, parseRepoStudyArtifact(pointer, root));
   }
 
-  labelledCopies(runId: string, manifestDigest: string | undefined): readonly ParsedStudyArtifact[] {
-    return [...(this.labelled.get(`run:${runId}`) ?? []), ...(this.labelled.get(`digest:${manifestDigest}`) ?? [])];
+  /** Every label seen on a file with this finding's path, bytes or run. Each can only narrow who may read it. */
+  limitsOn(c: FindingContribution, manifestDigest: string | undefined): ReadonlyArray<readonly string[]> {
+    return [`path:${c.safe_source_pointers[0]}`, `digest:${manifestDigest}`, `run:${c.run_id}`].flatMap((key) => this.limits.get(key) ?? []);
   }
 }
+
+/** The status of a study that analyze refuses because another scope or suite queued or handled it, or may have. */
+export const HELD_BY_OTHERS = 'held_by_another_scope_or_suite';
 
 const MAINTAINERS: readonly string[] = [DEFAULT_AUDIENCES[0]];
 const mayRead = (readers: readonly string[], limit: readonly string[]) => readers.filter((a) => limit.includes(a));
 
 /**
  * Narrows every finding on file, from any suite, to who may read its source now. The source is read again even when this
- * run did not scan it. Only a file of the finding's own run in this repository can keep it readable beyond maintainers:
- * a source that is gone, unreadable, outside the repository or replaced by another run leaves maintainers at most.
+ * run did not scan it. Only the finding's own bytes in this repository can keep it readable beyond maintainers: a source
+ * that is gone, unusable, rewritten or outside the repository leaves maintainers at most, and any label narrows further.
  */
-export function narrowToCurrentReaders(options: {
+function narrowToCurrentReaders(options: {
   coordinator: GBrainFeatureFindingCoordinator;
   repoRoot: string;
   scope: string;
-  audiences?: readonly string[];
   auth: AuthPolicy;
   nowUtc?: string;
   read?: ResultsRead;
@@ -1243,19 +1289,18 @@ export function narrowToCurrentReaders(options: {
   const read = options.read ?? new ResultsRead();
   const realRoot = realpathSync(repoRoot);
   const readersAtSource = (c: FindingContribution, manifestDigest: string | undefined): readonly string[] => {
+    const pointer = c.safe_source_pointers[0]!;
     try {
-      const p = read.at(repoRoot, c.safe_source_pointers[0]!);
-      const sameRun = p.manifest_digest === manifestDigest || (p.run_id === c.run_id && !p.named_by_path);
-      // A label decides alone, even when another file of the study is gone. A label nobody knows is for no one.
-      if (p.audience_labelled) return mayRead(p.audiences ?? [], sameRun ? DEFAULT_AUDIENCES : MAINTAINERS);
-      if (!sameRun) return MAINTAINERS;
+      const p = read.at(repoRoot, pointer);
+      const readers = p.audience_labelled ? (p.audiences ?? []) : (p.audiences ?? MAINTAINERS);
+      if (p.manifest_digest !== manifestDigest) return mayRead(readers, MAINTAINERS);
+      // A label decides alone, even when another file of the study is gone.
+      if (p.audience_labelled) return readers;
       // A study is published only while all its files are, not just the report that names it.
       const others = c.safe_source_pointers.filter((path) => !p.safe_source_pointers.includes(path)).map((path) => ({ path, bytes: readFileSync(join(realRoot, path)) }));
-      if (others.length > 0 && !committedAsIs(realRoot, others)) return MAINTAINERS;
-      // A queued result without a label was recorded for maintainers, wherever it is.
-      return (c.suite === GBRAIN_EVALS_SUITE ? options.audiences : undefined) ?? p.audiences ?? MAINTAINERS;
+      return others.length > 0 && !committedAsIs(realRoot, others) ? MAINTAINERS : readers;
     } catch {
-      return MAINTAINERS;
+      return mayRead(read.addUnusable(repoRoot, pointer) ?? MAINTAINERS, MAINTAINERS);
     }
   };
   coordinator.narrowAudiences(
@@ -1263,7 +1308,7 @@ export function narrowToCurrentReaders(options: {
     (c) => {
       const manifestDigest = coordinator.claims.get(buildClaimKey(c.scope, c.suite, c.run_id, c.authoritative_revision))?.manifest_digest;
       const atSource = readersAtSource(c, manifestDigest);
-      return read.labelledCopies(c.run_id, manifestDigest).reduce((readers, copy) => mayRead(readers, copy.audiences ?? []), atSource);
+      return read.limitsOn(c, manifestDigest).reduce(mayRead, atSource);
     },
     options.auth,
     isoUtcNow(options.nowUtc),
@@ -1372,36 +1417,35 @@ export function commitQueueDrain(
  * What other scopes and suites hold, from the claims and queue entries that name them. A result one of them holds is
  * theirs even after it was rewritten or moved, so no other scope may analyze it, print it or deliver from it.
  */
-export class HeldByOthers {
+class HeldByOthers {
   private readonly digests = new Set<string>();
   private readonly runs = new Set<string>();
   private readonly paths = new Set<string>();
   private readonly realRoot: string;
 
-  constructor(private readonly scope: string, private readonly repoRoot: string) {
+  /** Reads the checkout's own state and queues, whichever files a caller works with, so a trial never hides an owner. */
+  constructor(private readonly scope: string, private readonly repoRoot: string, claims: Iterable<ClaimRecord>, queueFiles: readonly string[] = []) {
     this.realRoot = realpathSync(repoRoot);
+    const saved = GBrainFeatureFindingCoordinator.loadFromFile(resolve(repoRoot, DEFAULT_STATE_FILE)).claims.values();
+    for (const c of [...claims, ...saved]) if (!this.isOurs(c)) this.hold(c);
+    const queues = [pendingQueueFile(repoRoot), pendingQueueFile(repoRoot, ''), ...queueFiles.map((f) => resolve(f))];
+    for (const queueFile of new Set(queues)) {
+      for (const line of readQueueLines(queueFile)) {
+        const entry = parseQueueLine(line);
+        if (!entry || this.isOurs(entry.envelope)) continue;
+        if (queuedHere(entry, queueFile, repoRoot)) this.paths.add(resolve(this.realRoot, entry.study_rel_path));
+        this.hold(entry.envelope);
+      }
+    }
+  }
+
+  private isOurs({ scope, suite }: { scope: string; suite: string }): boolean {
+    return scope === this.scope && suite === GBRAIN_EVALS_SUITE;
   }
 
   private hold({ run_id, evidence_digest, manifest_digest }: Pick<TriggerEnvelope, 'run_id' | 'evidence_digest' | 'manifest_digest'>): void {
     this.digests.add(evidence_digest).add(manifest_digest);
     this.runs.add(run_id);
-  }
-
-  addClaims(claims: Iterable<ClaimRecord>): void {
-    for (const c of claims) if (c.scope !== this.scope || c.suite !== GBRAIN_EVALS_SUITE) this.hold(c);
-  }
-
-  addEntry(entry: PendingQueueEntry, local: boolean): void {
-    if (local) this.paths.add(resolve(this.realRoot, entry.study_rel_path));
-    this.hold(entry.envelope);
-  }
-
-  addQueue(queueFile: string): void {
-    for (const line of readQueueLines(queueFile)) {
-      const entry = parseQueueLine(line);
-      if (!entry || (entry.envelope.scope === this.scope && entry.envelope.suite === GBRAIN_EVALS_SUITE)) continue;
-      this.addEntry(entry, queuedHere(entry, queueFile, this.repoRoot));
-    }
   }
 
   /** Whether they hold the file at a path in this repository, or its raw receipt or public copy. */
@@ -1414,14 +1458,31 @@ export class HeldByOthers {
     return this.runs.has(p.run_id) || this.digests.has(p.evidence_digest) || this.digests.has(p.manifest_digest);
   }
 
-  /** The same for a study in this repository, read here: whether they hold it, any of its files, or its raw receipt or public copy. */
-  holdsStudy(studyPath: string): boolean {
-    const abs = resolve(this.repoRoot, studyPath);
-    if (this.holdsPath(abs) || !existsSync(abs)) return this.holdsPath(abs);
-    const parsed = parseRepoStudyArtifact(studyPath, this.repoRoot);
-    if (this.holdsResult(parsed) || parsed.safe_source_pointers.some((path) => this.holdsPath(join(this.realRoot, path)))) return true;
-    const sibling = siblingOf(abs);
-    return sibling !== null && existsSync(sibling) && this.holdsResult(parseRepoStudyArtifact(relative(resolve(this.repoRoot), sibling), this.repoRoot));
+  /** While they hold anything, a result that does not name its own run, or a public copy, could be a changed copy of theirs. */
+  mayHold(p: ParsedStudyArtifact): boolean {
+    return this.runs.size > 0 && (p.named_by_path || p.public_copy);
+  }
+
+  /** A study of this repository, or null when they hold it or may hold it. */
+  readStudy(studyPath: string): ParsedStudyArtifact | null {
+    if (this.holdsPath(resolve(this.repoRoot, studyPath))) return null;
+    let parsed: ParsedStudyArtifact;
+    try {
+      parsed = parseRepoStudyArtifact(studyPath, this.repoRoot);
+    } catch (err) {
+      // What cannot be read cannot show whose it is, and the error could quote it.
+      if (this.runs.size > 0 && existsSync(resolve(this.repoRoot, studyPath))) return null;
+      throw err;
+    }
+    const files = parsed.safe_source_pointers.map((path) => join(this.realRoot, path));
+    if (this.holdsResult(parsed) || this.mayHold(parsed) || files.some((path) => this.holdsPath(path))) return null;
+    const sibling = siblingOf(files[0]!);
+    if (sibling === null || !existsSync(sibling)) return parsed;
+    try {
+      return this.holdsResult(parseRepoStudyArtifact(relative(this.realRoot, sibling), this.realRoot)) ? null : parsed;
+    } catch {
+      return this.runs.size > 0 ? null : parsed;
+    }
   }
 }
 
@@ -1458,12 +1519,7 @@ interface ScannedResult {
   parsed: ParsedStudyArtifact;
 }
 
-/**
- * Turns queued and on-disk results into saved run records. A queue entry's evidence_digest pins what was queued: the entry
- * is analyzed only from a file with those exact bytes, at its own path or anywhere in the scan. An entry whose bytes are
- * gone is recorded as a conflict or a gap, or stays queued until it expires; it never disappears unreported.
- */
-export function reconcileNightlyMissingResults(options: {
+export interface ReconcileOptions {
   manifestPaths: readonly string[];
   coordinator: GBrainFeatureFindingCoordinator;
   repoRoot?: string;
@@ -1478,16 +1534,20 @@ export function reconcileNightlyMissingResults(options: {
   canonicalDir?: string;
   allowOfflinePinFallback?: boolean;
   queueFile?: string;
-  /** What other scopes and suites hold according to records other than coordinator and queueFile. */
-  others?: HeldByOthers;
+  /** Queues to ask, besides queueFile and the checkout's own, what other scopes and suites hold. */
+  queueFiles?: readonly string[];
   deferQueueCommit?: boolean;
-}): {
+}
+
+export interface ReconcileOutcome {
   scanned: number;
   newly_reconciled: number;
   already_claimed: number;
   failed: number;
   queue_drained: number;
   queued_for_other_scopes: number;
+  /** Unqueued results that do not name their own run, or public copies, left alone while another scope or suite holds any. */
+  may_belong_to_others: number;
   outbox_replayed: number;
   drained_entries: DrainedQueueKey[];
   /** why says what kept a result from counting as clean. */
@@ -1497,7 +1557,22 @@ export function reconcileNightlyMissingResults(options: {
    * analyze used the result. One analyzed again, such as by a newer adapter, is old.
    */
   newly_reconciled_by_age: Record<ResultAge, { count: number; paths: string[] }>;
-} {
+}
+
+/**
+ * Turns queued and on-disk results into saved run records. A queue entry's evidence_digest pins what was queued: the entry
+ * is analyzed only from a file with those exact bytes, at its own path or anywhere in the scan. An entry whose bytes are
+ * gone is recorded as a conflict or a gap, or stays queued until it expires; it never disappears unreported.
+ */
+export function reconcileNightlyMissingResults(options: ReconcileOptions): ReconcileOutcome {
+  try {
+    return reconcileResults(options);
+  } finally {
+    options.coordinator.forgetReaders();
+  }
+}
+
+function reconcileResults(options: ReconcileOptions): ReconcileOutcome {
   const repoRoot = resolve(options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
   const scanRoot = resolve(options.scanRoot ?? repoRoot);
   const scope = options.scope ?? DEFAULT_SCOPE;
@@ -1510,6 +1585,7 @@ export function reconcileNightlyMissingResults(options: {
     failed: 0,
     queue_drained: 0,
     queued_for_other_scopes: 0,
+    may_belong_to_others: 0,
     outbox_replayed: 0,
     drained_entries: [] as DrainedQueueKey[],
     results: [] as Array<{ path: string; status: string; claim_key?: string; why?: string[]; age?: ResultAge; finished_at?: string }>,
@@ -1534,9 +1610,7 @@ export function reconcileNightlyMissingResults(options: {
 
   // 1. Read the queue.
   const queued: QueuedResult[] = [];
-  const others = options.others ?? new HeldByOthers(scope, repoRoot);
-  // A result already handled for another scope or suite stays theirs after its entry leaves the queue, rewritten or not.
-  others.addClaims(coordinator.claims.values());
+  const others = new HeldByOthers(scope, repoRoot, coordinator.claims.values(), [...(options.queueFile ? [options.queueFile] : []), ...(options.queueFiles ?? [])]);
   // Entries this run leaves in the queue. A file that belongs to one is not analyzed until its entry is.
   const waiting: Array<Pick<QueuedResult, 'entry' | 'local'>> = [];
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
@@ -1548,7 +1622,6 @@ export function reconcileNightlyMissingResults(options: {
     const local = queuedHere(entry, options.queueFile!, repoRoot);
     if (entry.envelope.scope !== scope) {
       out.queued_for_other_scopes += 1;
-      others.addEntry(entry, local);
     } else if (entry.envelope.suite !== GBRAIN_EVALS_SUITE) {
       waiting.push({ entry, local });
       report(entry.study_rel_path, 'skipped:queued_for_another_suite');
@@ -1581,8 +1654,10 @@ export function reconcileNightlyMissingResults(options: {
       files.set(abs, { path, abs, root, parsed: read.add(root, parseRepoStudyArtifact(path, root)) });
     } catch (err) {
       unreadable.add(abs);
+      read.addUnusable(root, path);
       if (others.holdsPath(abs) && !queued.some((q) => q.local && resolve(repoRoot, q.entry.study_rel_path) === abs)) continue;
-      fail(path, `error:${err instanceof Error ? err.message : String(err)}`);
+      // A parser's own message can quote the file, and nobody knows yet who may read it.
+      fail(path, `error:${err instanceof SyntaxError ? 'not_valid_json' : err instanceof Error ? err.message : String(err)}`);
     }
   }
   out.scanned = wanted.size;
@@ -1681,7 +1756,7 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  narrowToCurrentReaders({ coordinator, repoRoot, scope, audiences: options.audiences, auth: effectiveAuth, nowUtc, read });
+  narrowToCurrentReaders({ coordinator, repoRoot, scope, auth: effectiveAuth, nowUtc, read });
 
   // 5. Results on disk, each run's earlier attempts first, so folder names never decide which attempt counts. Within an
   // attempt, what was queued first comes before anything that took its place.
@@ -1696,7 +1771,14 @@ export function reconcileNightlyMissingResults(options: {
     // A result queued only for another scope is left to that scope, and so is its raw receipt or public copy. Unqueued files belong to the default scope.
     const sibling = files.get(siblingOf(abs) ?? '');
     const held = others.holdsPath(abs) || others.holdsResult(found) || (sibling !== undefined && others.holdsResult(sibling.parsed));
-    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || held)) continue;
+    if (entries.length === 0 && (scope !== DEFAULT_SCOPE || held)) {
+      if (waiting.some((w) => w.local && resolve(repoRoot, w.entry.study_rel_path) === abs)) report(path, 'skipped:waiting_for_its_queue_entry');
+      continue;
+    }
+    if (entries.length === 0 && others.mayHold(found)) {
+      out.may_belong_to_others += 1;
+      continue;
+    }
     if (raw && raw.parsed.run_id === found.run_id && raw.parsed.authoritative_revision === found.authoritative_revision) {
       drainEntries();
       report(path, 'public_copy_skipped');
@@ -1742,11 +1824,8 @@ export function reconcileNightlyMissingResults(options: {
     }
     const usedBefore = claim !== undefined && (claim.active_generation !== null || claim.unknown_generations.length > 0);
     try {
-      const res = runAdapterOnStudy({
+      const res = analyzeStudy({
         studyPath: path,
-        parsed,
-        parsedRoot: root,
-        read,
         coordinator,
         repoRoot,
         scope,
@@ -1758,11 +1837,11 @@ export function reconcileNightlyMissingResults(options: {
         canonicalDir: options.canonicalDir,
         allowOfflinePinFallback: options.allowOfflinePinFallback ?? true,
         triggerKindOverride: 'nightly_reconcile',
-      });
+      }, { parsed, root, read });
       if (res.ok) {
         out.newly_reconciled += 1;
         drainEntries();
-        const notShown = parsed.audience_labelled && !res.audiences?.includes(DEFAULT_AUDIENCES[0]);
+        const notShown = !res.audiences?.includes(DEFAULT_AUDIENCES[0]);
         const gaps = notShown ? ['not_shown: maintainers may not read this result'] : res.record!.evidence_gaps.filter((g) => !g.startsWith('tracker_'));
         const why = res.status.startsWith('unknown') ? gaps : [];
         const finished = resultAge(found.finished_at, nowUtc);
@@ -1877,7 +1956,8 @@ export function runWeeklyCrossSuiteSynthesis(options: {
     }
   }
 
-  // Only what is returned is narrowed here: the commands that deliver narrow the saved findings themselves.
+  // Only what is returned is narrowed here. The saved findings are narrowed by the command that delivers them.
+  options.coordinator.forgetReaders();
   const current = options.coordinator.copy();
   narrowToCurrentReaders({ coordinator: current, repoRoot: options.repoRoot ?? process.cwd(), scope: options.scope, auth: options.auth });
   const recurring = current.weeklyCrossSuiteSynthesis(

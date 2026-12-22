@@ -12,7 +12,8 @@ import { pendingQueueFile } from '../receipt.ts';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
-  HeldByOthers,
+  DEFAULT_STATE_FILE,
+  HELD_BY_OTHERS,
   commitQueueDrain,
   defaultAuthPolicy,
   isFeatureFindingDisabled,
@@ -35,36 +36,37 @@ const REFUSALS = [
   ['invalid_state_file:', 'not a feature-finding state file, which is always a .json file'],
   ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
   ['not_a_pending_queue:', 'the queue file is always named pending-queue.jsonl'],
-  ['held_by_another_scope_or_suite:', 'another scope or suite queued or analyzed it; nothing from it is shown'],
+  [`${HELD_BY_OTHERS}:`, 'another scope or suite queued or handled it, or may have; nothing from it is shown'],
+  ['scope_not_supported:', 'another scope is only for nightly-reconcile with the default state file'],
+  ['not_valid_json:', 'the result cannot be read'],
   ['state_lock_timeout:', 'another process holds it; run again when that finishes'],
 ] as const;
 
 /** The state file to use: a .json file, so it can never be the queue, a lock or another file beside them. */
 function stateFileFor(argv: readonly string[], repoRoot: string): string {
-  const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
+  const stateFile = flag(argv, '--state-file') ?? resolve(repoRoot, DEFAULT_STATE_FILE);
   if (!stateFile.endsWith('.json')) throw new Error(`invalid_state_file:${stateFile}`);
   return stateFile;
 }
 
 /**
- * What other scopes and suites hold according to the checkout's own state and queues, whichever files a command was
- * given, so a trial state file never hides who a result belongs to.
+ * Only results queued for another scope belong to it, and only the checkout's own state may record that. Otherwise the
+ * default scope could not know later whose they are.
  */
-function heldByOthers(scope: string, repoRoot: string, stateFile: string, queueFile?: string): HeldByOthers {
-  const others = new HeldByOthers(scope, repoRoot);
-  others.addClaims(GBrainFeatureFindingCoordinator.loadFromFile(stateFileFor([], repoRoot)).claims.values());
-  const queues = [pendingQueueFile(repoRoot), pendingQueueFile(repoRoot, ''), pendingQueueFile(repoRoot, dirname(resolve(stateFile)))];
-  for (const queue of new Set(queues)) if (queue !== (queueFile && resolve(queueFile))) others.addQueue(queue);
-  return others;
+function requireSupportedScope(cmd: string, scope: string, repoRoot: string, stateFile: string): void {
+  if (scope === DEFAULT_SCOPE || (cmd === 'nightly-reconcile' && resolve(stateFile) === resolve(repoRoot, DEFAULT_STATE_FILE))) return;
+  throw new Error(`scope_not_supported:${scope}`);
 }
 
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
   try {
     return run(argv);
   } catch (err) {
-    const known = err instanceof Error && REFUSALS.find(([code]) => err.message.startsWith(code));
+    // A parser's own message can quote the result, whoever may read it.
+    const message = err instanceof SyntaxError ? 'not_valid_json:' : err instanceof Error ? err.message : '';
+    const known = REFUSALS.find(([code]) => message.startsWith(code));
     if (!known) throw err;
-    console.error(`${err.message} (${known[1]}; left unchanged)`);
+    console.error(`${message} (${known[1]}; left unchanged)`);
     return 1;
   }
 }
@@ -96,12 +98,12 @@ function run(argv: readonly string[]): number {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const stateFile = stateFileFor(rest, repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
+    requireSupportedScope(cmd, scope, repoRoot, stateFile);
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
-      const others = heldByOthers(scope, repoRoot, stateFile);
-      others.addClaims(coord.claims.values());
-      if (others.holdsStudy(study)) throw new Error(`held_by_another_scope_or_suite:${study}`);
       const quarantineBefore = coord.quarantine.length;
-      const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope });
+      const queueFiles = [pendingQueueFile(repoRoot, dirname(resolve(stateFile)))];
+      const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, repoRoot, scope, queueFiles });
+      if (r.status === HELD_BY_OTHERS) throw new Error(`${HELD_BY_OTHERS}:${study}`);
       return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
     });
     // Whoever runs this reads as a maintainer.
@@ -120,6 +122,7 @@ function run(argv: readonly string[]): number {
     // A trial state file in its own folder reads the queue there, so it never drains the hook's queue into a state nobody else reads.
     const queueFile = flag(rest, '--queue-file') ?? (trialState ? pendingQueueFile(repoRoot, dirname(resolve(trialState))) : pendingQueueFile(repoRoot));
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
+    requireSupportedScope(cmd, scope, repoRoot, stateFile);
     const scan = scanForResults(reportsDir, scanRoot);
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
       const before = JSON.stringify(coord.toSnapshot());
@@ -131,7 +134,7 @@ function run(argv: readonly string[]): number {
         takeOverQueue: rest.includes('--take-over-queue'),
         scope,
         queueFile,
-        others: heldByOthers(scope, repoRoot, stateFile, queueFile),
+        queueFiles: [pendingQueueFile(repoRoot, dirname(resolve(stateFile)))],
         deferQueueCommit: true,
       });
       return { result: r, persist: JSON.stringify(coord.toSnapshot()) !== before };
