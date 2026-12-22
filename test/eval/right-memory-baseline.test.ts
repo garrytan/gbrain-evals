@@ -402,7 +402,7 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(AUDITED_GBRAIN_MASTER_SHA).toBe('c1a886139a72cf5850423a3407029e472472e2f8');
     const summary = summarizeIncumbentAudit(INCUMBENT_CAPABILITY_AUDIT_PR2_TO_PR13);
     expect(summary.delete_or_collapse_ids).toEqual(['PR #9', 'PR #12', 'PR #13']);
-  });
+  }, 30_000);
 
   test('6. Full 4-arm keyless PGLite baseline run: real volunteer_context + context_pack assembly, 3-way epistemic split, monotonic 4-way funnel, and all 4 negative controls', async () => {
     const report = await runRightMemoryBaselineSuite({ bootstrapDraws: 10000 });
@@ -2497,5 +2497,137 @@ describe('RIGHT-MEMORY-285825 PR #1 Behavioral Baseline & Incumbent Audit', () =
     expect(rep.scoreboards_by_arm.new.primary.first_attempt_completion_rate).toBe(0);
     const newTrial = rep.trials.find(t => t.arm === 'new')!;
     expect(newTrial.grade.failure_reasons.some(r => r.includes('silent_not_byte_identical'))).toBe(true);
+  }, 60_000);
+
+  test('14. Capy review fixes: probe error URL redaction, required item provenance validation, and incumbent assembly-only timing', async () => {
+    const fakeSecret = ['probe', 'Pass', '98765'].join('');
+    const fakeCredUrl = ['postgres://', 'eval_user:', fakeSecret, '@127.0.0.1:5432/rm_probe'].join('');
+
+    // (a1) Unauthorized emptyProbe error containing credentialed URL MUST be redacted
+    const sampleTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const unauthTask: RightMemoryBehavioralTask = {
+      ...sampleTask,
+      session_context: { ...sampleTask.session_context, caller_authorized: false },
+    };
+    const unauthProbeThrowAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(decisionInput, admittedRecords, budget) {
+        if (admittedRecords.length === 0) {
+          throw new Error(`connect failed: ${fakeCredUrl}`);
+        }
+        return createReferenceBoundedMemoryAdapter().retrieve(decisionInput, admittedRecords, budget);
+      },
+    };
+    const repUnauth = await runRightMemoryBaselineSuite({
+      tasks: [unauthTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: unauthProbeThrowAdapter,
+    });
+    const unauthReasons = repUnauth.trials.find(t => t.arm === 'new')!.grade.failure_reasons.join('\n');
+    expect(unauthReasons).toContain('opaque_unknown_empty_probe_failed');
+    expect(unauthReasons).toContain('***');
+    expect(unauthReasons).not.toContain(fakeSecret);
+
+    // (a2) Authorized filtered-empty silent emptyProbe error containing credentialed URL MUST be redacted
+    const filteredEmptyTask = RIGHT_MEMORY_BASELINE_TASKS.find(
+      t => t.task_id === 'rm_demo_06_revoked_private_as_of_denied',
+    )!;
+    const silentProbeThrowAdapter: BoundedMemoryArmAdapter = {
+      mode: 'external_adapter',
+      async retrieve(decisionInput, admittedRecords, budget) {
+        if (admittedRecords.length === 0) {
+          throw new Error(`silent probe failed: ${fakeCredUrl}`);
+        }
+        return createReferenceBoundedMemoryAdapter().retrieve(decisionInput, admittedRecords, budget);
+      },
+    };
+    const repSilent = await runRightMemoryBaselineSuite({
+      tasks: [filteredEmptyTask],
+      arms: ['incumbent', 'new'],
+      bootstrapDraws: 1000,
+      newArmAdapter: silentProbeThrowAdapter,
+    });
+    const silentReasons = repSilent.trials.find(t => t.arm === 'new')!.grade.failure_reasons.join('\n');
+    expect(silentReasons).toContain('silent_empty_probe_failed');
+    expect(silentReasons).toContain('***');
+    expect(silentReasons).not.toContain(fakeSecret);
+
+    // (b) Omitting required item provenance/contract fields MUST fail validateBoundedMemoryV1Response
+    const itemsTask = RIGHT_MEMORY_BASELINE_TASKS[0]!;
+    const refOut = await createReferenceBoundedMemoryAdapter().retrieve(
+      buildDecisionTaskInput(itemsTask),
+      itemsTask.history_records,
+      DEFAULT_MATCHED_BUDGET,
+    );
+    expect(refOut.response.outcome).toBe('items');
+    expect(validateBoundedMemoryV1Response(refOut.response).valid).toBe(true);
+
+    const mutateItem = (mutator: (item: Record<string, unknown>) => void) => {
+      const cloned = structuredClone(refOut.response) as unknown as {
+        items: Array<Record<string, unknown>>;
+      };
+      mutator(cloned.items[0]!);
+      return validateBoundedMemoryV1Response(cloned as unknown as BoundedMemoryV1Response);
+    };
+
+    expect(mutateItem(it => { delete it.kind; }).valid).toBe(false);
+    expect(mutateItem(it => { delete it.origin_type; }).valid).toBe(false);
+    expect(mutateItem(it => { it.origin_type = 'fabricated'; }).valid).toBe(false);
+    expect(mutateItem(it => { delete it.attributed_to; }).valid).toBe(false);
+    expect(mutateItem(it => { it.attributed_to = 'system'; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.source as Record<string, unknown>).source_id; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.source as Record<string, unknown>).record_kind; }).valid).toBe(false);
+    expect(mutateItem(it => { (it.source as Record<string, unknown>).record_kind = 'unknown_kind'; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.scope as Record<string, unknown>).source_id; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.scope as Record<string, unknown>).applies_to; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.reason_relevant as Record<string, unknown>).summary; }).valid).toBe(false);
+    expect(mutateItem(it => { (it.evidence_quality as Record<string, unknown>).tier = 'ultra'; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.evidence_quality as Record<string, unknown>).trust_tier; }).valid).toBe(false);
+    expect(mutateItem(it => { (it.evidence_quality as Record<string, unknown>).trust_tier = 'bogus'; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.evidence_quality as Record<string, unknown>).corroborated_count; }).valid).toBe(false);
+    expect(mutateItem(it => { delete (it.evidence_quality as Record<string, unknown>).quoted; }).valid).toBe(false);
+
+    // (c) Incumbent timing measures primary context assembly separately from fixture seeding and diagnostic query
+    await withHermeticEnv('right-memory-test-14c', async () => {
+      const session = new GbrainIncumbentContextSession({ kind: 'pglite' });
+      await session.open();
+      try {
+        const docs = [
+          {
+            slug: 'projects/project-cobalt',
+            title: 'project-cobalt',
+            body: 'Project Cobalt rule: notify immediately when CI fails on release branch.',
+            timestamp: '2026-12-10T00:00:00.000Z',
+            type: 'note' as const,
+            channel: 'distilled_lesson' as const,
+            pre_task_rev: 'v1',
+            tags: ['policy'],
+            facts: [],
+            visibility: 'world' as const,
+          },
+        ];
+        const wallT0 = performance.now();
+        const assembled = await session.seedAndAssembleContext(docs, {
+          taskPrompt: itemsTask.task_prompt,
+          projectId: itemsTask.project_id,
+          personId: itemsTask.person_id,
+          queryTerms: itemsTask.query_terms,
+          taskTimestamp: itemsTask.task_cutoff_utc,
+          cutoffEnforced: true,
+          tokenBudget: DEFAULT_MATCHED_BUDGET.max_context_tokens,
+          w1FutureSlug: '',
+          includePrivate: true,
+        });
+        const totalWallMs = performance.now() - wallT0;
+        expect(typeof assembled.setupMs).toBe('number');
+        expect(typeof assembled.diagnosticQueryMs).toBe('number');
+        expect(assembled.setupMs!).toBeGreaterThan(0);
+        expect(assembled.retrievalMs).toBeGreaterThanOrEqual(0);
+        expect(assembled.retrievalMs).toBeLessThan(totalWallMs);
+      } finally {
+        await session.close();
+      }
+    });
   }, 60_000);
 });

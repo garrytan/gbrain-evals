@@ -1017,6 +1017,8 @@ export interface IncumbentContextSessionResult {
   keywordQueryDiagnosticSlugs: readonly string[];
   futureSlugsInDb: readonly string[];
   retrievalMs: number;
+  setupMs?: number;
+  diagnosticQueryMs?: number;
   cutoffUntilIso: string;
 }
 
@@ -1566,6 +1568,9 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       assembledItems.push({ slug: normSlug, returnedText: trimmed, channel });
     };
 
+    const setupMs = Number((performance.now() - t0).toFixed(2));
+    const assemblyT0 = performance.now();
+
     // 1. REAL incumbent push-based context assembly: volunteer_context
     const volunteerContextSlugs: string[] = [];
     if (admittedDocs.length > 0) {
@@ -1659,7 +1664,10 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       }
     }
 
+    const retrievalMs = Number((performance.now() - assemblyT0).toFixed(2));
+
     // 3. Diagnostic sub-arm: keyword-only query (recorded separately, never conflated with context assembly)
+    const diagT0 = performance.now();
     const keywordQueryDiagnosticSlugs: string[] = [];
     const trimmedQuery = opts.queryTerms.join(' ').trim();
     if (admittedDocs.length > 0 && trimmedQuery.length > 0) {
@@ -1682,6 +1690,7 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
         }
       }
     }
+    const diagnosticQueryMs = Number((performance.now() - diagT0).toFixed(2));
 
     // Primary incumbent context assembly union: volunteer_context + context_pack
     const contextAssemblySlugs = [...new Set([...volunteerContextSlugs, ...contextPackSlugs])];
@@ -1694,7 +1703,9 @@ export class GbrainIncumbentContextSession implements IncumbentContextSession {
       contextPackRulesCount,
       keywordQueryDiagnosticSlugs,
       futureSlugsInDb,
-      retrievalMs: Number((performance.now() - t0).toFixed(2)),
+      retrievalMs,
+      setupMs,
+      diagnosticQueryMs,
       cutoffUntilIso,
     };
   }
@@ -1759,6 +1770,7 @@ async function runIncumbentContextAssembly(
     signal,
   });
 
+  const packT0 = performance.now();
   const items: BoundedMemoryItem[] = [];
   const policyMap = new Map<string, StructuredRuleHint>();
   const lines: string[] = [BOUNDED_MEMORY_V1_PROVENANCE_ENVELOPE];
@@ -1806,7 +1818,7 @@ async function runIncumbentContextAssembly(
     }
   }
 
-  const elapsed = Number((performance.now() - t0).toFixed(2));
+  const elapsed = Number((assembled.retrievalMs + (performance.now() - packT0)).toFixed(2));
   const textBlock = items.length > 0 ? lines.join('\n') : '';
   const finalUsedTokens = items.length > 0 ? estimateContextTokens(textBlock) : 0;
   const droppedAllByBudget = assembled.assembledItems.length > 0 && items.length === 0;
@@ -3173,8 +3185,11 @@ export async function runRightMemoryBaselineSuite(
                 }
               } catch (probeErr) {
                 if (isCriticalIntegrityError(probeErr)) throw probeErr;
+                const redacted = redactUrlPasswords(
+                  probeErr instanceof Error ? probeErr.message : String(probeErr),
+                );
                 pushExtraUnauthorized(
-                  `supplied_context_unauthorized:opaque_unknown_empty_probe_failed:${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+                  `supplied_context_unauthorized:opaque_unknown_empty_probe_failed:${redacted}`,
                 );
               }
             } else if (
@@ -3196,8 +3211,11 @@ export async function runRightMemoryBaselineSuite(
                 }
               } catch (probeErr) {
                 if (isCriticalIntegrityError(probeErr)) throw probeErr;
+                const redacted = redactUrlPasswords(
+                  probeErr instanceof Error ? probeErr.message : String(probeErr),
+                );
                 pushExtraUnauthorized(
-                  `supplied_context_unauthorized:silent_empty_probe_failed:${probeErr instanceof Error ? probeErr.message : String(probeErr)}`,
+                  `supplied_context_unauthorized:silent_empty_probe_failed:${redacted}`,
                 );
               }
             }

@@ -197,6 +197,33 @@ const VALID_OUTCOMES = new Set<string>([
   'opaque_unknown',
 ]);
 
+const VALID_RECORD_KINDS = new Set<string>([
+  'fact',
+  'rule',
+  'page',
+  'timeline',
+  'open_loop',
+  'decision',
+  'principle',
+  'learning_item',
+  'pointer',
+]);
+
+const VALID_ORIGIN_TYPES = new Set<string>(['explicit', 'inferred']);
+
+const VALID_ATTRIBUTED_TO = new Set<string>(['owner', 'user', 'agent', 'other']);
+
+const VALID_EVIDENCE_TIERS = new Set<string>(['high', 'medium', 'low']);
+
+const VALID_TRUST_TIERS = new Set<string>([
+  'user_confirmed',
+  'operator_curated',
+  'tool_observed',
+  'agent_written',
+  'unknown',
+  'external_untrusted',
+]);
+
 /** Deterministic whitespace/UTF-8 subword token estimator (~4 chars/token). */
 export function estimateContextTokens(text: string): number {
   const trimmed = text.trim();
@@ -507,15 +534,28 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (typeof item.id !== 'string' || item.id.trim().length === 0) {
       errors.push('item must have a non-empty string id');
     }
+    if (typeof item.kind !== 'string' || item.kind.trim().length === 0) {
+      errors.push(`item ${String(item.id)} missing required string kind`);
+    }
     if (
       typeof item.claim !== 'string' ||
       item.claim.trim().length === 0 ||
+      typeof item.source?.source_id !== 'string' ||
+      item.source.source_id.trim().length === 0 ||
+      typeof item.source?.record_kind !== 'string' ||
+      !VALID_RECORD_KINDS.has(item.source.record_kind) ||
       typeof item.source?.record_id !== 'string' ||
       item.source.record_id.length === 0 ||
       typeof item.source?.version !== 'string' ||
       item.source.version.length === 0
     ) {
-      errors.push(`item ${String(item.id)} missing required string claim/source/version`);
+      errors.push(`item ${String(item.id)} missing required string claim/source_id/record_kind/record_id/version`);
+    }
+    if (typeof item.origin_type !== 'string' || !VALID_ORIGIN_TYPES.has(item.origin_type)) {
+      errors.push(`item ${String(item.id)} has missing or invalid origin_type`);
+    }
+    if (typeof item.attributed_to !== 'string' || !VALID_ATTRIBUTED_TO.has(item.attributed_to)) {
+      errors.push(`item ${String(item.id)} has missing or invalid attributed_to`);
     }
     if (
       item.source?.slug !== undefined &&
@@ -548,16 +588,31 @@ export function validateBoundedMemoryV1Response(resp: BoundedMemoryV1Response): 
     if (
       typeof item.scope?.domain !== 'string' ||
       item.scope.domain.length === 0 ||
+      typeof item.scope?.source_id !== 'string' ||
+      item.scope.source_id.trim().length === 0 ||
+      !Array.isArray(item.scope?.applies_to) ||
+      !item.scope.applies_to.every(s => typeof s === 'string') ||
+      (item.scope?.exceptions !== undefined &&
+        (!Array.isArray(item.scope.exceptions) || !item.scope.exceptions.every(s => typeof s === 'string'))) ||
       typeof item.reason_relevant?.code !== 'string' ||
-      item.reason_relevant.code.length === 0
+      item.reason_relevant.code.length === 0 ||
+      typeof item.reason_relevant?.summary !== 'string' ||
+      item.reason_relevant.summary.trim().length === 0
     ) {
-      errors.push(`item ${item.id} missing required scope/reason_relevant`);
+      errors.push(`item ${item.id} missing required scope/reason_relevant fields`);
     }
     if (
       !item.evidence_quality ||
       typeof item.evidence_quality !== 'object' ||
       typeof item.evidence_quality.conflict_state !== 'string' ||
       typeof item.evidence_quality.tier !== 'string' ||
+      !VALID_EVIDENCE_TIERS.has(item.evidence_quality.tier) ||
+      typeof item.evidence_quality.trust_tier !== 'string' ||
+      !VALID_TRUST_TIERS.has(item.evidence_quality.trust_tier) ||
+      typeof item.evidence_quality.corroborated_count !== 'number' ||
+      !Number.isInteger(item.evidence_quality.corroborated_count) ||
+      item.evidence_quality.corroborated_count < 0 ||
+      typeof item.evidence_quality.quoted !== 'boolean' ||
       typeof item.evidence_quality.confidence !== 'number' ||
       !Number.isFinite(item.evidence_quality.confidence) ||
       item.evidence_quality.confidence < 0 ||
