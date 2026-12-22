@@ -51,7 +51,7 @@
 
 // First import: the budget ledger replaces globalThis.fetch with its
 // delegating fetch before any gbrain or SDK module can capture fetch.
-import { BudgetExceededError, budgetOptionsFrom, receiptCost, reservationUsd, startPaidRun, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
+import { BudgetExceededError, CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost, reservationUsd, startPaidRun, type BudgetRun, type PaidRequestGuard } from './budget-ledger.ts';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -1090,6 +1090,10 @@ async function main(runTmp: string, runStamp: Date): Promise<number> {
       }
       if (opts.lanes.includes('facts')) {
         await engineA.setConfig('facts.extraction_model', factsModel);
+        const factsPriceOverride = CHAT_PRICE_OVERRIDES[factsModel];
+        if (factsPriceOverride) {
+          await engineA.setConfig('pricing.overrides', JSON.stringify({ [factsModel]: factsPriceOverride }));
+        }
         const allSlugs = [...slugsByTranscript.values()].flat();
         const factsBudget = Math.max(2, factsEst * 2);
         const factsRes = await runExtractConversationFactsCore(engineA, {

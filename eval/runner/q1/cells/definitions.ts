@@ -475,9 +475,9 @@ export const ASSUMPTIONS = {
    */
   reader_tokens_per_budget_token: { default: 1, 'openai:gpt-6.1-sol': 0.66 } as Record<string, number>,
   /** Reader tokens per local cl100k_base token for unbudgeted text (a system's own default amount, a whole history): the calibration factor times the reader's encoding ratio. */
-  reader_tokens_per_cl100k: { default: 1.47, 'anthropic:claude-opus-5-5': 1.47, 'anthropic:claude-sonnet-5-5': 1.45, 'openai:gpt-6.1-sol': 0.975 } as Record<string, number>,
+  reader_tokens_per_cl100k: { default: 1.47, 'anthropic:claude-opus-5-6': 1.47, 'anthropic:claude-opus-5-5': 1.47, 'anthropic:claude-sonnet-5-5': 1.45, 'openai:gpt-6.1-sol': 0.975 } as Record<string, number>,
   /** Mean output tokens per answer at effort medium on the 8k component smokes (nine systems, 20 questions each). */
-  reader_output_tokens: { default: 400, 'anthropic:claude-opus-5-5': 720, 'anthropic:claude-sonnet-5-5': 395, 'openai:gpt-6.1-sol': 155 } as Record<string, number>,
+  reader_output_tokens: { default: 400, 'anthropic:claude-opus-5-6': 720, 'anthropic:claude-opus-5-5': 720, 'anthropic:claude-sonnet-5-5': 395, 'openai:gpt-6.1-sol': 155 } as Record<string, number>,
   /** Delivered evidence at a system's own default amount, in cl100k_base tokens, measured on the LoCoMo dev own-default smokes; the temporal graph (not measured) keeps the 8,000 assumption. */
   vendor_default_tokens: { 'gbrain-defaults': 23_800, 'ext-extract-first': 1_200, 'ext-memory-bank': 10_400, 'ext-graph-pipeline': 2_200, 'ext-markdown-kb': 2_300, 'ext-verbatim-session': 8_000, 'baseline-hybrid': 7_100, default: 8_000 } as Record<string, number>,
   /**

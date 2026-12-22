@@ -1,10 +1,10 @@
 /**
- * The SOTA loop's oracle (plan item 4): each dev-pool question answered by each nightly reader (claude-opus-5-6,
+ * The SOTA loop's oracle (plan item 4): each dev-pool question answered by each nightly reader (claude-opus-5-5,
  * gpt-6.2-sol and particle-1) given only its gold evidence (BEAM: every turn group holding a cited turn; LongMemEval: the
  * answer sessions), through memory-qa's reading arm (--qa reader --qa-context oracle, the reader prompt and judging code
  * the nightly and A4 use) at the suite's output limit, raised to particle-1's 16,000-token floor, judged by the nightly's
  * QA judge for the reader (nightly/adapters.ts judgeFor: gpt-6.3-astra grades Claude and particle-1 answers,
- * claude-opus-5-6 grades GPT answers), and written to the outcome cache with its finish_reason. Cat 40 is out of v1: its
+ * claude-opus-5-5 grades GPT answers), and written to the outcome cache with its finish_reason. Cat 40 is out of v1: its
  * scorer and agent loop don't fit a QA reader.
  *
  *   bun eval/runner/sota/oracle.ts plan --cache <dir>

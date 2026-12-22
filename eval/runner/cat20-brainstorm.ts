@@ -75,7 +75,7 @@ import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-vers
 import { DEFAULT_JUDGE_MODEL, JUDGE_PROMPT_VERSION, JUDGE_TEMPERATURE, scoreAnswer, type JudgeEvidence, type RubricCriterion } from './judge.ts';
 import { temperatureSent } from './anthropic-request.ts';
 import { chat } from 'gbrain/ai/gateway';
-import { budgetOptionsFrom, receiptCost, startPaidRun, type BudgetOptions } from './budget-ledger.ts';
+import { CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost, startPaidRun, type BudgetOptions } from './budget-ledger.ts';
 import { attestPreregistration, type Attestation } from './prereg.ts';
 import { seededRandom } from './stats/paired.ts';
 
@@ -519,6 +519,10 @@ export async function runCat20(options: Cat20Options = {}): Promise<Cat20RunResu
     // WS5: pin retrieval knobs BEFORE ingest — runBrainstorm's close-set
     // hybridSearch resolves per-key config from the engine.
     for (const [k, v] of Object.entries(PINNED_CONFIG)) await engine.setConfig(k, v);
+    const chatPriceOverride = CHAT_PRICE_OVERRIDES[chatModel];
+    if (chatPriceOverride) {
+      await engine.setConfig('pricing.overrides', JSON.stringify({ [chatModel]: chatPriceOverride }));
+    }
 
     const origLog = console.log;
     console.log = () => {};
