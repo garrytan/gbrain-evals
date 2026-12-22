@@ -74,12 +74,11 @@ import { randomUUID } from 'node:crypto';
 import { appendFileSync, writeFileSync, mkdirSync, existsSync, statSync } from 'fs';
 import shardWeights from './brainbench-shard-weights.json' with { type: 'json' };
 import { basename, join } from 'path';
-import { loadReceipt, receiptPath, type Receipt } from './receipt.ts';
+import { enqueuePostResultHook, loadReceipt, receiptPath, type Receipt } from './receipt.ts';
 import { REGISTRY, registryEntry, tiersFor, type CategoryEntry, type GateStatus, type PromotionRules, type RegistryTier, type TierSelection } from '../registry.ts';
 import { PaidArmRefusal, requirePaidArm } from './paid-arm.ts';
 import { budgetOptionsFrom } from './budget-ledger.ts';
 import { describeOutcome, evaluatePromotion } from './promotion.ts';
-import { enqueuePostResultHook } from './feature-finding/adapter.ts';
 
 // ─── Category registry ───────────────────────────────────────────────
 // The rows live in eval/registry.ts. all.ts keeps each row's legacy alias
@@ -150,6 +149,9 @@ interface CategoryRun {
   status: 'pass' | 'fail' | 'skipped' | 'reported';
   statusSource: 'receipt' | 'no-receipt' | 'timeout' | 'spawn-error';
   statusNote?: string;
+  receiptFile?: string;
+  receiptValid?: boolean;
+  receiptCategory?: string;
   output: string;
   exitCode: number;
   elapsedMs: number;
@@ -369,10 +371,20 @@ function runCatSubprocess(cat: DispatchedCategory): Promise<CategoryRun> {
       clearTimeout(timer);
       const elapsedMs = Date.now() - started;
       const exitCode = code ?? -1;
-      const derived = deriveStatus(loadFreshReceipt(receiptFile, started), cat.promotion ?? cat.gate);
+      const loaded = loadFreshReceipt(receiptFile, started);
+      const derived = deriveStatus(loaded, cat.promotion ?? cat.gate);
       // eslint-disable-next-line no-console
       console.log(`  [done ] Cat ${cat.id}: ${derived.status.toUpperCase()} [${derived.statusSource}] (${Math.round(elapsedMs / 1000)}s) ${derived.statusNote}`);
-      resolve({ ...base, ...derived, output, exitCode, elapsedMs });
+      resolve({
+        ...base,
+        ...derived,
+        receiptFile,
+        receiptValid: loaded.kind === 'ok',
+        receiptCategory: loaded.kind === 'ok' ? loaded.receipt.category : undefined,
+        output,
+        exitCode,
+        elapsedMs,
+      });
     });
 
     child.on('error', err => {
@@ -563,10 +575,10 @@ async function main() {
   writeFileSync(reportPath, buildReport(tier, runs, notRun));
   try {
     for (const r of runs) {
-      if (r.statusSource === 'receipt') {
+      if (r.statusSource === 'receipt' && r.receiptValid && r.receiptFile) {
         enqueuePostResultHook({
-          receiptPath: receiptPath(r.script),
-          category: r.id,
+          receiptPath: r.receiptFile,
+          category: r.receiptCategory ?? r.id,
           runStatus: r.status === 'skipped' ? 'skipped' : 'completed',
           verdict: r.status === 'pass' ? 'pass' : r.status === 'fail' ? 'fail' : 'partial',
           sourceHook: 'all',

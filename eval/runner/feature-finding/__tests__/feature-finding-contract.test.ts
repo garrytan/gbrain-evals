@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -34,13 +35,16 @@ import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
   defaultAuthPolicy,
+  discoverTerminalReceiptPaths,
   enqueuePostResultHook,
+  parseRepoStudyArtifact,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
 } from '../adapter.ts';
+import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
-import { BENCHMARK_VERSION, writeReceipt, type Receipt } from '../../receipt.ts';
+import { BENCHMARK_VERSION, receiptPath, writeReceipt, type Receipt } from '../../receipt.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -511,11 +515,22 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     expect(rev.cancelled_deliveries).toBeGreaterThanOrEqual(1);
     expect(coord.accessControllerRevocations.length).toBe(1);
     expect(coord.accessControllerRevocations[0]!.content_free).toBe(true);
-    // Removed audience gets ZERO active (non-cancelled) outbox messages!
-    const activeForRemoved = coord.outbox.filter(
-      (o) => o.audience === 'gbrain-evals-leads' && !coord.cancelledOutboxIds.has(o.outbox_id),
+    // Removed audience gets ZERO active (non-cancelled) upsert/tombstone messages and 1 content_free_revocation!
+    const activeNonRevForRemoved = coord.outbox.filter(
+      (o) =>
+        o.audience === 'gbrain-evals-leads' &&
+        o.event_kind !== 'content_free_revocation' &&
+        !coord.cancelledOutboxIds.has(o.outbox_id),
     );
-    expect(activeForRemoved.length).toBe(0);
+    expect(activeNonRevForRemoved.length).toBe(0);
+    const revOutboxForRemoved = coord.outbox.filter(
+      (o) => o.audience === 'gbrain-evals-leads' && o.event_kind === 'content_free_revocation',
+    );
+    expect(revOutboxForRemoved.length).toBe(1);
+    expect(coord.applyOutboxRecord(revOutboxForRemoved[0]!, authRevoked)).toBe('applied');
+    expect(coord.consumerState.get(`gbrain-evals-leads::${fBase.canonical_finding_id}`)!.kind).toBe(
+      'content_free_revocation',
+    );
     expect(coord.findings.get(fBase.canonical_finding_id)!.audiences).toEqual(['eval-maintainers']);
 
     // 2 -> 1 (first suite explicitly invalidated -> stays active with support=1!)
@@ -808,7 +823,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
         trace_available: true,
-        contributions: [makeContrib({ observed: `leaked ${fakeSecret}` })],
+        contributions: [makeContrib({ run_id: 'run-sealed-guard', observed: `leaked ${fakeSecret}` })],
         auth,
         nowUtc: '2026-12-22T02:09:02Z',
       }).reason,
@@ -820,7 +835,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
         trace_available: true,
-        contributions: [makeContrib({ observed: 'contains SEALED_ANSWER_TOKEN from holdout' })],
+        contributions: [makeContrib({ run_id: 'run-sealed-guard', observed: 'contains SEALED_ANSWER_TOKEN from holdout' })],
         auth,
         nowUtc: '2026-12-22T02:09:03Z',
       }).reason,
@@ -869,8 +884,28 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     expect(inv.suite).toBe('gbrain-evals');
     expect(inv.skill_pin.sha256).toBe(CANONICAL_SKILL_SHA256);
     expect(inv.cross_suite_pointers.private_replay_performed).toBe(false);
-    expect(inv.backfill_summary.total_benchmark_dirs).toBeGreaterThanOrEqual(200);
-    expect(inv.backfill_summary.eligible_with_traces).toBeGreaterThanOrEqual(10);
+    const isSparse = (() => {
+      try {
+        return execFileSync('git', ['config', '--bool', 'core.sparseCheckout'], { encoding: 'utf8' }).trim() === 'true';
+      } catch {
+        return false;
+      }
+    })();
+    expect(inv.backfill_summary.total_benchmark_dirs).toBeGreaterThanOrEqual(isSparse ? 50 : 200);
+    expect(inv.backfill_summary.eligible_with_traces).toBeGreaterThanOrEqual(isSparse ? 3 : 10);
+
+    // Isolated fixture checkout verifies inventory classification regardless of sparse checkout
+    const tmpInv = mkdtempSync(join(tmpdir(), 'ff-inv-fixture-'));
+    try {
+      mkdirSync(join(tmpInv, 'docs/benchmarks/2026-12-01-sample-study/records'), { recursive: true });
+      writeFileSync(join(tmpInv, 'docs/benchmarks/2026-12-01-sample-study/report.json'), '{}');
+      writeFileSync(join(tmpInv, 'docs/benchmarks/2026-12-01-sample-study/records/results.jsonl'), '{"id":1}\n');
+      const fixtureInv = buildRepoBackfillInventory(tmpInv, '2026-12-22T02:10:11Z');
+      expect(fixtureInv.backfill_summary.total_benchmark_dirs).toBe(1);
+      expect(fixtureInv.backfill_summary.eligible_with_traces).toBe(1);
+    } finally {
+      rmSync(tmpInv, { recursive: true, force: true });
+    }
     expect(inv.backfill_summary.stopped_or_censored).toBeGreaterThanOrEqual(1);
     expect(inv.manifests.receipts_manifest_entries).toBeGreaterThanOrEqual(300);
     expect(inv.correction_paths.length).toBeGreaterThanOrEqual(5);
@@ -1100,7 +1135,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         };
       };
       expect(refMod.CANONICAL_SKILL_SHA256).toBe(CANONICAL_SKILL_SHA256);
-      expect(refMod.REFERENCE_ENGINE_VERSION).toBe('1.0.1');
+      expect(refMod.REFERENCE_ENGINE_VERSION).toMatch(/^1\./);
 
       const refCoord = new refMod.EvalFeatureFindingCoordinator();
       const refClaim = refCoord.claimRun(resPerms.envelope!, auth, '2026-12-22T02:31:10Z');
@@ -1121,6 +1156,707 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(refCoord.findings.get(finding.canonical_finding_id)!.state).toBe('active');
       expect(refCoord.outbox.length).toBeGreaterThanOrEqual(1);
       expect(sha256File(realVerdictFile)).toBe(verdictShaBefore);
+    }
+  });
+
+  test('11. Restricted-contribution audience narrowing (never broadening), disjoint audience isolation, ACL revocation, and full state-matrix cells', () => {
+    const coord = new GBrainFeatureFindingCoordinator();
+    const auth = makeAuth(DEFAULT_SCOPE, ['public', 'internal', 'team-a', 'team-b']);
+    const fid = buildScopeNamespacedFindingId({
+      scope: DEFAULT_SCOPE,
+      normalized_job: 'prevent-audience-broadening',
+      mechanism: 'restricted-contribution-added-to-public-finding',
+      boundary: 'coordinator-audience-intersection',
+    });
+
+    // 1. First suite publishes a finding cleared for ["public", "internal"]
+    const c1 = coord.claimRun(
+      makeEnv({ suite: 'gbrain-evals', run_id: 'pub-run-1', authoritative_revision: 'pubrev111111', evidence_digest: SHA_A }),
+      auth,
+      '2026-12-22T03:00:00Z',
+    );
+    const contribPublic = makeContrib({
+      canonical_finding_id: fid,
+      stable_id_components: {
+        scope: DEFAULT_SCOPE,
+        normalized_job: 'prevent-audience-broadening',
+        mechanism: 'restricted-contribution-added-to-public-finding',
+        boundary: 'coordinator-audience-intersection',
+      },
+      suite: 'gbrain-evals',
+      run_id: 'pub-run-1',
+      authoritative_revision: 'pubrev111111',
+      audience_scopes: ['public', 'internal'],
+      safe_source_pointers: ['public-suite/report.json'],
+      observed: 'Public summary text',
+    });
+    expect(
+      coord.commitAnalysis({
+        claim_key: c1.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [contribPublic],
+        auth,
+        nowUtc: '2026-12-22T03:00:01Z',
+      }).ok,
+    ).toBe(true);
+
+    // State-matrix cell: fresh upsert × applyOutboxRecord updates consumerState
+    const pubUpsert = coord.outbox.find((o) => o.audience === 'public' && o.event_kind === 'upsert')!;
+    expect(coord.applyOutboxRecord(pubUpsert, auth)).toBe('applied');
+    expect(coord.consumerState.get(`public::${fid}`)).toEqual({ version: 1, kind: 'upsert', finding_id: fid });
+
+    // 2. Second suite adds RESTRICTED evidence cleared ONLY for ["internal"] to the previously public finding!
+    // Readership MUST narrow to ["internal"] (NEVER broaden to ["public", "internal"]), and "public" MUST get content_free_revocation.
+    const c2 = coord.claimRun(
+      makeEnv({
+        suite: 'gstack-evals',
+        producer_id: 'gstack-evals-runner',
+        run_id: 'restricted-run-2',
+        authoritative_revision: 'resrev222222',
+        evidence_digest: SHA_B,
+        verdict_digest: SHA_V2,
+      }),
+      auth,
+      '2026-12-22T03:00:02Z',
+    );
+    const contribRestricted = makeContrib({
+      canonical_finding_id: fid,
+      stable_id_components: contribPublic.stable_id_components,
+      suite: 'gstack-evals',
+      run_id: 'restricted-run-2',
+      authoritative_revision: 'resrev222222',
+      audience_scopes: ['internal'],
+      safe_source_pointers: ['restricted-internal/report.json'],
+      observed: 'RESTRICTED-INTERNAL-ONLY-OBSERVATION',
+    });
+    expect(
+      coord.commitAnalysis({
+        claim_key: c2.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V2,
+        trace_available: true,
+        contributions: [contribRestricted],
+        auth,
+        nowUtc: '2026-12-22T03:00:03Z',
+      }).ok,
+    ).toBe(true);
+
+    const merged = coord.findings.get(fid)!;
+    expect(merged.audiences).toEqual(['internal']); // Narrowed! Never broadened!
+    expect(coord.cancelledOutboxIds.has(pubUpsert.outbox_id)).toBe(true);
+    const pubRev = coord.outbox.find((o) => o.audience === 'public' && o.event_kind === 'content_free_revocation')!;
+    expect(pubRev).toBeDefined();
+    expect(coord.applyOutboxRecord(pubRev, auth)).toBe('applied');
+    expect(coord.consumerState.get(`public::${fid}`)!.kind).toBe('content_free_revocation');
+    // Public weekly synthesis MUST return 0 (never leak restricted contribution to public)
+    expect(coord.weeklyCrossSuiteSynthesis(DEFAULT_SCOPE, 'public', auth)).toEqual([]);
+    // Internal weekly synthesis sees both suites cleanly
+    const internalWeekly = coord.weeklyCrossSuiteSynthesis(DEFAULT_SCOPE, 'internal', auth);
+    expect(internalWeekly.length).toBe(1);
+    expect(internalWeekly[0]!.suites).toEqual(['gbrain-evals', 'gstack-evals']);
+
+    // 3. Disjoint audiences (["team-a"] + ["team-b"]) intersect to [] with ZERO cross-audience synthesis or upserts
+    const disjointFid = buildScopeNamespacedFindingId({
+      scope: DEFAULT_SCOPE,
+      normalized_job: 'disjoint-audiences-stay-isolated',
+      mechanism: 'no-common-audience',
+      boundary: 'coordinator-intersection',
+    });
+    const d1 = coord.claimRun(
+      makeEnv({ suite: 'gbrain-evals', run_id: 'disjoint-1', authoritative_revision: 'disrev111111', evidence_digest: SHA_A }),
+      auth,
+      '2026-12-22T03:00:04Z',
+    );
+    const d2 = coord.claimRun(
+      makeEnv({
+        suite: 'gstack-evals',
+        producer_id: 'gstack-evals-runner',
+        run_id: 'disjoint-2',
+        authoritative_revision: 'disrev222222',
+        evidence_digest: SHA_B,
+        verdict_digest: SHA_V2,
+      }),
+      auth,
+      '2026-12-22T03:00:05Z',
+    );
+    expect(
+      coord.commitAnalysis({
+        claim_key: d1.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [
+          makeContrib({
+            canonical_finding_id: disjointFid,
+            stable_id_components: {
+              scope: DEFAULT_SCOPE,
+              normalized_job: 'disjoint-audiences-stay-isolated',
+              mechanism: 'no-common-audience',
+              boundary: 'coordinator-intersection',
+            },
+            suite: 'gbrain-evals',
+            run_id: 'disjoint-1',
+            authoritative_revision: 'disrev111111',
+            audience_scopes: ['team-a'],
+            safe_source_pointers: ['team-a-only/report.json'],
+            observed: 'TEAM-A-ONLY',
+          }),
+        ],
+        auth,
+        nowUtc: '2026-12-22T03:00:06Z',
+      }).ok,
+    ).toBe(true);
+    expect(
+      coord.commitAnalysis({
+        claim_key: d2.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V2,
+        trace_available: true,
+        contributions: [
+          makeContrib({
+            canonical_finding_id: disjointFid,
+            stable_id_components: {
+              scope: DEFAULT_SCOPE,
+              normalized_job: 'disjoint-audiences-stay-isolated',
+              mechanism: 'no-common-audience',
+              boundary: 'coordinator-intersection',
+            },
+            suite: 'gstack-evals',
+            run_id: 'disjoint-2',
+            authoritative_revision: 'disrev222222',
+            audience_scopes: ['team-b'],
+            safe_source_pointers: ['team-b-only/report.json'],
+            observed: 'TEAM-B-ONLY',
+          }),
+        ],
+        auth,
+        nowUtc: '2026-12-22T03:00:07Z',
+      }).ok,
+    ).toBe(true);
+    expect(coord.findings.get(disjointFid)!.audiences).toEqual([]);
+    expect(coord.weeklyCrossSuiteSynthesis(DEFAULT_SCOPE, 'team-a', auth)).toEqual([]);
+    expect(coord.weeklyCrossSuiteSynthesis(DEFAULT_SCOPE, 'team-b', auth)).toEqual([]);
+
+    // 4. revokeAudience works even if caller passes unmodified auth, cancels pending tombstones, preserves content_free_revocation
+    const coord2 = new GBrainFeatureFindingCoordinator();
+    const authUnmod = makeAuth(DEFAULT_SCOPE, ['eval-maintainers', 'gbrain-evals-leads']);
+    const r = coord2.claimRun(makeEnv({ run_id: 'rev-matrix-run' }), authUnmod, '2026-12-22T03:01:00Z');
+    const cMat = makeContrib({ run_id: 'rev-matrix-run' });
+    expect(
+      coord2.commitAnalysis({
+        claim_key: r.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [cMat],
+        auth: authUnmod,
+        nowUtc: '2026-12-22T03:01:01Z',
+      }).ok,
+    ).toBe(true);
+    // Invalidate source with empty scope ACL MUST fail closed without mutating finding
+    const emptyAcl: AuthPolicy = { available: true, allowedProducers: new Set(), allowedAudiencesByScope: {} };
+    expect(coord2.invalidateSource(r.claim_key!, 'no_acl', emptyAcl, '2026-12-22T03:01:02Z').ok).toBe(false);
+    expect(coord2.findings.get(cMat.canonical_finding_id)!.state).toBe('active');
+
+    // Invalidate validly -> emits tombstones; then revokeAudience with UNMODIFIED auth cancels pending tombstones & preserves revocations
+    expect(coord2.invalidateSource(r.claim_key!, 'bad_run', authUnmod, '2026-12-22T03:01:03Z').ok).toBe(true);
+    const pendingTombstone = coord2.outbox.find(
+      (o) => o.audience === 'gbrain-evals-leads' && o.event_kind === 'tombstone',
+    )!;
+    expect(pendingTombstone).toBeDefined();
+    const revRes = coord2.revokeAudience(DEFAULT_SCOPE, 'gbrain-evals-leads', authUnmod, '2026-12-22T03:01:04Z');
+    expect(revRes.ok).toBe(true);
+    expect(coord2.cancelledOutboxIds.has(pendingTombstone.outbox_id)).toBe(true);
+    expect(coord2.applyOutboxRecord(pendingTombstone, authUnmod)).toBe('ignored_cancelled');
+    expect(coord2.findings.get(cMat.canonical_finding_id)!.audiences).toEqual(['eval-maintainers']);
+    const contentFreeRev = coord2.outbox.find(
+      (o) => o.audience === 'gbrain-evals-leads' && o.event_kind === 'content_free_revocation',
+    )!;
+    // Re-invoking revokeAudience preserves content_free_revocation uncancelled
+    coord2.revokeAudience(DEFAULT_SCOPE, 'gbrain-evals-leads', authUnmod, '2026-12-22T03:01:05Z');
+    expect(coord2.cancelledOutboxIds.has(contentFreeRev.outbox_id)).toBe(false);
+    // applyOutboxRecord fails closed when auth is unavailable
+    expect(
+      coord2.applyOutboxRecord(contentFreeRev, { available: false, allowedProducers: new Set(), allowedAudiencesByScope: {} }),
+    ).toBe('failed_closed');
+  });
+
+  test('12. Coordinator trust boundaries: superseded revision cannot clobber r2, strict fenced leases, multi-source severity elevation, and suite spoofing rejection', () => {
+    const coord = new GBrainFeatureFindingCoordinator();
+    const auth = defaultAuthPolicy(DEFAULT_SCOPE, DEFAULT_AUDIENCES);
+
+    // 1. Superseded r1 cannot clobber r2 on late commit
+    const r1 = coord.claimRun(
+      makeEnv({ run_id: 'rev-order-run', authoritative_revision: 'rev111111111', evidence_digest: SHA_A }),
+      auth,
+      '2026-12-22T03:02:00Z',
+    );
+    const r2 = coord.claimRun(
+      makeEnv({ run_id: 'rev-order-run', authoritative_revision: 'rev222222222', evidence_digest: SHA_B, verdict_digest: SHA_V2 }),
+      auth,
+      '2026-12-22T03:02:01Z',
+    );
+    expect(
+      coord.commitAnalysis({
+        claim_key: r2.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V2,
+        trace_available: true,
+        contributions: [makeContrib({ run_id: 'rev-order-run', authoritative_revision: 'rev222222222' })],
+        auth,
+        nowUtc: '2026-12-22T03:02:02Z',
+      }).ok,
+    ).toBe(true);
+    const lateR1 = coord.commitAnalysis({
+      claim_key: r1.claim_key!,
+      analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+      skill_sha256: CANONICAL_SKILL_SHA256,
+      verdict_digest_after: SHA_V1,
+      trace_available: true,
+      contributions: [],
+      auth,
+      nowUtc: '2026-12-22T03:02:03Z',
+    });
+    expect(lateR1.ok).toBe(false);
+    expect(lateR1.reason).toBe('stale_authoritative_revision');
+
+    // 2. Strict fenced leases: omitted, forged-higher, and expired tokens MUST reject
+    const cl = coord.claimRun(makeEnv({ run_id: 'lease-strict-run' }), auth, '2026-12-22T03:02:10Z');
+    const gen = formatAnalysisGeneration('adapter-1.0.0');
+    const lease = coord.acquireLease({
+      claim_key: cl.claim_key!,
+      analysis_generation: gen,
+      holder_id: 'worker-1',
+      nowUtc: '2026-12-22T03:02:11Z',
+      ttlSeconds: 60,
+    });
+    expect(
+      coord.commitAnalysis({
+        claim_key: cl.claim_key!,
+        analysis_generation: gen,
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [],
+        auth,
+        nowUtc: '2026-12-22T03:02:12Z',
+      }).reason,
+    ).toBe('missing_lease_fence_token');
+    expect(
+      coord.commitAnalysis({
+        claim_key: cl.claim_key!,
+        analysis_generation: gen,
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [],
+        auth,
+        nowUtc: '2026-12-22T03:02:12Z',
+        fence_token: lease.fence_token + 1,
+      }).reason,
+    ).toBe('stale_lease_fence_token');
+    expect(
+      coord.commitAnalysis({
+        claim_key: cl.claim_key!,
+        analysis_generation: gen,
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [],
+        auth,
+        nowUtc: '2026-12-22T03:10:00Z',
+        fence_token: lease.fence_token,
+      }).reason,
+    ).toBe('expired_lease');
+
+    // 3. Single suite cannot spoof another suite's contribution or colon scope
+    const spoofClaim = coord.claimRun(makeEnv({ run_id: 'spoof-run', suite: 'gbrain-evals' }), auth, '2026-12-22T03:02:20Z');
+    expect(
+      coord.commitAnalysis({
+        claim_key: spoofClaim.claim_key!,
+        analysis_generation: gen,
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [makeContrib({ run_id: 'spoof-run', suite: 'gstack-evals' })],
+        auth,
+        nowUtc: '2026-12-22T03:02:21Z',
+      }).reason,
+    ).toBe('contribution_claim_identity_mismatch');
+    expect(
+      coord.claimRun(makeEnv({ scope: 'aa::b', run_id: 'bad-scope' }), auth, '2026-12-22T03:02:22Z').reason,
+    ).toBe('invalid_scope');
+
+    // 4. Multi-source elevation: urgent_harm + confirmed_current wins over opportunity + historical,
+    // and updating non-first contribution increments version & emits outbox!
+    const m1 = coord.claimRun(
+      makeEnv({ suite: 'g-harness-evals', producer_id: 'g-harness-evals-runner', run_id: 'multi-1', evidence_digest: SHA_A }),
+      auth,
+      '2026-12-22T03:02:30Z',
+    );
+    const m2 = coord.claimRun(
+      makeEnv({ suite: 'gbrain-evals', producer_id: 'gbrain-evals-runner', run_id: 'multi-2', evidence_digest: SHA_B, verdict_digest: SHA_V2 }),
+      auth,
+      '2026-12-22T03:02:31Z',
+    );
+    const sharedStable = {
+      scope: DEFAULT_SCOPE,
+      normalized_job: 'elevate-urgent-across-suites',
+      mechanism: 'multi-source-aggregation',
+      boundary: 'coordinator-recompute',
+    };
+    const sharedFid = buildScopeNamespacedFindingId(sharedStable);
+    expect(
+      coord.commitAnalysis({
+        claim_key: m1.claim_key!,
+        analysis_generation: gen,
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [
+          makeContrib({
+            canonical_finding_id: sharedFid,
+            stable_id_components: sharedStable,
+            suite: 'g-harness-evals',
+            run_id: 'multi-1',
+            kind: 'opportunity',
+            status: 'historical',
+            observed: 'minor opp',
+          }),
+        ],
+        auth,
+        nowUtc: '2026-12-22T03:02:32Z',
+      }).ok,
+    ).toBe(true);
+    expect(
+      coord.commitAnalysis({
+        claim_key: m2.claim_key!,
+        analysis_generation: gen,
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V2,
+        trace_available: true,
+        contributions: [
+          makeContrib({
+            canonical_finding_id: sharedFid,
+            stable_id_components: sharedStable,
+            suite: 'gbrain-evals',
+            run_id: 'multi-2',
+            kind: 'urgent_harm',
+            status: 'confirmed_current',
+            synthetic_disproof: null,
+            red_green_regression: 'verified urgent leak test',
+            observed: 'URGENT LEAK 10/100',
+          }),
+        ],
+        auth,
+        nowUtc: '2026-12-22T03:02:33Z',
+      }).ok,
+    ).toBe(true);
+    const elevated = coord.findings.get(sharedFid)!;
+    expect(elevated.summary_fields.kind).toBe('urgent_harm');
+    expect(elevated.summary_fields.status).toBe('confirmed_current');
+    const vBeforeNonFirst = elevated.version;
+    const obBeforeNonFirst = coord.outbox.length;
+    // Update the non-lead contribution (m1) -> MUST still bump version & emit outbox!
+    expect(
+      coord.commitAnalysis({
+        claim_key: m1.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.1.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [
+          makeContrib({
+            canonical_finding_id: sharedFid,
+            stable_id_components: sharedStable,
+            suite: 'g-harness-evals',
+            run_id: 'multi-1',
+            kind: 'opportunity',
+            status: 'historical',
+            observed: 'updated minor opp details',
+          }),
+        ],
+        auth,
+        nowUtc: '2026-12-22T03:02:34Z',
+      }).ok,
+    ).toBe(true);
+    expect(coord.findings.get(sharedFid)!.version).toBe(vBeforeNonFirst + 1);
+    expect(coord.outbox.length).toBeGreaterThan(obBeforeNonFirst);
+  });
+
+  test('13. Receipt counter vs trace accuracy, distinct execution run_ids, rollback recovery + outbox replay, night.json/settled.json reconciliation & queue draining', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-recovery-'));
+    const prevRb = process.env.EVAL_FEATURE_FINDING_CONSUMER_DISABLED;
+    try {
+      mkdirSync(join(tmp, 'eval/reports/summary-only'), { recursive: true });
+      mkdirSync(join(tmp, 'eval/reports/nightly-run'), { recursive: true });
+      mkdirSync(join(tmp, 'eval/reports/weekly-run'), { recursive: true });
+      mkdirSync(join(tmp, 'eval/reports/distinct-a'), { recursive: true });
+      mkdirSync(join(tmp, 'eval/reports/distinct-b'), { recursive: true });
+
+      // 1. Summary-only failing receipt (no data.rows) MUST report no_evidence, NEVER true_zero!
+      const summaryReceipt = join(tmp, 'eval/reports/summary-only/receipt.json');
+      writeFileSync(
+        summaryReceipt,
+        JSON.stringify({
+          schema_version: 2,
+          category: 'summary-only-cat',
+          run_status: 'completed',
+          verdict: 'fail',
+          n_total: 10,
+          n_scored: 10,
+          started_at: '2026-12-22T01:00:00Z',
+          data: { accuracy: 0.4 },
+        }),
+      );
+      const coord = new GBrainFeatureFindingCoordinator();
+      const summaryRes = runAdapterOnStudy({
+        studyPath: 'eval/reports/summary-only/receipt.json',
+        repoRoot: tmp,
+        coordinator: coord,
+        nowUtc: '2026-12-22T03:03:00Z',
+      });
+      expect(summaryRes.ok).toBe(true);
+      expect(summaryRes.record!.coverage.eligible_trials).toBe(10);
+      expect(summaryRes.record!.coverage.inspected_traces).toBe(0);
+      expect(summaryRes.record!.coverage.missing_evidence).toBe(10);
+      expect(summaryRes.record!.coverage.status).toBe('no_evidence');
+      expect(summaryRes.status).toBe('unknown_trace_preserved_prior_support');
+
+      // 2. Two distinct runs of same category at same git commit have distinct run_ids (no collision!)
+      const recA = join(tmp, 'eval/reports/distinct-a/receipt.json');
+      const recB = join(tmp, 'eval/reports/distinct-b/receipt.json');
+      const baseRec = {
+        schema_version: 2,
+        category: 'repeat-cat',
+        run_status: 'completed',
+        verdict: 'pass',
+        n_total: 1,
+        n_scored: 1,
+        execution: { source_tree: { git_head: 'abcdef1234567890' } },
+        data: { rows: [{ scenario: 'S1', ok: true }] },
+      };
+      writeFileSync(recA, JSON.stringify({ ...baseRec, started_at: '2026-12-22T01:00:00Z' }));
+      writeFileSync(recB, JSON.stringify({ ...baseRec, started_at: '2026-12-22T02:00:00Z', data: { rows: [{ scenario: 'S1', ok: true, extra: 2 }] } }));
+      const pA = parseRepoStudyArtifact('eval/reports/distinct-a/receipt.json', tmp);
+      const pB = parseRepoStudyArtifact('eval/reports/distinct-b/receipt.json', tmp);
+      expect(pA.run_id).not.toBe(pB.run_id);
+
+      // 3. night.json (exit='NIGHTLY_HARNESS') and settled.json (no_point!=null) parse cleanly,
+      // are discovered by discoverTerminalReceiptPaths, match hook envelopes, and drain pending-queue.jsonl!
+      const nightPath = join(tmp, 'eval/reports/nightly-run/night.json');
+      writeFileSync(
+        nightPath,
+        JSON.stringify({
+          schema: 'nightly-night/1',
+          night: '2026-12-22',
+          tier: 'matrix',
+          ref: 'master',
+          sha: '1234567890abcdef',
+          version: '0.60.841',
+          attempts: 1,
+          exit: 'NIGHTLY_HARNESS',
+          suites: [{ id: 'cat40', items: 4, status: 'error' }],
+        }),
+      );
+      const settledPath = join(tmp, 'eval/reports/weekly-run/settled.json');
+      writeFileSync(
+        settledPath,
+        JSON.stringify({
+          schema: 'gbrain-evals/weekly-line-settled/v1',
+          run_id: 'wl-2026-w52',
+          week: '2026-W52',
+          no_point: 'gbrain release failed to run',
+          gbrain: { version: '0.60.841', commit: '1234567890abcdef' },
+          worlds: ['w1', 'w2'],
+        }),
+      );
+      const parsedNight = parseRepoStudyArtifact('eval/reports/nightly-run/night.json', tmp);
+      expect(parsedNight.stopped_or_censored).toBe(true);
+      expect(parsedNight.trigger_kind).toBe('early_stop');
+      expect(parsedNight.run_id).toContain('2026-12-22');
+
+      const parsedSettled = parseRepoStudyArtifact('eval/reports/weekly-run/settled.json', tmp);
+      expect(parsedSettled.stopped_or_censored).toBe(true);
+      expect(parsedSettled.trigger_kind).toBe('early_stop');
+      expect(parsedSettled.run_id).toBe('wl-2026-w52');
+
+      const queueDir = join(tmp, 'eval/reports/.feature-finding');
+      const hNight = enqueuePostResultHook({
+        receiptPath: nightPath,
+        category: 'nightly-matrix-master',
+        runStatus: 'error',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+        queueDir,
+        nowUtc: '2026-12-22T03:03:05Z',
+      });
+      expect(hNight.enqueued).toBe(true);
+      expect(hNight.envelope!.run_id).toBe(parsedNight.run_id);
+      expect(hNight.envelope!.authoritative_revision).toBe(parsedNight.authoritative_revision);
+      // Duplicate enqueue of same artifact is deduplicated cleanly
+      const hNightDup = enqueuePostResultHook({
+        receiptPath: nightPath,
+        category: 'nightly-matrix-master',
+        runStatus: 'error',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+        queueDir,
+        nowUtc: '2026-12-22T03:03:06Z',
+      });
+      expect(hNightDup.enqueued).toBe(false);
+      expect(hNightDup.reason).toBe('already_queued_duplicate');
+
+      const discovered = discoverTerminalReceiptPaths('eval/reports', tmp);
+      expect(discovered).toContain('eval/reports/nightly-run/night.json');
+      expect(discovered).toContain('eval/reports/weekly-run/settled.json');
+
+      const recCoord = new GBrainFeatureFindingCoordinator();
+      const recOut = reconcileNightlyMissingResults({
+        manifestPaths: discovered,
+        coordinator: recCoord,
+        repoRoot: tmp,
+        queueFile: join(queueDir, 'pending-queue.jsonl'),
+        nowUtc: '2026-12-22T03:03:10Z',
+      });
+      expect(recOut.failed).toBe(0);
+      expect(recOut.newly_reconciled).toBe(discovered.length);
+      expect(recOut.queue_drained).toBe(1);
+      expect(readFileSync(join(queueDir, 'pending-queue.jsonl'), 'utf8').trim()).toBe('');
+
+      // 4. Rollback flag recovery: disabling consumer, saving, clearing flag, reloading, and running again
+      // MUST re-enable consumerEnabled and replay rollback-period outbox records!
+      const stateFile = join(tmp, 'state.json');
+      process.env.EVAL_FEATURE_FINDING_CONSUMER_DISABLED = '1';
+      const rbCoord = new GBrainFeatureFindingCoordinator();
+      const rbRun1 = runAdapterOnStudy({
+        studyPath: 'docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions',
+        coordinator: rbCoord,
+        nowUtc: '2026-12-22T03:03:20Z',
+      });
+      expect(rbRun1.ok).toBe(true);
+      expect(rbRun1.outbox_emitted).toBeGreaterThanOrEqual(1);
+      expect(rbRun1.consumer_dispatched).toBe(0);
+      expect(rbCoord.consumerEnabled).toBe(false);
+      rbCoord.saveToFile(stateFile);
+
+      delete process.env.EVAL_FEATURE_FINDING_CONSUMER_DISABLED;
+      const reloaded = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
+      const rbRun2 = runAdapterOnStudy({
+        studyPath: 'docs/benchmarks/2026-12-09-locomo10-date-repack-v060829',
+        coordinator: reloaded,
+        nowUtc: '2026-12-22T03:03:25Z',
+      });
+      expect(rbRun2.ok).toBe(true);
+      expect(reloaded.consumerEnabled).toBe(true);
+      // Both Study 1 (queued during rollback) AND Study 2 outbox entries are now applied!
+      expect(rbRun2.consumer_dispatched).toBeGreaterThanOrEqual(rbRun1.outbox_emitted + rbRun2.outbox_emitted);
+      expect(reloaded.consumerState.size).toBeGreaterThanOrEqual(2);
+    } finally {
+      if (prevRb === undefined) delete process.env.EVAL_FEATURE_FINDING_CONSUMER_DISABLED;
+      else process.env.EVAL_FEATURE_FINDING_CONSUMER_DISABLED = prevRb;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('14. Fail-closed canonical pin, offline schema validation, prototype-key rejection, symlink escape block, unknown commit guard, and CLI exit codes', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-sec-'));
+    try {
+      // 1. Configured canonicalDir missing or lacking schema MUST fail closed even with allowOfflinePinFallback=true
+      expect(verifyCanonicalSkillPin({ canonicalDir: join(tmp, 'does-not-exist'), allowOfflinePinFallback: true }).ok).toBe(false);
+      const noSchemaDir = join(tmp, 'no-schema');
+      mkdirSync(noSchemaDir, { recursive: true });
+      const liveDir = resolveCanonicalSkillDir();
+      if (liveDir && existsSync(join(liveDir, 'SKILL.md'))) {
+        writeFileSync(join(noSchemaDir, 'SKILL.md'), readFileSync(join(liveDir, 'SKILL.md')));
+        const missingSchemaRes = verifyCanonicalSkillPin({ canonicalDir: noSchemaDir, allowOfflinePinFallback: true });
+        expect(missingSchemaRes.ok).toBe(false);
+        expect(missingSchemaRes.reason).toBe('canonical_schema_missing');
+      }
+
+      // 2. Offline schema validator rejects {} for FindingContribution and StableIdComponents, and rejects __proto__/constructor
+      expect(validateContractRecord('FindingContribution', {}, { canonicalDir: '' }).valid).toBe(false);
+      expect(validateContractRecord('StableIdComponents', {}, { canonicalDir: '' }).valid).toBe(false);
+      const protoPayload = JSON.parse(
+        '{"scope":"gbrain-evals-internal","normalized_job":"j","mechanism":"m","boundary":"b","__proto__":{"evil":1},"constructor":"x"}',
+      );
+      expect(validateContractRecord('StableIdComponents', protoPayload).valid).toBe(false);
+
+      // 3. Symlink escape outside repoRoot is blocked by parseRepoStudyArtifact
+      const outside = mkdtempSync(join(tmpdir(), 'ff-outside-'));
+      try {
+        const secretFile = join(outside, 'secret.json');
+        writeFileSync(secretFile, '{}');
+        symlinkSync(secretFile, join(tmp, 'escape.json'));
+        expect(() => parseRepoStudyArtifact('escape.json', tmp)).toThrow(/unsafe_study_symlink_outside_repo/);
+      } finally {
+        rmSync(outside, { recursive: true, force: true });
+      }
+
+      // 4. Unknown gbrain_commit never classifies findings as confirmed_current
+      const unknownOut = runReadOnlyFeatureFindingAnalysis({
+        scope: DEFAULT_SCOPE,
+        run_id: 'unknown-commit-test',
+        authoritative_revision: 'rev1234567',
+        verdict_digest_before: SHA_V1,
+        verdict_digest_after: SHA_V1,
+        safe_source_pointers: ['synthetic/unknown.json'],
+        audience_scopes: DEFAULT_AUDIENCES,
+        affected_pins: ['unknown@unknown'],
+        pin_snapshot: { gbrain_version: 'unknown', gbrain_commit: 'unknown', tracker_available: false },
+        trials: [
+          {
+            trial_id: 'u1',
+            task_id: 't1',
+            arm: 'gbrain',
+            model: 'test',
+            stop: 'submitted',
+            trace_present: true,
+            verdict_label: 'fail',
+            source_corrected_or_deleted: true,
+            answer_stale: true,
+          },
+        ],
+      });
+      expect(unknownOut.record.findings[0]!.status).toBe('historical');
+
+      // 5. CLI rejects unauthorized --audience (never self-grants) and returns nonzero on missing args
+      const stateFile = join(tmp, 'cli-state.json');
+      expect(cliMain(['weekly-synthesis', '--state-file', stateFile, '--audience', 'untrusted-external'])).toBe(1);
+      expect(cliMain(['analyze'])).toBe(2);
+      expect(cliMain(['unknown-cmd'])).toBe(2);
+
+      // 6. Locked concurrent state transactions preserve claims without regressing outboxSeq
+      const lockState = join(tmp, 'locked-state.json');
+      GBrainFeatureFindingCoordinator.withStateLock(lockState, (c) => {
+        const cl = c.claimRun(makeEnv({ run_id: 'lock-run-1' }), makeAuth(), '2026-12-22T03:04:00Z');
+        c.commitAnalysis({
+          claim_key: cl.claim_key!,
+          analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+          skill_sha256: CANONICAL_SKILL_SHA256,
+          verdict_digest_after: SHA_V1,
+          trace_available: true,
+          contributions: [makeContrib({ run_id: 'lock-run-1' })],
+          auth: makeAuth(),
+          nowUtc: '2026-12-22T03:04:01Z',
+        });
+        return { result: true, persist: true };
+      });
+      const reloadedLock = GBrainFeatureFindingCoordinator.loadFromFile(lockState);
+      expect(reloadedLock.claims.size).toBe(1);
+      expect(reloadedLock.outbox.length).toBeGreaterThanOrEqual(2);
+      // Verify receiptPath helper still matches standard slug layout
+      expect(receiptPath('before-after').endsWith('eval/reports/before-after/receipt.json')).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

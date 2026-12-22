@@ -86,6 +86,7 @@ export interface RepoBackfillInventory {
 function listFiles(dir: string, repoRoot: string, extFilter?: string): string[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
+    .sort()
     .filter((f) => {
       const full = join(dir, f);
       return statSync(full).isFile() && (!extFilter || f.endsWith(extFilter));
@@ -97,8 +98,8 @@ function listFiles(dir: string, repoRoot: string, extFilter?: string): string[] 
 function listDirs(dir: string): string[] {
   if (!existsSync(dir)) return [];
   return readdirSync(dir)
-    .filter((f) => !f.startsWith('.') && statSync(join(dir, f)).isDirectory())
-    .sort();
+    .sort()
+    .filter((f) => !f.startsWith('.') && statSync(join(dir, f)).isDirectory());
 }
 
 function countJsonlLines(filePath: string): number {
@@ -145,7 +146,7 @@ export function buildRepoBackfillInventory(
 
   const preregDir = join(root, 'docs/benchmarks/preregistrations.d');
   const preregCount = existsSync(preregDir)
-    ? readdirSync(preregDir).filter((f) => f.endsWith('.json')).length
+    ? readdirSync(preregDir).sort().filter((f) => f.endsWith('.json')).length
     : 0;
 
   const shootoutFiles = listFiles(join(root, 'results/shootout'), root);
@@ -179,7 +180,7 @@ export function buildRepoBackfillInventory(
   for (const dirName of benchDirs) {
     const abs = join(benchmarksRoot, dirName);
     const rel = relative(root, abs);
-    const entries = readdirSync(abs);
+    const entries = readdirSync(abs).sort();
     const recordsDir = join(abs, 'records');
     const hasRecordsDir = existsSync(recordsDir) && statSync(recordsDir).isDirectory();
     const hasReportJson = existsSync(join(abs, 'report.json'));

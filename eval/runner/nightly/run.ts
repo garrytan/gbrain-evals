@@ -68,7 +68,7 @@ import { closeOwnedNightRun, NIGHTLY_RUNNER_PREFIX, NightlyCapStop, openNightRun
 import { appendOutcome, outcomeKey, qualifiedModel, readOutcomes, resumable, type Outcome } from './outcome.ts';
 import { findPreviousMatrixNight, findPreviousNight, writeReport, type NightManifest, type StableLeg, type StableResolution, type SuiteStatus } from './report.ts';
 import { OLD_RELEASE } from './smokes/upgrade-from-old.ts';
-import { enqueuePostResultHook } from '../feature-finding/adapter.ts';
+import { enqueuePostResultHook } from '../receipt.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 export const EXIT = { NIGHTLY_CAP_STOP: 3, NIGHTLY_VM_LOST: 4, NIGHTLY_HARNESS: 5 } as const;
@@ -345,6 +345,18 @@ export async function main(argv: readonly string[]): Promise<number> {
       };
       writeFileSync(join(dir, 'night.json'), JSON.stringify(manifest, null, 2) + '\n');
       writeReport({ dir });
+      try {
+        enqueuePostResultHook({
+          receiptPath: join(dir, 'night.json'),
+          category: `nightly-${a.tier}-${a.ref}`,
+          runStatus: 'skipped',
+          verdict: 'partial',
+          sourceHook: 'nightly',
+          isDiscoveryOutput: false,
+        });
+      } catch {
+        // Discovery hook runs strictly outside scoring and never alters nightly exit codes.
+      }
       console.log(JSON.stringify({ night: dir, sha, exit: null, flags: 0, stable_leg: leg, report: join(dir, 'report.md') }));
       return 0;
     }

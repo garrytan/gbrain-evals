@@ -204,6 +204,7 @@ export interface AuthPolicy {
   available: boolean;
   allowedProducers: ReadonlySet<string>;
   allowedAudiencesByScope: Record<string, ReadonlySet<string>>;
+  allowedProducersBySuite?: Partial<Record<SuiteId, ReadonlySet<string>>>;
 }
 
 export interface CanonicalPinVerification {
@@ -254,7 +255,7 @@ export const VALID_COVERAGE_STATUSES: ReadonlySet<string> = new Set([
   'true_zero',
 ]);
 
-export const SCOPE_RE = /^[a-z0-9][a-z0-9._:-]{1,63}$/;
+export const SCOPE_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 export const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const SAFE_REV_RE = /^[A-Za-z0-9._:-]{7,64}$/;
 export const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -309,12 +310,12 @@ export function verifyCanonicalSkillPin(options: {
   const dir = resolveCanonicalSkillDir(options.canonicalDir);
   const skillPath = dir ? join(dir, 'SKILL.md') : null;
 
-  if (!dir || !skillPath || !existsSync(skillPath)) {
+  if (!dir) {
     if (options.allowOfflinePinFallback) {
       return {
         ok: true,
         source: 'pinned_metadata_only',
-        canonical_dir: dir,
+        canonical_dir: null,
         skill_bytes: CANONICAL_SKILL_BYTES,
         skill_sha256: CANONICAL_SKILL_SHA256,
         schema_sha256: CANONICAL_SCHEMA_SHA256,
@@ -328,6 +329,23 @@ export function verifyCanonicalSkillPin(options: {
     return {
       ok: false,
       source: 'canonical_dir',
+      canonical_dir: null,
+      skill_bytes: null,
+      skill_sha256: null,
+      schema_sha256: null,
+      contract_pin_sha256: null,
+      reference_engine_version: null,
+      reference_sha256: null,
+      verify_test_sha256: null,
+      sha256sums_sha256: null,
+      reason: 'canonical_skill_dir_unset',
+    };
+  }
+
+  if (!skillPath || !existsSync(skillPath)) {
+    return {
+      ok: false,
+      source: 'canonical_dir',
       canonical_dir: dir,
       skill_bytes: null,
       skill_sha256: null,
@@ -337,7 +355,7 @@ export function verifyCanonicalSkillPin(options: {
       reference_sha256: null,
       verify_test_sha256: null,
       sha256sums_sha256: null,
-      reason: dir ? 'canonical_skill_missing' : 'canonical_skill_dir_unset',
+      reason: 'canonical_skill_missing',
     };
   }
 
@@ -393,7 +411,10 @@ export function verifyCanonicalSkillPin(options: {
   if (skillSha !== CANONICAL_SKILL_SHA256) {
     return { ...base, ok: false, reason: `skill_sha256_mismatch: expected ${CANONICAL_SKILL_SHA256}, got ${skillSha}` };
   }
-  if (schemaSha !== null && schemaSha !== CANONICAL_SCHEMA_SHA256) {
+  if (schemaSha === null) {
+    return { ...base, ok: false, reason: 'canonical_schema_missing' };
+  }
+  if (schemaSha !== CANONICAL_SCHEMA_SHA256) {
     return { ...base, ok: false, reason: `schema_sha256_mismatch: expected ${CANONICAL_SCHEMA_SHA256}, got ${schemaSha}` };
   }
   if (pinMismatchReason) {
@@ -533,13 +554,18 @@ const schemaCache = new Map<string, JsonSchemaNode | null>();
 export function loadCanonicalContractSchema(canonicalDir?: string): JsonSchemaNode | null {
   const dir = resolveCanonicalSkillDir(canonicalDir);
   if (!dir) return null;
-  if (schemaCache.has(dir)) return schemaCache.get(dir) ?? null;
   const schemaPath = join(dir, 'event-record-contract.schema.json');
   if (!existsSync(schemaPath)) {
-    schemaCache.set(dir, null);
+    schemaCache.delete(dir);
     return null;
   }
-  const doc = JSON.parse(readFileSync(schemaPath, 'utf8')) as JsonSchemaNode;
+  const raw = readFileSync(schemaPath, 'utf8');
+  if (sha256Hex(raw) !== CANONICAL_SCHEMA_SHA256) {
+    schemaCache.delete(dir);
+    return null;
+  }
+  if (schemaCache.has(dir)) return schemaCache.get(dir) ?? null;
+  const doc = JSON.parse(raw) as JsonSchemaNode;
   schemaCache.set(dir, doc);
   return doc;
 }
@@ -618,14 +644,17 @@ function validateNode(
     const rec = value as Record<string, unknown>;
     if (node.required) {
       for (const req of node.required) {
-        if (!(req in rec) || rec[req] === undefined) {
+        if (!Object.prototype.hasOwnProperty.call(rec, req) || rec[req] === undefined) {
           errors.push(`${path}: missing required field "${req}"`);
         }
       }
     }
     const props = node.properties ?? {};
     for (const [k, v] of Object.entries(rec)) {
-      if (k in props) {
+      const ownProp = Object.prototype.hasOwnProperty.call(props, k);
+      if ((k === '__proto__' || k === 'constructor' || k === 'prototype') && !ownProp) {
+        errors.push(`${path}: forbidden prototype key "${k}"`);
+      } else if (ownProp) {
         validateNode(v, props[k]!, root, `${path}.${k}`, errors);
       } else if (node.additionalProperties === false) {
         errors.push(`${path}: unexpected additional property "${k}"`);
@@ -645,7 +674,15 @@ export function validateContractRecord(
   value: unknown,
   options: { canonicalDir?: string; schemaDoc?: JsonSchemaNode } = {},
 ): { valid: boolean; errors: string[]; validated_against_canonical_schema: boolean } {
+  const configuredDir = resolveCanonicalSkillDir(options.canonicalDir);
   const schema = options.schemaDoc ?? loadCanonicalContractSchema(options.canonicalDir);
+  if (configuredDir && !options.schemaDoc && !schema) {
+    return {
+      valid: false,
+      errors: [`${defName}: canonical schema missing or sha256 mismatch in ${configuredDir}`],
+      validated_against_canonical_schema: false,
+    };
+  }
   if (schema?.$defs?.[defName]) {
     const errors: string[] = [];
     validateNode(value, schema.$defs[defName]!, schema, defName, errors);
@@ -657,13 +694,19 @@ export function validateContractRecord(
     return { valid: false, errors: [`${defName}: must be object`], validated_against_canonical_schema: false };
   }
   const rec = value as Record<string, unknown>;
+  for (const k of Object.keys(rec)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') {
+      errors.push(`${defName}: forbidden prototype key "${k}"`);
+    }
+  }
+  const hasOwn = (k: string) => Object.prototype.hasOwnProperty.call(rec, k) && rec[k] !== undefined;
   if (defName === 'TriggerEnvelope') {
     const required = [
       'contract_version', 'suite', 'scope', 'run_id', 'authoritative_revision', 'trigger_kind',
       'manifest_digest', 'evidence_digest', 'verdict_digest', 'producer_id', 'enqueued_at_utc',
       'retention_expires_at_utc', 'is_discovery_output',
     ];
-    for (const k of required) if (!(k in rec)) errors.push(`missing ${k}`);
+    for (const k of required) if (!hasOwn(k)) errors.push(`missing ${k}`);
     if (rec.contract_version !== '1.0.0') errors.push('contract_version must be 1.0.0');
     if (rec.is_discovery_output !== false) errors.push('is_discovery_output must be false');
     if (!VALID_SUITES.has(String(rec.suite))) errors.push('invalid suite');
@@ -682,12 +725,20 @@ export function validateContractRecord(
       'skill_sha256', 'adapter_version', 'verdict_digest_before', 'verdict_digest_after',
       'verdict_unchanged', 'coverage', 'urgent_flags', 'findings', 'triage_items', 'evidence_gaps',
     ];
-    for (const k of required) if (!(k in rec)) errors.push(`missing ${k}`);
+    for (const k of required) if (!hasOwn(k)) errors.push(`missing ${k}`);
     if (rec.contract_version !== '1.0.0') errors.push('contract_version must be 1.0.0');
     if (rec.verdict_unchanged !== true) errors.push('verdict_unchanged must be true');
     if (!SHA256_RE.test(String(rec.skill_sha256))) errors.push('invalid skill_sha256');
     if (!SHA256_RE.test(String(rec.verdict_digest_before))) errors.push('invalid verdict_digest_before');
     if (!SHA256_RE.test(String(rec.verdict_digest_after))) errors.push('invalid verdict_digest_after');
+    if (Array.isArray(rec.findings)) {
+      rec.findings.forEach((f, idx) => {
+        const sub = validateContractRecord('FindingContribution', f);
+        if (!sub.valid) errors.push(...sub.errors.map((e) => `findings[${idx}]: ${e}`));
+      });
+    } else {
+      errors.push('findings must be array');
+    }
   } else if (defName === 'OutboxDeliveryRecord') {
     const allowed = new Set([
       'outbox_id', 'canonical_finding_id', 'scope', 'finding_version', 'audience',
@@ -695,8 +746,40 @@ export function validateContractRecord(
     ]);
     for (const k of Object.keys(rec)) if (!allowed.has(k)) errors.push(`unexpected property ${k}`);
     for (const k of ['outbox_id', 'canonical_finding_id', 'scope', 'finding_version', 'audience', 'event_kind', 'delivered_fields_version', 'created_at_utc']) {
-      if (!(k in rec)) errors.push(`missing ${k}`);
+      if (!hasOwn(k)) errors.push(`missing ${k}`);
     }
+    if (!['upsert', 'tombstone', 'content_free_revocation'].includes(String(rec.event_kind))) {
+      errors.push('invalid event_kind');
+    }
+    if (!ISO_UTC_RE.test(String(rec.created_at_utc))) errors.push('invalid created_at_utc');
+  } else if (defName === 'StableIdComponents') {
+    const allowed = new Set(['scope', 'normalized_job', 'mechanism', 'boundary']);
+    for (const k of Object.keys(rec)) if (!allowed.has(k)) errors.push(`unexpected property ${k}`);
+    for (const k of ['scope', 'normalized_job', 'mechanism', 'boundary']) {
+      if (!hasOwn(k) || typeof rec[k] !== 'string' || (rec[k] as string).trim().length === 0) {
+        errors.push(`missing or invalid ${k}`);
+      }
+    }
+    if (typeof rec.scope === 'string' && !SCOPE_RE.test(rec.scope)) errors.push('invalid scope');
+  } else if (defName === 'FindingContribution') {
+    const required = [
+      'canonical_finding_id', 'stable_id_components', 'scope', 'suite', 'run_id',
+      'authoritative_revision', 'analysis_generation', 'kind', 'status', 'affected_pins',
+      'safe_source_pointers', 'counts', 'expected', 'observed', 'alternatives',
+      'proposed_change', 'falsifying_control', 'owner', 'next_decision',
+      'audience_scopes', 'sealed_redaction_checked',
+    ];
+    for (const k of required) if (!hasOwn(k)) errors.push(`missing ${k}`);
+    if (hasOwn('stable_id_components')) {
+      const sub = validateContractRecord('StableIdComponents', rec.stable_id_components);
+      if (!sub.valid) errors.push(...sub.errors.map((e) => `stable_id_components: ${e}`));
+    }
+    if (!VALID_SUITES.has(String(rec.suite))) errors.push('invalid suite');
+    if (!SCOPE_RE.test(String(rec.scope))) errors.push('invalid scope');
+    if (!VALID_FINDING_KINDS.has(String(rec.kind))) errors.push('invalid kind');
+    if (!VALID_FINDING_STATUSES.has(String(rec.status))) errors.push('invalid status');
+    if (rec.sealed_redaction_checked !== true) errors.push('sealed_redaction_checked must be true');
+    if (!Array.isArray(rec.audience_scopes) || rec.audience_scopes.length === 0) errors.push('audience_scopes must be non-empty array');
   }
   return { valid: errors.length === 0, errors, validated_against_canonical_schema: false };
 }

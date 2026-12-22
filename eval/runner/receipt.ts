@@ -44,11 +44,10 @@
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
-import { dirname, join, resolve } from 'path';
+import { basename, dirname, join, relative, resolve } from 'path';
 import { regressionPackageHash } from './situation-recall-provenance.ts';
-import { enqueuePostResultHook } from './feature-finding/adapter.ts';
 
 export const BENCHMARK_VERSION = '0.5.0';
 export const RECEIPT_SCHEMA_VERSION = 2;
@@ -666,6 +665,220 @@ export function loadReceipt(path: string): Receipt {
   const violations = validateStoredReceipt(parsed);
   if (violations.length > 0) throw new Error(`invalid receipt at ${path}: ${violations.join('; ')}`);
   return parsed as Receipt;
+}
+
+// ─── Post-result feature-finding hook (zero extra module imports; outside scoring) ───
+
+export interface PostResultHookInput {
+  receiptPath: string;
+  category: string;
+  runStatus: string;
+  verdict?: string;
+  sourceHook: 'receipt' | 'all' | 'nightly' | 'weekly-line';
+  isDiscoveryOutput?: boolean;
+  repoRoot?: string;
+  queueDir?: string;
+  nowUtc?: string;
+}
+
+export interface PendingQueueEnvelope {
+  contract_version: '1.0.0';
+  suite: 'gbrain-evals';
+  scope: string;
+  run_id: string;
+  authoritative_revision: string;
+  trigger_kind: 'durable_completion' | 'early_stop';
+  manifest_digest: string;
+  evidence_digest: string;
+  verdict_digest: string;
+  producer_id: string;
+  enqueued_at_utc: string;
+  retention_expires_at_utc: string;
+  is_discovery_output: false;
+}
+
+export interface PendingQueueEntry {
+  envelope: PendingQueueEnvelope;
+  study_rel_path: string;
+  queued_by: string;
+  enqueued_at_utc: string;
+}
+
+export interface PostResultHookOutcome {
+  enqueued: boolean;
+  reason: string;
+  queue_file?: string;
+  envelope?: PendingQueueEnvelope;
+}
+
+export interface DerivedArtifactIdentity {
+  run_id: string;
+  authoritative_revision: string;
+  trigger_kind: 'durable_completion' | 'early_stop';
+  stopped_or_censored: boolean;
+  artifact_kind: 'ws0_receipt' | 'nightly_manifest' | 'weekly_settled';
+}
+
+function hookSanitizeSafeId(raw: string): string {
+  return raw.replace(/[^A-Za-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 128) || 'run-unnamed';
+}
+
+function hookSanitizeRevision(raw: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9._:-]+/g, '-').slice(0, 64);
+  if (cleaned.length >= 7) return cleaned;
+  return cleaned.padEnd(7, '0');
+}
+
+/**
+ * Shared identity derivation used identically by post-result runner hooks and
+ * eval/runner/feature-finding/adapter.ts so queued envelopes and reconciled
+ * claims always produce matching (run_id, authoritative_revision) claim keys.
+ */
+export function deriveTerminalArtifactIdentity(
+  filePath: string,
+  json: Record<string, unknown>,
+  fallbackCategory: string,
+): DerivedArtifactIdentity {
+  if (json.schema === 'nightly-night/1') {
+    const night = String(json.night ?? 'unknown-night');
+    const tier = String(json.tier ?? 'unknown');
+    const ref = String(json.ref ?? 'master');
+    const sha = String(json.sha ?? '00000000').slice(0, 8);
+    const attempts = typeof json.attempts === 'number' && Number.isFinite(json.attempts) ? json.attempts : 1;
+    const stopped = json.exit !== null && json.exit !== undefined;
+    return {
+      run_id: hookSanitizeSafeId(`nightly-${night}-${tier}-${ref}-${sha}`),
+      authoritative_revision: hookSanitizeRevision(`attempt-${attempts}`),
+      trigger_kind: stopped ? 'early_stop' : 'durable_completion',
+      stopped_or_censored: stopped,
+      artifact_kind: 'nightly_manifest',
+    };
+  }
+  if (json.schema === 'gbrain-evals/weekly-line-settled/v1') {
+    const runId = String(json.run_id ?? `weekly-${String(json.week ?? 'unknown')}`);
+    const week = String(json.week ?? 'unknown');
+    const stopped = json.no_point !== null && json.no_point !== undefined;
+    return {
+      run_id: hookSanitizeSafeId(runId),
+      authoritative_revision: hookSanitizeRevision(`week-${week}`),
+      trigger_kind: stopped ? 'early_stop' : 'durable_completion',
+      stopped_or_censored: stopped,
+      artifact_kind: 'weekly_settled',
+    };
+  }
+  const category = String(json.category ?? fallbackCategory ?? basename(filePath, '.json'));
+  const explicitRunId = typeof json.run_id === 'string' && json.run_id.trim().length > 0 ? json.run_id.trim() : null;
+  const startedAt = typeof json.started_at === 'string' && json.started_at.trim().length > 0
+    ? json.started_at.trim()
+    : typeof json.finished_at === 'string' && json.finished_at.trim().length > 0
+      ? json.finished_at.trim()
+      : typeof json.timestamp === 'string' && json.timestamp.trim().length > 0
+        ? json.timestamp.trim()
+        : null;
+  const runId = explicitRunId ?? (startedAt ? `${category}@${startedAt}` : category);
+  const explicitRev = typeof json.revision === 'string' && json.revision.trim().length > 0
+    ? json.revision.trim()
+    : 'rev-0001';
+  const runStatus = String(json.run_status ?? 'completed');
+  return {
+    run_id: hookSanitizeSafeId(runId),
+    authoritative_revision: hookSanitizeRevision(explicitRev),
+    trigger_kind: runStatus === 'completed' ? 'durable_completion' : 'early_stop',
+    stopped_or_censored: runStatus !== 'completed',
+    artifact_kind: 'ws0_receipt',
+  };
+}
+
+export function enqueuePostResultHook(input: PostResultHookInput): PostResultHookOutcome {
+  if (input.isDiscoveryOutput === true) {
+    return { enqueued: false, reason: 'recursive_discovery_output_forbidden' };
+  }
+  if (process.env.EVAL_FEATURE_FINDING_DISABLED === '1') {
+    return { enqueued: false, reason: 'disabled_by_env_flag' };
+  }
+  const repoRoot = resolve(input.repoRoot ?? process.cwd());
+  const absReceipt = resolve(repoRoot, input.receiptPath);
+  const relReceipt = relative(repoRoot, absReceipt);
+
+  const explicitQueueDir = input.queueDir ?? process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
+  const inEvalReports = !relReceipt.startsWith('..') && relReceipt.startsWith('eval/reports/');
+  const inBenchmarks = !relReceipt.startsWith('..') && relReceipt.startsWith('docs/benchmarks/');
+  const sysTmp = resolve(tmpdir());
+  const underTmp = absReceipt === sysTmp || absReceipt.startsWith(`${sysTmp}/`);
+  const allowExternalRunnerOut =
+    (input.sourceHook === 'nightly' || input.sourceHook === 'weekly-line') && !underTmp;
+
+  if (!explicitQueueDir && !inEvalReports && !inBenchmarks && !allowExternalRunnerOut) {
+    return { enqueued: false, reason: 'non_report_scratch_path_skipped' };
+  }
+  if (!existsSync(absReceipt)) {
+    return { enqueued: false, reason: 'receipt_not_found' };
+  }
+
+  const raw = readFileSync(absReceipt, 'utf8');
+  let parsedJson: Record<string, unknown> = {};
+  try {
+    const obj = JSON.parse(raw) as unknown;
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+      parsedJson = obj as Record<string, unknown>;
+    }
+  } catch {
+    return { enqueued: false, reason: 'invalid_json_artifact' };
+  }
+
+  const identity = deriveTerminalArtifactIdentity(absReceipt, parsedJson, input.category);
+  const nowUtc = input.nowUtc ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
+  const retentionUtc = new Date(Date.parse(nowUtc) + 7 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
+  const verdictDigest = createHash('sha256').update(raw).digest('hex');
+
+  const envelope: PendingQueueEnvelope = {
+    contract_version: '1.0.0',
+    suite: 'gbrain-evals',
+    scope: 'gbrain-evals-internal',
+    run_id: identity.run_id,
+    authoritative_revision: identity.authoritative_revision,
+    trigger_kind: identity.trigger_kind,
+    manifest_digest: verdictDigest,
+    evidence_digest: verdictDigest,
+    verdict_digest: verdictDigest,
+    producer_id: `gbrain-evals-${input.sourceHook}`,
+    enqueued_at_utc: nowUtc,
+    retention_expires_at_utc: retentionUtc,
+    is_discovery_output: false,
+  };
+
+  const queueDir = resolve(repoRoot, explicitQueueDir ?? 'eval/reports/.feature-finding');
+  mkdirSync(queueDir, { recursive: true });
+  const queueFile = join(queueDir, 'pending-queue.jsonl');
+  const studyRef = relReceipt.startsWith('..') ? absReceipt : relReceipt;
+
+  // Deduplicate identical (study_rel_path, evidence_digest) so writeReceipt + all.ts never double-enqueue.
+  if (existsSync(queueFile)) {
+    const existingLines = readFileSync(queueFile, 'utf8').split('\n').filter(Boolean);
+    for (const line of existingLines) {
+      try {
+        const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
+        if (
+          prev.study_rel_path === studyRef &&
+          prev.envelope?.evidence_digest === verdictDigest &&
+          prev.envelope?.run_id === envelope.run_id
+        ) {
+          return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
+        }
+      } catch {
+        // ignore corrupt historical line
+      }
+    }
+  }
+
+  const entry: PendingQueueEntry = {
+    envelope,
+    study_rel_path: studyRef,
+    queued_by: input.sourceHook,
+    enqueued_at_utc: nowUtc,
+  };
+  appendFileSync(queueFile, JSON.stringify(entry) + '\n');
+  return { enqueued: true, reason: 'enqueued', queue_file: queueFile, envelope };
 }
 
 if (import.meta.main) {

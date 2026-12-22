@@ -3,7 +3,17 @@
  * and Weekly Cross-Suite Synthesis Coordinator for gbrain-evals.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname } from 'node:path';
 import {
   CANONICAL_SKILL_SHA256,
@@ -13,10 +23,13 @@ import {
   SAFE_REV_RE,
   SCOPE_RE,
   SHA256_RE,
+  VALID_FINDING_KINDS,
+  VALID_FINDING_STATUSES,
   VALID_SUITES,
   VALID_TRIGGER_KINDS,
   buildClaimKey,
   buildContributionKey,
+  buildScopeNamespacedFindingId,
   canonicalLockOrder,
   compareAnalysisGenerations,
   containsSealedOrSecretMaterial,
@@ -26,6 +39,8 @@ import {
   type CanonicalFindingState,
   type ClaimRecord,
   type FindingContribution,
+  type FindingKind,
+  type FindingStatus,
   type LeaseRecord,
   type OutboxDeliveryRecord,
   type QuarantineRecord,
@@ -51,9 +66,11 @@ export interface LocalGapRecord {
 
 export interface CoordinatorSnapshot {
   schema_version: '1.0.0';
+  state_revision?: number;
   outbox_seq: number;
   lease_seq: number;
   consumer_enabled: boolean;
+  revoked_audiences?: string[];
   claims: Array<[string, ClaimRecord]>;
   contributions: Array<[string, FindingContribution]>;
   findings: Array<[string, CanonicalFindingState]>;
@@ -79,6 +96,81 @@ export interface WeeklySynthesisRow {
   common_audience: string;
 }
 
+const KIND_RANK: Record<FindingKind, number> = {
+  urgent_harm: 3,
+  defect: 2,
+  opportunity: 1,
+};
+
+const STATUS_RANK: Record<FindingStatus, number> = {
+  confirmed_current: 5,
+  suspected: 4,
+  unknown: 3,
+  historical: 2,
+  fixed: 1,
+  invalid: 0,
+};
+
+function isValidIsoUtc(ts: string): boolean {
+  return ISO_UTC_RE.test(ts) && Number.isFinite(Date.parse(ts));
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+function acquireExclusiveLock(lockPath: string, timeoutMs = 5_000): () => void {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const payload = JSON.stringify({ pid: process.pid, at: Date.now() });
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, payload);
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // already removed
+        }
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      try {
+        const raw = readFileSync(lockPath, 'utf8');
+        const info = JSON.parse(raw) as { pid?: number; at?: number };
+        const stale =
+          (typeof info.pid === 'number' && !isPidAlive(info.pid)) ||
+          (typeof info.at === 'number' && Date.now() - info.at > 60_000);
+        if (stale) {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // another waiter removed it
+          }
+          continue;
+        }
+      } catch {
+        // race reading lock file
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`state_lock_timeout:${lockPath}`);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+}
+
 export class GBrainFeatureFindingCoordinator {
   public claims = new Map<string, ClaimRecord>();
   public contributions = new Map<string, FindingContribution>();
@@ -95,12 +187,18 @@ export class GBrainFeatureFindingCoordinator {
   public consumerAppliedVersion = new Map<string, number>();
   public consumerState = new Map<string, { version: number; kind: string; finding_id: string }>();
   public latestRevisionByRun = new Map<string, { revision: string; seq: number; claim_key: string }>();
+  public revokedAudiences = new Set<string>();
 
   private outboxSeq = 0;
   private leaseSeq = 0;
+  private stateRevision = 0;
+
+  private isAudienceRevoked(scope: string, audience: string): boolean {
+    return this.revokedAudiences.has(`${scope}::${audience}`);
+  }
 
   validateTrigger(env: TriggerEnvelope, auth: AuthPolicy): { ok: true } | { ok: false; reason: string } {
-    if (!auth.available) return { ok: false, reason: 'auth_unavailable_fail_closed' };
+    if (!auth || !auth.available) return { ok: false, reason: 'auth_unavailable_fail_closed' };
     if (env.contract_version !== CONTRACT_VERSION) return { ok: false, reason: 'unsupported_contract_version' };
     if (env.is_discovery_output !== false) return { ok: false, reason: 'recursive_discovery_output_forbidden' };
     if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: 'invalid_suite' };
@@ -119,11 +217,15 @@ export class GBrainFeatureFindingCoordinator {
     ) {
       return { ok: false, reason: 'invalid_digest' };
     }
-    if (!ISO_UTC_RE.test(env.enqueued_at_utc) || !ISO_UTC_RE.test(env.retention_expires_at_utc)) {
+    if (!isValidIsoUtc(env.enqueued_at_utc) || !isValidIsoUtc(env.retention_expires_at_utc)) {
       return { ok: false, reason: 'invalid_timestamp' };
     }
     if (!auth.allowedProducers.has(env.producer_id)) {
       return { ok: false, reason: 'unauthorized_producer' };
+    }
+    const suiteProducers = auth.allowedProducersBySuite?.[env.suite];
+    if (suiteProducers && !suiteProducers.has(env.producer_id)) {
+      return { ok: false, reason: 'unauthorized_producer_for_suite' };
     }
     return { ok: true };
   }
@@ -150,6 +252,20 @@ export class GBrainFeatureFindingCoordinator {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const existing = this.claims.get(claimKey);
 
+    if (
+      existing &&
+      (existing.superseded_by_revision !== null ||
+        (latestForRun && existing.revision_seq < latestForRun.seq))
+    ) {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: 'stale_authoritative_revision',
+        recorded_at_utc: nowUtc,
+      });
+      return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
+    }
+
     if (latestForRun && revisionSeq !== undefined && revisionSeq < latestForRun.seq) {
       this.quarantine.push({
         claim_key: claimKey,
@@ -157,7 +273,14 @@ export class GBrainFeatureFindingCoordinator {
         reason: 'stale_authoritative_revision',
         recorded_at_utc: nowUtc,
       });
-      return { status: 'stale_revision', reason: 'stale_authoritative_revision' };
+      return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
+    }
+
+    let maxSiblingSeq = latestForRun?.seq ?? 0;
+    for (const c of this.claims.values()) {
+      if (c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id) {
+        if (c.revision_seq > maxSiblingSeq) maxSiblingSeq = c.revision_seq;
+      }
     }
 
     const effectiveSeq =
@@ -165,8 +288,8 @@ export class GBrainFeatureFindingCoordinator {
         ? revisionSeq
         : existing
           ? existing.revision_seq
-          : latestForRun && latestForRun.revision !== env.authoritative_revision
-            ? latestForRun.seq + 1
+          : maxSiblingSeq > 0
+            ? maxSiblingSeq + 1
             : 1;
 
     if (!existing) {
@@ -219,6 +342,9 @@ export class GBrainFeatureFindingCoordinator {
     const claim = this.claims.get(params.claim_key);
     if (!claim) return { ok: false, status: 'rejected', reason: 'unknown_claim' };
     if (claim.invalidated) return { ok: false, status: 'rejected', reason: 'source_explicitly_invalidated' };
+    if (claim.superseded_by_revision !== null) {
+      return { ok: false, status: 'rejected', reason: 'stale_authoritative_revision' };
+    }
     if (claim.active_generation !== null) {
       const staleBySeq =
         params.generation_seq !== undefined &&
@@ -247,6 +373,9 @@ export class GBrainFeatureFindingCoordinator {
     nowUtc: string;
     ttlSeconds?: number;
   }): LeaseRecord {
+    if (!isValidIsoUtc(params.nowUtc)) {
+      throw new Error(`invalid_lease_timestamp:${params.nowUtc}`);
+    }
     const leaseKey = `${params.claim_key}::gen=${params.analysis_generation}`;
     const nextToken = ++this.leaseSeq;
     const ttlMs = (params.ttlSeconds ?? 300) * 1000;
@@ -316,7 +445,10 @@ export class GBrainFeatureFindingCoordinator {
       budget_or_permission_gap,
     } = params;
 
-    if (!auth.available) return { ok: false, status: 'failed_closed', reason: 'auth_unavailable_fail_closed' };
+    if (!auth || !auth.available) return { ok: false, status: 'failed_closed', reason: 'auth_unavailable_fail_closed' };
+    if (!isValidIsoUtc(nowUtc)) {
+      return { ok: false, status: 'rejected', reason: 'invalid_timestamp' };
+    }
     if (skill_sha256 !== CANONICAL_SKILL_SHA256) {
       return { ok: false, status: 'rejected', reason: 'skill_sha256_mismatch' };
     }
@@ -328,11 +460,20 @@ export class GBrainFeatureFindingCoordinator {
 
     const leaseKey = `${claim_key}::gen=${analysis_generation}`;
     const activeLease = this.leases.get(leaseKey);
-    if (activeLease && fence_token !== undefined && fence_token < activeLease.fence_token) {
-      return { ok: false, status: 'rejected', reason: 'stale_lease_fence_token' };
-    }
-    if (activeLease && fence_token !== undefined && Date.parse(nowUtc) > Date.parse(activeLease.expires_at_utc)) {
-      return { ok: false, status: 'rejected', reason: 'expired_lease' };
+    if (activeLease) {
+      if (fence_token === undefined) {
+        return { ok: false, status: 'rejected', reason: 'missing_lease_fence_token' };
+      }
+      if (fence_token !== activeLease.fence_token) {
+        return { ok: false, status: 'rejected', reason: 'stale_lease_fence_token' };
+      }
+      const nowMs = Date.parse(nowUtc);
+      const expMs = Date.parse(activeLease.expires_at_utc);
+      if (!Number.isFinite(nowMs) || !Number.isFinite(expMs) || nowMs > expMs) {
+        return { ok: false, status: 'rejected', reason: 'expired_lease' };
+      }
+    } else if (fence_token !== undefined) {
+      return { ok: false, status: 'rejected', reason: 'no_active_lease' };
     }
 
     if (budget_or_permission_gap) {
@@ -347,6 +488,9 @@ export class GBrainFeatureFindingCoordinator {
     if (claim.invalidated) {
       return { ok: false, status: 'rejected', reason: 'source_explicitly_invalidated' };
     }
+    if (claim.superseded_by_revision !== null) {
+      return { ok: false, status: 'rejected', reason: 'stale_authoritative_revision' };
+    }
 
     const runKey = `${claim.scope}::run::${claim.suite}::${claim.run_id}`;
     const latestForRun = this.latestRevisionByRun.get(runKey);
@@ -354,7 +498,7 @@ export class GBrainFeatureFindingCoordinator {
       return { ok: false, status: 'rejected', reason: 'stale_authoritative_revision' };
     }
 
-    // Bug-3 guard: out-of-order older analysis_generation finishing after a newer generation
+    // Out-of-order older analysis_generation finishing after a newer generation
     // MUST be rejected and NEVER overwrite newer support or withdraw valid findings.
     if (claim.active_generation !== null) {
       const staleBySeq =
@@ -374,12 +518,31 @@ export class GBrainFeatureFindingCoordinator {
       return { ok: true, status: 'unknown_trace_preserved_prior_support' };
     }
 
-    const allowedAudiences = auth.allowedAudiencesByScope[claim.scope];
-    if (!allowedAudiences) return { ok: false, status: 'failed_closed', reason: 'scope_acl_unavailable' };
+    const rawAllowed = auth.allowedAudiencesByScope[claim.scope];
+    if (!rawAllowed) return { ok: false, status: 'failed_closed', reason: 'scope_acl_unavailable' };
+    const allowedAudiences = new Set([...rawAllowed].filter((a) => !this.isAudienceRevoked(claim.scope, a)));
 
     for (const c of contributions) {
-      if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
+      if (
+        c.scope !== claim.scope ||
+        c.stable_id_components.scope !== claim.scope ||
+        c.canonical_finding_id !== buildScopeNamespacedFindingId(c.stable_id_components)
+      ) {
         return { ok: false, status: 'rejected', reason: 'cross_scope_merge_forbidden' };
+      }
+      const existingFinding = this.findings.get(c.canonical_finding_id);
+      if (existingFinding && existingFinding.scope !== claim.scope) {
+        return { ok: false, status: 'rejected', reason: 'cross_scope_merge_forbidden' };
+      }
+      if (
+        c.suite !== claim.suite ||
+        c.run_id !== claim.run_id ||
+        c.authoritative_revision !== claim.authoritative_revision
+      ) {
+        return { ok: false, status: 'rejected', reason: 'contribution_claim_identity_mismatch' };
+      }
+      if (!VALID_FINDING_KINDS.has(c.kind) || !VALID_FINDING_STATUSES.has(c.status)) {
+        return { ok: false, status: 'rejected', reason: 'invalid_finding_kind_or_status' };
       }
       if (!c.sealed_redaction_checked || containsSealedOrSecretMaterial(c)) {
         return { ok: false, status: 'rejected', reason: 'sealed_or_secret_disclosure_blocked' };
@@ -398,8 +561,8 @@ export class GBrainFeatureFindingCoordinator {
       }
     }
 
-    // Bug-1 guard: supersede ALL prior revisions of the same (scope, suite, run_id)
-    // so corrected revisions r1 -> r2 NEVER double-count support.
+    // Supersede strictly older prior revisions of the same (scope, suite, run_id)
+    // so corrected revisions r1 -> r2 NEVER double-count support and cannot later clobber r2.
     const supersededPriorClaims: ClaimRecord[] = [];
     for (const prior of this.claims.values()) {
       if (
@@ -407,7 +570,7 @@ export class GBrainFeatureFindingCoordinator {
         prior.scope === claim.scope &&
         prior.suite === claim.suite &&
         prior.run_id === claim.run_id &&
-        prior.active_contribution_keys.length > 0
+        prior.revision_seq < claim.revision_seq
       ) {
         supersededPriorClaims.push(prior);
       }
@@ -443,7 +606,11 @@ export class GBrainFeatureFindingCoordinator {
     const newKeys: string[] = [];
     for (const c of contributions) {
       const k = buildContributionKey(claim_key, analysis_generation, c.canonical_finding_id);
-      this.contributions.set(k, { ...c, analysis_generation });
+      this.contributions.set(k, {
+        ...c,
+        audience_scopes: [...new Set(c.audience_scopes)].sort(),
+        analysis_generation,
+      });
       newKeys.push(k);
     }
     claim.active_generation = analysis_generation;
@@ -469,10 +636,12 @@ export class GBrainFeatureFindingCoordinator {
     auth: AuthPolicy,
     nowUtc: string,
   ): { ok: boolean; affected: string[] } {
-    if (!auth.available) return { ok: false, affected: [] };
+    if (!auth || !auth.available) return { ok: false, affected: [] };
     const claim = this.claims.get(claimKey);
     if (!claim) return { ok: false, affected: [] };
-    const allowedAudiences = auth.allowedAudiencesByScope[claim.scope] ?? new Set<string>();
+    const rawAllowed = auth.allowedAudiencesByScope[claim.scope];
+    if (!rawAllowed) return { ok: false, affected: [] };
+    const allowedAudiences = new Set([...rawAllowed].filter((a) => !this.isAudienceRevoked(claim.scope, a)));
 
     const affected = new Set<string>();
     for (const k of claim.active_contribution_keys) {
@@ -498,14 +667,29 @@ export class GBrainFeatureFindingCoordinator {
     auth: AuthPolicy,
     nowUtc: string,
   ): { ok: boolean; revoked_findings: string[]; cancelled_deliveries: number } {
-    if (!auth.available) return { ok: false, revoked_findings: [], cancelled_deliveries: 0 };
-    const affected: string[] = [];
+    if (!auth || !auth.available) return { ok: false, revoked_findings: [], cancelled_deliveries: 0 };
+    const rawAllowed = auth.allowedAudiencesByScope[scope];
+    if (!rawAllowed) return { ok: false, revoked_findings: [], cancelled_deliveries: 0 };
+
+    this.revokedAudiences.add(`${scope}::${removedAudience}`);
+    const effectiveAllowed = new Set(
+      [...rawAllowed].filter((a) => a !== removedAudience && !this.isAudienceRevoked(scope, a)),
+    );
+
+    const affected = new Set<string>();
     for (const f of this.findings.values()) {
       if (f.scope === scope && f.audiences.includes(removedAudience)) {
-        affected.push(f.canonical_finding_id);
+        affected.add(f.canonical_finding_id);
       }
     }
-    const locks = canonicalLockOrder(affected);
+    for (const c of this.contributions.values()) {
+      if (c.scope === scope && c.audience_scopes.includes(removedAudience)) {
+        c.audience_scopes = c.audience_scopes.filter((a) => a !== removedAudience);
+        affected.add(c.canonical_finding_id);
+      }
+    }
+
+    const locks = canonicalLockOrder([...affected]);
     this.lockHistory.push(locks);
 
     let cancelled = 0;
@@ -521,7 +705,6 @@ export class GBrainFeatureFindingCoordinator {
       }
     }
 
-    const allowedAudiences = auth.allowedAudiencesByScope[scope] ?? new Set<string>();
     for (const fid of locks) {
       this.accessControllerRevocations.push({
         scope,
@@ -530,9 +713,48 @@ export class GBrainFeatureFindingCoordinator {
         content_free: true,
         at_utc: nowUtc,
       });
-      this.recomputeFinding(fid, scope, allowedAudiences, nowUtc);
+      const existing = this.findings.get(fid);
+      if (existing && existing.state === 'retracted') {
+        const nextVersion = existing.version + 1;
+        const nextFieldVersions = {
+          ...existing.delivered_fields_version,
+          audiences: (existing.delivered_fields_version.audiences ?? 0) + 1,
+        };
+        this.findings.set(fid, {
+          ...existing,
+          version: nextVersion,
+          audiences: existing.audiences.filter((a) => a !== removedAudience),
+          delivered_fields_version: nextFieldVersions,
+        });
+        this.outbox.push({
+          outbox_id: `ob_${++this.outboxSeq}`,
+          canonical_finding_id: fid,
+          scope,
+          finding_version: nextVersion,
+          audience: removedAudience,
+          event_kind: 'content_free_revocation',
+          delivered_fields_version: { ...nextFieldVersions },
+          payload_hash: null,
+          created_at_utc: nowUtc,
+        });
+      } else {
+        this.recomputeFinding(fid, scope, effectiveAllowed, nowUtc);
+      }
     }
     return { ok: true, revoked_findings: locks, cancelled_deliveries: cancelled };
+  }
+
+  private cancelPendingNonRevocationOutbox(scope: string, findingId: string, audience: string): void {
+    for (const ob of this.outbox) {
+      if (
+        ob.scope === scope &&
+        ob.canonical_finding_id === findingId &&
+        ob.audience === audience &&
+        ob.event_kind !== 'content_free_revocation'
+      ) {
+        this.cancelledOutboxIds.add(ob.outbox_id);
+      }
+    }
   }
 
   private recomputeFinding(
@@ -557,6 +779,11 @@ export class GBrainFeatureFindingCoordinator {
         state: (prev.delivered_fields_version.state ?? 0) + 1,
         support_count: (prev.delivered_fields_version.support_count ?? 0) + 1,
       };
+      const retractedSummary = {
+        ...prev.summary_fields,
+        state: 'retracted',
+        support_count: '0',
+      };
       const retracted: CanonicalFindingState = {
         ...prev,
         version: nextVersion,
@@ -566,10 +793,25 @@ export class GBrainFeatureFindingCoordinator {
         delivered_fields_version: nextFieldVersions,
         material_digest: sha256Hex(`retracted:${findingId}:${nextVersion}`),
         retracted_at_utc: nowUtc,
+        summary_fields: retractedSummary,
       };
       this.findings.set(findingId, retracted);
       for (const aud of prev.audiences) {
-        if (!allowedAudiences.has(aud)) continue;
+        if (this.isAudienceRevoked(scope, aud) || !allowedAudiences.has(aud)) {
+          this.cancelPendingNonRevocationOutbox(scope, findingId, aud);
+          this.outbox.push({
+            outbox_id: `ob_${++this.outboxSeq}`,
+            canonical_finding_id: findingId,
+            scope,
+            finding_version: nextVersion,
+            audience: aud,
+            event_kind: 'content_free_revocation',
+            delivered_fields_version: { ...nextFieldVersions },
+            payload_hash: null,
+            created_at_utc: nowUtc,
+          });
+          continue;
+        }
         this.outbox.push({
           outbox_id: `ob_${++this.outboxSeq}`,
           canonical_finding_id: findingId,
@@ -585,33 +827,86 @@ export class GBrainFeatureFindingCoordinator {
       return;
     }
 
-    surviving.sort(([ka], [kb]) => (ka < kb ? -1 : ka > kb ? 1 : 0));
+    // Sort by highest severity, highest active status, newest generation, then deterministic key.
+    surviving.sort(([ka, ca], [kb, cb]) => {
+      const kd = (KIND_RANK[cb.kind] ?? 0) - (KIND_RANK[ca.kind] ?? 0);
+      if (kd !== 0) return kd;
+      const sd = (STATUS_RANK[cb.status] ?? 0) - (STATUS_RANK[ca.status] ?? 0);
+      if (sd !== 0) return sd;
+      const gd = compareAnalysisGenerations(cb.analysis_generation, ca.analysis_generation);
+      if (gd !== 0) return gd;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
     const anyUncertain = surviving.some(([, c]) => c.uncertain_match === true);
-    const audiences = [...new Set(surviving.flatMap(([, c]) => c.audience_scopes))]
-      .filter((a) => allowedAudiences.has(a))
+
+    // Fail-closed audience INTERSECTION across all surviving contributions:
+    // adding a restricted contribution to a previously public finding narrows readership
+    // rather than broadening restricted text/pointers to unauthorized audiences.
+    const perContribAudiences = surviving.map(([, c]) => new Set(c.audience_scopes));
+    const audiences = [...perContribAudiences[0]!]
+      .filter(
+        (a) =>
+          perContribAudiences.every((s) => s.has(a)) &&
+          allowedAudiences.has(a) &&
+          !this.isAudienceRevoked(scope, a),
+      )
       .sort();
-    const supportingKeys = surviving.map(([k]) => k);
-    // Bug-2 guard: track EVERY delivered field so changing observed, expected, kind,
-    // proposed_change, status, owner, falsifying_control, disproof/regression, pins, or counts
-    // increments both delivered_fields_version[field] and finding.version and emits a new outbox record.
-    const first = surviving[0]![1];
+
+    const supportingKeys = surviving.map(([k]) => k).sort();
+    const lead = surviving[0]![1];
+    let topKind: FindingKind = lead.kind;
+    let topStatus: FindingStatus = lead.status;
+    for (const [, c] of surviving) {
+      if ((KIND_RANK[c.kind] ?? 0) > (KIND_RANK[topKind] ?? 0)) topKind = c.kind;
+      if ((STATUS_RANK[c.status] ?? 0) > (STATUS_RANK[topStatus] ?? 0)) topStatus = c.status;
+    }
+
+    // Digest every surviving contribution's delivered fields so an update to any non-first
+    // supporting contribution increments delivered_fields_version and emits an outbox record.
+    const allContribsFingerprint = sha256Hex(
+      JSON.stringify(
+        surviving
+          .map(([k, c]) => ({
+            k,
+            kind: c.kind,
+            status: c.status,
+            expected: c.expected,
+            observed: c.observed,
+            alternatives: c.alternatives,
+            proposed_change: c.proposed_change,
+            falsifying_control: c.falsifying_control,
+            synthetic_disproof: c.synthetic_disproof,
+            red_green_regression: c.red_green_regression,
+            owner: c.owner,
+            next_decision: c.next_decision,
+            counts: c.counts,
+            affected_pins: [...c.affected_pins].sort(),
+            safe_source_pointers: [...c.safe_source_pointers].sort(),
+            audience_scopes: [...c.audience_scopes].sort(),
+          }))
+          .sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0)),
+      ),
+    );
+
     const summaryFields: Record<string, string> = {
-      kind: first.kind,
-      status: first.status,
-      expected: first.expected,
-      observed: first.observed,
-      alternatives: JSON.stringify(first.alternatives),
-      proposed_change: first.proposed_change,
-      falsifying_control: first.falsifying_control,
-      synthetic_disproof: first.synthetic_disproof ?? '',
-      red_green_regression: first.red_green_regression ?? '',
-      owner: first.owner,
-      next_decision: first.next_decision,
+      kind: topKind,
+      status: topStatus,
+      expected: lead.expected,
+      observed: lead.observed,
+      alternatives: JSON.stringify(lead.alternatives),
+      proposed_change: lead.proposed_change,
+      falsifying_control: lead.falsifying_control,
+      synthetic_disproof: lead.synthetic_disproof ?? '',
+      red_green_regression: lead.red_green_regression ?? '',
+      owner: lead.owner,
+      next_decision: lead.next_decision,
       affected_pins: JSON.stringify([...new Set(surviving.flatMap(([, c]) => c.affected_pins))].sort()),
       safe_source_pointers: JSON.stringify([...new Set(surviving.flatMap(([, c]) => c.safe_source_pointers))].sort()),
-      counts: JSON.stringify(first.counts),
+      counts: JSON.stringify(lead.counts),
       support_count: String(surviving.length),
       state: anyUncertain ? 'triage' : 'active',
+      contributors_digest: allContribsFingerprint,
     };
     const materialDigest = sha256Hex(JSON.stringify({ supportingKeys, audiences, summaryFields }));
 
@@ -625,6 +920,11 @@ export class GBrainFeatureFindingCoordinator {
       if (!prev || prev.summary_fields[fk] !== fv) {
         fieldVersions[fk] = (fieldVersions[fk] ?? 0) + 1;
       }
+    }
+
+    const droppedAudiences = (prev?.audiences ?? []).filter((a) => !audiences.includes(a));
+    if (droppedAudiences.length > 0) {
+      fieldVersions.audiences = (fieldVersions.audiences ?? 0) + 1;
     }
 
     const nextState: CanonicalFindingState = {
@@ -641,6 +941,22 @@ export class GBrainFeatureFindingCoordinator {
       summary_fields: summaryFields,
     };
     this.findings.set(findingId, nextState);
+
+    // Emit content_free_revocation for every audience removed by narrowing, withdrawal, or ACL revocation.
+    for (const droppedAud of droppedAudiences) {
+      this.cancelPendingNonRevocationOutbox(scope, findingId, droppedAud);
+      this.outbox.push({
+        outbox_id: `ob_${++this.outboxSeq}`,
+        canonical_finding_id: findingId,
+        scope,
+        finding_version: nextVersion,
+        audience: droppedAud,
+        event_kind: 'content_free_revocation',
+        delivered_fields_version: { ...fieldVersions },
+        payload_hash: null,
+        created_at_utc: nowUtc,
+      });
+    }
 
     for (const aud of audiences) {
       this.outbox.push({
@@ -659,15 +975,21 @@ export class GBrainFeatureFindingCoordinator {
 
   applyOutboxRecord(
     rec: OutboxDeliveryRecord,
-    auth?: AuthPolicy,
+    auth: AuthPolicy,
   ): 'applied' | 'ignored_stale_or_duplicate' | 'ignored_cancelled' | 'consumer_disabled' | 'failed_closed' {
     if (!this.consumerEnabled) return 'consumer_disabled';
     if (this.cancelledOutboxIds.has(rec.outbox_id)) return 'ignored_cancelled';
-    if (auth) {
-      if (!auth.available) return 'failed_closed';
-      const allowed = auth.allowedAudiencesByScope[rec.scope];
-      if (!allowed || !allowed.has(rec.audience)) return 'failed_closed';
+    if (!auth || !auth.available) return 'failed_closed';
+    const allowed = auth.allowedAudiencesByScope[rec.scope];
+    if (!allowed) return 'failed_closed';
+
+    // Content-free revocations MUST settle even after the audience was stripped from allowedAudiencesByScope.
+    if (rec.event_kind !== 'content_free_revocation') {
+      if (!allowed.has(rec.audience) || this.isAudienceRevoked(rec.scope, rec.audience)) {
+        return 'failed_closed';
+      }
     }
+
     const key = `${rec.audience}::${rec.canonical_finding_id}`;
     const last = this.consumerAppliedVersion.get(key) ?? 0;
     if (rec.finding_version <= last) return 'ignored_stale_or_duplicate';
@@ -680,33 +1002,59 @@ export class GBrainFeatureFindingCoordinator {
     return 'applied';
   }
 
+  /** Replays all unapplied, non-cancelled outbox records idempotently (e.g. after rollback ends). */
+  drainPendingOutbox(auth: AuthPolicy): { applied: number; skipped: number; failed_closed: number } {
+    let applied = 0;
+    let skipped = 0;
+    let failedClosed = 0;
+    for (const ob of this.outbox) {
+      const res = this.applyOutboxRecord(ob, auth);
+      if (res === 'applied') applied += 1;
+      else if (res === 'failed_closed') failedClosed += 1;
+      else skipped += 1;
+    }
+    return { applied, skipped, failed_closed: failedClosed };
+  }
+
   weeklyCrossSuiteSynthesis(
     scope: string,
     requiredCommonAudience: string,
-    auth?: AuthPolicy,
+    auth: AuthPolicy,
   ): WeeklySynthesisRow[] {
-    if (auth) {
-      if (!auth.available) return [];
-      const allowed = auth.allowedAudiencesByScope[scope];
-      if (!allowed || !allowed.has(requiredCommonAudience)) return [];
+    if (!auth || !auth.available) return [];
+    const allowed = auth.allowedAudiencesByScope[scope];
+    if (!allowed || !allowed.has(requiredCommonAudience) || this.isAudienceRevoked(scope, requiredCommonAudience)) {
+      return [];
     }
     const out: WeeklySynthesisRow[] = [];
     for (const f of this.findings.values()) {
       if (f.scope !== scope || f.state !== 'active') continue;
       if (!f.audiences.includes(requiredCommonAudience)) continue;
+
+      const clearedContributions: FindingContribution[] = [];
       const suites = new Set<SuiteId>();
       for (const k of f.supporting_keys) {
         const c = this.contributions.get(k);
-        if (c) suites.add(c.suite);
+        if (c && c.scope === scope && c.audience_scopes.includes(requiredCommonAudience)) {
+          clearedContributions.push(c);
+          suites.add(c.suite);
+        }
       }
-      if (suites.size >= 2) {
+      // Require >=2 distinct suites strictly over contributions cleared for requiredCommonAudience,
+      // and never surface pointers from any contribution that did not clear this audience.
+      if (suites.size >= 2 && clearedContributions.length === f.supporting_keys.length) {
         out.push({
           canonical_finding_id: f.canonical_finding_id,
           scope,
           suites: ([...suites].sort() as SuiteId[]),
-          support_count: f.support_count,
+          support_count: clearedContributions.length,
           finding_version: f.version,
-          summary_fields: { ...f.summary_fields },
+          summary_fields: {
+            ...f.summary_fields,
+            safe_source_pointers: JSON.stringify(
+              [...new Set(clearedContributions.flatMap((c) => c.safe_source_pointers))].sort(),
+            ),
+          },
           common_audience: requiredCommonAudience,
         });
       }
@@ -717,9 +1065,11 @@ export class GBrainFeatureFindingCoordinator {
   toSnapshot(): CoordinatorSnapshot {
     return {
       schema_version: '1.0.0',
+      state_revision: this.stateRevision,
       outbox_seq: this.outboxSeq,
       lease_seq: this.leaseSeq,
       consumer_enabled: this.consumerEnabled,
+      revoked_audiences: [...this.revokedAudiences].sort(),
       claims: [...this.claims.entries()],
       contributions: [...this.contributions.entries()],
       findings: [...this.findings.entries()],
@@ -738,7 +1088,9 @@ export class GBrainFeatureFindingCoordinator {
 
   saveToFile(filePath: string): void {
     mkdirSync(dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.tmp-${process.pid}`;
+    this.stateRevision += 1;
+    const nonce = randomBytes(6).toString('hex');
+    const tmp = `${filePath}.tmp-${process.pid}-${nonce}`;
     writeFileSync(tmp, JSON.stringify(this.toSnapshot(), null, 2) + '\n');
     renameSync(tmp, filePath);
   }
@@ -747,9 +1099,11 @@ export class GBrainFeatureFindingCoordinator {
     const coord = new GBrainFeatureFindingCoordinator();
     if (!existsSync(filePath)) return coord;
     const snap = JSON.parse(readFileSync(filePath, 'utf8')) as CoordinatorSnapshot;
+    coord.stateRevision = snap.state_revision ?? 0;
     coord.outboxSeq = snap.outbox_seq ?? 0;
     coord.leaseSeq = snap.lease_seq ?? 0;
     coord.consumerEnabled = snap.consumer_enabled ?? true;
+    coord.revokedAudiences = new Set(snap.revoked_audiences ?? []);
     coord.claims = new Map(snap.claims ?? []);
     coord.contributions = new Map(snap.contributions ?? []);
     coord.findings = new Map(snap.findings ?? []);
@@ -764,5 +1118,23 @@ export class GBrainFeatureFindingCoordinator {
     coord.consumerState = new Map(snap.consumer_state ?? []);
     coord.latestRevisionByRun = new Map(snap.latest_revision_by_run ?? []);
     return coord;
+  }
+
+  /** Serializes concurrent load -> mutate -> save transactions via an exclusive lockfile. */
+  static withStateLock<T>(
+    filePath: string,
+    fn: (coord: GBrainFeatureFindingCoordinator) => { result: T; persist: boolean },
+  ): T {
+    const release = acquireExclusiveLock(`${filePath}.lock`);
+    try {
+      const coord = GBrainFeatureFindingCoordinator.loadFromFile(filePath);
+      const { result, persist } = fn(coord);
+      if (persist) {
+        coord.saveToFile(filePath);
+      }
+      return result;
+    } finally {
+      release();
+    }
   }
 }

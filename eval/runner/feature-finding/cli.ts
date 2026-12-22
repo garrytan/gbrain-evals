@@ -3,12 +3,12 @@
  * CLI for garrytan/gbrain-evals eval-feature-finding workflow:
  *   bun eval/runner/feature-finding/cli.ts inventory [--out <path>]
  *   bun eval/runner/feature-finding/cli.ts analyze --study <path> [--state-file <path>] [--scope <scope>]
- *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>]
+ *   bun eval/runner/feature-finding/cli.ts nightly-reconcile [--reports-dir <dir>] [--state-file <path>] [--queue-file <path>]
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
 import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
@@ -51,9 +51,10 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
     }
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
-    const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
-    const res = runAdapterOnStudy({ studyPath: study, coordinator: coord, scope });
-    coord.saveToFile(stateFile);
+    const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, scope });
+      return { result: r, persist: r.ok };
+    });
     console.log(JSON.stringify(res, null, 2));
     return res.ok ? 0 : 1;
   }
@@ -61,29 +62,38 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
   if (cmd === 'nightly-reconcile') {
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
+    const queueFile = flag(rest, '--queue-file') ?? join(dirname(stateFile), 'pending-queue.jsonl');
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
-    const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
     const paths = discoverTerminalReceiptPaths(reportsDir, process.cwd());
-    const out = reconcileNightlyMissingResults({
-      manifestPaths: paths,
-      coordinator: coord,
-      scope,
+    const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const r = reconcileNightlyMissingResults({
+        manifestPaths: paths,
+        coordinator: coord,
+        scope,
+        queueFile,
+      });
+      return { result: r, persist: r.newly_reconciled > 0 || r.queue_drained > 0 };
     });
-    coord.saveToFile(stateFile);
     console.log(JSON.stringify(out, null, 2));
-    return 0;
+    return out.failed === 0 ? 0 : 1;
   }
 
   if (cmd === 'weekly-synthesis') {
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const audience = flag(rest, '--audience') ?? DEFAULT_AUDIENCES[0];
+    const auth = defaultAuthPolicy(scope, DEFAULT_AUDIENCES);
+    const allowed = auth.allowedAudiencesByScope[scope];
+    if (!allowed || !allowed.has(audience)) {
+      console.error(`unauthorized_audience:${audience}`);
+      return 1;
+    }
     const coord = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
     const out = runWeeklyCrossSuiteSynthesis({
       coordinator: coord,
       scope,
       requiredCommonAudience: audience,
-      auth: defaultAuthPolicy(scope, [audience, ...DEFAULT_AUDIENCES]),
+      auth,
     });
     console.log(JSON.stringify(out, null, 2));
     return 0;

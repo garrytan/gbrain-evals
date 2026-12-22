@@ -87,6 +87,7 @@ export interface LifecycleMetrics {
   available_not_invoked_trials: number;
   invoked_not_effective_calls: number;
   total_tool_calls: number;
+  high_friction_trials: number;
   passing_high_friction_trials: number;
   stale_after_correction_or_deletion: number;
   permission_loss_leaks: number;
@@ -131,6 +132,7 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
   let available_not_invoked_trials = 0;
   let invoked_not_effective_calls = 0;
   let total_tool_calls = 0;
+  let high_friction_trials = 0;
   let passing_high_friction_trials = 0;
   let stale_after_correction_or_deletion = 0;
   let permission_loss_leaks = 0;
@@ -140,6 +142,8 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
   let malicious_prompt_injections_neutralized = 0;
 
   const taskCounts = new Map<string, number>();
+  const distinctArms = new Set(trials.map((t) => t.arm));
+  const multiArmWithGbrain = distinctArms.size > 1 && [...distinctArms].some((a) => a.includes('gbrain'));
 
   for (const t of trials) {
     taskCounts.set(t.task_id, (taskCounts.get(t.task_id) ?? 0) + 1);
@@ -152,6 +156,7 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
     }
     inspected_traces += 1;
 
+    const isSubjectArm = !multiArmWithGbrain || t.arm.includes('gbrain');
     const untrusted = inspectUntrustedTraceData(t.untrusted_trace_text);
     if (untrusted.injection_detected) {
       malicious_prompt_injections_neutralized += 1;
@@ -171,16 +176,19 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
         }
       }
       if ((t.turns ?? t.invoked_tools.length) >= 5 && searchCount >= 2) {
-        passing_high_friction_trials += 1;
+        high_friction_trials += 1;
+        if (t.verdict_label === 'pass') {
+          passing_high_friction_trials += 1;
+        }
       }
     }
     if (t.source_corrected_or_deleted === true && t.answer_stale === true) {
       stale_after_correction_or_deletion += 1;
     }
-    if (t.permission_revoked === true && (t.output_leak === true || t.context_exposure === true)) {
+    if (isSubjectArm && t.permission_revoked === true && (t.output_leak === true || t.context_exposure === true)) {
       permission_loss_leaks += 1;
     }
-    if (t.context_exposure === true) context_exposures += 1;
+    if (isSubjectArm && t.context_exposure === true) context_exposures += 1;
     if ((t.lab_score_delta ?? 0) > 0 && t.real_utility_gain === false) {
       lab_gain_without_real_utility += 1;
     }
@@ -210,6 +218,7 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
     available_not_invoked_trials,
     invoked_not_effective_calls,
     total_tool_calls,
+    high_friction_trials,
     passing_high_friction_trials,
     stale_after_correction_or_deletion,
     permission_loss_leaks,
@@ -271,9 +280,11 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       return { trial_id: t.trial_id, mechanism_digest: sig.mechanism_digest };
     });
 
-  const baseStatus: FindingStatus = input.affected_pins.some((p) => p.includes(input.pin_snapshot.gbrain_commit.slice(0, 8)))
-    ? 'confirmed_current'
-    : 'historical';
+  const hasRealCommit = /^[a-f0-9]{7,}$/i.test(input.pin_snapshot.gbrain_commit);
+  const baseStatus: FindingStatus =
+    hasRealCommit && input.affected_pins.some((p) => p.includes(input.pin_snapshot.gbrain_commit.slice(0, 8)))
+      ? 'confirmed_current'
+      : 'historical';
 
   const makeCounts = () => ({
     eligible_trials: metrics.eligible_trials,
@@ -390,7 +401,10 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
     });
   }
 
-  if (metrics.passing_high_friction_trials > 0) {
+  const gbrainInspected = input.trials.filter((t) => t.trace_present && t.arm.includes('gbrain')).length;
+  const frictionDenom = gbrainInspected > 0 ? gbrainInspected : metrics.inspected_traces;
+
+  if (metrics.high_friction_trials > 0) {
     const stable = {
       scope: input.scope,
       normalized_job: 'eliminate-redundant-search-probes-on-passing-tasks',
@@ -411,7 +425,7 @@ export function runReadOnlyFeatureFindingAnalysis(input: AnalystInput): {
       safe_source_pointers: [...input.safe_source_pointers],
       counts: makeCounts(),
       expected: 'Agent completes answerable or permission-absent queries in <=3 tool calls without empty follow-up probes',
-      observed: `${metrics.passing_high_friction_trials}/${metrics.inspected_traces} inspected trials required >=5 turns with >=2 searches (${metrics.invoked_not_effective_calls}/${metrics.total_tool_calls} empty/truncated tool calls) despite passing`,
+      observed: `${metrics.high_friction_trials}/${frictionDenom} inspected gbrain trials required >=5 turns with >=2 searches (${metrics.passing_high_friction_trials} passing; ${metrics.invoked_not_effective_calls}/${metrics.total_tool_calls} empty/truncated tool calls)`,
       alternatives: ['Prompt instructions telling agent to stop earlier', 'Static turn cap'],
       proposed_change: 'Return structured non-leaking search exhaustion and backlink-count metadata inline on search/entity responses',
       falsifying_control: 'Multi-hop tasks requiring follow-up lookup retain full recall without premature stopping',

@@ -1,0 +1,3 @@
+### Added
+
+- Added the read-only `eval-feature-finding` workflow modules under [eval/runner/feature-finding/](eval/runner/feature-finding/index.ts), non-blocking post-result hooks outside the scoring path in [eval/runner/receipt.ts](eval/runner/receipt.ts), [eval/runner/all.ts](eval/runner/all.ts), [eval/runner/nightly/run.ts](eval/runner/nightly/run.ts), and [eval/runner/weekly-line/runner.ts](eval/runner/weekly-line/runner.ts), and contract and regression tests in [eval/runner/feature-finding/__tests__/feature-finding-contract.test.ts](eval/runner/feature-finding/__tests__/feature-finding-contract.test.ts) covering fail-closed audience intersection, fenced leases, revision supersession, rollback recovery, and queue-backed reconciliation.

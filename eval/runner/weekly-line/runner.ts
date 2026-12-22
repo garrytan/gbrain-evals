@@ -72,7 +72,7 @@ import { requireWeeklyLineLaunch, type weeklyLineLaunchProblems } from './launch
 import { plannedFor, questionsFromRecords, readRecordDirs, type WlQuestion } from './records.ts';
 import { recordDigests, SETTLED_FILE, SETTLED_SCHEMA, type SettledMarker } from './settled.ts';
 import type { CostCell } from './stats.ts';
-import { enqueuePostResultHook } from '../feature-finding/adapter.ts';
+import { enqueuePostResultHook } from '../receipt.ts';
 
 export class WeeklyRunnerError extends Error {}
 const refuse = (code: string, m: string): never => { throw new WeeklyRunnerError(`${code}: ${m}`); };
