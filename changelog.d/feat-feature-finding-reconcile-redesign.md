@@ -5,13 +5,14 @@
 - Every committed receipt has its own identity. Before, 25 of the 145 receipts it could see were refused as conflicts.
 - Results are found at any depth, compressed nightly rows are read, and `not_scanned` lists what was skipped.
 - Only a complete later result can withdraw a finding, a cause nobody measured is worded as a guess, and a result with an unknown audience is shown to nobody.
+- A result that names no audience is for maintainers only. A published benchmark also reaches the leads, but only while its files are committed exactly as they are on disk.
 - A state file must end in `.json`.
 
 ### Fixed
 
-- A second reconcile can no longer overwrite the state of one that runs for more than 10 minutes. It stops and changes nothing.
+- A second reconcile can no longer overwrite the state of one that runs for more than 10 minutes. It stops and changes nothing. A killed run frees its lock at once, and a checkout on the version before this one can share the queue safely.
 - Tests no longer add entries to the checkout's own queue.
 
 ### Added
 
-- `--take-over-queue` handles a queue copied from another machine, or one left behind by a moved checkout. [eval/RUNBOOK.md](eval/RUNBOOK.md) shows how. The pipeline is still not ready to schedule.
+- `--take-over-queue` handles a queue copied from another machine, or one left behind by a renamed checkout. [eval/RUNBOOK.md](eval/RUNBOOK.md) shows how. The pipeline is still not ready to schedule.

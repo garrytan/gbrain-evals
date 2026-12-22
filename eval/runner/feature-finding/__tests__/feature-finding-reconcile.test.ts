@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,7 +15,7 @@ import {
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
 import { GBrainFeatureFindingCoordinator } from '../coordinator.ts';
-import { enqueuePostResultHook, type PostResultHookInput } from '../../receipt.ts';
+import { enqueuePostResultHook, withFileLock, type PostResultHookInput } from '../../receipt.ts';
 
 type Json = Record<string, unknown>;
 type State = GBrainFeatureFindingCoordinator;
@@ -310,6 +311,52 @@ describe('feature-finding reconcile', () => {
     });
   }, 30_000);
 
+  test('a live process keeps the queue lock at any age and a killed one frees it at once, on this version and the one before', async () => {
+    const receiptModule = JSON.stringify(join(HERE, '../../receipt.ts'));
+    const holders = {
+      // The earlier version held the lock by writing this file, and released .guard once it was written.
+      'the version before': (lock: string) => `fs.writeFileSync(${lock}, JSON.stringify({ pid: process.pid, at: Date.now() - 86_400_000, token: 'x' })); hold();`,
+      'this version': (lock: string) => `const { withFileLock } = await import(${receiptModule}); withFileLock(${lock}, hold);`,
+    };
+    for (const [version, holder] of Object.entries(holders)) {
+      await withRepo(async (tmp) => {
+        const add = (n: number) => enqueue(tmp, put(join(tmp, `eval/reports/r${n}/receipt.json`), receipt({ run_id: `run-${n}` })));
+        expect(add(1).reason).toBe('enqueued');
+        const ready = join(tmp, 'ready');
+        const child = Bun.spawn([process.execPath, '-e', `
+          const fs = require('node:fs');
+          const hold = () => { fs.writeFileSync(${JSON.stringify(ready)}, ''); while (true) Bun.sleepSync(1000); };
+          ${holder(JSON.stringify(`${queueOf(tmp)}.lock`))}
+        `], { stdout: 'ignore', stderr: 'inherit' });
+        try {
+          while (!existsSync(ready)) await Bun.sleep(10);
+          expect([version, add(2).reason]).toEqual([version, 'queue_busy_skipped']);
+          expect(() => withFileLock(`${queueOf(tmp)}.lock`, () => 'both writing', 80)).toThrow('state_lock_timeout');
+          expect(queued(queueOf(tmp)).length).toBe(1);
+        } finally {
+          child.kill('SIGKILL');
+          await child.exited;
+        }
+        expect([version, add(2).reason]).toEqual([version, 'enqueued']);
+        expect(queued(queueOf(tmp)).length).toBe(2);
+      });
+    }
+  }, 30_000);
+
+  test('after a checkout is renamed its older queue entries are listed, and --take-over-queue handles them', () => {
+    withRepo((tmp) => {
+      const [before, after] = [join(tmp, 'before'), join(tmp, 'after')];
+      enqueue(before, put(join(before, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1' })));
+      renameSync(before, after);
+      const left = reconcile(after);
+      expect(left.statuses).toContain('skipped:queued_by_another_checkout');
+      expect(queued(queueOf(after)).length).toBe(1);
+      expect(reconcile(after, '--take-over-queue')).toMatchObject({ exit: 0, out: { queue_drained: 1 } });
+      expect(readFileSync(queueOf(after), 'utf8')).toBe('');
+      expect([...stateOf(after).claims.values()].map((c) => c.run_id)).toEqual(['run-1']);
+    });
+  });
+
   test('a reconcile killed at any step loses nothing and counts nothing twice', async () => {
     const steps = {
       'before the state is saved': `C.prototype.saveToFile = die;`,
@@ -445,9 +492,20 @@ describe('feature-finding reconcile', () => {
       }
       expect(audiences('elsewhere/c', {})).toEqual(withheld);
       expect(audiences('eval/reports/d', {})).toEqual(['committed', ['eval-maintainers'], []]);
-      expect(audiences('docs/benchmarks/e', {})).toEqual(['committed', ['eval-maintainers', 'gbrain-evals-leads'], []]);
-      put(join(tmp, 'docs/benchmarks/f/receipt-public.json'), receipt());
-      expect(audiences('docs/benchmarks/f', {})).toEqual(['committed', ['eval-maintainers'], []]);
+      // A published benchmark also reaches the leads, but only with the exact bytes git has committed: its folder is not enough.
+      const maintainersOnly = ['committed', ['eval-maintainers'], []];
+      const published = ['committed', ['eval-maintainers', 'gbrain-evals-leads'], []];
+      const git = (...args: string[]) => execFileSync('git', ['-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...args], { stdio: 'pipe' });
+      expect(audiences('docs/benchmarks/e', {})).toEqual(maintainersOnly);
+      git('init', '-q');
+      git('add', '-A');
+      expect(audiences('docs/benchmarks/e', {})).toEqual(maintainersOnly);
+      git('commit', '-qm', 'publish');
+      expect(audiences('docs/benchmarks/e', {})).toEqual(published);
+      expect(audiences('docs/benchmarks/e', { note: 'edited since' })).toEqual(maintainersOnly);
+      expect(audiences('docs/benchmarks/e', {})).toEqual(published);
+      put(join(tmp, 'docs/benchmarks/e/receipt-public.json'), receipt());
+      expect(audiences('docs/benchmarks/e', {})).toEqual(maintainersOnly);
     });
   });
 

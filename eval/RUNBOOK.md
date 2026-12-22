@@ -200,12 +200,12 @@ bun eval/runner/feature-finding/cli.ts weekly-synthesis
 - **A rewritten result** is reported once as a conflict. Reconcile analyzes a queued result only from a file with exactly the bytes that were queued, so it also finds one that moved within the folder it reads.
 - **A missing result** stays queued and fails the run until its entry expires after 7 days, then is recorded as a gap.
 - **What it could not read** is listed under `not_scanned`: links, hidden folders, unfinished nights, unreadable folders and study folders that need `analyze`.
-- **Who may read a finding** comes from the result's `audience_scopes`. Without one, findings from `eval/reports/` and from queued results go to `eval-maintainers` only, and findings from `docs/benchmarks/` also go to `gbrain-evals-leads` unless the receipt has a redacted public copy. An unknown audience gets nothing.
+- **Who may read a finding** comes from the result's `audience_scopes`. Without one, findings go to `eval-maintainers` only. Findings from a published benchmark also go to `gbrain-evals-leads`: its files must be in `docs/benchmarks/`, committed as they are on disk, with no redacted public copy beside the receipt. An audience it doesn't know gets nothing, and neither does an unqueued result from any other folder.
 - **A cause nobody measured** is worded as a guess.
 
 ### State files, trials and copied queues
 
-`analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. A second run that starts while one is still going gives up with `state_lock_timeout` and changes nothing.
+`analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. A second run that starts while one is still going gives up with `state_lock_timeout` and changes nothing, however long the first one takes. A killed run frees the lock at once.
 
 For a trial, pass `--state-file <file>.json` in a folder of its own: `nightly-reconcile` then reads a queue in that folder and leaves the hook's queue alone, unless you also pass `--queue-file`. A state file must end in `.json`, and a queue file is always named `pending-queue.jsonl`.
 

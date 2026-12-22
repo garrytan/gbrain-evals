@@ -808,18 +808,46 @@ export function deriveTerminalArtifactIdentity(relPath: string, json: Record<str
   return identity('ws0_receipt', textOf(json.run_id) ?? derived, textOf(json.revision) ?? 'rev-0001', runStatus !== 'completed' && runStatus !== 'complete');
 }
 
+class LockBusyError extends Error {}
+
+/** True while the process that wrote this lock file is running. Earlier versions of this file held the lock by writing it. */
+function heldByEarlierVersion(lockPath: string): boolean {
+  let pid: unknown;
+  try {
+    pid = (JSON.parse(readFileSync(lockPath, 'utf8')) as { pid?: unknown } | null)?.pid;
+  } catch {
+    return false;
+  }
+  if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
 /**
  * Runs fn while holding an exclusive lock that the kernel releases when its holder exits, however long fn takes.
- * lockPath itself held the lock in earlier versions; a leftover one is removed.
+ * A checkout on an earlier version may share the queue: it waits for this lock, and its own lock file is respected here
+ * until its process ends.
  */
 function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   mkdirSync(dirname(lockPath), { recursive: true });
   const guard = new Database(`${lockPath}.guard`, { create: true });
   try {
-    guard.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.ceil(waitMs))}`);
-    guard.exec('BEGIN EXCLUSIVE');
     try {
-      if (lstatSync(lockPath, { throwIfNoEntry: false })?.isFile()) rmSync(lockPath);
+      guard.exec(`PRAGMA busy_timeout = ${Math.max(0, Math.ceil(waitMs))}`);
+      guard.exec('BEGIN EXCLUSIVE');
+    } catch (err) {
+      if ((err as { code?: string }).code === 'SQLITE_BUSY') throw new LockBusyError(`state_lock_timeout:${lockPath}`);
+      throw err;
+    }
+    try {
+      if (lstatSync(lockPath, { throwIfNoEntry: false })?.isFile()) {
+        if (heldByEarlierVersion(lockPath)) throw new LockBusyError(`state_lock_timeout:${lockPath}: held by a process running an earlier version`);
+        rmSync(lockPath);
+      }
       return fn();
     } finally {
       guard.exec('ROLLBACK');
@@ -829,19 +857,20 @@ function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   }
 }
 
-const isBusy = (err: unknown) => (err as { code?: string }).code === 'SQLITE_BUSY';
-
 /** Waits up to timeoutMs for the lock shared by queue appends, queue drains and state saves, then runs fn. */
 export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
-  let acquired = false;
-  try {
-    return withLockGuard(lockPath, timeoutMs, () => {
-      acquired = true;
-      return fn();
-    });
-  } catch (err) {
-    if (!acquired && isBusy(err)) throw new Error(`state_lock_timeout:${lockPath}`);
-    throw err;
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    let acquired = false;
+    try {
+      return withLockGuard(lockPath, deadline - Date.now(), () => {
+        acquired = true;
+        return fn();
+      });
+    } catch (err) {
+      if (acquired || !(err instanceof LockBusyError) || Date.now() >= deadline) throw err;
+    }
+    Bun.sleepSync(15);
   }
 }
 
@@ -854,7 +883,7 @@ export function tryWithFileLock<T>(lockPath: string, fn: () => T): T | null {
       return fn();
     });
   } catch (err) {
-    if (!acquired && isBusy(err)) return null;
+    if (!acquired && err instanceof LockBusyError) return null;
     throw err;
   }
 }
@@ -1010,7 +1039,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     run_id: artifact.run_id,
     authoritative_revision: artifact.authoritative_revision,
     trigger_kind: artifact.trigger_kind,
-    // One file is both the manifest and the verdict; evidence_digest also covers its row files.
+    // Equal on purpose: a nightly's night.json, like any receipt, is both the manifest and the verdict. evidence_digest also
+    // covers its row files.
     manifest_digest: artifact.digest,
     evidence_digest: artifact.evidence_digest,
     verdict_digest: artifact.digest,

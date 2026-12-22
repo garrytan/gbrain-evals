@@ -12,7 +12,8 @@
  *       disables post-result enqueue completely while leaving the eval runner untouched.
  */
 
-import { randomBytes } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
 import { type Dirent, existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import type { Coverage, ToolCall } from '../failure-causes/types.ts';
@@ -269,16 +270,39 @@ function parseRowLines(text: string, onCorrupt: (idx: number) => void): Array<{ 
   return rows;
 }
 
-/** A result's own audience_scopes label wins, and an unknown label withholds. Otherwise its location says who may read it. */
-function sourceAudiences(relPath: string, realPath: string, label: unknown): readonly string[] | null {
+/** True only when every file is committed at HEAD with exactly the bytes on disk. Anything git cannot confirm is not. */
+function committedAsIs(realRoot: string, relPaths: readonly string[]): boolean {
+  try {
+    const tree = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', 'HEAD', '--', ...relPaths], { cwd: realRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+    const blobs = new Map(tree.split('\0').filter(Boolean).map((l) => [l.slice(l.indexOf('\t') + 1), l.slice(0, l.indexOf('\t')).split(' ')[2]]));
+    return relPaths.every((path) => {
+      const bytes = readFileSync(join(realRoot, path));
+      return blobs.get(path) === createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    });
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A result's own audience_scopes label wins, and an unknown label withholds. Without one, only maintainers may read it,
+ * unless it is a published benchmark: a folder name alone does not publish it, its files must be committed.
+ */
+function sourceAudiences(realRoot: string, sources: readonly string[], label: unknown): readonly string[] | null {
   if (label !== undefined) {
     const known = Array.isArray(label) && label.length > 0 && label.every((a) => (DEFAULT_AUDIENCES as readonly unknown[]).includes(a));
     return known ? (label as string[]) : null;
   }
-  if (relPath.startsWith('eval/reports/')) return [DEFAULT_AUDIENCES[0]];
-  if (!relPath.startsWith('docs/benchmarks/')) return null;
-  const hasRedactedCopy = realPath.endsWith('receipt.json') && existsSync(realPath.replace(/receipt\.json$/, 'receipt-public.json'));
-  return hasRedactedCopy ? [DEFAULT_AUDIENCES[0]] : DEFAULT_AUDIENCES;
+  const inFolder = (dir: string) => sources.every((path) => path.startsWith(dir));
+  if (inFolder('eval/reports/')) return [DEFAULT_AUDIENCES[0]];
+  if (!inFolder('docs/benchmarks/')) return null;
+  const result = join(realRoot, sources[0]!);
+  const hasRedactedCopy = result.endsWith('receipt.json') && existsSync(result.replace(/receipt\.json$/, 'receipt-public.json'));
+  return hasRedactedCopy || !committedAsIs(realRoot, sources) ? [DEFAULT_AUDIENCES[0]] : DEFAULT_AUDIENCES;
+}
+
+function sourceFields(realRoot: string, sources: string[], label: unknown): Pick<ParsedStudyArtifact, 'safe_source_pointers' | 'audiences' | 'audience_labelled'> {
+  return { safe_source_pointers: sources, audiences: sourceAudiences(realRoot, sources, label), audience_labelled: label !== undefined };
 }
 
 const COVERAGE_RANK: Readonly<Record<Coverage, number>> = { none: 0, partial: 1, all: 2 };
@@ -484,12 +508,10 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
     manifest_digest: artifact.digest,
     evidence_digest: artifact.evidence_digest,
     verdict_digest: artifact.digest,
-    safe_source_pointers: [relTarget, ...artifact.rows.map((r) => relative(realRoot, r.real_path))],
+    ...sourceFields(realRoot, [relTarget, ...artifact.rows.map((r) => relative(realRoot, r.real_path))], json.audience_scopes),
     affected_pins: [pin],
     stopped_or_censored: artifact.stopped_or_censored || stopped,
     run_gaps,
-    audiences: sourceAudiences(relTarget, absTarget, json.audience_scopes),
-    audience_labelled: json.audience_scopes !== undefined,
     trials,
     study_kind,
   });
@@ -622,12 +644,10 @@ export function parseRepoStudyArtifact(
       manifest_digest: verdictDigest,
       evidence_digest: evidenceDigest,
       verdict_digest: verdictDigest,
-      safe_source_pointers: [relative(realRoot, realReportPath), relative(realRoot, realResultsPath)],
+      ...sourceFields(realRoot, [relative(realRoot, realReportPath), relative(realRoot, realResultsPath)], report.audience_scopes),
       affected_pins: [pin],
       stopped_or_censored: trials.some((t) => !COMPLETED_STOP_REASONS.has(t.stop)),
       run_gaps: [],
-      audiences: sourceAudiences(`${realRel}/`, realTarget, report.audience_scopes),
-      audience_labelled: report.audience_scopes !== undefined,
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -707,16 +727,14 @@ export function parseRepoStudyArtifact(
       manifest_digest: verdictDigest,
       evidence_digest: evidenceDigest,
       verdict_digest: verdictDigest,
-      safe_source_pointers: [
+      ...sourceFields(realRoot, [
         relative(realRoot, realReportPath),
         relative(realRoot, realRetPath),
         relative(realRoot, realJudPath),
-      ],
+      ], report.audience_scopes),
       affected_pins: [pin],
       stopped_or_censored: false,
       run_gaps: [],
-      audiences: sourceAudiences(`${realRel}/`, realTarget, report.audience_scopes),
-      audience_labelled: report.audience_scopes !== undefined,
       trials,
       study_kind: 'locomo_date_repack',
     };
@@ -736,12 +754,10 @@ export function parseRepoStudyArtifact(
       manifest_digest: digest,
       evidence_digest: digest,
       verdict_digest: digest,
-      safe_source_pointers: [relative(realRoot, realStage0aPath)],
+      ...sourceFields(realRoot, [relative(realRoot, realStage0aPath)], doc.audience_scopes),
       affected_pins: [String(doc.status ?? 'stopped_stage0a')],
       stopped_or_censored: true,
       run_gaps: [],
-      audiences: sourceAudiences(`${realRel}/`, realTarget, doc.audience_scopes),
-      audience_labelled: doc.audience_scopes !== undefined,
       trials: [],
       study_kind: 'early_stop_stage0a',
     };
@@ -765,12 +781,10 @@ export function parseRepoStudyArtifact(
       manifest_digest: digest,
       evidence_digest: digest,
       verdict_digest: digest,
-      safe_source_pointers: [relative(realRoot, realReportPath)],
+      ...sourceFields(realRoot, [relative(realRoot, realReportPath)], undefined),
       affected_pins: ['report-summary-only'],
       stopped_or_censored: false,
       run_gaps: [],
-      audiences: sourceAudiences(`${realRel}/`, realTarget, undefined),
-      audience_labelled: false,
       trials: [],
       study_kind: 'generic_report',
     };

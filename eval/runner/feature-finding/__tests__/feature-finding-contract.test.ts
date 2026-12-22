@@ -339,7 +339,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       else process.env.EVAL_FEATURE_FINDING_DISABLED = prevDisableEnv;
       rmSync(tmp, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test('4. Binding crossfire invariants: scope isolation, canonical lock order, conflicting digest quarantine, generation replacement, missing trace = unknown, corrected revision supersession', () => {
     const coord = new GBrainFeatureFindingCoordinator();
@@ -3123,17 +3123,17 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(unauthOutboxRes.drained_entries).toEqual([]);
       expect(unauthOutboxRes.results.some((r) => r.status === 'failed:outbox_failed_closed')).toBe(true);
 
-      // 6. A lock is held for as long as its holder runs, and a leftover lock file from an earlier version holds nothing
+      // 6. withFileLock preserves live-PID locks at any age, and reclaims dead-PID locks immediately
       const lockPath = join(tmp, 'live.lock');
-      withFileLock(lockPath, () => {
-        expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
-      });
-      expect(withFileLock(lockPath, () => 'released-ok', 500)).toBe('released-ok');
-      for (const pid of [process.pid, 999_999_999]) {
-        writeFileSync(lockPath, JSON.stringify({ pid, at: Date.now() - 700_000, token: 'old-version' }));
-        expect(withFileLock(lockPath, () => 'leftover-ignored', 500)).toBe('leftover-ignored');
-        expect(existsSync(lockPath)).toBe(false);
-      }
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 120_000, token: 'live-holder' }));
+      expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
+      // A lock no longer expires after 10 minutes while its process is alive
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 700_000, token: 'slow-holder' }));
+      expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
+      // Dead PID lock is cleanly reclaimed
+      writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, at: Date.now(), token: 'dead-holder' }));
+      expect(withFileLock(lockPath, () => 'reclaimed-ok', 500)).toBe('reclaimed-ok');
+      expect(existsSync(lockPath)).toBe(false);
 
       // 7. cli.ts nightly-reconcile honors --repo-root for default stateFile & queueFile resolution
       const cliRoot = join(tmp, 'cli-repo');
