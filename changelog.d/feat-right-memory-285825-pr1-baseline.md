@@ -1,0 +1,3 @@
+### Added
+
+- Added the disabled-by-default keyless synthetic behavioral mechanics suite for Right Memory PR #1 under [eval/suites/right-memory-baseline/README.md](eval/suites/right-memory-baseline/README.md) with 27 frozen clean-room tasks, pre-task cryptographic seals, programmatic rubric isolation, a blind behavioral scorer, a `bounded-memory-v1` contract validator, an incumbent capability audit against `gbrain`, dual-store PGLite and isolated scratch Docker PG16 incumbent context assembly measurement, and regression tests in [test/eval/right-memory-baseline.test.ts](test/eval/right-memory-baseline.test.ts) (GST-7076). This adds the test harness and contract checks only and does not claim that memory helps or hurts real-world performance.
