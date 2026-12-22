@@ -583,6 +583,7 @@ async function makeEngine(scaffold: Array<{ slug: string; body: string }>): Prom
   const engine = new PGLiteEngine();
   await engine.connect({});
   await engine.initSchema();
+  await engine.setConfig('pricing.overrides', JSON.stringify(CHAT_PRICE_OVERRIDES));
   for (const p of scaffold) {
     await importFromContent(engine, p.slug, p.body, { noEmbed: true, sourceId: SOURCE_ID });
   }
@@ -1090,10 +1091,6 @@ async function main(runTmp: string, runStamp: Date): Promise<number> {
       }
       if (opts.lanes.includes('facts')) {
         await engineA.setConfig('facts.extraction_model', factsModel);
-        const factsPriceOverride = CHAT_PRICE_OVERRIDES[factsModel];
-        if (factsPriceOverride) {
-          await engineA.setConfig('pricing.overrides', JSON.stringify({ [factsModel]: factsPriceOverride }));
-        }
         const allSlugs = [...slugsByTranscript.values()].flat();
         const factsBudget = Math.max(2, factsEst * 2);
         const factsRes = await runExtractConversationFactsCore(engineA, {
