@@ -866,9 +866,13 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
         } else {
           const info = JSON.parse(raw) as { pid?: number; at?: number; token?: string };
           staleToken = typeof info.token === 'string' ? info.token : null;
-          // Never steal a lock held by a live PID; only reclaim dead-PID locks or corrupt locks missing a valid PID.
+          // Reclaim dead-PID locks immediately, corrupt locks after 1s, and live-PID locks only past 10m
+          // (protects long reconciles while preventing reused container PIDs after SIGKILL from wedging forever).
+          const livePidMaxAgeMs = 10 * 60_000;
           if (typeof info.pid === 'number') {
-            stale = !isLockPidAlive(info.pid);
+            stale =
+              !isLockPidAlive(info.pid) ||
+              (typeof info.at === 'number' && Date.now() - info.at > livePidMaxAgeMs);
           } else {
             stale = Date.now() - st.mtimeMs > 1_000;
           }
@@ -885,14 +889,19 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
       if (stale) {
         // Re-verify lock identity right before atomic rename-to-tombstone so a slower waiter
         // never unlinks a fresh lock acquired by another process after the stale lock disappeared.
+        const livePidMaxAgeMs = 10 * 60_000;
         const tombstone = `${lockPath}.reclaim.${process.pid}.${randomBytes(6).toString('hex')}`;
         try {
           let stillMatches = true;
           try {
             const stNow = statSync(lockPath);
             if (staleToken !== null) {
-              const cur = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string; pid?: number };
-              stillMatches = cur.token === staleToken && (typeof cur.pid !== 'number' || !isLockPidAlive(cur.pid));
+              const cur = JSON.parse(readFileSync(lockPath, 'utf8')) as { token?: string; pid?: number; at?: number };
+              stillMatches =
+                cur.token === staleToken &&
+                (typeof cur.pid !== 'number' ||
+                  !isLockPidAlive(cur.pid) ||
+                  (typeof cur.at === 'number' && Date.now() - cur.at > livePidMaxAgeMs));
             } else if (staleMtimeMs !== null) {
               stillMatches = stNow.mtimeMs === staleMtimeMs;
             }

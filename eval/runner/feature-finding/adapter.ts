@@ -1412,12 +1412,16 @@ export function reconcileNightlyMissingResults(options: {
   let outboxReplayed = 0;
   let outboxFailedClosed = 0;
   if (!rolledBack) {
-    const drainRes = options.coordinator.drainPendingOutbox(effectiveAuth);
+    const drainRes = options.coordinator.drainPendingOutbox(effectiveAuth, scope);
     outboxReplayed = drainRes.applied;
     outboxFailedClosed = drainRes.failed_closed;
     if (outboxFailedClosed > 0) {
       failed += outboxFailedClosed;
       drainedEntries.length = 0;
+      results.push({
+        path: options.queueFile ?? repoRoot,
+        status: 'failed:outbox_failed_closed',
+      });
     }
   }
 

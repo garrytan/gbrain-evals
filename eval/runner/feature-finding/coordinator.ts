@@ -1090,11 +1090,34 @@ export class GBrainFeatureFindingCoordinator {
   }
 
   /** Replays all unapplied, non-cancelled outbox records idempotently (e.g. after rollback ends). */
-  drainPendingOutbox(auth: AuthPolicy): { applied: number; skipped: number; failed_closed: number } {
+  drainPendingOutbox(
+    auth: AuthPolicy,
+    scopeFilter?: string,
+  ): { applied: number; skipped: number; failed_closed: number } {
+    if (!auth || !auth.available) {
+      const relevant = scopeFilter
+        ? this.outbox.filter((ob) => ob.scope === scopeFilter).length
+        : this.outbox.length;
+      return { applied: 0, skipped: 0, failed_closed: Math.max(1, relevant) };
+    }
     let applied = 0;
     let skipped = 0;
     let failedClosed = 0;
     for (const ob of this.outbox) {
+      if (scopeFilter && ob.scope !== scopeFilter) {
+        skipped += 1;
+        continue;
+      }
+      if (this.cancelledOutboxIds.has(ob.outbox_id)) {
+        skipped += 1;
+        continue;
+      }
+      const key = `${ob.audience}::${ob.canonical_finding_id}`;
+      const last = this.consumerAppliedVersion.get(key) ?? 0;
+      if (ob.finding_version <= last) {
+        skipped += 1;
+        continue;
+      }
       const res = this.applyOutboxRecord(ob, auth);
       if (res === 'applied') applied += 1;
       else if (res === 'failed_closed') failedClosed += 1;

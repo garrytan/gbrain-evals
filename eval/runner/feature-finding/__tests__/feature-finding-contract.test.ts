@@ -3028,10 +3028,103 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(recAfterInv.results[0]?.status).toBe('already_invalidated');
       expect(invCoord.quarantine.length).toBe(qBeforeInv);
 
-      // 6. withFileLock never steals a lock held by a live PID even if 'at' is > 60s old, and atomically reclaims dead-PID locks
+      // Also verify already_superseded fast-path skip (rev-0001 superseded by rev-0002)
+      const supDir = join(tmp, 'eval/reports/cat-sup');
+      mkdirSync(supDir, { recursive: true });
+      const supRev1 = join(supDir, 'receipt.json');
+      const supRev2 = join(supDir, 'receipt-public.json');
+      writeFileSync(supRev1, JSON.stringify({
+        category: 'cat-sup', run_id: 'sup-run-1', revision: 'rev-0001', run_status: 'completed', verdict: 'pass', n_total: 1, n_scored: 1,
+        data: { rows: [{ id: 's1', pass: true }] },
+      }));
+      writeFileSync(supRev2, JSON.stringify({
+        category: 'cat-sup', run_id: 'sup-run-1', revision: 'rev-0002', run_status: 'completed', verdict: 'pass', n_total: 1, n_scored: 1,
+        data: { rows: [{ id: 's1', pass: true }] },
+      }));
+      const supCoord = new GBrainFeatureFindingCoordinator();
+      expect(runAdapterOnStudy({ studyPath: 'eval/reports/cat-sup/receipt.json', coordinator: supCoord, repoRoot: tmp, allowOfflinePinFallback: true }).ok).toBe(true);
+      expect(runAdapterOnStudy({ studyPath: 'eval/reports/cat-sup/receipt-public.json', coordinator: supCoord, repoRoot: tmp, allowOfflinePinFallback: true }).ok).toBe(true);
+      const qBeforeSup = supCoord.quarantine.length;
+      const recAfterSup = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-sup/receipt.json'],
+        coordinator: supCoord,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(recAfterSup.failed).toBe(0);
+      expect(recAfterSup.already_claimed).toBe(1);
+      expect(recAfterSup.results[0]?.status).toBe('already_superseded');
+      expect(supCoord.quarantine.length).toBe(qBeforeSup);
+
+      // 5b. Cross-scope & custom-audience already-applied outbox records do NOT wedge default-scope nightly-reconcile,
+      //     while genuine unapplied in-scope outbox records with unauthorized audience DO fail closed and preserve queue
+      const sharedCoord = new GBrainFeatureFindingCoordinator();
+      expect(runAdapterOnStudy({
+        studyPath: 'eval/reports/cat-pin/receipt.json',
+        coordinator: sharedCoord,
+        repoRoot: tmp,
+        scope: 'other-scope',
+        allowOfflinePinFallback: true,
+      }).ok).toBe(true);
+      expect(runAdapterOnStudy({
+        studyPath: 'eval/reports/cat-pin/receipt.json',
+        coordinator: sharedCoord,
+        repoRoot: tmp,
+        scope: DEFAULT_SCOPE,
+        audiences: [...DEFAULT_AUDIENCES, 'security-team'],
+        allowOfflinePinFallback: true,
+      }).ok).toBe(true);
+      const cleanStudyDir = join(tmp, 'eval/reports/cat-cross-scope');
+      mkdirSync(cleanStudyDir, { recursive: true });
+      const cleanStudyRec = join(cleanStudyDir, 'receipt.json');
+      writeFileSync(cleanStudyRec, JSON.stringify({
+        category: 'cat-cross-scope', run_id: 'cross-scope-1', revision: 'rev-0001', run_status: 'completed', verdict: 'pass', n_total: 1, n_scored: 1,
+        data: { rows: [{ id: 'c1', pass: true }] },
+      }));
+      const qCross = join(tmp, 'eval/reports/.feature-finding-cross');
+      const hCross = enqueuePostResultHook({
+        receiptPath: cleanStudyRec,
+        category: 'cat-cross-scope',
+        runStatus: 'completed',
+        sourceHook: 'receipt',
+        repoRoot: tmp,
+        queueDir: qCross,
+      });
+      expect(hCross.enqueued).toBe(true);
+      const crossRec = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-cross-scope/receipt.json'],
+        coordinator: sharedCoord,
+        repoRoot: tmp,
+        scope: DEFAULT_SCOPE,
+        queueFile: hCross.queue_file,
+        allowOfflinePinFallback: true,
+      });
+      expect(crossRec.failed).toBe(0);
+      expect(crossRec.queue_drained).toBe(1);
+
+      // Genuine unapplied in-scope pending outbox record with auth.available=true but unauthorized audience fails closed
+      const unauthOutboxRes = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/cat-pin/receipt.json'],
+        coordinator: coord,
+        repoRoot: tmp,
+        scope: DEFAULT_SCOPE,
+        queueFile: hPin.queue_file,
+        auth: { available: true, allowedProducers: new Set(['gbrain-evals-nightly']), allowedAudiencesByScope: {} },
+        allowOfflinePinFallback: true,
+      });
+      expect(unauthOutboxRes.failed).toBeGreaterThan(0);
+      expect(unauthOutboxRes.queue_drained).toBe(0);
+      expect(unauthOutboxRes.drained_entries).toEqual([]);
+      expect(unauthOutboxRes.results.some((r) => r.status === 'failed:outbox_failed_closed')).toBe(true);
+
+      // 6. withFileLock preserves live-PID locks under 10m (e.g. 2m old), reclaims live-PID locks past 10m (PID reuse), and reclaims dead-PID locks immediately
       const lockPath = join(tmp, 'live.lock');
       writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 120_000, token: 'live-holder' }));
       expect(() => withFileLock(lockPath, () => 'should-not-run', 80)).toThrow(/state_lock_timeout/);
+      // Expired live-PID lock (>10m, e.g. reused PID after SIGKILL/OOM) is reclaimed atomically
+      writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 700_000, token: 'reused-pid-holder' }));
+      expect(withFileLock(lockPath, () => 'reclaimed-aged-live-ok', 500)).toBe('reclaimed-aged-live-ok');
+      expect(existsSync(lockPath)).toBe(false);
       // Dead PID lock is cleanly reclaimed via rename tombstone
       writeFileSync(lockPath, JSON.stringify({ pid: 999_999_999, at: Date.now(), token: 'dead-holder' }));
       expect(withFileLock(lockPath, () => 'reclaimed-ok', 500)).toBe('reclaimed-ok');
