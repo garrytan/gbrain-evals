@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { afterAll, beforeAll, describe, expect, spyOn, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -35,21 +35,16 @@ import {
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
-  commitQueueDrain,
   defaultAuthPolicy,
-  discoverTerminalReceiptPaths,
-  enqueuePostResultHook,
-  isTerminalNightlyManifest,
   parseRepoStudyArtifact,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
-  type PostResultHookInput,
+  scanForResults,
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
-import { enqueueRunResults, type CategoryRun } from '../../all.ts';
-import { BENCHMARK_VERSION, receiptPath, tryWithFileLock, withFileLock, writeReceipt, type Receipt } from '../../receipt.ts';
+import { isTerminalNightlyManifest, receiptPath, withFileLock } from '../../receipt.ts';
 
 const SHA_A = 'a'.repeat(64);
 const SHA_B = 'b'.repeat(64);
@@ -263,83 +258,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     expect(resKeyless.record!.coverage.status).toBe('true_zero');
     expect(resKeyless.record!.findings.length).toBe(0);
   });
-
-  test('3. Automatic post-result hook via writeReceipt: zero receipt mutation, zero recursion, and clean rollback', () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'ff-hook-'));
-    const queueDir = join(tmp, 'queue');
-    const receiptFile = join(tmp, 'receipt.json');
-    const prevQueueEnv = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
-    const prevRepoEnv = process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
-    const prevDisableEnv = process.env.EVAL_FEATURE_FINDING_DISABLED;
-    try {
-      process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = queueDir;
-      process.env.EVAL_FEATURE_FINDING_REPO_ROOT = tmp;
-      delete process.env.EVAL_FEATURE_FINDING_DISABLED;
-
-      const sampleReceipt: Receipt = {
-        schema_version: 2,
-        benchmark_version: BENCHMARK_VERSION,
-        category: 'feature-finding-hook-smoke',
-        run_status: 'completed',
-        verdict: 'pass',
-        n_total: 4,
-        n_scored: 4,
-        completion_rate: 1,
-        errors: [],
-        publishable: false,
-        gbrain_version: '0.60.841.0',
-        gbrain_pin: 'github:garrytan/gbrain#1798513af32df6eadbb6f4c79aff94b90d6b0f25',
-        started_at: '2026-12-22T02:00:00Z',
-        finished_at: '2026-12-22T02:00:01Z',
-      };
-      writeReceipt(receiptFile, sampleReceipt);
-      const receiptSha1 = sha256File(receiptFile);
-
-      const queuePath = join(queueDir, 'pending-queue.jsonl');
-      expect(existsSync(queuePath)).toBe(true);
-      const queued = readFileSync(queuePath, 'utf8')
-        .trim()
-        .split('\n')
-        .map((l) => JSON.parse(l) as { envelope: TriggerEnvelope });
-      expect(queued.length).toBe(1);
-      expect(queued[0]!.envelope.verdict_digest).toBe(receiptSha1);
-      expect(queued[0]!.envelope.is_discovery_output).toBe(false);
-      expect(validateContractRecord('TriggerEnvelope', queued[0]!.envelope).valid).toBe(true);
-
-      // Recursive discovery output trigger is refused with zero queue append.
-      const recRes = enqueuePostResultHook({
-        receiptPath: receiptFile,
-        category: 'discovery-output',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        isDiscoveryOutput: true,
-        queueDir,
-      });
-      expect(recRes.enqueued).toBe(false);
-      expect(recRes.reason).toBe('recursive_discovery_output_forbidden');
-
-      // Rollback flag disables enqueue while leaving original receipt untouched.
-      process.env.EVAL_FEATURE_FINDING_DISABLED = '1';
-      const disabledRes = enqueuePostResultHook({
-        receiptPath: receiptFile,
-        category: 'feature-finding-hook-disabled',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        queueDir,
-      });
-      expect(disabledRes.enqueued).toBe(false);
-      expect(disabledRes.reason).toBe('disabled_by_env_flag');
-      expect(sha256File(receiptFile)).toBe(receiptSha1);
-    } finally {
-      if (prevQueueEnv === undefined) delete process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
-      else process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = prevQueueEnv;
-      if (prevRepoEnv === undefined) delete process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
-      else process.env.EVAL_FEATURE_FINDING_REPO_ROOT = prevRepoEnv;
-      if (prevDisableEnv === undefined) delete process.env.EVAL_FEATURE_FINDING_DISABLED;
-      else process.env.EVAL_FEATURE_FINDING_DISABLED = prevDisableEnv;
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  }, 30_000);
 
   test('4. Binding crossfire invariants: scope isolation, canonical lock order, conflicting digest quarantine, generation replacement, missing trace = unknown, corrected revision supersession', () => {
     const coord = new GBrainFeatureFindingCoordinator();
@@ -1604,7 +1522,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     expect(coord.outbox.length).toBeGreaterThan(obBeforeNonFirst);
   });
 
-  test('13. Receipt counter vs trace accuracy, distinct execution run_ids, rollback recovery + outbox replay, night.json/settled.json reconciliation & queue draining', () => {
+  test('13. Receipt counter vs trace accuracy, distinct execution run_ids, rollback recovery + outbox replay, and night.json/settled.json reconciliation', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ff-recovery-'));
     const prevRb = process.env.EVAL_FEATURE_FINDING_CONSUMER_DISABLED;
     try {
@@ -1663,7 +1581,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(pA.run_id).not.toBe(pB.run_id);
 
       // 3. night.json (exit='NIGHTLY_HARNESS') and settled.json (no_point!=null) parse cleanly,
-      // are discovered by discoverTerminalReceiptPaths, match hook envelopes, and drain pending-queue.jsonl!
+      // are found under a folder, and reconcile
       const nightPath = join(tmp, 'eval/reports/nightly-run/night.json');
       writeFileSync(
         nightPath,
@@ -1702,33 +1620,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(parsedSettled.trigger_kind).toBe('early_stop');
       expect(parsedSettled.run_id).toBe('wl-2026-w52');
 
-      const queueDir = join(tmp, 'eval/reports/.feature-finding');
-      const hNight = enqueuePostResultHook({
-        receiptPath: nightPath,
-        category: 'nightly-matrix-master',
-        runStatus: 'error',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-        queueDir,
-        nowUtc: '2026-12-22T03:03:05Z',
-      });
-      expect(hNight.enqueued).toBe(true);
-      expect(hNight.envelope!.run_id).toBe(parsedNight.run_id);
-      expect(hNight.envelope!.authoritative_revision).toBe(parsedNight.authoritative_revision);
-      // Duplicate enqueue of same artifact is deduplicated cleanly
-      const hNightDup = enqueuePostResultHook({
-        receiptPath: nightPath,
-        category: 'nightly-matrix-master',
-        runStatus: 'error',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-        queueDir,
-        nowUtc: '2026-12-22T03:03:06Z',
-      });
-      expect(hNightDup.enqueued).toBe(false);
-      expect(hNightDup.reason).toBe('already_queued_duplicate');
-
-      const discovered = discoverTerminalReceiptPaths('eval/reports', tmp);
+      const discovered = scanForResults('eval/reports', tmp).found;
       expect(discovered).toContain('eval/reports/nightly-run/night.json');
       expect(discovered).toContain('eval/reports/weekly-run/settled.json');
 
@@ -1737,13 +1629,10 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         manifestPaths: discovered,
         coordinator: recCoord,
         repoRoot: tmp,
-        queueFile: join(queueDir, 'pending-queue.jsonl'),
         nowUtc: '2026-12-22T03:03:10Z',
       });
       expect(recOut.failed).toBe(0);
       expect(recOut.newly_reconciled).toBe(discovered.length);
-      expect(recOut.queue_drained).toBe(1);
-      expect(readFileSync(join(queueDir, 'pending-queue.jsonl'), 'utf8').trim()).toBe('');
 
       // 4. Rollback flag recovery: disabling consumer, saving, clearing flag, reloading, and running again
       // MUST re-enable consumerEnabled and replay rollback-period outbox records!
@@ -1873,7 +1762,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     }
   });
 
-  test('15. Child/sibling symlink containment, external runner path non-poisoning, atomic concurrent queue drain, and hook/adapter evidence_digest alignment', () => {
+  test('15. Child/sibling symlink containment, and a claim made from the same bytes before the adapter runs is no conflict', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ff-containment-'));
     const outsideDir = mkdtempSync(join(tmpdir(), 'ff-outside-'));
     try {
@@ -1907,30 +1796,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         /unsafe_study_symlink_outside_repo/,
       );
 
-      // 2. External nightly/weekly-line output outside repoRoot is cleanly skipped without poisoning pending-queue.jsonl
-      const extNight = join(outsideDir, 'night.json');
-      writeFileSync(extNight, JSON.stringify({
-        schema: 'nightly-night/1',
-        night: '2026-12-22',
-        finished_at: '2026-12-22T02:00:00Z',
-        tier: 'dev',
-        ref: 'master',
-        sha: '1798513af32df6ea',
-        attempts: 1,
-        exit: null,
-      }));
-      const extHook = enqueuePostResultHook({
-        receiptPath: extNight,
-        category: 'nightly',
-        runStatus: 'completed',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-      });
-      expect(extHook.enqueued).toBe(false);
-      expect(extHook.reason).toBe('external_study_path_outside_repo_skipped');
-      expect(existsSync(join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl'))).toBe(false);
-
-      // 3. Hook and parseRepoStudyArtifact compute identical evidence_digest for nightly and weekly artifacts
+      // 2. Claiming a night's own bytes first and then running the adapter is no conflicting_evidence_digest
       const cleanNightDir = join(tmp, 'eval/reports/nightly/clean-2026-12-22');
       mkdirSync(cleanNightDir, { recursive: true });
       const cleanNightPath = join(cleanNightDir, 'night.json');
@@ -1956,20 +1822,10 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         stop: 'submitted',
         harness: null,
       }) + '\n');
-      const nightHook = enqueuePostResultHook({
-        receiptPath: cleanNightPath,
-        category: 'nightly',
-        runStatus: 'completed',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-      });
-      expect(nightHook.enqueued).toBe(true);
       const parsedNight = parseRepoStudyArtifact('eval/reports/nightly/clean-2026-12-22/night.json', tmp);
-      expect(nightHook.envelope!.evidence_digest).toBe(parsedNight.evidence_digest);
-      // Claiming hook.envelope first and then running adapter MUST NOT quarantine as conflicting_evidence_digest
       const coordAlign = new GBrainFeatureFindingCoordinator();
       const authAlign = defaultAuthPolicy(DEFAULT_SCOPE, DEFAULT_AUDIENCES);
-      const preClaim = coordAlign.claimRun(nightHook.envelope!, authAlign, '2026-12-22T03:30:00Z');
+      const preClaim = coordAlign.claimRun(makeEnv(Object.fromEntries((['run_id', 'authoritative_revision', 'trigger_kind', 'manifest_digest', 'evidence_digest', 'verdict_digest'] as const).map((k) => [k, parsedNight[k]]))), authAlign, '2026-12-22T03:30:00Z');
       expect(preClaim.status).toBe('claimed');
       const afterAdapter = runAdapterOnStudy({
         studyPath: 'eval/reports/nightly/clean-2026-12-22/night.json',
@@ -1980,55 +1836,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       });
       expect(afterAdapter.ok).toBe(true);
       expect(coordAlign.quarantine.length).toBe(0);
-
-      // 4. Atomic concurrent queue drain preserves newly appended entries and counts/preserves corrupt queue lines
-      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
-      const r2Dir = join(tmp, 'eval/reports/conc-r2');
-      mkdirSync(r2Dir, { recursive: true });
-      const r2Path = join(r2Dir, 'receipt.json');
-      writeFileSync(r2Path, JSON.stringify({
-        schema_version: 2,
-        category: 'conc-r2',
-        run_status: 'completed',
-        verdict: 'pass',
-        n_total: 1,
-        n_scored: 1,
-        started_at: '2026-12-22T03:31:00Z',
-        data: { rows: [{ id: 'c1', pass: true }] },
-      }));
-      // A corrupt line stops the run before it handles anything
-      const whole = readFileSync(queueFile, 'utf8');
-      appendFileSync(queueFile, '{not-valid-json\n');
-      const recStopped = reconcileNightlyMissingResults({ manifestPaths: [], coordinator: new GBrainFeatureFindingCoordinator(), repoRoot: tmp, queueFile });
-      expect(recStopped).toMatchObject({ stopped: true, failed: 1, newly_reconciled: 0, queue_drained: 0 });
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${whole}{not-valid-json\n`);
-      writeFileSync(queueFile, whole);
-      const recDeferred = reconcileNightlyMissingResults({
-        manifestPaths: [],
-        coordinator: new GBrainFeatureFindingCoordinator(),
-        repoRoot: tmp,
-        queueFile,
-        deferQueueCommit: true,
-      });
-      expect(recDeferred.newly_reconciled).toBe(1);
-      expect(recDeferred.failed).toBe(0);
-      // One that arrives before the drain is not removed by it
-      appendFileSync(queueFile, '{not-valid-json\n');
-      // Simulate concurrent hook append arriving BEFORE commitQueueDrain runs
-      const concHook = enqueuePostResultHook({
-        receiptPath: r2Path,
-        category: 'conc-r2',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        repoRoot: tmp,
-      });
-      expect(concHook.enqueued).toBe(true);
-      const drainedCount = commitQueueDrain(queueFile, recDeferred.drained_entries);
-      expect(drainedCount).toBe(1);
-      const remainingLines = readFileSync(queueFile, 'utf8').trim().split('\n');
-      expect(remainingLines.length).toBe(2); // corrupt line + concurrent conc-r2 entry both preserved
-      expect(remainingLines[0]).toBe('{not-valid-json');
-      expect(JSON.parse(remainingLines[1]!).study_rel_path).toBe('eval/reports/conc-r2/receipt.json');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
       rmSync(outsideDir, { recursive: true, force: true });
@@ -2392,9 +2199,8 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(rTamper.already_claimed).toBe(0);
       expect(coordRec.quarantine.length).toBeGreaterThan(qBefore);
 
-      // Direct cliMain calls verifying quarantine persistence, post-save queue drain, and scope rejection
+      // Direct cliMain calls verifying quarantine persistence and scope rejection
       const cliState2 = join(tmp, 'cli-q2.json');
-      const cliQueue2 = join(tmp, 'cli-q2-queue.jsonl');
       expect(cliMain(['weekly-synthesis', '--state-file', cliState2, '--scope', 'constructor'])).toBe(1);
       expect(cliMain(['analyze', '--study', 'eval/reports/tamper-run/receipt.json', '--state-file', cliState2, '--repo-root', tmp])).toBe(0);
       // Tamper receipt again and invoke cliMain(['analyze', ...]) -> exit 1 AND quarantine persisted to cliState2!
@@ -2410,7 +2216,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       }));
       expect(cliMain(['analyze', '--study', 'eval/reports/tamper-run/receipt.json', '--state-file', cliState2, '--repo-root', tmp])).toBe(1);
       expect(GBrainFeatureFindingCoordinator.loadFromFile(cliState2).quarantine.length).toBe(1);
-      // Clean receipt through cliMain(['nightly-reconcile', ...]) drains queue after saving state
+      // Clean receipt through cliMain(['nightly-reconcile', ...]) saves its state
       const cliCleanDir = join(tmp, 'eval/reports/cli-clean-rec');
       mkdirSync(cliCleanDir, { recursive: true });
       const cliCleanPath = join(cliCleanDir, 'receipt.json');
@@ -2424,27 +2230,15 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         started_at: '2026-12-22T04:04:00Z',
         data: { rows: [{ id: 'ok1', pass: true }] },
       }));
-      const cliHook = enqueuePostResultHook({
-        receiptPath: cliCleanPath,
-        category: 'cli-clean-rec',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        repoRoot: tmp,
-        queueDir: tmp,
-      });
-      expect(cliHook.enqueued).toBe(true);
       const cliState3 = join(tmp, 'cli-rec-state.json');
       const cliRecExit = cliMain([
         'nightly-reconcile',
         '--reports-dir', 'eval/reports/cli-clean-rec',
         '--state-file', cliState3,
-        '--queue-file', join(tmp, 'pending-queue.jsonl'),
         '--repo-root', tmp,
       ]);
       expect(cliRecExit).toBe(0);
       expect(GBrainFeatureFindingCoordinator.loadFromFile(cliState3).claims.size).toBe(1);
-      expect(readFileSync(join(tmp, 'pending-queue.jsonl'), 'utf8').trim()).toBe('');
-      expect(cliQueue2.endsWith('cli-q2-queue.jsonl')).toBe(true);
 
       // 8. withStateLock recovers from 0-byte stale lockfile and releases lock on throw
       const staleState = join(tmp, 'stale-lock-state.json');
@@ -2472,9 +2266,8 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     }
   });
 
-  test('18. Numbered stale-revision ordering (equal & delayed timestamps), additive partial-evidence commits without false retraction, real nightly/weekly adapter formats, lock EEXIST propagation, resume queue draining, and containment', () => {
+  test('18. Numbered stale-revision ordering (equal & delayed timestamps), additive partial-evidence commits without false retraction, real nightly/weekly adapter formats, and lock EEXIST propagation', () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ff-p3-'));
-    const outsideDir = mkdtempSync(join(tmpdir(), 'ff-p3-out-'));
     try {
       const auth = makeAuth();
 
@@ -2718,106 +2511,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       ).toThrow(/cb_file_exists/);
       expect(lockCalls).toBe(1);
 
-      // 7. Reconcile drains superseded attempt-1 queue entry after --resume overwrites night.json with attempt-2,
-      //    and preserves original queued enqueued_at_utc for out-of-order SHA revisions
-      const resumeDir = join(tmp, 'eval/reports/nightly/resume-drain');
-      mkdirSync(resumeDir, { recursive: true });
-      const resumeNight = join(resumeDir, 'night.json');
-      writeFileSync(resumeNight, JSON.stringify({
-        schema: 'nightly-night/1',
-        night: '2026-12-22',
-        finished_at: '2026-12-22T02:00:00Z',
-        tier: 'dev',
-        ref: 'master',
-        sha: '1798513af32df6ea',
-        attempts: 1,
-        exit: 1,
-      }));
-      const qResume = join(tmp, 'resume-q');
-      const h1 = enqueuePostResultHook({
-        receiptPath: resumeNight,
-        category: 'nightly',
-        runStatus: 'error',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-        queueDir: qResume,
-        nowUtc: '2026-12-22T03:00:00Z',
-      });
-      expect(h1.enqueued).toBe(true);
-      writeFileSync(resumeNight, JSON.stringify({
-        schema: 'nightly-night/1',
-        night: '2026-12-22',
-        finished_at: '2026-12-22T02:00:00Z',
-        tier: 'dev',
-        ref: 'master',
-        sha: '1798513af32df6ea',
-        attempts: 2,
-        exit: null,
-      }));
-      writeFileSync(join(resumeDir, 'outcomes.jsonl'), JSON.stringify({
-        schema: 'nightly-outcome/1', suite: 'smoke', item: 's1', reader: null, trial: 1, pass: true, score: null, stop: 'pass', harness: null,
-      }) + '\n');
-      const h2 = enqueuePostResultHook({
-        receiptPath: resumeNight,
-        category: 'nightly',
-        runStatus: 'completed',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-        queueDir: qResume,
-        nowUtc: '2026-12-22T03:10:00Z',
-      });
-      expect(h2.enqueued).toBe(true);
-      const qFileResume = join(qResume, 'pending-queue.jsonl');
-      const recResume = reconcileNightlyMissingResults({
-        manifestPaths: [],
-        coordinator: new GBrainFeatureFindingCoordinator(),
-        repoRoot: tmp,
-        queueFile: qFileResume,
-      });
-      expect(recResume.failed).toBe(0);
-      expect(recResume.queue_drained).toBe(2);
-      expect(readFileSync(qFileResume, 'utf8').trim()).toBe('');
-
-      // 8. Sibling outcomes.jsonl symlink outside repoRoot is refused at enqueuePostResultHook;
-      //    external queueDir never widens containment to outsideDir
-      const extSecret = join(outsideDir, 'secret-outcomes.jsonl');
-      writeFileSync(extSecret, '{"suite":"s","item":"x","pass":false}\n');
-      const symNightDir = join(tmp, 'eval/reports/nightly/sym-hook');
-      mkdirSync(symNightDir, { recursive: true });
-      const symNightPath = join(symNightDir, 'night.json');
-      writeFileSync(symNightPath, JSON.stringify({
-        schema: 'nightly-night/1',
-        night: '2026-12-22',
-        finished_at: '2026-12-22T02:00:00Z',
-        tier: 'dev',
-        ref: 'master',
-        sha: '1798513af32df6ea',
-        attempts: 1,
-        exit: null,
-      }));
-      symlinkSync(extSecret, join(symNightDir, 'outcomes.jsonl'));
-      const symHookRes = enqueuePostResultHook({
-        receiptPath: symNightPath,
-        category: 'nightly',
-        runStatus: 'completed',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-      });
-      expect(symHookRes.enqueued).toBe(false);
-      expect(symHookRes.reason).toBe('external_study_symlink_outside_repo_skipped');
-
-      const extQueueBypass = enqueuePostResultHook({
-        receiptPath: extSecret,
-        category: 'nightly',
-        runStatus: 'completed',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
-        queueDir: join(outsideDir, 'isolated-q'),
-      });
-      expect(extQueueBypass.enqueued).toBe(false);
-      expect(extQueueBypass.reason).toBe('external_study_path_outside_repo_skipped');
-
-      // 9. Cat 40 output_leak sets permission_revoked=true and produces urgent_harm finding
+      // 7. Cat 40 output_leak sets permission_revoked=true and produces urgent_harm finding
       const catLeakDir = join(tmp, 'docs/benchmarks/cat40-leak');
       mkdirSync(join(catLeakDir, 'records'), { recursive: true });
       writeFileSync(join(catLeakDir, 'report.json'), JSON.stringify({
@@ -2841,12 +2535,11 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(catLeakRes.ok).toBe(true);
       expect(catLeakRes.record!.findings.some((f) => f.kind === 'urgent_harm')).toBe(true);
 
-      // 10. validateContractRecord rejects scope='constructor' on BOTH offline and canonical schema paths
+      // 8. validateContractRecord rejects scope='constructor' on BOTH offline and canonical schema paths
       const badScopeCheck = validateContractRecord('TriggerEnvelope', makeEnv({ scope: 'constructor' }));
       expect(badScopeCheck.valid).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
-      rmSync(outsideDir, { recursive: true, force: true });
     }
   });
 
@@ -2875,17 +2568,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
           rows: [{ id: 'r1', task_id: 't1', pass: false, privacy_leaks: ['acl-leak-1'] }],
         },
       }));
-      const qDir = join(tmp, 'eval/reports/.feature-finding');
-      const hPin = enqueuePostResultHook({
-        receiptPath: recPath,
-        category: 'cat-pin',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        repoRoot: tmp,
-        queueDir: qDir,
-      });
-      expect(hPin.enqueued).toBe(true);
-
       // Seed an already-claimed study + pending outbox record while rollback is enabled
       process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
       const coord = new GBrainFeatureFindingCoordinator();
@@ -2905,32 +2587,26 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         manifestPaths: ['eval/reports/cat-pin/receipt.json'],
         coordinator: coord,
         repoRoot: tmp,
-        queueFile: hPin.queue_file,
         canonicalDir: fakeCanon,
         allowOfflinePinFallback: false,
       });
       expect(pinFailRes.failed).toBeGreaterThan(0);
       expect(pinFailRes.outbox_replayed).toBe(0);
-      expect(pinFailRes.queue_drained).toBe(0);
-      expect(pinFailRes.drained_entries).toEqual([]);
       expect(coord.consumerState.size).toBe(0);
 
-      // 2. Unavailable AuthPolicy also fails closed before already_claimed fast path, outbox replay, or queue drain
+      // 2. Unavailable AuthPolicy also fails closed before already_claimed fast path or outbox replay
       const authFailRes = reconcileNightlyMissingResults({
         manifestPaths: ['eval/reports/cat-pin/receipt.json'],
         coordinator: coord,
         repoRoot: tmp,
-        queueFile: hPin.queue_file,
         auth: { available: false, allowedProducers: new Set(), allowedAudiencesByScope: {} },
         allowOfflinePinFallback: true,
       });
       expect(authFailRes.failed).toBeGreaterThan(0);
       expect(authFailRes.outbox_replayed).toBe(0);
-      expect(authFailRes.queue_drained).toBe(0);
-      expect(authFailRes.drained_entries).toEqual([]);
       expect(coord.consumerState.size).toBe(0);
 
-      // 3. In-progress / mid-run night.json (no finished_at, no exit, pending suite) is skipped by discovery & refused by hook/parser,
+      // 3. In-progress / mid-run night.json (no finished_at, no exit, pending suite) is skipped by reconcile & refused by the parser,
       //    and then cleanly claimed once finished without conflicting_evidence_digest quarantine!
       const liveNightDir = join(tmp, 'eval/reports/nightly/live-in-progress');
       mkdirSync(liveNightDir, { recursive: true });
@@ -2947,16 +2623,9 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       };
       writeFileSync(liveNightPath, JSON.stringify(inProgressManifest));
       expect(isTerminalNightlyManifest(inProgressManifest)).toBe(false);
-      expect(discoverTerminalReceiptPaths('eval/reports', tmp)).not.toContain('eval/reports/nightly/live-in-progress/night.json');
-      const hookMid = enqueuePostResultHook({
-        receiptPath: liveNightPath,
-        category: 'nightly-nightly-master',
-        runStatus: 'completed',
-        sourceHook: 'nightly',
-        repoRoot: tmp,
+      expect(reconcileNightlyMissingResults({ reportsDir: 'eval/reports/nightly', coordinator: new GBrainFeatureFindingCoordinator(), repoRoot: tmp })).toMatchObject({
+        failed: 0, newly_reconciled: 0, results: [], not_scanned: [{ path: 'eval/reports/nightly/live-in-progress/night.json', reason: 'night_not_finished' }],
       });
-      expect(hookMid.enqueued).toBe(false);
-      expect(hookMid.reason).toBe('non_terminal_nightly_manifest');
       expect(() => parseRepoStudyArtifact('eval/reports/nightly/live-in-progress/night.json', tmp)).toThrow(
         /non_terminal_nightly_manifest/,
       );
@@ -2973,8 +2642,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         schema: 'nightly-outcome/1', suite: 'tool-contract-replay', item: 'i1', reader: null, trial: 1, pass: true, score: null, stop: 'replayed', harness: null,
       }) + '\n');
       expect(isTerminalNightlyManifest(finishedManifest)).toBe(true);
-      const discoveredAfter = discoverTerminalReceiptPaths('eval/reports', tmp);
-      expect(discoveredAfter).toContain('eval/reports/nightly/live-in-progress/night.json');
       const nightCoord = new GBrainFeatureFindingCoordinator();
       const nightRec = reconcileNightlyMissingResults({
         manifestPaths: ['eval/reports/nightly/live-in-progress/night.json'],
@@ -3070,29 +2737,23 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(recAfterSup.results[0]?.status).toBe('already_superseded');
       expect(supCoord.quarantine.length).toBe(qBeforeSup);
 
-      // 5b. Cross-scope & custom-audience already-applied outbox records do NOT wedge default-scope nightly-reconcile,
-      //     while genuine unapplied in-scope outbox records with unauthorized audience DO fail closed and preserve queue
-      //     (the two scopes hold different results: one scope's result is refused in the other)
-      let sharedCoord = new GBrainFeatureFindingCoordinator();
-      const theirs = putReceipt(tmp, 'cat-their-scope', { run_id: 'their-run-1', data: { rows: [{ id: 't1', pass: false, privacy_leaks: ['doc'] }] } });
-      const theirQueue = enqueuePostResultHook({ receiptPath: theirs, category: 'cat-their-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp, queueDir: join(tmp, 'their-queue') }).queue_file!;
+      // 5b. A state with anything of another scope stops the run. A custom audience does not wedge it,
+      //     while genuine unapplied outbox records with an unauthorized audience DO fail closed
+      const theirs = new GBrainFeatureFindingCoordinator();
+      putReceipt(tmp, 'cat-their-scope', { run_id: 'their-run-1', data: { rows: [{ id: 't1', pass: false, privacy_leaks: ['doc'] }] } });
       expect(reconcileNightlyMissingResults({
-        manifestPaths: ['eval/reports/cat-their-scope/receipt.json'],
-        coordinator: sharedCoord,
-        repoRoot: tmp,
-        scope: DEFAULT_SCOPE,
-        queueFile: theirQueue,
-        allowOfflinePinFallback: true,
+        manifestPaths: ['eval/reports/cat-their-scope/receipt.json'], coordinator: theirs, repoRoot: tmp, allowOfflinePinFallback: true,
       })).toMatchObject({ newly_reconciled: 1, failed: 0 });
-      // No command works for another scope, so the saved state is what gives the result to one.
-      const sharedState = join(tmp, 'shared-state.json');
-      sharedCoord.saveToFile(sharedState);
-      writeFileSync(sharedState, readFileSync(sharedState, 'utf8').replaceAll(DEFAULT_SCOPE, 'other-scope'));
-      sharedCoord = GBrainFeatureFindingCoordinator.loadFromFile(sharedState);
-      // A state with another scope's claims stops the run. Without them, a custom audience still does not wedge it.
-      const stoppedCross = reconcileNightlyMissingResults({ manifestPaths: [], coordinator: sharedCoord, repoRoot: tmp, allowOfflinePinFallback: true });
-      expect(stoppedCross).toMatchObject({ stopped: true, failed: 1, newly_reconciled: 0, outbox_replayed: 0 });
-      for (const [key, c] of sharedCoord.claims) if (c.scope !== DEFAULT_SCOPE) sharedCoord.claims.delete(key);
+      const theirState = join(tmp, 'shared-state.json');
+      theirs.saveToFile(theirState);
+      writeFileSync(theirState, readFileSync(theirState, 'utf8').replaceAll(DEFAULT_SCOPE, 'other-scope'));
+      for (const without of [[], ['claims'], ['claims', 'contributions'], ['claims', 'contributions', 'findings']] as const) {
+        const held = GBrainFeatureFindingCoordinator.loadFromFile(theirState);
+        for (const kind of without) held[kind].clear();
+        expect(reconcileNightlyMissingResults({ manifestPaths: [], coordinator: held, repoRoot: tmp, allowOfflinePinFallback: true }))
+          .toMatchObject({ stopped: true, failed: 1, newly_reconciled: 0, outbox_replayed: 0 });
+      }
+      const sharedCoord = new GBrainFeatureFindingCoordinator();
       expect(runAdapterOnStudy({
         studyPath: 'eval/reports/cat-pin/receipt.json',
         coordinator: sharedCoord,
@@ -3108,26 +2769,15 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         category: 'cat-cross-scope', run_id: 'cross-scope-1', revision: 'rev-0001', run_status: 'completed', verdict: 'pass', n_total: 1, n_scored: 1,
         data: { rows: [{ id: 'c1', pass: true }] },
       }));
-      const qCross = join(tmp, 'eval/reports/.feature-finding-cross');
-      const hCross = enqueuePostResultHook({
-        receiptPath: cleanStudyRec,
-        category: 'cat-cross-scope',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        repoRoot: tmp,
-        queueDir: qCross,
-      });
-      expect(hCross.enqueued).toBe(true);
       const crossRec = reconcileNightlyMissingResults({
         manifestPaths: ['eval/reports/cat-cross-scope/receipt.json'],
         coordinator: sharedCoord,
         repoRoot: tmp,
         scope: DEFAULT_SCOPE,
-        queueFile: hCross.queue_file,
         allowOfflinePinFallback: true,
       });
       expect(crossRec.failed).toBe(0);
-      expect(crossRec.queue_drained).toBe(1);
+      expect(crossRec.newly_reconciled).toBe(1);
 
       // Genuine unapplied in-scope pending outbox record with auth.available=true but unauthorized audience fails closed
       const unauthOutboxRes = reconcileNightlyMissingResults({
@@ -3135,13 +2785,10 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         coordinator: coord,
         repoRoot: tmp,
         scope: DEFAULT_SCOPE,
-        queueFile: hPin.queue_file,
-        auth: { available: true, allowedProducers: new Set(['gbrain-evals-nightly', hPin.envelope!.producer_id]), allowedAudiencesByScope: {} },
+        auth: { available: true, allowedProducers: new Set(['gbrain-evals-nightly', 'gbrain-evals-receipt']), allowedAudiencesByScope: {} },
         allowOfflinePinFallback: true,
       });
       expect(unauthOutboxRes.failed).toBeGreaterThan(0);
-      expect(unauthOutboxRes.queue_drained).toBe(0);
-      expect(unauthOutboxRes.drained_entries).toEqual([]);
       expect(unauthOutboxRes.results.some((r) => r.status === 'failed:outbox_failed_closed')).toBe(true);
 
       // 6. withFileLock preserves live-PID locks at any age, and reclaims dead-PID locks immediately
@@ -3156,7 +2803,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(withFileLock(lockPath, () => 'reclaimed-ok', 500)).toBe('reclaimed-ok');
       expect(existsSync(lockPath)).toBe(false);
 
-      // 7. cli.ts nightly-reconcile honors --repo-root for default stateFile & queueFile resolution
+      // 7. cli.ts nightly-reconcile honors --repo-root for default stateFile resolution
       const cliRoot = join(tmp, 'cli-repo');
       mkdirSync(join(cliRoot, 'eval/reports/cat-cli'), { recursive: true });
       const cliRec = join(cliRoot, 'eval/reports/cat-cli/receipt.json');
@@ -3168,19 +2815,9 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
         verdict: 'pass',
         rows: [{ id: 'r1', passed: true }],
       }));
-      const cliHook = enqueuePostResultHook({
-        receiptPath: cliRec,
-        category: 'cat-cli',
-        runStatus: 'completed',
-        sourceHook: 'receipt',
-        repoRoot: cliRoot,
-      });
-      expect(cliHook.enqueued).toBe(true);
       const rc = cliMain(['nightly-reconcile', '--repo-root', cliRoot]);
       expect(rc).toBe(0);
       expect(existsSync(join(cliRoot, 'eval/reports/.feature-finding/state.json'))).toBe(true);
-      const remainingQueue = readFileSync(cliHook.queue_file!, 'utf8').trim();
-      expect(remainingQueue).toBe('');
     } finally {
       if (prevRb === undefined) delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
       else process.env.EVAL_FEATURE_FINDING_ROLLBACK = prevRb;
@@ -3218,36 +2855,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     })).join('\n') + '\n');
     return `eval/reports/nightly/${name}/night.json`;
   }
-
-  test('20. a run overwritten at a reused receipt path leaves a durable gap when its queue entry drains', () => {
-    withTempRepo('ff-reuse-', (tmp) => {
-      const enqueue = () => enqueuePostResultHook({
-        receiptPath: join(tmp, 'eval/reports/cat-reuse/receipt.json'), category: 'cat-reuse', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp,
-      });
-      putReceipt(tmp, 'cat-reuse', { run_id: 'run-a', data: { rows: [{ id: 'r1', pass: true }] } });
-      const first = enqueue();
-      putReceipt(tmp, 'cat-reuse', { run_id: 'run-b', data: { rows: [{ id: 'r1', pass: true }] } });
-      expect(enqueue().enqueued).toBe(true);
-
-      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
-      expect(readFileSync(first.queue_file!, 'utf8').trim()).toBe('');
-      const stateFile = join(tmp, 'eval/reports/.feature-finding/state.json');
-      const state = GBrainFeatureFindingCoordinator.loadFromFile(stateFile);
-      expect([...state.claims.values()].map((c) => c.run_id)).toEqual(['run-b']);
-      expect(state.localGaps.map((g) => [g.claim_key, g.reason])).toEqual([
-        [
-          buildClaimKey(DEFAULT_SCOPE, GBRAIN_EVALS_SUITE, 'run-a', first.envelope!.authoritative_revision),
-          `evidence_overwritten_before_analysis:${first.envelope!.evidence_digest}`,
-        ],
-      ]);
-
-      // A run that was analyzed before its path was reused is not a gap.
-      putReceipt(tmp, 'cat-reuse', { run_id: 'run-c', data: { rows: [{ id: 'r1', pass: true }] } });
-      enqueue();
-      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
-      expect(GBrainFeatureFindingCoordinator.loadFromFile(stateFile).localGaps.length).toBe(1);
-    });
-  });
 
   test('21. stale-lock takeover is serialized, so concurrent waiters never share or lose an update', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'ff-lock-race-'));
@@ -3324,12 +2931,10 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       const body = { started_at: '2026-12-20T00:00:00Z', data: { rows: [{ id: 'a', pass: true }] } };
       const raw = putReceipt(tmp, 'cat-public', body);
       putReceipt(tmp, 'cat-public', { ...body, redacted: true }, 'receipt-public.json');
-      const hook = enqueuePostResultHook({ receiptPath: raw, category: 'cat-public', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp });
       expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
       expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
-      expect(readFileSync(hook.queue_file!, 'utf8').trim()).toBe('');
       const state = GBrainFeatureFindingCoordinator.loadFromFile(join(tmp, 'eval/reports/.feature-finding/state.json'));
-      expect([...state.claims.values()].map((c) => c.evidence_digest)).toEqual([hook.envelope!.evidence_digest]);
+      expect([...state.claims.values()].map((c) => c.evidence_digest)).toEqual([sha256File(raw)]);
       expect(state.quarantine).toEqual([]);
 
       // A public receipt with no raw sibling is still analyzed.
@@ -3394,191 +2999,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
     });
   });
 
-  test('26. reconcile leaves queue entries of other scopes queued and unclaimed', () => {
-    withTempRepo('ff-scope-', (tmp) => {
-      const body = { run_id: 'run-scope', data: { rows: [{ id: 'a', pass: true }] } };
-      const raw = putReceipt(tmp, 'cat-scope', body);
-      putReceipt(tmp, 'cat-scope', { ...body, redacted: true }, 'receipt-public.json');
-      const queueFile = enqueuePostResultHook({ receiptPath: raw, category: 'cat-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp }).queue_file!;
-      const queued = readFileSync(queueFile, 'utf8');
-      const stateFile = join(tmp, 'eval/reports/.feature-finding/state.json');
-      const claimScopes = () => [...GBrainFeatureFindingCoordinator.loadFromFile(stateFile).claims.values()].map((c) => c.scope);
-      const other = JSON.parse(queued);
-      other.envelope.scope = 'other-scope';
-      const theirs = JSON.stringify(other) + '\n';
-
-      writeFileSync(queueFile, theirs);
-      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(1);
-      expect(readFileSync(queueFile, 'utf8')).toBe(theirs);
-      expect(claimScopes()).toEqual([]);
-
-      // The same run queued for both scopes: nothing is claimed or drained until the other scope's entry is gone.
-      appendFileSync(queueFile, queued);
-      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(1);
-      expect(readFileSync(queueFile, 'utf8')).toBe(theirs + queued);
-      expect(claimScopes()).toEqual([]);
-      writeFileSync(queueFile, queued);
-      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
-      expect(claimScopes()).toEqual([DEFAULT_SCOPE]);
-    });
-  });
-
-  // A live process that keeps the queue lock (or its SQLite guard) until it is killed.
-  const holdQueueLock = async (tmp: string, queueFile: string, kind: 'lock' | 'guard') => {
-    const holder = join(tmp, `hold-${kind}.ts`);
-    const ready = join(tmp, `ready-${kind}`);
-    mkdirSync(join(queueFile, '..'), { recursive: true });
-    writeFileSync(holder, `
-      import { Database } from 'bun:sqlite';
-      import { writeFileSync } from 'node:fs';
-      import { withFileLock } from ${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))};
-      const [kind, lock, ready] = process.argv.slice(2);
-      const hold = () => { writeFileSync(ready!, 'held'); Bun.sleepSync(120_000); };
-      if (kind === 'lock') withFileLock(lock!, hold);
-      else { const db = new Database(lock + '.guard', { create: true }); db.exec('BEGIN EXCLUSIVE'); hold(); }
-    `);
-    const proc = Bun.spawn([process.execPath, holder, kind, `${queueFile}.lock`, ready]);
-    for (let i = 0; i < 1_000 && !existsSync(ready); i += 1) await Bun.sleep(10);
-    expect(existsSync(ready)).toBe(true);
-    return { release: async () => { proc.kill('SIGKILL'); await proc.exited; } };
-  };
-
-  test('27. a queue lock held by another live process is skipped at once by every hook site, and the entry queues once it is free', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'ff-busy-'));
-    try {
-      const receipt = putReceipt(tmp, 'cat-busy', { run_id: 'run-busy', data: { rows: [{ id: 'a', pass: true }] } });
-      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
-      const enqueue = (sourceHook: 'receipt' | 'all' | 'nightly' | 'weekly-line') =>
-        enqueuePostResultHook({ receiptPath: receipt, category: 'cat-busy', runStatus: 'completed', sourceHook, repoRoot: tmp });
-      for (const kind of ['lock', 'guard'] as const) {
-        const held = await holdQueueLock(tmp, queueFile, kind);
-        try {
-          for (const site of ['receipt', 'all', 'nightly', 'weekly-line'] as const) {
-            const started = performance.now();
-            expect(enqueue(site).reason).toBe('queue_busy_skipped');
-            expect(performance.now() - started).toBeLessThan(2_000);
-          }
-        } finally {
-          await held.release();
-        }
-        expect(existsSync(queueFile)).toBe(false);
-      }
-      expect(enqueue('all').reason).toBe('enqueued');
-
-      // While the hook holds the queue nobody else gets it, and release leaves nothing behind.
-      const lock = join(tmp, 'exclusive.lock');
-      expect(tryWithFileLock(lock, () => {
-        expect(() => withFileLock(lock, () => 'shared', 80)).toThrow(/state_lock_timeout/);
-        expect(tryWithFileLock(lock, () => 'shared')).toBeNull();
-        return 'ran';
-      })).toBe('ran');
-      expect(withFileLock(lock, () => 'free', 80)).toBe('free');
-      expect(existsSync(lock)).toBe(false);
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  }, 60_000);
-
-  test('28. receipt bytes, status and exit code match a disabled hook when the hook succeeds, throws or finds the queue locked', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'ff-parity-'));
-    try {
-      const runner = join(import.meta.dir, '../..');
-      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
-      const receipt = join(tmp, 'eval/reports/before-after/receipt.json');
-      const bin = join(tmp, 'bin');
-      const child = join(tmp, 'child.ts');
-      const timed = join(tmp, 'timed.ts');
-      mkdirSync(bin);
-      writeFileSync(join(tmp, 'not-a-dir'), '');
-      writeFileSync(join(bin, 'bun'), `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(child)} "$@"\n`);
-      chmodSync(join(bin, 'bun'), 0o755);
-      writeFileSync(child, `
-        const { BENCHMARK_VERSION, receiptPath, writeReceipt } = await import(${JSON.stringify(join(runner, 'receipt.ts'))});
-        const at = '2026-12-22T00:00:00Z';
-        writeReceipt(receiptPath('before-after'), {
-          schema_version: 2, benchmark_version: BENCHMARK_VERSION, category: 'before-after', run_status: 'completed', verdict: process.env.VERDICT,
-          n_total: 1, n_scored: 1, completion_rate: 1, errors: [], publishable: false, gbrain_version: '0.60.841.0', gbrain_pin: 'github:garrytan/gbrain#' + 'a'.repeat(40),
-          started_at: at, finished_at: at, data: { note: 'RAW-RECEIPT-MARKER', rows: [{ id: 'a', pass: true }] },
-          runtime_env: { cpu_count: 1, total_mem_mb: 512, free_mem_mb: 256, loadavg_1m: 0, platform: 'linux', arch: 'x64', utc_iso: at, resource_isolation: 'shared_host' },
-          execution: { source_tree: { sha256: null, files: 0, git_head: null, dirty: null }, product: { package: 'gbrain', declared_pin: null, declared_sha: null, version: null, package_sha256: null, loaded_git_head: null } },
-        });
-      `);
-      writeFileSync(timed, `
-        const { runCatSubprocess } = await import(${JSON.stringify(join(runner, 'all.ts'))});
-        const r = await runCatSubprocess({ id: '1', name: 'fixture', tier: 'H', gate: 'gate', script: 'eval/runner/before-after.ts', args: [], timeoutMs: 4_000 });
-        console.log(JSON.stringify({ status: r.status, source: r.statusSource, code: r.exitCode }));
-      `);
-      const run = async (args: string[], extra: Record<string, string>) => {
-        const env: Record<string, string | undefined> = { ...process.env, PATH: `${bin}:${process.env.PATH}`, ...extra };
-        for (const k of ['EVAL_FEATURE_FINDING_DISABLED', 'EVAL_FEATURE_FINDING_QUEUE_DIR', 'EVAL_FEATURE_FINDING_REPO_ROOT', 'BRAINBENCH_BOUND_S', 'BRAINBENCH_CONCURRENCY']) if (!(k in extra)) delete env[k];
-        const proc = Bun.spawn([process.execPath, ...args], { cwd: tmp, env, stdout: 'pipe', stderr: 'pipe' });
-        const stdout = await new Response(proc.stdout).text();
-        return { exit: await proc.exited, stdout: stdout.replace(/\(\d+s\)/g, '(Ns)'), receipt: readFileSync(receipt, 'utf8') };
-      };
-      const off = { EVAL_FEATURE_FINDING_DISABLED: '1' };
-      const throws = { EVAL_FEATURE_FINDING_QUEUE_DIR: join(tmp, 'not-a-dir/queue') };
-      const all = [join(runner, 'all.ts'), '--only', '1'];
-
-      for (const VERDICT of ['pass', 'fail']) {
-        const disabled = await run(all, { VERDICT, ...off });
-        expect(disabled.exit).toBe(VERDICT === 'pass' ? 0 : 1);
-        expect(existsSync(queueFile)).toBe(false);
-        expect(await run(all, { VERDICT, ...throws })).toEqual(disabled);
-        expect(await run(all, { VERDICT })).toEqual(disabled);
-
-        const queued = readFileSync(queueFile, 'utf8');
-        const entries = queued.trim().split('\n').map((l) => JSON.parse(l));
-        expect(entries.length).toBe(1);
-        expect(Object.keys(entries[0]).sort()).toEqual(['checkout', 'enqueued_at_utc', 'envelope', 'queued_by', 'study_rel_path']);
-        expect(validateContractRecord('TriggerEnvelope', entries[0].envelope).valid).toBe(true);
-        expect(queued).not.toContain('RAW-RECEIPT-MARKER');
-        rmSync(join(queueFile, '..'), { recursive: true });
-      }
-
-      // With the queue locked for the whole run, a category close to its time limit still passes.
-      const disabled = await run([timed], { VERDICT: 'pass', ...off });
-      expect(disabled.stdout).toContain('{"status":"pass","source":"receipt","code":0}');
-      for (const kind of ['lock', 'guard'] as const) {
-        const held = await holdQueueLock(tmp, queueFile, kind);
-        try {
-          expect(await run([timed], { VERDICT: 'pass' })).toEqual(disabled);
-        } finally {
-          await held.release();
-        }
-        expect(existsSync(queueFile)).toBe(false);
-      }
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  }, 120_000);
-
-  test('29. one failed enqueue in all.ts does not drop the runs after it', () => {
-    withTempRepo('ff-each-', (tmp) => {
-      const body = { run_id: 'run-each', data: { rows: [{ id: 'a', pass: true }] } };
-      const unreadable = join(tmp, 'eval/reports/cat-broken/receipt.json');
-      mkdirSync(unreadable, { recursive: true });
-      const run = (id: string, receiptFile: string): CategoryRun => ({
-        id, name: id, tier: 'offline', script: `${id}.ts`, status: 'pass', statusSource: 'receipt', output: '', exitCode: 0, elapsedMs: 1, receiptFile, receiptValid: true, receiptCategory: id,
-      });
-      const prev = process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
-      try {
-        process.env.EVAL_FEATURE_FINDING_REPO_ROOT = tmp;
-        expect(() => enqueuePostResultHook({ receiptPath: unreadable, category: 'cat-broken', runStatus: 'completed', sourceHook: 'all' })).toThrow();
-        enqueueRunResults([run('cat-broken', unreadable), run('cat-after', putReceipt(tmp, 'cat-after', body))]);
-      } finally {
-        if (prev === undefined) delete process.env.EVAL_FEATURE_FINDING_REPO_ROOT;
-        else process.env.EVAL_FEATURE_FINDING_REPO_ROOT = prev;
-      }
-      const queued = readFileSync(join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl'), 'utf8').trim().split('\n');
-      expect(queued.map((l) => JSON.parse(l).study_rel_path)).toEqual(['eval/reports/cat-after/receipt.json']);
-    });
-  });
-
-  const queueRun = (tmp: string, category: string, extra: Partial<PostResultHookInput> = {}) =>
-    enqueuePostResultHook({
-      receiptPath: putReceipt(tmp, category, { run_id: `run-${category}`, data: { rows: [{ id: 'a', pass: true }] } }),
-      category, runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp, ...extra,
-    });
   /** Runs the command line and returns its exit code with the text it printed. */
   const cli = (...argv: string[]) => {
     const printed: string[] = [];
@@ -3590,145 +3010,7 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       Object.assign(console, { log, error });
     }
   };
-  const reconcile = (tmp: string, ...argv: string[]) => {
-    const { exit, text } = cli('nightly-reconcile', '--repo-root', tmp, ...argv);
-    return { exit, out: JSON.parse(text) };
-  };
-
-  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, and all of them reconcile once a person has deleted the damage', async () => {
-    const tmp = mkdtempSync(join(tmpdir(), 'ff-cutoff-'));
-    try {
-      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
-      // The kernel stops a write at the file-size limit, which bash sets in 1024-byte steps. Queue whole entries until one step lands mid-entry.
-      const room = () => 1024 - (statSync(queueFile).size % 1024);
-      const before: string[] = [];
-      do before.push(`before-${before.length}`); while (queueRun(tmp, before.at(-1)!) && (room() < 100 || room() > 500));
-      const whole = readFileSync(queueFile, 'utf8');
-
-      const cut = putReceipt(tmp, 'cut', { run_id: 'run-cut', data: { rows: [{ id: 'a', pass: true }] } });
-      const worker = join(tmp, 'worker.ts');
-      writeFileSync(worker, `
-        import { mock } from 'bun:test';
-        import * as realFs from 'node:fs';
-        const fs = { ...realFs };
-        const dieMidWrite = (write: (...a: any[]) => unknown) => (...a: any[]) => {
-          try { return write(...a); } catch (err) {
-            if ((err as { code?: string }).code === 'EFBIG') process.kill(process.pid, 'SIGKILL');
-            throw err;
-          }
-        };
-        const patched = { ...fs, appendFileSync: dieMidWrite(fs.appendFileSync), writeFileSync: dieMidWrite(fs.writeFileSync), writeSync: dieMidWrite(fs.writeSync) };
-        mock.module('fs', () => patched);
-        mock.module('node:fs', () => patched);
-        const { enqueuePostResultHook } = await import(${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))});
-        enqueuePostResultHook({ receiptPath: ${JSON.stringify(cut)}, category: 'cut', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} });
-      `);
-      const limit = (whole.length + room()) / 1024;
-      const killed = Bun.spawn(['bash', '-c', `ulimit -f ${limit}; exec "$0" "$1"`, process.execPath, worker], { cwd: tmp, stdout: 'ignore', stderr: 'ignore' });
-      await killed.exited;
-      expect(killed.signalCode).not.toBeNull();
-      const partial = readFileSync(queueFile, 'utf8').slice(whole.length);
-      expect(readFileSync(queueFile, 'utf8').startsWith(whole)).toBe(true);
-      expect(partial.length).toBe(limit * 1024 - whole.length);
-      expect(() => JSON.parse(partial)).toThrow();
-
-      // Delete the cut-off run's receipt so only the queue can account for it.
-      rmSync(cut);
-      expect(queueRun(tmp, 'next').reason).toBe('enqueued');
-      expect(JSON.parse(readFileSync(queueFile, 'utf8').trim().split('\n').at(-1)!).envelope.run_id).toBe('run-next');
-
-      const damaged = readFileSync(queueFile, 'utf8');
-      for (let i = 0; i < 2; i += 1) {
-        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({
-          exit: 1, out: { stopped: true, failed: 1, newly_reconciled: 0, queue_drained: 0, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] },
-        });
-        expect(readFileSync(queueFile, 'utf8')).toBe(damaged);
-      }
-      writeFileSync(queueFile, damaged.replace(`${partial}\n`, ''));
-      const run = reconcile(tmp, '--reports-dir', 'no-scan');
-      expect(run).toMatchObject({ exit: 0, out: { stopped: false, failed: 0, queue_drained: before.length + 1 } });
-      const claimed = [...GBrainFeatureFindingCoordinator.loadFromFile(join(queueFile, '../state.json')).claims.values()].map((c) => c.run_id);
-      expect(claimed.sort()).toEqual([...before, 'next'].map((c) => `run-${c}`).sort());
-      expect(readFileSync(queueFile, 'utf8')).toBe('');
-    } finally {
-      rmSync(tmp, { recursive: true, force: true });
-    }
-  }, 30_000);
-
-  test('31. a queue path that is a link, a pipe or a directory is refused at once and its target left alone', () => {
-    const prepare: Record<string, (path: string, victim: string) => void> = {
-      symlink: (path, victim) => symlinkSync(victim, path),
-      'hard link': (path, victim) => linkSync(victim, path),
-      pipe: (path) => void execFileSync('mkfifo', [path]),
-      directory: (path) => mkdirSync(path),
-    };
-    for (const [kind, make] of Object.entries(prepare)) {
-      for (const suffix of ['', '.lock', '.lock.guard']) {
-        withTempRepo('ff-queue-path-', (tmp) => {
-          const victim = putReceipt(tmp, 'victim', { run_id: 'run-victim', data: { rows: [{ id: 'a', pass: true }] } });
-          const bytes = readFileSync(victim, 'utf8');
-          const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
-          mkdirSync(join(queueFile, '..'), { recursive: true });
-          make(`${queueFile}${suffix}`, victim);
-          // A child with a time limit, because opening a pipe can block forever.
-          const hook = Bun.spawnSync([process.execPath, '-e', `
-            const { enqueuePostResultHook } = await import(${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))});
-            console.log(enqueuePostResultHook({ receiptPath: ${JSON.stringify(victim)}, category: 'victim', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} }).reason);
-          `], { timeout: 5_000 });
-          expect([kind, suffix, hook.stdout.toString().trim()]).toEqual([kind, suffix, 'queue_path_not_a_regular_file']);
-          expect(cli('nightly-reconcile', '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('queue_path_not_a_regular_file') });
-          expect(readFileSync(victim, 'utf8')).toBe(bytes);
-        });
-      }
-    }
-    // A linked damaged-line file is refused before the queue drains.
-    withTempRepo('ff-damaged-path-', (tmp) => {
-      const queueFile = queueRun(tmp, 'waiting').queue_file!;
-      const queued = readFileSync(queueFile, 'utf8');
-      symlinkSync(join(tmp, 'elsewhere'), join(queueFile, '../damaged-queue.jsonl'));
-      expect(cli('nightly-reconcile', '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringMatching(/queue_path_not_a_regular_file:\S*damaged-queue\.jsonl/) });
-      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
-      expect(existsSync(join(queueFile, '../state.json'))).toBe(false);
-    });
-  }, 60_000);
-
-  test('35. a receipt or state file passed as --queue-file is refused and keeps its bytes', () => {
-    withTempRepo('ff-queue-flag-', (tmp) => {
-      const receipt = putReceipt(tmp, 'cat-flag', { run_id: 'run-flag', data: { rows: [{ id: 'a', pass: true }, { id: 'a', pass: true }] } });
-      expect(cliMain(['analyze', '--study', receipt, '--repo-root', tmp])).toBe(0);
-      for (const path of [receipt, join(tmp, 'eval/reports/.feature-finding/state.json')]) {
-        const before = readFileSync(path, 'utf8');
-        expect(cli('nightly-reconcile', '--repo-root', tmp, '--reports-dir', 'no-scan', '--queue-file', path)).toMatchObject({ exit: 1, text: expect.stringContaining('not_a_pending_queue') });
-        expect(readFileSync(path, 'utf8')).toBe(before);
-        expect(existsSync(join(path, '../damaged-queue.jsonl'))).toBe(false);
-      }
-    });
-  });
-
-  test('36. a queue write cut off while reconcile runs stays in the queue and is reported by every later run', () => {
-    withTempRepo('ff-late-cutoff-', (tmp) => {
-      const queueFile = queueRun(tmp, 'early').queue_file!;
-      const cut = '{"study_rel_path":"eval/repo';
-      const withStateLock = GBrainFeatureFindingCoordinator.withStateLock;
-      const spy = spyOn(GBrainFeatureFindingCoordinator, 'withStateLock').mockImplementation(((...args: Parameters<typeof withStateLock>) => {
-        const out = withStateLock.apply(GBrainFeatureFindingCoordinator, args);
-        appendFileSync(queueFile, cut);
-        return out;
-      }) as typeof withStateLock);
-      try {
-        const run = reconcile(tmp, '--reports-dir', 'no-scan');
-        expect(run).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-      } finally {
-        spy.mockRestore();
-      }
-      for (let i = 0; i < 2; i += 1) {
-        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { stopped: true, failed: 1, results: [{ path: queueFile, status: 'error:corrupt_queue_entry' }] } });
-        expect(readFileSync(queueFile, 'utf8').trim()).toBe(cut);
-      }
-    });
-  });
-
-  test('38. a state file named like the queue is refused before anything is written', () => {
+  test('38. a state file named like an earlier version\'s queue is refused before anything is written', () => {
     withTempRepo('ff-state-alias-', (tmp) => {
       const receipt = putReceipt(tmp, 'cat-alias', { run_id: 'run-alias', data: { rows: [{ id: 'a', pass: true }] } });
       for (const name of ['pending-queue.jsonl', 'damaged-queue.jsonl']) {
@@ -3738,84 +3020,6 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       }
       expect(existsSync(join(tmp, 'trial'))).toBe(false);
     });
-  });
-
-  test('39. two checkouts sharing a queue folder each reconcile only their own entries', () => {
-    withTempRepo('ff-shared-a-', (a) => withTempRepo('ff-shared-b-', (b) => {
-      const shared = join(a, 'shared');
-      const enqueue = (root: string, run: string) => enqueuePostResultHook({
-        receiptPath: putReceipt(root, 'cat', { run_id: run, data: { rows: [{ id: 'a', pass: true }] } }),
-        category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: root, queueDir: shared,
-      }).queue_file!;
-      const queueFile = enqueue(a, 'run-a');
-      enqueue(b, 'run-b');
-      const runs = () => readFileSync(queueFile, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).envelope.run_id);
-      const first = reconcile(a, '--reports-dir', 'no-scan', '--queue-file', queueFile);
-      expect(first).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
-      expect(first.out.results.map((r: { status: string }) => r.status).sort()).toEqual(['committed_true_zero', 'skipped:queued_by_another_checkout']);
-      expect(runs()).toEqual(['run-b']);
-      expect(reconcile(b, '--reports-dir', 'no-scan', '--queue-file', queueFile)).toMatchObject({ exit: 0, out: { newly_reconciled: 1 } });
-      expect(runs()).toEqual([]);
-    }));
-  });
-
-  test('37. in a shared queue folder a checkout never drops or hides another checkout\'s work', () => {
-    withTempRepo('ff-shared-a-', (a) => withTempRepo('ff-shared-b-', (b) => {
-      const shared = join(b, 'shared');
-      const queueFile = join(shared, 'pending-queue.jsonl');
-      const receiptOf = (root: string, run: string) => putReceipt(root, 'cat', { run_id: run, data: { rows: [{ id: 'a', pass: true }] } });
-      const enqueue = (root: string) => enqueuePostResultHook({
-        receiptPath: join(root, 'eval/reports/cat/receipt.json'), category: 'cat', runStatus: 'completed', sourceHook: 'receipt', repoRoot: root, queueDir: shared,
-      }).reason;
-      const sweepA = () => reconcile(a, '--queue-file', queueFile);
-
-      // Both hold the same receipt at the same path: each queues it, and A's scan of its own copy drains only A's entry.
-      receiptOf(a, 'run-same');
-      receiptOf(b, 'run-same');
-      expect([enqueue(b), enqueue(a), enqueue(a)]).toEqual(['enqueued', 'enqueued', 'already_queued_duplicate']);
-      const [fromB] = readFileSync(queueFile, 'utf8').split('\n');
-      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${fromB}\n`);
-
-      // An entry queued before checkouts were recorded could be anyone's, so it stays.
-      const { checkout: _checkout, ...legacy } = JSON.parse(fromB!);
-      legacy.envelope.run_id = 'run-legacy';
-      writeFileSync(queueFile, `${JSON.stringify(legacy)}\n`);
-      expect(sweepA()).toMatchObject({ exit: 0, out: { queue_drained: 0 } });
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(legacy)}\n`);
-
-      // B's entry for another scope stops A, which handles its own receipt at the same path once that entry is gone.
-      const otherScope = JSON.parse(fromB!);
-      otherScope.envelope.scope = 'other-scope';
-      writeFileSync(queueFile, `${JSON.stringify(otherScope)}\n`);
-      receiptOf(a, 'run-new');
-      expect(enqueue(a)).toBe('enqueued');
-      const [, fromA] = readFileSync(queueFile, 'utf8').split('\n');
-      expect(sweepA()).toMatchObject({ exit: 1, out: { stopped: true, newly_reconciled: 0, queue_drained: 0 } });
-      expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(otherScope)}\n${fromA}\n`);
-      writeFileSync(queueFile, `${fromA}\n`);
-      expect(sweepA()).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-    }));
-  });
-
-  test('40. a queue file that reconcile is replacing at that moment is not mistaken for an unsafe path', async () => {
-    const { isPlainFileOrMissing } = await import('../../receipt.ts');
-    const dir = mkdtempSync(join(tmpdir(), 'ff-replace-'));
-    const file = join(dir, 'pending-queue.jsonl');
-    writeFileSync(file, '');
-    const replacer = Bun.spawn([process.execPath, '-e',
-      `const fs = require('fs'); for (;;) { fs.writeFileSync(${JSON.stringify(`${file}.tmp`)}, ''); fs.renameSync(${JSON.stringify(`${file}.tmp`)}, ${JSON.stringify(file)}); }`]);
-    try {
-      const { ino } = statSync(file);
-      while (statSync(file).ino === ino) await Bun.sleep(5);
-      let refused = 0;
-      for (const end = Date.now() + 500; Date.now() < end; ) if (!isPlainFileOrMissing(file)) refused += 1;
-      expect(refused).toBe(0);
-    } finally {
-      replacer.kill();
-      await replacer.exited;
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test('32. inventory prints and never writes a file', () => {
@@ -3829,46 +3033,4 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(JSON.parse(printed.text).suite).toBe(GBRAIN_EVALS_SUITE);
     });
   });
-
-  test('33. the duplicate check includes scope, and the command line reads the queue folder the hook writes', () => {
-    withTempRepo('ff-queue-dir-', (tmp) => {
-      const prev = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
-      try {
-        process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = 'shared-queue';
-        const queueFile = join(tmp, 'shared-queue/pending-queue.jsonl');
-        expect(queueRun(tmp, 'cat-dir')).toMatchObject({ reason: 'enqueued', queue_file: queueFile });
-        const entry = JSON.parse(readFileSync(queueFile, 'utf8'));
-        entry.envelope.scope = 'other-scope';
-        writeFileSync(queueFile, `${JSON.stringify(entry)}\n`);
-        expect(queueRun(tmp, 'cat-dir').reason).toBe('enqueued');
-        expect(queueRun(tmp, 'cat-dir').reason).toBe('already_queued_duplicate');
-
-        const both = readFileSync(queueFile, 'utf8');
-        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 1, out: { stopped: true, newly_reconciled: 0, queue_drained: 0 } });
-        expect(readFileSync(queueFile, 'utf8')).toBe(both);
-        writeFileSync(queueFile, both.replace(`${JSON.stringify(entry)}\n`, ''));
-        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
-        expect(readFileSync(queueFile, 'utf8')).toBe('');
-
-        // A trial state file never drains the hook's queue.
-        expect(queueRun(tmp, 'cat-trial').reason).toBe('enqueued');
-        const before = readFileSync(queueFile, 'utf8');
-        expect(reconcile(tmp, '--reports-dir', 'no-scan', '--state-file', join(tmp, 'trial/state.json'))).toMatchObject({ exit: 0, out: { newly_reconciled: 0 } });
-        expect(readFileSync(queueFile, 'utf8')).toBe(before);
-      } finally {
-        process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = prev;
-      }
-    });
-  });
-
-  test('34. tests leave a queue folder configured in the shell untouched', () => {
-    withTempRepo('ff-shell-queue-', (tmp) => {
-      const queueDir = join(tmp, 'operator-queue');
-      const run = Bun.spawnSync([process.execPath, 'test', import.meta.path, '-t', '26. reconcile leaves queue entries'], {
-        cwd: join(import.meta.dir, '../../../..'), env: { ...process.env, EVAL_FEATURE_FINDING_QUEUE_DIR: queueDir },
-      });
-      expect(existsSync(queueDir)).toBe(false);
-      expect(run.exitCode).toBe(0);
-    });
-  }, 30_000);
 });

@@ -83,6 +83,8 @@ export interface CoordinatorSnapshot {
   consumer_applied_version: Array<[string, number]>;
   consumer_state: Array<[string, { version: number; kind: string; finding_id: string }]>;
   latest_revision_by_run: Array<[string, { revision: string; seq: number; claim_key: string; enqueued_at_utc?: string }]>;
+  /** The note about a queue file from an earlier version was given. */
+  old_queue_reported?: true;
 }
 
 export interface WeeklySynthesisRow {
@@ -188,6 +190,7 @@ export class GBrainFeatureFindingCoordinator {
   public consumerState = new Map<string, { version: number; kind: string; finding_id: string }>();
   public latestRevisionByRun = new Map<string, { revision: string; seq: number; claim_key: string; enqueued_at_utc?: string }>();
   public revokedAudiences = new Set<string>();
+  public oldQueueReported = false;
 
   private outboxSeq = 0;
   private leaseSeq = 0;
@@ -1265,6 +1268,7 @@ export class GBrainFeatureFindingCoordinator {
       consumer_applied_version: [...this.consumerAppliedVersion.entries()],
       consumer_state: [...this.consumerState.entries()],
       latest_revision_by_run: [...this.latestRevisionByRun.entries()],
+      ...(this.oldQueueReported ? { old_queue_reported: true as const } : {}),
     };
   }
 
@@ -1319,6 +1323,7 @@ export class GBrainFeatureFindingCoordinator {
     coord.consumerAppliedVersion = new Map(snap.consumer_applied_version ?? []);
     coord.consumerState = new Map(snap.consumer_state ?? []);
     coord.latestRevisionByRun = new Map(snap.latest_revision_by_run ?? []);
+    coord.oldQueueReported = snap.old_queue_reported ?? false;
     coord.forgetReaders();
     return coord;
   }

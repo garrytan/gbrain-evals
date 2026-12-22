@@ -46,7 +46,6 @@ import { Database } from 'bun:sqlite';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
-  appendFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -659,18 +658,6 @@ export function writeReceipt(path: string, input: Receipt, options?: WriteReceip
   const tmp = `${path}.tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(receipt, null, 2) + '\n');
   renameSync(tmp, path);
-  try {
-    enqueuePostResultHook({
-      receiptPath: path,
-      category: receipt.category,
-      runStatus: receipt.run_status,
-      verdict: receipt.verdict,
-      sourceHook: 'receipt',
-      isDiscoveryOutput: false,
-    });
-  } catch {
-    // Discovery hook runs strictly outside scoring and never disrupts receipt persistence.
-  }
 }
 
 /** Read + validate. Throws with the violation list on an invalid receipt. */
@@ -681,51 +668,7 @@ export function loadReceipt(path: string): Receipt {
   return parsed as Receipt;
 }
 
-// ─── Post-result feature-finding hook (zero extra module imports; outside scoring) ───
-
-export interface PostResultHookInput {
-  receiptPath: string;
-  category: string;
-  runStatus: string;
-  verdict?: string;
-  sourceHook: 'receipt' | 'all' | 'nightly' | 'weekly-line';
-  isDiscoveryOutput?: boolean;
-  repoRoot?: string;
-  queueDir?: string;
-  nowUtc?: string;
-}
-
-export interface PendingQueueEnvelope {
-  contract_version: '1.0.0';
-  suite: 'gbrain-evals';
-  scope: string;
-  run_id: string;
-  authoritative_revision: string;
-  trigger_kind: 'durable_completion' | 'early_stop';
-  manifest_digest: string;
-  evidence_digest: string;
-  verdict_digest: string;
-  producer_id: string;
-  enqueued_at_utc: string;
-  retention_expires_at_utc: string;
-  is_discovery_output: false;
-}
-
-export interface PendingQueueEntry {
-  envelope: PendingQueueEnvelope;
-  study_rel_path: string;
-  /** checkoutId of the checkout study_rel_path is relative to; absent on entries queued before it was recorded. */
-  checkout?: string;
-  queued_by: string;
-  enqueued_at_utc: string;
-}
-
-export interface PostResultHookOutcome {
-  enqueued: boolean;
-  reason: string;
-  queue_file?: string;
-  envelope?: PendingQueueEnvelope;
-}
+// ─── Finished results, as feature finding reads them ───
 
 export interface DerivedArtifactIdentity {
   run_id: string;
@@ -754,7 +697,7 @@ export function safeRevision(raw: string): string {
 /**
  * Returns false for in-progress or mid-run crashed `nightly-night/1` manifests
  * (missing `finished_at`, missing explicit `exit`, or still carrying `pending` suites)
- * so discovery and post-result hooks never claim mid-run `attempt-N` artifacts and
+ * so discovery never claims mid-run `attempt-N` artifacts and
  * permanently quarantine the completed nightly run.
  */
 export function isTerminalNightlyManifest(json: Record<string, unknown>): boolean {
@@ -838,8 +781,7 @@ function heldByEarlierVersion(lockPath: string): boolean {
 
 /**
  * Runs fn while holding an exclusive lock that the kernel releases when its holder exits, however long fn takes.
- * A checkout on an earlier version may share the queue: it waits for this lock, and its own lock file is respected here
- * until its process ends.
+ * A process of an earlier version waits for this lock, and its own lock file is respected here until it ends.
  */
 function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   mkdirSync(dirname(lockPath), { recursive: true });
@@ -866,7 +808,7 @@ function withLockGuard<T>(lockPath: string, waitMs: number, fn: () => T): T {
   }
 }
 
-/** Waits up to timeoutMs for the lock shared by queue appends, queue drains and state saves, then runs fn. */
+/** Waits up to timeoutMs for the lock, then runs fn. */
 export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
   const deadline = Date.now() + timeoutMs;
   while (true) {
@@ -880,20 +822,6 @@ export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000
       if (acquired || !(err instanceof LockBusyError) || Date.now() >= deadline) throw err;
     }
     Bun.sleepSync(15);
-  }
-}
-
-/** Runs fn only if the lock is free right now, else returns null. */
-export function tryWithFileLock<T>(lockPath: string, fn: () => T): T | null {
-  let acquired = false;
-  try {
-    return withLockGuard(lockPath, 0, () => {
-      acquired = true;
-      return fn();
-    });
-  } catch (err) {
-    if (!acquired && err instanceof LockBusyError) return null;
-    throw err;
   }
 }
 
@@ -922,9 +850,8 @@ export interface TerminalArtifact extends DerivedArtifactIdentity {
 }
 
 /**
- * Reads a finished result and its row files once. The hook and reconcile both use this, so equal digests mean the
- * bytes being analyzed are the bytes that were queued. Outcomes kept only as outcomes.jsonl.gz digest the same as before
- * they were compressed.
+ * Reads a finished result and its row files once. Outcomes kept only as outcomes.jsonl.gz digest the same as before they
+ * were compressed.
  */
 export function readTerminalArtifact(realPath: string, realRoot: string): TerminalArtifact {
   if (!statSync(realPath).isFile()) throw new Error(`not_a_regular_file:${realPath}`);
@@ -963,27 +890,7 @@ export function readTerminalArtifact(realPath: string, realRoot: string): Termin
   return { ...identity, json, bytes, digest: sha256(raw), evidence_digest: sha256(evidence), rows };
 }
 
-export const PENDING_QUEUE_NAME = 'pending-queue.jsonl';
-
-/** The queue every hook writes and every command reads: EVAL_FEATURE_FINDING_QUEUE_DIR when set, else under eval/reports. */
-export function pendingQueueFile(repoRoot: string, queueDir = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR): string {
-  return resolve(repoRoot, queueDir || 'eval/reports/.feature-finding', PENDING_QUEUE_NAME);
-}
-
-/** The entry on a queue line, or null for a damaged line: one cut off when its writer was killed, or without its full identity. */
-export function parseQueueLine(line: string): PendingQueueEntry | null {
-  try {
-    const entry = JSON.parse(line) as Partial<PendingQueueEntry> | null;
-    const { scope, suite, run_id, authoritative_revision, manifest_digest, evidence_digest, verdict_digest } = entry?.envelope ?? {};
-    const identity = [entry?.study_rel_path, scope, suite, run_id, authoritative_revision, manifest_digest, evidence_digest, verdict_digest];
-    const whole = identity.every((v) => typeof v === 'string' && v.length > 0);
-    return whole ? (entry as PendingQueueEntry) : null;
-  } catch {
-    return null;
-  }
-}
-
-/** Tells checkouts that share one queue folder apart without writing a machine path into the queue. */
+/** Tells folders apart without writing a machine path into the state. */
 export function checkoutId(repoRoot: string): string {
   return createHash('sha256').update(realpathSync(repoRoot)).digest('hex').slice(0, 16);
 }
@@ -993,132 +900,6 @@ export function isPlainFileOrMissing(path: string): boolean {
   const st = lstatSync(path, { throwIfNoEntry: false });
   // A count of 0 is a plain file that another process replaced or removed during this call.
   return st === undefined || (st.isFile() && st.nlink <= 1);
-}
-
-/** The first of the queue file and its two lock files that is not a plain file. */
-export function unsafeQueuePath(queueFile: string): string | undefined {
-  return [queueFile, `${queueFile}.lock`, `${queueFile}.lock.guard`].find((path) => !isPlainFileOrMissing(path));
-}
-
-export function enqueuePostResultHook(input: PostResultHookInput): PostResultHookOutcome {
-  if (input.isDiscoveryOutput === true) {
-    return { enqueued: false, reason: 'recursive_discovery_output_forbidden' };
-  }
-  if (process.env.EVAL_FEATURE_FINDING_DISABLED === '1') {
-    return { enqueued: false, reason: 'disabled_by_env_flag' };
-  }
-  const rawRepoRoot = input.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
-  const repoRoot = resolve(rawRepoRoot);
-  const sysTmp = resolve(tmpdir());
-  const realSysTmp = existsSync(sysTmp) ? realpathSync(sysTmp) : sysTmp;
-  if (repoRoot === '/' || repoRoot === sysTmp || (existsSync(repoRoot) && realpathSync(repoRoot) === realSysTmp)) {
-    return { enqueued: false, reason: 'unsafe_containment_root_rejected' };
-  }
-  const absReceipt = resolve(repoRoot, input.receiptPath);
-  const relReceipt = relative(repoRoot, absReceipt);
-  const insideRepo =
-    relReceipt.length > 0 &&
-    !isAbsolute(relReceipt) &&
-    relReceipt !== '..' &&
-    !relReceipt.startsWith('../') &&
-    !relReceipt.startsWith('..\\');
-
-  if (!insideRepo) {
-    return { enqueued: false, reason: 'external_study_path_outside_repo_skipped' };
-  }
-
-  const explicitQueueDir = input.queueDir || process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
-  const inEvalReports = relReceipt.startsWith('eval/reports/');
-  const inBenchmarks = relReceipt.startsWith('docs/benchmarks/');
-  const underTmp = absReceipt === sysTmp || absReceipt.startsWith(`${sysTmp}/`);
-  const inRepoRunnerOut =
-    (input.sourceHook === 'nightly' || input.sourceHook === 'weekly-line') && !underTmp;
-
-  if (!explicitQueueDir && !inEvalReports && !inBenchmarks && !inRepoRunnerOut) {
-    return { enqueued: false, reason: 'non_report_scratch_path_skipped' };
-  }
-  if (!existsSync(absReceipt)) {
-    return { enqueued: false, reason: 'receipt_not_found' };
-  }
-
-  const realRoot = realpathSync(repoRoot);
-  // The files beside a link can restrict who may read the result, and they would be lost.
-  if (lstatSync(absReceipt).isSymbolicLink()) return { enqueued: false, reason: 'link_not_followed' };
-  const realReceipt = isRealPathWithinRoot(absReceipt, realRoot);
-  if (!realReceipt) {
-    return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
-  }
-
-  let artifact: TerminalArtifact;
-  try {
-    artifact = readTerminalArtifact(realReceipt, realRoot);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : '';
-    if (err instanceof SyntaxError || message === 'invalid_json_artifact') return { enqueued: false, reason: 'invalid_json_artifact' };
-    if (message === 'non_terminal_nightly_manifest' || message === 'fake_night') return { enqueued: false, reason: message };
-    if (message.startsWith('unsafe_study_symlink_outside_repo:')) return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
-    throw err;
-  }
-  const nowUtc = input.nowUtc ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
-  const retentionUtc = new Date(Date.parse(nowUtc) + 7 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
-
-  const envelope: PendingQueueEnvelope = {
-    contract_version: '1.0.0',
-    suite: 'gbrain-evals',
-    scope: 'gbrain-evals-internal',
-    run_id: artifact.run_id,
-    authoritative_revision: artifact.authoritative_revision,
-    trigger_kind: artifact.trigger_kind,
-    // Equal on purpose: a nightly's night.json, like any receipt, is both the manifest and the verdict. evidence_digest also
-    // covers its row files.
-    manifest_digest: artifact.digest,
-    evidence_digest: artifact.evidence_digest,
-    verdict_digest: artifact.digest,
-    producer_id: `gbrain-evals-${input.sourceHook}`,
-    enqueued_at_utc: nowUtc,
-    retention_expires_at_utc: retentionUtc,
-    is_discovery_output: false,
-  };
-
-  const queueFile = pendingQueueFile(repoRoot, explicitQueueDir);
-  mkdirSync(dirname(queueFile), { recursive: true });
-  const studyRef = relative(realRoot, realReceipt);
-  const checkout = checkoutId(realRoot);
-  if (unsafeQueuePath(queueFile)) {
-    return { enqueued: false, reason: 'queue_path_not_a_regular_file', envelope };
-  }
-
-  // Runs inside timed eval processes, so a busy queue skips this entry instead of waiting for it.
-  const outcome = tryWithFileLock<PostResultHookOutcome>(`${queueFile}.lock`, () => {
-    // Deduplicate identical (checkout, scope, suite, study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
-    const queued = existsSync(queueFile) ? readFileSync(queueFile, 'utf8') : '';
-    // A damaged line is no duplicate. It stays queued until a person has looked at it.
-    for (const prev of queued.split('\n').filter(Boolean).map(parseQueueLine)) {
-      if (
-        prev?.study_rel_path === studyRef &&
-        prev.checkout === checkout &&
-        prev.envelope.scope === envelope.scope &&
-        prev.envelope.suite === envelope.suite &&
-        prev.envelope.evidence_digest === envelope.evidence_digest &&
-        prev.envelope.run_id === envelope.run_id
-      ) {
-        return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
-      }
-    }
-
-    const entry: PendingQueueEntry = {
-      envelope,
-      study_rel_path: studyRef,
-      checkout,
-      queued_by: input.sourceHook,
-      enqueued_at_utc: nowUtc,
-    };
-    // A write cut off by a crash or a full disk leaves a line with no newline. Ending it first keeps this entry whole.
-    const cutOff = queued.length > 0 && !queued.endsWith('\n');
-    appendFileSync(queueFile, (cutOff ? '\n' : '') + JSON.stringify(entry) + '\n');
-    return { enqueued: true, reason: 'enqueued', queue_file: queueFile, envelope };
-  });
-  return outcome ?? { enqueued: false, reason: 'queue_busy_skipped', queue_file: queueFile, envelope };
 }
 
 if (import.meta.main) {
