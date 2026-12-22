@@ -205,7 +205,7 @@ bun eval/runner/feature-finding/cli.ts weekly-synthesis
 
 ### State files, trials and copied queues
 
-`analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. A second run that starts while one is still going gives up with `state_lock_timeout` and changes nothing, however long the first one takes. A killed run frees the lock at once.
+`analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. A second run that starts while one is still going waits up to 5 seconds, then gives up with `state_lock_timeout` and changes nothing, however long the first one takes. A killed run frees the lock at once.
 
 For a trial, pass `--state-file <file>.json` in a folder of its own: `nightly-reconcile` then reads a queue in that folder and leaves the hook's queue alone, unless you also pass `--queue-file`. A state file must end in `.json`, and a queue file is always named `pending-queue.jsonl`.
 
