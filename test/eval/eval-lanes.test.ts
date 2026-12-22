@@ -69,22 +69,27 @@ describe('eval/lanes/registry.json committed contract', () => {
     expect(md).toContain('beam-10m-agent');
   });
 
-  test('validator fails closed on saturated capability suite, under-bar regression suite, bad refs, and R79 spend keys', () => {
+  test('validator fails closed on bad refs, wrong rates and R79 spend keys, and reports a suite in the wrong list', () => {
     const base = loadLaneRegistry(DEFAULT_LANES_REGISTRY_PATH);
 
-    // Saturated capability suite (>=95%) must graduate
+    // Saturated capability suite (>=95%) must graduate: a warning, and an error once suite-lists is set to block
     const saturatedCap: LaneRegistry = structuredClone(base);
     saturatedCap.suites.find(s => s.id === 'beam-10m-agent')!.baseline.rate = 0.95;
     const satRes = validateLaneRegistry(saturatedCap);
-    expect(satRes.valid).toBe(false);
-    expect(satRes.errors.some(e => e.includes('must graduate'))).toBe(true);
+    expect(satRes.valid).toBe(true);
+    expect(satRes.filing.some(e => e.includes('must graduate'))).toBe(true);
+    const satBlocked = validateLaneRegistry(saturatedCap, { warnOnlySettings: 'no-such-settings.json' });
+    expect(satBlocked.valid).toBe(false);
+    expect(satBlocked.filing).toEqual([]);
+    expect(satBlocked.errors.some(e => e.includes('must graduate'))).toBe(true);
 
-    // Regression suite below graduation threshold fails
+    // Regression suite below graduation threshold: the same
     const lowReg: LaneRegistry = structuredClone(base);
-    lowReg.suites.find(s => s.id === 'b1-standing-question-refresh')!.baseline.rate = 0.91;
+    Object.assign(lowReg.suites.find(s => s.id === 'b1-standing-question-refresh')!.baseline, { rate: 0.91, numerator: 91, denominator: 100 });
     const lowRes = validateLaneRegistry(lowReg);
-    expect(lowRes.valid).toBe(false);
-    expect(lowRes.errors.some(e => e.includes('below graduation_threshold'))).toBe(true);
+    expect(lowRes.valid).toBe(true);
+    expect(lowRes.filing.some(e => e.includes('below graduation_threshold'))).toBe(true);
+    expect(validateLaneRegistry(lowReg, { warnOnlySettings: 'no-such-settings.json' }).valid).toBe(false);
 
     // Missing evidence_doc fails
     const missingDoc: LaneRegistry = structuredClone(base);

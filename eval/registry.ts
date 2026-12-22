@@ -1854,9 +1854,10 @@ export function registryEntry(idOrAlias: string): CategoryEntry | undefined {
 
 /**
  * Every other file directly under eval/runner/ (tests excepted), with its
- * role. A file is either a registry entry's script or listed here;
- * test/eval/registry.test.ts fails on anything else, so a new runner cannot
- * land without a registry row or an explicit helper classification.
+ * role. A file is either a registry entry's script or listed here.
+ * test/eval/registry.test.ts fails on any other file that can be run, so a new
+ * runner cannot land without a registry row or an explicit helper
+ * classification, and warns about one with nothing to run.
  * `part_of` names the registry entry the file belongs to, when it has one.
  */
 export interface RunnerHelper { role: string; part_of?: string }

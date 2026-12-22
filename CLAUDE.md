@@ -115,10 +115,10 @@ anywhere else.
 A check should stop a change only for harm that can't be undone: lost data, a leaked secret or private detail, unplanned
 spending, a wrong published number, missing evidence, or code that doesn't work. A check that only warns is listed in
 [docs/warn-only-checks.json](docs/warn-only-checks.json), which says what it finds, why it warns, what still blocks and
-how to switch it back. The checks read that file, so the entry is both the record and the switch. Today it holds a link
-to a missing heading, a long dash, an internal rule code and a reworded guide sentence. Tests check wording through
-[test/support/wording.ts](test/support/wording.ts), and check spending, private names and evidence with `expect()`, so
-those still fail.
+how to switch it back. The checks read that file, so the entry is both the record and the switch. It holds wording and
+layout, and lists that only describe something. A list that decides what runs still blocks when an entry is missing.
+Tests check wording through [test/support/wording.ts](test/support/wording.ts), and check spending, private names and
+evidence with `expect()`, so those still fail.
 
 ### Versions and the changelog
 
@@ -276,6 +276,12 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-22: Lists that only describe something warn (GST-7173)
+
+"Test lanes and CI" says which kinds of check `docs/warn-only-checks.json` holds instead of naming each one. The file
+gains four: descriptions of runner files and categories, the list a suite sits in, a page that repeats the installed
+gbrain correctly, and the wording of `CITATION.cff`. Before, each failed CI.
 
 ### 2026-12-22: Dashes, rule codes and reworded guide sentences warn (GST-7173)
 

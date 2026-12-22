@@ -5,6 +5,9 @@
  * systems are described by kind everywhere; names, versions and upstream
  * identities live only in docs/comparison-systems.md.
  *
+ * This guard blocks. The repository is public, and a statement about another company's product can't be taken back once
+ * it is out. Only Garry Tan changes this rule (GST-7173, 2026-12-22).
+ *
  * Documented exceptions (gbrain-evals 0.10.50, amendment A6b), where the
  * upstream identity is needed to pin or run the vendor code: dependency and
  * lock files (DEPENDENCY_FILE), Python imports of the vendor client, the

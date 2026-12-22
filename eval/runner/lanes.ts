@@ -10,7 +10,9 @@
  * Rules enforced:
  *   - Saturated suites (>=95% accuracy / safety pass rate) graduate to the CI
  *     Regression Lane; a Capability Lane entry whose baseline meets or exceeds
- *     its graduation_threshold fails validation until graduated.
+ *     its graduation_threshold is reported until graduated. That, and a wrong
+ *     id format, name, status or graduation note, warns or fails as
+ *     docs/warn-only-checks.json says (suite-lists).
  *   - Regression comparison flags any per-slice accuracy drop >2.0 percentage
  *     points, or any >20.0% per-slice unit cost or latency spike.
  *   - R79 hygiene: refuses program dollar totals, caps, or spend keys in the
@@ -20,6 +22,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { warn, warnsOnly } from '../../scripts/warn-only.ts';
 import { registryEntry } from '../registry.ts';
 
 export const LANES_SCHEMA = 'gbrain-evals/eval-lanes/v1';
@@ -123,6 +126,8 @@ export interface LaneValidationResult {
   valid: boolean;
   errors: string[];
   warnings: string[];
+  /** A suite named or listed wrongly, when docs/warn-only-checks.json lets that through; otherwise these are errors. */
+  filing: string[];
   counts: {
     total: number;
     regression: number;
@@ -245,6 +250,8 @@ export interface ValidateLaneRegistryOptions {
   repoRoot?: string;
   checkFilesOnDisk?: boolean;
   checkCategoryRefs?: boolean;
+  /** Another docs/warn-only-checks.json, for tests. */
+  warnOnlySettings?: string;
 }
 
 export function validateLaneRegistry(
@@ -253,12 +260,13 @@ export function validateLaneRegistry(
 ): LaneValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
+  const filing: string[] = [];
   const repoRoot = options.repoRoot ?? REPO_ROOT;
   const checkFiles = options.checkFilesOnDisk ?? true;
   const checkRefs = options.checkCategoryRefs ?? true;
 
   if (!registry || typeof registry !== 'object' || Array.isArray(registry)) {
-    return { valid: false, errors: ['lane registry must be a JSON object'], warnings, counts: { total: 0, regression: 0, capability: 0 } };
+    return { valid: false, errors: ['lane registry must be a JSON object'], warnings, filing: [], counts: { total: 0, regression: 0, capability: 0 } };
   }
 
   scanForbiddenKeys(registry, '', errors);
@@ -291,7 +299,7 @@ export function validateLaneRegistry(
 
   if (!Array.isArray(reg.suites) || reg.suites.length === 0) {
     errors.push('suites must be a non-empty array');
-    return { valid: false, errors, warnings, counts: { total: 0, regression: 0, capability: 0 } };
+    return { valid: false, errors, warnings, filing: [], counts: { total: 0, regression: 0, capability: 0 } };
   }
 
   const seenIds = new Set<string>();
@@ -305,7 +313,7 @@ export function validateLaneRegistry(
     }
     const id = typeof s.id === 'string' ? s.id : '<missing-id>';
     if (typeof s.id !== 'string' || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(s.id)) {
-      errors.push(`${id}: id must be kebab-case ([a-z0-9-]+)`);
+      filing.push(`${id}: id must be kebab-case ([a-z0-9-]+)`);
     } else if (seenIds.has(s.id)) {
       errors.push(`${s.id}: duplicate suite id`);
     } else {
@@ -313,7 +321,7 @@ export function validateLaneRegistry(
     }
 
     if (typeof s.name !== 'string' || s.name.trim().length === 0) {
-      errors.push(`${id}: name must be a non-empty string`);
+      filing.push(`${id}: name must be a non-empty string`);
     }
     if (s.lane !== 'regression' && s.lane !== 'capability') {
       errors.push(`${id}: lane must be "regression" or "capability", got ${JSON.stringify(s.lane)}`);
@@ -327,10 +335,10 @@ export function validateLaneRegistry(
       errors.push(`${id}: status must be "active" or "graduated", got ${JSON.stringify(s.status)}`);
     }
     if (s.lane === 'regression' && s.status !== 'graduated') {
-      errors.push(`${id}: regression lane suites must have status "graduated"`);
+      filing.push(`${id}: regression lane suites must have status "graduated"`);
     }
     if (s.lane === 'capability' && s.status !== 'active') {
-      errors.push(`${id}: capability lane suites must have status "active"`);
+      filing.push(`${id}: capability lane suites must have status "active"`);
     }
 
     if (typeof s.metric !== 'string' || s.metric.trim().length === 0) {
@@ -408,21 +416,21 @@ export function validateLaneRegistry(
     // Core R149 lane graduation invariants
     if (isValidRate(s.baseline.rate) && isValidRate(s.graduation_threshold)) {
       if (s.lane === 'capability' && s.baseline.rate + BOUNDARY_EPS >= s.graduation_threshold) {
-        errors.push(
+        filing.push(
           `${id}: capability baseline (${(s.baseline.rate * 100).toFixed(2)}%) meets or exceeds graduation_threshold (${(s.graduation_threshold * 100).toFixed(1)}%) and must graduate to the regression lane`,
         );
       }
       if (s.lane === 'regression') {
         if (s.baseline.rate + BOUNDARY_EPS < s.graduation_threshold) {
-          errors.push(
+          filing.push(
             `${id}: regression lane baseline (${(s.baseline.rate * 100).toFixed(2)}%) is below graduation_threshold (${(s.graduation_threshold * 100).toFixed(1)}%)`,
           );
         }
         if (typeof s.graduated_at !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s.graduated_at)) {
-          errors.push(`${id}: regression lane entry requires graduated_at in YYYY-MM-DD format`);
+          filing.push(`${id}: regression lane entry requires graduated_at in YYYY-MM-DD format`);
         }
         if (typeof s.graduation_reason !== 'string' || s.graduation_reason.trim().length === 0) {
-          errors.push(`${id}: regression lane entry requires graduation_reason`);
+          filing.push(`${id}: regression lane entry requires graduation_reason`);
         }
       }
       if (s.lane === 'capability') {
@@ -461,10 +469,13 @@ export function validateLaneRegistry(
     }
   }
 
+  const warnsOnFiling = warnsOnly('suite-lists', options.warnOnlySettings);
+  if (!warnsOnFiling) errors.push(...filing);
   return {
     valid: errors.length === 0,
     errors,
     warnings,
+    filing: warnsOnFiling ? filing : [],
     counts: {
       total: reg.suites.length,
       regression: regressionCount,
@@ -855,6 +866,7 @@ if (import.meta.main) {
         `[lanes] ok: ${result.counts.total} suites (${result.counts.regression} regression, ${result.counts.capability} capability)`,
       );
       for (const w of result.warnings) console.log(`  warn: ${w}`);
+      for (const f of result.filing) warn('eval/lanes/registry.json', f);
     } else {
       console.error(`[lanes] FAIL: ${result.errors.length} error(s)`);
       for (const e of result.errors) console.error(`  x ${e}`);
