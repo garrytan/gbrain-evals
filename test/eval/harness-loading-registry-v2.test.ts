@@ -398,10 +398,10 @@ describe('fixture v2 invariants, generator determinism, and tamper rejection', (
   test('public-repo hygiene: fixture v2, preregistration, registry JSON, and changelog hold no spending or private names; em dashes and rule codes warn', () => {
     const fixture = loadFixture(join(ROOT, STAGE0B_FIXTURE_DIR));
     const docs: Array<{ label: string; content: string }> = [
-      ...fixture.pages.map(p => ({ label: p.path, content: p.content })),
+      ...fixture.pages.map(p => ({ label: `${STAGE0B_FIXTURE_DIR}/${p.path}`, content: p.content })),
       { label: 'eval/data/harness-loading-registry-v2/manifest.json', content: readFileSync(join(ROOT, STAGE0B_FIXTURE_DIR, 'manifest.json'), 'utf8') },
       { label: STAGE0B_PREREGISTRATION_PATH, content: readFileSync(PREREG_ABS_PATH, 'utf8') },
-      { label: 'preregistrations.d/harness-loading-registry-stage0b.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
+      { label: 'docs/benchmarks/preregistrations.d/harness-loading-registry-stage0b.json', content: readFileSync(REGISTRY_JSON_PATH, 'utf8') },
       ...(existsSync(CHANGELOG_ABS_PATH) ? [{ label: 'changelog.d/harness-loading-registry-stage0b.md', content: readFileSync(CHANGELOG_ABS_PATH, 'utf8') }] : []),
     ];
     const forbiddenName = new RegExp('\\b' + ['steph', 'anie'].join('') + '\\b', 'i');

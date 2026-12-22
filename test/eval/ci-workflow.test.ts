@@ -82,7 +82,7 @@ describe('CI workflow gates (audit C5 to C8)', () => {
   });
 });
 
-// Value: protects=the one check the main branch's ruleset requires; fails_when=a job the merge waits on can fail, be cancelled or be skipped while merge-gate passes or is skipped, which GitHub reads as passing; seam=ci.yml as text, keyless; no_claim=how GitHub evaluates the expressions at run time
+// Value: protects=the one check the main branch's ruleset requires; fails_when=a job the merge waits on can fail, be cancelled or be skipped while merge-gate passes or is skipped, which GitHub reads as passing; seam=ci.yml and .gstack/ship-policy.json as text, keyless; no_claim=how GitHub evaluates the expressions at run time
 describe('merge gate', () => {
   const gate = workflow.slice(workflow.indexOf('\n  merge-gate:'), workflow.indexOf('\n  # The head-to-head scoreboard'));
   const needs = (job: string) => /needs: \[([^\]]*)\]/.exec(workflow.slice(workflow.indexOf(`\n  ${job}:`)))![1]!.split(',').map(s => s.trim());
@@ -94,9 +94,11 @@ describe('merge gate', () => {
   });
 
   test('needs every check the merge waits on and every job tested-tree needs', () => {
+    const policy = JSON.parse(readFileSync(new URL('../../.gstack/ship-policy.json', import.meta.url), 'utf8'));
     const gateNeeds = needs('merge-gate');
+    for (const check of policy.changelog_fragments.required_checks as string[]) expect(gateNeeds).toContain(check.replace(/ \(\d+\)$/, ''));
     for (const job of needs('tested-tree')) expect(gateNeeds).toContain(job);
-    expect(gateNeeds).toEqual(expect.arrayContaining(['checks', 'prereg-order', 'tested-tree', 'scoreboard', 'receipt-secrets', 'brainbench', 'person-isolation-postgres', 'added-files']));
+    expect(gateNeeds).toEqual(expect.arrayContaining(['brainbench', 'person-isolation-postgres']));
   });
 
   const steps = () => [...workflow.matchAll(/\n( +)- name: ([^\n]*)\n((?:\1  [^\n]*\n)*)/g)].map(m => ({ name: m[2]!, body: m[3]! }));

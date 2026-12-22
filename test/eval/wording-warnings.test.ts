@@ -13,6 +13,15 @@ import { checkWording, warnOnDashes, warnOnRuleCodes, warnUnlessSentence } from 
 const tmp = mkdtempSync(join(tmpdir(), 'wording-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
 
+/** Settings of this test's own, so it passes whichever way the committed ones are switched. */
+function settingsFile(on_failure: string): string {
+  const path = join(tmp, `${on_failure}.json`);
+  writeFileSync(path, JSON.stringify({ checks: Object.fromEntries(['dashes', 'rule-codes', 'exact-sentences'].map(c => [c, { on_failure }])) }));
+  return path;
+}
+const WARN = settingsFile('warn');
+const BLOCK = settingsFile('block');
+
 const actions = process.env.GITHUB_ACTIONS;
 let printed: string[] = [];
 let spy: ReturnType<typeof spyOn>;
@@ -27,12 +36,17 @@ afterEach(() => {
   else process.env.GITHUB_ACTIONS = actions;
 });
 
-// Value: protects=a style problem can't stop a landing, stays visible, and can be made to block again; fails_when=a dash, a rule code or a reworded sentence throws while its setting is "warn", passes silently, or passes under any other setting; seam=the helper the page tests call, with the committed settings file, keyless
+// Value: protects=a style problem can't stop a landing, stays visible, and can be made to block again; fails_when=a dash, a rule code or a reworded sentence throws while its setting is "warn", passes silently, or passes under any other setting; seam=the helper the page tests call, with settings files of its own, keyless
 describe('wording checks', () => {
-  test('a dash, a rule code and a reworded sentence each pass with a warning that names the page', () => {
-    warnOnDashes('docs/a.md', 'fine\nnot \u2014 fine\n');
-    warnOnRuleCodes('docs/a.md', 'as R79 says\n');
-    warnUnlessSentence('docs/a.md', 'Costs count twice.', 'Costs count once.');
+  test('a dash, a rule code and a reworded sentence each pass with a warning that names the page, and fail when set to "block"', () => {
+    const all = (settings: string) => [
+      () => warnOnDashes('docs/a.md', 'fine\nnot \u2014 fine\n', undefined, settings),
+      () => warnOnRuleCodes('docs/a.md', 'as R79 says\n', undefined, settings),
+      () => warnUnlessSentence('docs/a.md', 'Costs count twice.', 'Costs count once.', settings),
+    ];
+    for (const check of all(BLOCK)) expect(check).toThrow('docs/a.md: ');
+    expect(printed).toEqual([]);
+    for (const check of all(WARN)) check();
     expect(printed).toEqual([
       'warning: docs/a.md: long dash on line 2',
       'warning: docs/a.md: internal rule code on line 1',
@@ -49,7 +63,7 @@ describe('wording checks', () => {
 
   test('in GitHub Actions the warning is an annotation, and the shard runner leaves it at the start of its line', () => {
     process.env.GITHUB_ACTIONS = 'true';
-    warnOnDashes('docs/a,b.md', '\u2014');
+    warnOnDashes('docs/a,b.md', '\u2014', undefined, WARN);
     expect(printed).toEqual(['::warning file=docs/a%2Cb.md,title=Does not block::docs/a,b.md: long dash on line 1']);
     expect(liveLine(3, printed[0]!)).toBe(`${printed[0]}\n`);
     expect(liveLine(3, '(fail) a test')).toBe('[shard 3] (fail) a test\n');

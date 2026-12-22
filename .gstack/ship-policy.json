@@ -3,7 +3,14 @@
   "bump": "patch",
   "queue_mode": "stamp-at-merge",
   "changelog_fragments": {
-    "dir": "changelog.d"
+    "dir": "changelog.d",
+    "required_checks": [
+      "checks",
+      "prereg-order",
+      "tested-tree",
+      "scoreboard",
+      "receipt-secrets"
+    ]
   },
   "merge": "direct",
   "land": {
