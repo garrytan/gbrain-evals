@@ -174,49 +174,40 @@ Save a worthwhile run under a dated path in `docs/benchmarks/`, including its ra
 
 ## Turn finished results into findings
 
-Feature finding is meant to turn failures in finished evals into product findings. It is not in regular use, and no finding has been confirmed. Do not schedule `nightly-reconcile` or `weekly-synthesis` yet, and read their output as unreviewed.
-
-The commands read finished results straight from disk: a receipt, a nightly `night.json` or a weekly `settled.json`. No runner takes part, so an eval saves the same files whether or not anyone looks for findings afterwards. `EVAL_FEATURE_FINDING_DISABLED=1` turns off `analyze`, `nightly-reconcile` and `weekly-synthesis`: each prints `switched_off`, reads no results, writes nothing and exits 0.
-
-Run the commands by hand from the repository root:
+Feature finding is meant to turn failures in finished evals into product findings. It is not in regular use, and no finding has been confirmed. Do not schedule it yet, and read its output as unreviewed.
 
 ```sh
-bun eval/runner/feature-finding/cli.ts inventory
-bun eval/runner/feature-finding/cli.ts analyze --study <receipt or study folder>
 bun eval/runner/feature-finding/cli.ts nightly-reconcile
-bun eval/runner/feature-finding/cli.ts weekly-synthesis
 ```
 
-`inventory` prints the committed studies. `analyze` reads one result. `nightly-reconcile` reads every result under `eval/reports/`, or under the folder you name with `--reports-dir`. `weekly-synthesis` prints findings that more than one eval suite supports. None of the four edits a result.
+The command reads every finished result of the checkout it is in: each receipt, nightly `night.json` and weekly `settled.json` under `eval/reports/` and `docs/benchmarks/`. It has no options and changes no result. No runner takes part, so an eval saves the same files whether or not anyone looks for findings afterwards. `EVAL_FEATURE_FINDING_DISABLED=1` turns it off: it then prints `switched_off`, reads no results, writes nothing and exits 0.
 
-### What reconcile records
+### What stops a run
 
-- **Clean** needs proof: the result says it passed, lists no errors or findings of its own, has all its rows, and every row says it passed. When it compares gbrain with other systems, only gbrain's rows have to pass. A night's rows must come from the same night, build and suite version, and a row that doesn't name the suite version its night ran isn't proof. A receipt's own counts must agree with its different rows, so a row listed twice counts once, and a receipt without rows or without both counts isn't clean. Neither is a night that lists no suites or whose rows don't fit its item counts, or a week with a harness failure. Anything else without a finding is recorded as unknown, and `why` in the output says what was missing or which counts disagree.
-- **New or old:** `newly_reconciled_by_age` counts and lists the newly reconciled results as `new`, `old` or `age_unknown`. New means that the run's `finished_at` is within the last 7 days and that no earlier `nightly-reconcile` or `analyze` with the same state file used the result, so it is new once. The build and the time reconcile first saw it play no part. Age unknown means no finishing time, one without a time zone, or one still to come. A week's `settled.json` records no finishing time, so its age is unknown.
-- **A rewritten result** is reported once as a conflict. One that moved with the same bytes is still the same result.
-- **What it can't notice:** a result that was deleted, moved out of the folder or changed before the first run that would have read it. Check first that the night you expect is there. An attempt found after a later attempt of the same run was recorded is recorded as a gap. An older version of the same result, copied without the newer one, is analyzed on its own and doesn't replace it.
-- **What it could not read** is listed under `not_scanned`: links, also to a file in the repository, hidden folders, nights that didn't finish, nights run with `--fake`, unreadable folders and study folders that need `analyze`.
-- **Who may read a finding** comes from the result's `audience_scopes`. Without one, findings go to `eval-maintainers` only. Findings from a published benchmark also go to `gbrain-evals-leads`: its files must be in `docs/benchmarks/`, all committed as they are on disk, with no redacted public copy beside the receipt. An audience it doesn't know gets nothing, and neither does an unlabelled result from any other folder. When several files describe one result, the strictest label among them counts, whichever file or folder you name: a receipt and its public copy, or a study's report, stage 0a outcomes and receipts in one folder. A label beside it that is unknown or can't be read means nobody. A folder with both copies is read from the raw receipt. Whether a result is published is asked again on every run. Before anything is delivered or printed, every finding on file, also one from another suite, is narrowed to who may read its source now. If the source can't be read, was changed in any way or lies outside the repository, only `eval-maintainers` can keep it, and a label found on it still narrows further. A label on a file at the same relative path in another folder counts only when one of the two results doesn't name its own run, because it may then be a changed copy. A delivery that waited is sent only while its finding still stands. No command quotes a result in its reasons or errors.
-- **A result maintainers may not read is only counted.** Whoever runs `analyze` or `nightly-reconcile` reads as a maintainer. A result whose label leaves maintainers out, or that can't say who may read it, is not used and saves nothing. `nightly-reconcile` adds it to `not_shown` and says nothing else about it: no path, no status and no reason, also when it is damaged, fake or unfinished. `analyze` says `not_for_maintainers`. Both exit 1, so a damaged result never passes for a quiet night.
-- **Anything of another scope or suite in the saved state stops the run.** `nightly-reconcile` and `analyze` then open no result, deliver nothing, change nothing and exit 1. A changed, moved or copied result can't show whose it is, so going on could take someone else's. `nightly-reconcile` prints `stopped` and names the state file with `state_holds_another_scope` or `state_holds_another_suite`. `analyze` says `held_by_another_scope_or_suite`. Both also look in the checkout's own state file, so a trial with `--state-file` can't hide anything. There is no `--scope`: no command works for another scope.
-- **A cause nobody measured** is worded as a guess.
+Everything the command reads, saves and prints is for maintainers. It does not decide who may read a result. Instead, one file that is not allowed stops the whole run, which then uses nothing, saves nothing and exits 1. Not allowed are:
 
-### State files, trials and copied nights
+- an `audience_scopes` label in any data file (`.json`, `.jsonl` or `.ndjson`, also as `.gz`) in the two folders, whatever the label says
+- a link, a pipe or anything else that is no plain file or folder
+- a result, or a row file beside it, that cannot be parsed, and a data file that is not UTF-8 text
 
-An option can be written as `--name value` or `--name=value`. One the command doesn't know, one given twice or one without its value stops the command with exit 1 before it reads or writes anything.
+The output gives only the number of such files. Run the command in a terminal on that machine to see their paths. A file still being written can stop a run too.
 
-`analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`. A second run that starts while one is still going waits up to 5 seconds, then gives up with `state_lock_timeout` and changes nothing, however long the first one takes. A killed run frees the lock at once.
+A run also stops when another one is still going after 5 seconds, when its saved state is anything but what this version writes, and when `eval/reports/.feature-finding/state.json` of an earlier version is there. It never reads that file: move or delete it yourself.
 
-For a trial, pass `--state-file <file>.json`. The checkout's own state then stays as it is. A state file must end in `.json`.
+### What a run records
 
-To read a night copied from its machine, put the copy under `eval/reports/`, which git ignores. An unlabelled night can only be used there. The folder gives nobody permission, so copy only a night that maintainers may read, keep any label it has, and remove the copy afterwards:
+- **Clean** needs proof: the result says it passed, lists no errors or findings of its own, has all its rows, and every row says it passed. When it compares gbrain with other systems, only gbrain's rows have to pass. A night's rows must come from the same night, build and suite version, and a row that doesn't name the suite version its night ran isn't proof. A receipt's own counts must agree with its different rows, so a row listed twice counts once, and a receipt without rows or without both counts isn't clean. Neither is a night that lists no suites or whose rows don't fit its item counts, or a week with a harness failure. Anything else without a finding is `unknown`, and `why` says what was missing or which counts disagree.
+- **New or old:** `newly_used_by_age` counts and lists the results this run used first as `new`, `old` or `age_unknown`. New means that the run's `finished_at` is within the last 7 days and that no earlier run used the result, so it is new once. The build plays no part. Age unknown means no finishing time, one without a time zone, or one still to come. A week's `settled.json` records no finishing time, so its age is unknown.
+- **Findings** lists what still stands, over all runs so far. Only a later complete attempt of the same run that doesn't show a finding again withdraws it. A cause is worded as a guess, because no result measures one.
+- **A rewritten result** is reported once as a conflict with exit 1, and what was used first still counts. One that moved with the same bytes is still the same result.
+- **`not_read`** lists nights that didn't finish, nights run with `--fake`, and studies with a `report.json` or `stage0a-outcomes.json`, which are not analyzed. An empty or unfinished night exits 0, so check that the night you expect was used.
+- **What it can't notice:** a result that was deleted, moved out or changed before the first run that would have read it.
 
-```sh
-bun eval/runner/feature-finding/cli.ts nightly-reconcile \
-  --reports-dir eval/reports/<folder holding night.json> --state-file <trial folder>/state.json
-```
+The state is `eval/reports/.feature-finding/reconcile.json`. A killed run loses nothing and frees its lock at once.
 
-Earlier versions queued each result in `eval/reports/.feature-finding/pending-queue.jsonl` and moved damaged lines to `damaged-queue.jsonl`. Nothing writes, reads, changes or deletes these files any more. The first `nightly-reconcile` that finds one says so once under `notes`. You can delete them: the results they name are read from their own files.
+To read a night copied from its machine, put `night.json` and its outcomes under `eval/reports/`, which git ignores, and remove them afterwards. Copy only a night that maintainers may read, and keep any label it has.
+
+Earlier versions queued each result in `eval/reports/.feature-finding/pending-queue.jsonl` and moved damaged lines to `damaged-queue.jsonl`. Nothing writes, reads, changes or deletes these files any more, and the first run that finds one says so under `notes`. You can delete them.
 
 ## Sealed confirmation set
 

@@ -1,16 +1,11 @@
+### Added
+
+- `bun eval/runner/feature-finding/cli.ts nightly-reconcile` looks for product findings in the finished results of its own checkout, under `eval/reports/` and `docs/benchmarks/`. It is for maintainers only, has no options and changes no result. It is not ready to schedule, and no finding has been confirmed. [eval/RUNBOOK.md](eval/RUNBOOK.md) has the rules.
+- It does not decide who may read a result. An audience label, a link or a result that can't be parsed stops the whole run, which then saves nothing and says only how many such files there are. A person at a terminal on that machine also sees their paths.
+- A result counts as clean only when it says it passed and its own counts agree with its different rows. Anything else without a finding is unknown, and `why` says what was missing.
+- New and old results are listed separately. New means that the run finished within the last 7 days and that no earlier run used the result.
+- `EVAL_FEATURE_FINDING_DISABLED=1` turns it off.
+
 ### Removed
 
-- The feature-finding queue is gone. No runner queues its results any more, and `nightly-reconcile` and `analyze` read finished results straight from disk. `--queue-file`, `--take-over-queue` and `EVAL_FEATURE_FINDING_QUEUE_DIR` no longer exist. A queue file from an earlier version is never read, changed or deleted, and the first `nightly-reconcile` says once that it is there. A result that is deleted, moved or changed before the first run that would have read it is no longer noticed.
-- The feature-finding commands no longer have `--scope`, which nothing used.
-
-### Fixed
-
-- Four cases where a finding could reach the wrong reader are closed. `analyze` refuses a result while the saved state holds something of another scope or suite, a finding follows its own source's present audience whichever suite it came from, a file in another folder never adds a reader to a finding, and a waiting delivery of a withdrawn finding is not sent.
-- A result that maintainers may not read, or that can't say who may, is only counted. `nightly-reconcile` and `analyze` don't use it and say nothing else about it, also when it is damaged, fake or unfinished. Both exit 1.
-- `analyze` and `nightly-reconcile` stop before they open a result while the saved state holds anything of another scope or suite. They exit 1 and change nothing, and `nightly-reconcile` names the state file.
-- `EVAL_FEATURE_FINDING_DISABLED=1` now stops `analyze`, `nightly-reconcile` and `weekly-synthesis` before they read or write anything.
-- `nightly-reconcile` counts and lists new and old results separately. New means that the run finished within the last 7 days and that no earlier run used the result. A result without a finishing time has an unknown age and is never new.
-- A result counts as clean only when it gives its own counts and they agree with its different rows. A receipt without counts or a night that lists no suites is unknown, and `why` names the counts that disagree. [eval/RUNBOOK.md](eval/RUNBOOK.md) has the rules.
-- Two results at the same relative path in different folders no longer take readers from each other when each names its own run. The adapter version is now 1.0.3, so `nightly-reconcile` checks results again that older code had recorded as clean.
-- The strictest label among all files of a result counts, and linked result files are not read. Whether a result is published is asked again on every run.
-- An option that a command doesn't know, or can't read, stops it before it reads or writes anything.
+- The first version of feature finding, which was merged but never released: the queue every runner wrote its results to, the commands `analyze`, `weekly-synthesis` and `inventory`, delivery to anyone but maintainers, and the options for another folder, state file or queue. A queue file it left is never read, changed or deleted. A state file it left is never read, and stops the run until someone moves or deletes it.
