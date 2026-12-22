@@ -20,7 +20,9 @@ import {
   computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
+  isPlainFileOrMissing,
   isTerminalNightlyManifest,
+  queuePathsArePlainFiles,
   withFileLock,
   type PendingQueueEntry,
   type PostResultHookInput,
@@ -1221,6 +1223,54 @@ export interface DrainedQueueKey {
   evidence_digest: string;
 }
 
+/** The queue's lines, read under its lock. Refuses a queue path that is not a plain file. */
+function readQueueLines(queueFile: string): string[] {
+  if (!queuePathsArePlainFiles(queueFile)) throw new Error(`queue_path_not_a_regular_file:${queueFile}`);
+  if (!existsSync(queueFile)) return [];
+  return withFileLock(`${queueFile}.lock`, () =>
+    existsSync(queueFile) ? readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [],
+  );
+}
+
+/** The entry on a queue line, or null for a damaged line, such as one cut off when its writer was killed. */
+function parseQueueLine(line: string): PendingQueueEntry | null {
+  try {
+    const entry = JSON.parse(line) as Partial<PendingQueueEntry> | null;
+    const whole = typeof entry?.study_rel_path === 'string' && entry.study_rel_path.length > 0 && typeof entry.envelope?.scope === 'string';
+    return whole ? (entry as PendingQueueEntry) : null;
+  } catch {
+    return null;
+  }
+}
+
+function replaceFile(path: string, lines: readonly string[]): void {
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+  writeFileSync(tmp, lines.map((l) => `${l}\n`).join(''));
+  renameSync(tmp, path);
+}
+
+/**
+ * Moves damaged queue lines to damaged-queue.jsonl beside the queue, so one cut-off write is reported once instead of
+ * failing every later reconcile. The copy is saved before the line leaves the queue. Returns the lines moved now and on file.
+ */
+export function setAsideDamagedQueueLines(queueFile: string): { file: string; set_aside: number; on_file: number } {
+  const file = join(dirname(queueFile), 'damaged-queue.jsonl');
+  if (!isPlainFileOrMissing(file)) throw new Error(`queue_path_not_a_regular_file:${file}`);
+  const readLines = (path: string) =>
+    existsSync(path) ? readFileSync(path, 'utf8').split('\n').filter((l) => l.trim().length > 0) : [];
+  if (!readQueueLines(queueFile).some((l) => parseQueueLine(l) === null)) {
+    return { file, set_aside: 0, on_file: readLines(file).length };
+  }
+  return withFileLock(`${queueFile}.lock`, () => {
+    const queued = readLines(queueFile);
+    const damaged = queued.filter((l) => parseQueueLine(l) === null);
+    const onFile = [...new Set([...readLines(file), ...damaged])];
+    replaceFile(file, onFile);
+    replaceFile(queueFile, queued.filter((l) => parseQueueLine(l) !== null));
+    return { file, set_aside: damaged.length, on_file: onFile.length };
+  });
+}
+
 /**
  * Atomically drains only the exact reconciled entries from pending-queue.jsonl
  * under the shared queue lock, re-reading the live file so concurrent hook appends
@@ -1253,9 +1303,7 @@ export function commitQueueDrain(
       remainingLines.push(line);
     }
     if (drained > 0) {
-      const tmp = `${queueFile}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
-      writeFileSync(tmp, remainingLines.length > 0 ? remainingLines.join('\n') + '\n' : '');
-      renameSync(tmp, queueFile);
+      replaceFile(queueFile, remainingLines);
     }
     return drained;
   });
@@ -1299,51 +1347,33 @@ export function reconcileNightlyMissingResults(options: {
   const results: Array<{ path: string; status: string; claim_key?: string }> = [];
   let failed = 0;
 
-  if (options.queueFile && existsSync(options.queueFile)) {
-    const rawLines = withFileLock(`${options.queueFile}.lock`, () =>
-      existsSync(options.queueFile!)
-        ? readFileSync(options.queueFile!, 'utf8').split('\n').filter((l) => l.trim().length > 0)
-        : [],
-    );
-    for (const line of rawLines) {
-      try {
-        const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
-        const entryScope = entry?.envelope?.scope;
-        if (
-          entry &&
-          typeof entry.study_rel_path === 'string' &&
-          entry.study_rel_path.length > 0 &&
-          typeof entryScope === 'string'
-        ) {
-          if (entryScope !== scope) {
-            otherScopePaths.add(entry.study_rel_path);
-            results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
-            continue;
-          }
-          queuedPathSet.add(entry.study_rel_path);
-          const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
-          if (entry.envelope?.run_id && entry.envelope?.evidence_digest) {
-            list.push({
-              key: {
-                scope,
-                study_rel_path: entry.study_rel_path,
-                run_id: entry.envelope.run_id,
-                evidence_digest: entry.envelope.evidence_digest,
-              },
-              authoritative_revision: entry.envelope.authoritative_revision ?? 'unknown',
-              enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
-            });
-          }
-          snapshottedByPath.set(entry.study_rel_path, list);
-        } else {
-          failed += 1;
-          results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
-        }
-      } catch {
-        failed += 1;
-        results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
-      }
+  for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
+    const entry = parseQueueLine(line);
+    if (!entry) {
+      failed += 1;
+      results.push({ path: options.queueFile!, status: 'error:corrupt_queue_entry' });
+      continue;
     }
+    if (entry.envelope.scope !== scope) {
+      otherScopePaths.add(entry.study_rel_path);
+      results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
+      continue;
+    }
+    queuedPathSet.add(entry.study_rel_path);
+    const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
+    if (entry.envelope.run_id && entry.envelope.evidence_digest) {
+      list.push({
+        key: {
+          scope,
+          study_rel_path: entry.study_rel_path,
+          run_id: entry.envelope.run_id,
+          evidence_digest: entry.envelope.evidence_digest,
+        },
+        authoritative_revision: entry.envelope.authoritative_revision ?? 'unknown',
+        enqueued_at_utc: entry.envelope.enqueued_at_utc ?? entry.enqueued_at_utc,
+      });
+    }
+    snapshottedByPath.set(entry.study_rel_path, list);
   }
 
   // A receipt queued only for another scope is left to that scope, even when the scan also finds it or its public copy.

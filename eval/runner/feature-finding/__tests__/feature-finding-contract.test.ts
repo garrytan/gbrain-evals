@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -44,6 +44,7 @@ import {
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
+  type PostResultHookInput,
 } from '../adapter.ts';
 import { main as cliMain } from '../cli.ts';
 import { buildRepoBackfillInventory } from '../inventory.ts';
@@ -3547,4 +3548,169 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(queued.map((l) => JSON.parse(l).study_rel_path)).toEqual(['eval/reports/cat-after/receipt.json']);
     });
   });
+
+  const queueRun = (tmp: string, category: string, extra: Partial<PostResultHookInput> = {}) =>
+    enqueuePostResultHook({
+      receiptPath: putReceipt(tmp, category, { run_id: `run-${category}`, data: { rows: [{ id: 'a', pass: true }] } }),
+      category, runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp, ...extra,
+    });
+  /** Runs the command line and returns its exit code with the text it printed. */
+  const cli = (...argv: string[]) => {
+    const printed: string[] = [];
+    const { log, error } = console;
+    console.log = console.error = (...a: unknown[]) => void printed.push(a.join(' '));
+    try {
+      return { exit: cliMain(argv), text: printed.join('\n') };
+    } finally {
+      Object.assign(console, { log, error });
+    }
+  };
+  const reconcile = (tmp: string, ...argv: string[]) => {
+    const { exit, text } = cli('nightly-reconcile', '--repo-root', tmp, ...argv);
+    return { exit, out: JSON.parse(text) };
+  };
+
+  test('30. a process killed partway through a queue write costs only its own entry: the next result queues whole, reconciles, and the damage is reported once', async () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-cutoff-'));
+    try {
+      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+      // The kernel stops a write at the file-size limit, which bash sets in 1024-byte steps. Queue whole entries until one step lands mid-entry.
+      const room = () => 1024 - (statSync(queueFile).size % 1024);
+      const before: string[] = [];
+      do before.push(`before-${before.length}`); while (queueRun(tmp, before.at(-1)!) && (room() < 100 || room() > 500));
+      const whole = readFileSync(queueFile, 'utf8');
+
+      const cut = putReceipt(tmp, 'cut', { run_id: 'run-cut', data: { rows: [{ id: 'a', pass: true }] } });
+      const worker = join(tmp, 'worker.ts');
+      writeFileSync(worker, `
+        import { mock } from 'bun:test';
+        import * as realFs from 'node:fs';
+        const fs = { ...realFs };
+        const dieMidWrite = (write: (...a: any[]) => unknown) => (...a: any[]) => {
+          try { return write(...a); } catch (err) {
+            if ((err as { code?: string }).code === 'EFBIG') process.kill(process.pid, 'SIGKILL');
+            throw err;
+          }
+        };
+        const patched = { ...fs, appendFileSync: dieMidWrite(fs.appendFileSync), writeFileSync: dieMidWrite(fs.writeFileSync), writeSync: dieMidWrite(fs.writeSync) };
+        mock.module('fs', () => patched);
+        mock.module('node:fs', () => patched);
+        const { enqueuePostResultHook } = await import(${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))});
+        enqueuePostResultHook({ receiptPath: ${JSON.stringify(cut)}, category: 'cut', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} });
+      `);
+      const limit = (whole.length + room()) / 1024;
+      const killed = Bun.spawn(['bash', '-c', `ulimit -f ${limit}; exec "$0" "$1"`, process.execPath, worker], { cwd: tmp, stdout: 'ignore', stderr: 'ignore' });
+      await killed.exited;
+      expect(killed.signalCode).not.toBeNull();
+      const partial = readFileSync(queueFile, 'utf8').slice(whole.length);
+      expect(readFileSync(queueFile, 'utf8').startsWith(whole)).toBe(true);
+      expect(partial.length).toBe(limit * 1024 - whole.length);
+      expect(() => JSON.parse(partial)).toThrow();
+
+      // Delete the cut-off run's receipt so only the queue can account for it.
+      rmSync(cut);
+      expect(queueRun(tmp, 'next').reason).toBe('enqueued');
+      expect(JSON.parse(readFileSync(queueFile, 'utf8').trim().split('\n').at(-1)!).envelope.run_id).toBe('run-next');
+
+      const first = reconcile(tmp, '--reports-dir', 'no-scan');
+      expect(first.out.results.map((r: { status: string }) => r.status).sort()).toEqual([
+        ...[...before, 'next'].map(() => 'committed_true_zero'), 'error:corrupt_queue_entry',
+      ]);
+      expect(first.out.damaged_queue_entries).toMatchObject({ set_aside: 1, on_file: 1 });
+      expect(first.exit).toBe(1);
+      expect(readFileSync(first.out.damaged_queue_entries.file, 'utf8')).toBe(`${partial}\n`);
+      const claimed = [...GBrainFeatureFindingCoordinator.loadFromFile(join(queueFile, '../state.json')).claims.values()].map((c) => c.run_id);
+      expect(claimed.sort()).toEqual([...before, 'next'].map((c) => `run-${c}`).sort());
+
+      expect(queueRun(tmp, 'later').reason).toBe('enqueued');
+      const second = reconcile(tmp, '--reports-dir', 'no-scan');
+      expect(second.exit).toBe(0);
+      expect(second.out).toMatchObject({ newly_reconciled: 1, failed: 0, queue_drained: 1, damaged_queue_entries: { set_aside: 0, on_file: 1 } });
+      expect(readFileSync(queueFile, 'utf8')).toBe('');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test('31. a queue path that is a link, a pipe or a directory is refused at once and its target left alone', () => {
+    const prepare: Record<string, (path: string, victim: string) => void> = {
+      symlink: (path, victim) => symlinkSync(victim, path),
+      'hard link': (path, victim) => linkSync(victim, path),
+      pipe: (path) => void execFileSync('mkfifo', [path]),
+      directory: (path) => mkdirSync(path),
+    };
+    for (const [kind, make] of Object.entries(prepare)) {
+      for (const suffix of ['', '.lock', '.lock.guard']) {
+        withTempRepo('ff-queue-path-', (tmp) => {
+          const victim = putReceipt(tmp, 'victim', { run_id: 'run-victim', data: { rows: [{ id: 'a', pass: true }] } });
+          const bytes = readFileSync(victim, 'utf8');
+          const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+          mkdirSync(join(queueFile, '..'), { recursive: true });
+          make(`${queueFile}${suffix}`, victim);
+          // A child with a time limit, because opening a pipe can block forever.
+          const hook = Bun.spawnSync([process.execPath, '-e', `
+            const { enqueuePostResultHook } = await import(${JSON.stringify(join(import.meta.dir, '../../receipt.ts'))});
+            console.log(enqueuePostResultHook({ receiptPath: ${JSON.stringify(victim)}, category: 'victim', runStatus: 'completed', sourceHook: 'receipt', repoRoot: ${JSON.stringify(tmp)} }).reason);
+          `], { timeout: 5_000 });
+          expect([kind, suffix, hook.stdout.toString().trim()]).toEqual([kind, suffix, 'queue_path_not_a_regular_file']);
+          expect(cli('nightly-reconcile', '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('queue_path_not_a_regular_file') });
+          expect(readFileSync(victim, 'utf8')).toBe(bytes);
+        });
+      }
+    }
+  }, 60_000);
+
+  test('32. inventory --out replaces only an inventory this command wrote', () => {
+    withTempRepo('ff-inventory-', (tmp) => {
+      const receipt = putReceipt(tmp, 'cat-out', { run_id: 'run-out', data: { rows: [{ id: 'a', pass: true }] } });
+      expect(cliMain(['analyze', '--study', receipt, '--repo-root', tmp])).toBe(0);
+      const link = join(tmp, 'link.json');
+      symlinkSync(join(tmp, 'missing.json'), link);
+      writeFileSync(join(tmp, 'empty.json'), '');
+      for (const path of [receipt, join(tmp, 'eval/reports/.feature-finding/state.json'), join(tmp, 'empty.json')]) {
+        const before = readFileSync(path, 'utf8');
+        expect(cli('inventory', '--out', path, '--repo-root', tmp)).toMatchObject({ exit: 1, text: expect.stringContaining('invalid_inventory_file') });
+        expect(readFileSync(path, 'utf8')).toBe(before);
+      }
+      expect(cli('inventory', '--out', link, '--repo-root', tmp).exit).toBe(1);
+      expect(lstatSync(link).isSymbolicLink()).toBe(true);
+
+      const out = join(tmp, 'out/inventory.json');
+      expect(cli('inventory', '--out', out, '--repo-root', tmp).exit).toBe(0);
+      expect(cli('inventory', '--out', out, '--repo-root', tmp).exit).toBe(0);
+      expect(JSON.parse(readFileSync(out, 'utf8')).suite).toBe(GBRAIN_EVALS_SUITE);
+    });
+  });
+
+  test('33. the duplicate check includes scope, and the command line reads the queue folder the hook writes', () => {
+    withTempRepo('ff-queue-dir-', (tmp) => {
+      const prev = process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
+      try {
+        process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = 'shared-queue';
+        const queueFile = join(tmp, 'shared-queue/pending-queue.jsonl');
+        expect(queueRun(tmp, 'cat-dir')).toMatchObject({ reason: 'enqueued', queue_file: queueFile });
+        const entry = JSON.parse(readFileSync(queueFile, 'utf8'));
+        entry.envelope.scope = 'other-scope';
+        writeFileSync(queueFile, `${JSON.stringify(entry)}\n`);
+        expect(queueRun(tmp, 'cat-dir').reason).toBe('enqueued');
+        expect(queueRun(tmp, 'cat-dir').reason).toBe('already_queued_duplicate');
+
+        expect(reconcile(tmp, '--reports-dir', 'no-scan')).toMatchObject({ exit: 0, out: { newly_reconciled: 1, queue_drained: 1 } });
+        expect(readFileSync(queueFile, 'utf8')).toBe(`${JSON.stringify(entry)}\n`);
+      } finally {
+        process.env.EVAL_FEATURE_FINDING_QUEUE_DIR = prev;
+      }
+    });
+  });
+
+  test('34. tests leave a queue folder configured in the shell untouched', () => {
+    withTempRepo('ff-shell-queue-', (tmp) => {
+      const queueDir = join(tmp, 'operator-queue');
+      const run = Bun.spawnSync([process.execPath, 'test', import.meta.path, '-t', '26. reconcile leaves queue entries'], {
+        cwd: join(import.meta.dir, '../../../..'), env: { ...process.env, EVAL_FEATURE_FINDING_QUEUE_DIR: queueDir },
+      });
+      expect(existsSync(queueDir)).toBe(false);
+      expect(run.exitCode).toBe(0);
+    });
+  }, 30_000);
 });

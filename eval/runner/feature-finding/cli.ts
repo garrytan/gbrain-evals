@@ -7,8 +7,9 @@
  *   bun eval/runner/feature-finding/cli.ts weekly-synthesis [--state-file <path>] [--scope <scope>] [--audience <aud>]
  */
 
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { isPlainFileOrMissing, pendingQueueFile } from '../receipt.ts';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
@@ -18,22 +19,41 @@ import {
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
+  setAsideDamagedQueueLines,
 } from './adapter.ts';
 import { isValidScope } from './contract.ts';
 import { GBrainFeatureFindingCoordinator } from './coordinator.ts';
-import { buildRepoBackfillInventory } from './inventory.ts';
+import { buildRepoBackfillInventory, type RepoBackfillInventory } from './inventory.ts';
 
 function flag(argv: readonly string[], name: string): string | undefined {
   const idx = argv.lastIndexOf(name);
   return idx >= 0 ? argv[idx + 1] : undefined;
 }
 
+const REFUSALS = [
+  ['invalid_state_file:', 'not a feature-finding state file'],
+  ['invalid_inventory_file:', 'not an inventory this command wrote'],
+  ['queue_path_not_a_regular_file:', 'a link, pipe or directory'],
+] as const;
+
+/** True only for a plain file holding an inventory from this command, so --out never replaces anything else. */
+function isOwnInventory(path: string): boolean {
+  if (!isPlainFileOrMissing(path)) return false;
+  try {
+    const prev = JSON.parse(readFileSync(path, 'utf8')) as Partial<RepoBackfillInventory> | null;
+    return prev?.schema_version === '1.0.0' && prev.suite === 'gbrain-evals' && Boolean(prev.backfill_summary) && Array.isArray(prev.studies);
+  } catch {
+    return false;
+  }
+}
+
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
   try {
     return run(argv);
   } catch (err) {
-    if (!(err instanceof Error) || !err.message.startsWith('invalid_state_file:')) throw err;
-    console.error(`${err.message} (not a feature-finding state file; left unchanged)`);
+    const known = err instanceof Error && REFUSALS.find(([code]) => err.message.startsWith(code));
+    if (!known) throw err;
+    console.error(`${err.message} (${known[1]}; left unchanged)`);
     return 1;
   }
 }
@@ -42,13 +62,16 @@ function run(argv: readonly string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === 'inventory') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
-    const inv = buildRepoBackfillInventory(repoRoot);
     const out = flag(rest, '--out');
+    const abs = out && resolve(out);
+    if (abs && lstatSync(abs, { throwIfNoEntry: false }) && !isOwnInventory(abs)) throw new Error(`invalid_inventory_file:${out}`);
+    const inv = buildRepoBackfillInventory(repoRoot);
     const json = JSON.stringify(inv, null, 2) + '\n';
-    if (out) {
-      const abs = resolve(out);
+    if (abs) {
       mkdirSync(dirname(abs), { recursive: true });
-      writeFileSync(abs, json);
+      const tmp = `${abs}.tmp-${process.pid}`;
+      writeFileSync(tmp, json);
+      renameSync(tmp, abs);
       console.log(`wrote inventory (${inv.backfill_summary.total_benchmark_dirs} dirs) to ${out}`);
     } else {
       console.log(json);
@@ -78,7 +101,7 @@ function run(argv: readonly string[]): number {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());
     const reportsDir = flag(rest, '--reports-dir') ?? 'eval/reports';
     const stateFile = flag(rest, '--state-file') ?? resolve(repoRoot, 'eval/reports/.feature-finding/state.json');
-    const queueFile = flag(rest, '--queue-file') ?? join(dirname(stateFile), 'pending-queue.jsonl');
+    const queueFile = flag(rest, '--queue-file') ?? pendingQueueFile(repoRoot);
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const paths = discoverTerminalReceiptPaths(reportsDir, repoRoot);
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
@@ -105,7 +128,8 @@ function run(argv: readonly string[]): number {
     });
     // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted and when entries succeeded.
     out.queue_drained = out.drained_entries.length > 0 ? commitQueueDrain(queueFile, out.drained_entries) : 0;
-    console.log(JSON.stringify(out, null, 2));
+    const damaged_queue_entries = setAsideDamagedQueueLines(queueFile);
+    console.log(JSON.stringify({ ...out, damaged_queue_entries }, null, 2));
     return out.failed === 0 ? 0 : 1;
   }
 

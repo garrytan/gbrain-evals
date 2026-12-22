@@ -172,6 +172,30 @@ For an intentional dataset revision, choose a new corpus version, update the gen
 
 Save a worthwhile run under a dated path in `docs/benchmarks/`, including its raw results, settings and code identities. Default files under `eval/reports/` may be overwritten by the next run. The [artifact manifest](../docs/receipts-manifest.json) and its tests check selected saved results; they do not validate every documentation claim.
 
+## Finished results are queued for feature finding
+
+Feature finding is meant to turn failures in finished evals into product findings. It is not in regular use: no automatic run has been confirmed end to end, so read its output as unreviewed. Do not schedule `nightly-reconcile` or `weekly-synthesis` yet. Reconcile can still record a failed run as clean or miss a rewritten receipt.
+
+When a runner saves a receipt, a nightly `night.json` or a weekly `settled.json`, a hook adds one line to `eval/reports/.feature-finding/pending-queue.jsonl`. The line holds the result's path, run identity, hashes and time, never its contents. The hook runs after the result is saved, changes no receipt, verdict, score or exit code, and skips the entry instead of waiting when another process holds the queue or the queue path is a link, pipe or directory.
+
+| Setting | Effect |
+|---|---|
+| `EVAL_FEATURE_FINDING_DISABLED=1` | Turns the hook off. Nothing is written |
+| `EVAL_FEATURE_FINDING_QUEUE_DIR=<dir>` | Moves the queue. `nightly-reconcile` reads the same setting |
+
+Run the commands by hand from the repository root:
+
+```sh
+bun eval/runner/feature-finding/cli.ts inventory [--out <file>]
+bun eval/runner/feature-finding/cli.ts analyze --study <receipt or study folder>
+bun eval/runner/feature-finding/cli.ts nightly-reconcile
+bun eval/runner/feature-finding/cli.ts weekly-synthesis
+```
+
+`inventory` lists the committed studies and replaces an `--out` file only if it wrote that file. `analyze` reads one result. `nightly-reconcile` reads the queue and `eval/reports/`, then removes the entries it handled. `weekly-synthesis` prints findings that more than one eval suite supports. `analyze` and `nightly-reconcile` save their state in `eval/reports/.feature-finding/state.json`, and none of the four edits a result.
+
+If a process dies while writing to the queue, the next `nightly-reconcile` reports `error:corrupt_queue_entry`, exits 1 and moves the damaged line to `damaged-queue.jsonl` beside the queue. Later runs no longer fail on it and keep printing how many damaged lines are on file.
+
 ## Sealed confirmation set
 
 The [sealed confirmation set](../docs/benchmarks/2026-09-29-sealed-confirmation-protocol.md) is private. `bun eval/runner/sealed-confirmation.ts validate|run|answer` never read labels; `score` and `solvability` take the private labels path, refuse a file that does not match the commitment in `eval/data/sealed-confirmation-v1/manifest.json`, and append to the access log first. Do not run it for development: every run is a release decision and needs a committed preregistration. The unit tests use a small fixture built in code. The [v2 set](../docs/benchmarks/2026-10-01-sealed-confirmation-v2-protocol.md) uses the same runner with `--manifest eval/data/sealed-confirmation-v2/manifest.json`.
