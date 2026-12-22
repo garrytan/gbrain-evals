@@ -43,10 +43,24 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs';
+import { createHash, randomBytes } from 'node:crypto';
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'fs';
 import { availableParallelism, cpus, freemem, homedir, loadavg, tmpdir, totalmem } from 'node:os';
-import { basename, dirname, join, relative, resolve } from 'path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'path';
 import { regressionPackageHash } from './situation-recall-provenance.ts';
 
 export const BENCHMARK_VERSION = '0.5.0';
@@ -789,6 +803,143 @@ export function deriveTerminalArtifactIdentity(
   };
 }
 
+function isLockPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+/**
+ * Owner-token exclusive file lock shared by post-result queue appends,
+ * atomic queue drains, and coordinator state transactions.
+ * Reclaims dead-PID locks immediately and 0-byte/corrupt locks after 1s.
+ */
+export function withFileLock<T>(lockPath: string, fn: () => T, timeoutMs = 5_000): T {
+  mkdirSync(dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + timeoutMs;
+  const token = randomBytes(12).toString('hex');
+  const payload = JSON.stringify({ pid: process.pid, at: Date.now(), token });
+  while (true) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try {
+        writeFileSync(fd, payload);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        return fn();
+      } finally {
+        try {
+          const current = readFileSync(lockPath, 'utf8');
+          const parsed = JSON.parse(current) as { token?: string };
+          if (parsed.token === token) {
+            unlinkSync(lockPath);
+          }
+        } catch {
+          // already removed or reclaimed by another owner
+        }
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      let stale = false;
+      try {
+        const raw = readFileSync(lockPath, 'utf8');
+        if (raw.trim().length === 0) {
+          const st = statSync(lockPath);
+          stale = Date.now() - st.mtimeMs > 1_000;
+        } else {
+          const info = JSON.parse(raw) as { pid?: number; at?: number };
+          stale =
+            (typeof info.pid === 'number' && !isLockPidAlive(info.pid)) ||
+            (typeof info.at === 'number' && Date.now() - info.at > 60_000);
+        }
+      } catch {
+        try {
+          const st = statSync(lockPath);
+          stale = Date.now() - st.mtimeMs > 1_000;
+        } catch {
+          stale = false;
+        }
+      }
+      if (stale) {
+        try {
+          unlinkSync(lockPath);
+        } catch {
+          // another waiter removed it
+        }
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`state_lock_timeout:${lockPath}`);
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+}
+
+function isRealPathWithinRoot(filePath: string, realRoot: string): string | null {
+  try {
+    const rp = realpathSync(filePath);
+    const rel = relative(realRoot, rp);
+    if (!rel || isAbsolute(rel) || rel === '..' || rel.startsWith('../') || rel.startsWith('..\\')) {
+      return null;
+    }
+    return rp;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Shared evidence_digest calculation for terminal artifacts so queued envelopes
+ * and adapter parses always compute identical digests for the same claim key.
+ */
+export function computeTerminalArtifactEvidenceDigest(
+  realTarget: string,
+  raw: string,
+  artifactKind: DerivedArtifactIdentity['artifact_kind'],
+  realRoot: string,
+): string {
+  const baseDigest = createHash('sha256').update(raw).digest('hex');
+  const dir = dirname(realTarget);
+  if (artifactKind === 'nightly_manifest') {
+    const outcomesPath = join(dir, 'outcomes.jsonl');
+    if (existsSync(outcomesPath)) {
+      const realOutcomes = isRealPathWithinRoot(outcomesPath, realRoot);
+      if (realOutcomes) {
+        const outcomesRaw = readFileSync(realOutcomes, 'utf8');
+        return createHash('sha256').update(raw + '\n' + outcomesRaw).digest('hex');
+      }
+    }
+    return baseDigest;
+  }
+  if (artifactKind === 'weekly_settled') {
+    const cellsDir = join(dir, 'cells');
+    const realCells = existsSync(cellsDir) ? isRealPathWithinRoot(cellsDir, realRoot) : null;
+    if (realCells && statSync(realCells).isDirectory()) {
+      const cellNames = readdirSync(realCells).sort();
+      const judParts: string[] = [];
+      for (const cell of cellNames) {
+        const judPath = join(realCells, cell, 'judgments.ndjson');
+        if (!existsSync(judPath)) continue;
+        const realJud = isRealPathWithinRoot(judPath, realRoot);
+        if (!realJud) continue;
+        judParts.push(readFileSync(realJud, 'utf8'));
+      }
+      if (judParts.length > 0) {
+        return createHash('sha256').update(raw + '\n' + judParts.join('\n')).digest('hex');
+      }
+    }
+    return baseDigest;
+  }
+  return baseDigest;
+}
+
 export function enqueuePostResultHook(input: PostResultHookInput): PostResultHookOutcome {
   if (input.isDiscoveryOutput === true) {
     return { enqueued: false, reason: 'recursive_discovery_output_forbidden' };
@@ -799,23 +950,41 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const repoRoot = resolve(input.repoRoot ?? process.cwd());
   const absReceipt = resolve(repoRoot, input.receiptPath);
   const relReceipt = relative(repoRoot, absReceipt);
+  const isRelContained = (rel: string): boolean =>
+    rel.length > 0 && !isAbsolute(rel) && rel !== '..' && !rel.startsWith('../') && !rel.startsWith('..\\');
+  const insideRepo = isRelContained(relReceipt);
 
   const explicitQueueDir = input.queueDir ?? process.env.EVAL_FEATURE_FINDING_QUEUE_DIR;
-  const inEvalReports = !relReceipt.startsWith('..') && relReceipt.startsWith('eval/reports/');
-  const inBenchmarks = !relReceipt.startsWith('..') && relReceipt.startsWith('docs/benchmarks/');
+  const explicitQueueRoot = explicitQueueDir ? dirname(resolve(repoRoot, explicitQueueDir)) : null;
+  const insideExplicitQueueRoot =
+    explicitQueueRoot !== null && isRelContained(relative(explicitQueueRoot, absReceipt));
+
+  if (!insideRepo && !insideExplicitQueueRoot) {
+    return { enqueued: false, reason: 'external_study_path_outside_repo_skipped' };
+  }
+
+  const inEvalReports = insideRepo && relReceipt.startsWith('eval/reports/');
+  const inBenchmarks = insideRepo && relReceipt.startsWith('docs/benchmarks/');
   const sysTmp = resolve(tmpdir());
   const underTmp = absReceipt === sysTmp || absReceipt.startsWith(`${sysTmp}/`);
-  const allowExternalRunnerOut =
-    (input.sourceHook === 'nightly' || input.sourceHook === 'weekly-line') && !underTmp;
+  const inRepoRunnerOut =
+    insideRepo && (input.sourceHook === 'nightly' || input.sourceHook === 'weekly-line') && !underTmp;
 
-  if (!explicitQueueDir && !inEvalReports && !inBenchmarks && !allowExternalRunnerOut) {
+  if (!explicitQueueDir && !inEvalReports && !inBenchmarks && !inRepoRunnerOut) {
     return { enqueued: false, reason: 'non_report_scratch_path_skipped' };
   }
   if (!existsSync(absReceipt)) {
     return { enqueued: false, reason: 'receipt_not_found' };
   }
 
-  const raw = readFileSync(absReceipt, 'utf8');
+  const containmentRoot = insideRepo ? repoRoot : explicitQueueRoot!;
+  const realRoot = realpathSync(containmentRoot);
+  const realReceipt = isRealPathWithinRoot(absReceipt, realRoot);
+  if (!realReceipt) {
+    return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
+  }
+
+  const raw = readFileSync(realReceipt, 'utf8');
   let parsedJson: Record<string, unknown> = {};
   try {
     const obj = JSON.parse(raw) as unknown;
@@ -826,10 +995,16 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     return { enqueued: false, reason: 'invalid_json_artifact' };
   }
 
-  const identity = deriveTerminalArtifactIdentity(absReceipt, parsedJson, input.category);
+  const identity = deriveTerminalArtifactIdentity(realReceipt, parsedJson, input.category);
   const nowUtc = input.nowUtc ?? new Date().toISOString().replace(/\.\d+Z$/, 'Z');
   const retentionUtc = new Date(Date.parse(nowUtc) + 7 * 86_400_000).toISOString().replace(/\.\d+Z$/, 'Z');
   const verdictDigest = createHash('sha256').update(raw).digest('hex');
+  const evidenceDigest = computeTerminalArtifactEvidenceDigest(
+    realReceipt,
+    raw,
+    identity.artifact_kind,
+    realRoot,
+  );
 
   const envelope: PendingQueueEnvelope = {
     contract_version: '1.0.0',
@@ -839,7 +1014,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     authoritative_revision: identity.authoritative_revision,
     trigger_kind: identity.trigger_kind,
     manifest_digest: verdictDigest,
-    evidence_digest: verdictDigest,
+    evidence_digest: evidenceDigest,
     verdict_digest: verdictDigest,
     producer_id: `gbrain-evals-${input.sourceHook}`,
     enqueued_at_utc: nowUtc,
@@ -850,35 +1025,37 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   const queueDir = resolve(repoRoot, explicitQueueDir ?? 'eval/reports/.feature-finding');
   mkdirSync(queueDir, { recursive: true });
   const queueFile = join(queueDir, 'pending-queue.jsonl');
-  const studyRef = relReceipt.startsWith('..') ? absReceipt : relReceipt;
+  const studyRef = relative(realRoot, realReceipt);
 
-  // Deduplicate identical (study_rel_path, evidence_digest) so writeReceipt + all.ts never double-enqueue.
-  if (existsSync(queueFile)) {
-    const existingLines = readFileSync(queueFile, 'utf8').split('\n').filter(Boolean);
-    for (const line of existingLines) {
-      try {
-        const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
-        if (
-          prev.study_rel_path === studyRef &&
-          prev.envelope?.evidence_digest === verdictDigest &&
-          prev.envelope?.run_id === envelope.run_id
-        ) {
-          return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
+  return withFileLock(`${queueFile}.lock`, () => {
+    // Deduplicate identical (study_rel_path, run_id, evidence_digest) so writeReceipt + all.ts never double-enqueue.
+    if (existsSync(queueFile)) {
+      const existingLines = readFileSync(queueFile, 'utf8').split('\n').filter(Boolean);
+      for (const line of existingLines) {
+        try {
+          const prev = JSON.parse(line) as Partial<PendingQueueEntry>;
+          if (
+            prev.study_rel_path === studyRef &&
+            prev.envelope?.evidence_digest === evidenceDigest &&
+            prev.envelope?.run_id === envelope.run_id
+          ) {
+            return { enqueued: false, reason: 'already_queued_duplicate', queue_file: queueFile, envelope };
+          }
+        } catch {
+          // ignore corrupt historical line
         }
-      } catch {
-        // ignore corrupt historical line
       }
     }
-  }
 
-  const entry: PendingQueueEntry = {
-    envelope,
-    study_rel_path: studyRef,
-    queued_by: input.sourceHook,
-    enqueued_at_utc: nowUtc,
-  };
-  appendFileSync(queueFile, JSON.stringify(entry) + '\n');
-  return { enqueued: true, reason: 'enqueued', queue_file: queueFile, envelope };
+    const entry: PendingQueueEntry = {
+      envelope,
+      study_rel_path: studyRef,
+      queued_by: input.sourceHook,
+      enqueued_at_utc: nowUtc,
+    };
+    appendFileSync(queueFile, JSON.stringify(entry) + '\n');
+    return { enqueued: true, reason: 'enqueued', queue_file: queueFile, envelope };
+  });
 }
 
 if (import.meta.main) {

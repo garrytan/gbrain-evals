@@ -12,11 +12,14 @@
  *       disables post-result enqueue completely while leaving the eval runner untouched.
  */
 
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import {
+  computeTerminalArtifactEvidenceDigest,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
+  withFileLock,
   type PendingQueueEntry,
   type PostResultHookInput,
   type PostResultHookOutcome,
@@ -187,6 +190,24 @@ export interface ParsedStudyArtifact {
     | 'generic_report';
 }
 
+const PRODUCT_STOP_REASONS: ReadonlySet<string> = new Set([
+  'submitted',
+  'completed',
+  'turn_cap',
+  'no_tool_call',
+  'context_overflow',
+]);
+const TRUNCATED_FINISH_REASONS: ReadonlySet<string> = new Set(['length', 'max_tokens', 'MAX_TOKENS']);
+
+function assertRealPathInsideRoot(filePath: string, realRoot: string): string {
+  const realPath = realpathSync(filePath);
+  const rel = relative(realRoot, realPath);
+  if (hasPathTraversalOrUnsafePointer(rel)) {
+    throw new Error(`unsafe_study_symlink_outside_repo:${filePath}`);
+  }
+  return realPath;
+}
+
 function extractInspectableReceiptRows(data: unknown): Array<Record<string, unknown>> | null {
   if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
   const d = data as Record<string, unknown>;
@@ -202,43 +223,73 @@ function extractInspectableReceiptRows(data: unknown): Array<Record<string, unkn
 function parseDirectArtifactFile(
   absTarget: string,
   relTarget: string,
-  repoRoot: string,
+  realRoot: string,
 ): ParsedStudyArtifact {
   const raw = readFileSync(absTarget, 'utf8');
   const json = JSON.parse(raw) as Record<string, unknown>;
   const digest = sha256Hex(raw);
   const identity = deriveTerminalArtifactIdentity(absTarget, json, basename(absTarget, '.json'));
 
-  // Subcase A1: Nightly manifest (night.json)
+  // Subcase A1: Nightly manifest (night.json + sibling outcomes.jsonl per nightly/outcome.ts)
   if (identity.artifact_kind === 'nightly_manifest') {
     const dir = dirname(absTarget);
     const outcomesPath = join(dir, 'outcomes.jsonl');
     const pointers = [relTarget];
     const trials: GBrainLifecycleTrial[] = [];
-    let evidenceDigest = digest;
 
     if (existsSync(outcomesPath)) {
-      const outcomesRaw = readFileSync(outcomesPath, 'utf8');
-      evidenceDigest = sha256Hex(raw + '\n' + outcomesRaw);
-      pointers.push(relative(repoRoot, outcomesPath));
+      const realOutcomes = assertRealPathInsideRoot(outcomesPath, realRoot);
+      const outcomesRaw = readFileSync(realOutcomes, 'utf8');
+      pointers.push(relative(realRoot, realOutcomes));
       const lines = outcomesRaw.split('\n').filter((l) => l.trim().length > 0);
+      // Match nightly/outcome.ts readOutcomes() semantics: deduplicate by outcomeKey (last row wins).
+      const deduped = new Map<string, { row: Record<string, unknown>; idx: number }>();
       for (let i = 0; i < lines.length; i++) {
         try {
           const row = JSON.parse(lines[i]!) as Record<string, unknown>;
-          const outcomeStatus = String(row.status ?? row.outcome ?? 'unknown');
-          const passed = row.passed === true || row.score === 1 || outcomeStatus === 'pass';
-          trials.push({
-            trial_id: String(row.item_id ?? row.id ?? `nightly-row-${i}`),
-            task_id: String(row.suite ?? row.task_id ?? `suite-${i}`),
-            arm: String(row.arm ?? 'gbrain'),
-            model: String(row.reader ?? row.model ?? 'unknown'),
-            stop: outcomeStatus === 'skipped' || outcomeStatus === 'error' ? outcomeStatus : 'submitted',
-            trace_present: outcomeStatus !== 'skipped' && row.harness !== true,
-            verdict_label: passed ? 'pass' : 'fail',
-          });
+          const suite = String(row.suite ?? row.task_id ?? `suite-${i}`);
+          const item = String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${i}`);
+          const reader = row.reader === null || row.reader === undefined ? '' : String(row.reader);
+          const trialNum = typeof row.trial === 'number' && Number.isFinite(row.trial) ? row.trial : 1;
+          const key = `${suite}\u0000${item}\u0000${reader}\u0000${trialNum}`;
+          deduped.set(key, { row, idx: i });
         } catch {
           // keep unparseable line out of inspected count
         }
+      }
+      for (const { row, idx } of deduped.values()) {
+        const isSkipped =
+          (typeof row.skipped === 'string' && row.skipped.trim().length > 0) ||
+          row.skipped === true ||
+          row.status === 'skipped' ||
+          row.outcome === 'skipped';
+        const finishReason = typeof row.finish_reason === 'string' ? row.finish_reason : null;
+        const isTruncatedFinish = finishReason !== null && TRUNCATED_FINISH_REASONS.has(finishReason);
+        const isHarness =
+          (row.harness !== null && row.harness !== undefined && row.harness !== false) ||
+          isTruncatedFinish;
+        const rawStop = typeof row.stop === 'string' && row.stop.trim().length > 0 ? row.stop.trim() : null;
+        const stop = isSkipped
+          ? 'skipped'
+          : isHarness
+            ? rawStop && !PRODUCT_STOP_REASONS.has(rawStop)
+              ? rawStop
+              : 'harness_error'
+            : rawStop ?? 'submitted';
+        const tracePresent = !isSkipped && !isHarness;
+        const passed =
+          row.pass === true ||
+          row.passed === true ||
+          (row.pass === undefined && row.passed === undefined && (row.score === 1 || row.status === 'pass'));
+        trials.push({
+          trial_id: String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`),
+          task_id: String(row.suite ?? row.task_id ?? `suite-${idx}`),
+          arm: String(row.arm ?? 'gbrain'),
+          model: String(row.reader ?? row.model ?? 'unknown'),
+          stop,
+          trace_present: tracePresent,
+          verdict_label: !tracePresent ? 'unknown' : passed ? 'pass' : 'fail',
+        });
       }
     } else if (Array.isArray(json.suites)) {
       for (const s of json.suites as Array<Record<string, unknown>>) {
@@ -259,6 +310,18 @@ function parseDirectArtifactFile(
       }
     }
 
+    const evidenceDigest = computeTerminalArtifactEvidenceDigest(
+      absTarget,
+      raw,
+      'nightly_manifest',
+      realRoot,
+    );
+    const allSuitesSkipped =
+      Array.isArray(json.suites) &&
+      json.suites.length > 0 &&
+      (json.suites as Array<Record<string, unknown>>).every(
+        (s) => s.status === 'skipped' || s.status === 'not_built',
+      );
     const pin = `${String(json.version ?? 'unknown')}@${String(json.sha ?? 'unknown').slice(0, 12)}`;
     return {
       run_id: identity.run_id,
@@ -270,52 +333,85 @@ function parseDirectArtifactFile(
       verdict_digest: digest,
       safe_source_pointers: pointers,
       affected_pins: [pin],
-      stopped_or_censored: identity.stopped_or_censored,
+      stopped_or_censored: identity.stopped_or_censored || allSuitesSkipped,
       trials,
       study_kind: 'nightly_manifest',
     };
   }
 
-  // Subcase A2: Weekly-line settled marker (settled.json)
+  // Subcase A2: Weekly-line settled marker (settled.json per weekly-line/settled.ts + memory-qa/records.ts)
   if (identity.artifact_kind === 'weekly_settled') {
     const dir = dirname(absTarget);
     const worlds = Array.isArray(json.worlds) ? (json.worlds as string[]) : [];
     const pointers = [relTarget];
     const trials: GBrainLifecycleTrial[] = [];
-    let evidenceDigest = digest;
 
     const cellsDir = join(dir, 'cells');
-    if (existsSync(cellsDir) && statSync(cellsDir).isDirectory()) {
-      const cellNames = readdirSync(cellsDir).sort();
-      const judParts: string[] = [];
-      for (const cell of cellNames) {
-        const judPath = join(cellsDir, cell, 'judgments.ndjson');
-        if (!existsSync(judPath)) continue;
-        const judRaw = readFileSync(judPath, 'utf8');
-        judParts.push(judRaw);
-        pointers.push(relative(repoRoot, judPath));
-        for (const [idx, line] of judRaw.split('\n').filter((l) => l.trim().length > 0).entries()) {
-          try {
-            const j = JSON.parse(line) as Record<string, unknown>;
-            const passed = j.correct === true || j.score === 1 || j.pass === true;
-            trials.push({
-              trial_id: `${cell}#${idx}`,
-              task_id: String(j.question_id ?? j.world ?? `${cell}-${idx}`),
-              arm: String(j.row ?? j.arm ?? cell),
-              model: String(j.reader ?? 'unknown'),
-              stop: 'submitted',
-              trace_present: true,
-              verdict_label: passed ? 'pass' : 'fail',
-            });
-          } catch {
-            // ignore malformed judgment line
+    if (existsSync(cellsDir)) {
+      const realCellsDir = assertRealPathInsideRoot(cellsDir, realRoot);
+      if (statSync(realCellsDir).isDirectory()) {
+        const cellNames = readdirSync(realCellsDir).sort();
+        for (const cell of cellNames) {
+          const cellDir = join(realCellsDir, cell);
+          const realCellDir = assertRealPathInsideRoot(cellDir, realRoot);
+          const answersById = new Map<string, Record<string, unknown>>();
+          const answersPath = join(realCellDir, 'answers.ndjson');
+          if (existsSync(answersPath)) {
+            const realAnswers = assertRealPathInsideRoot(answersPath, realRoot);
+            const ansRaw = readFileSync(realAnswers, 'utf8');
+            for (const line of ansRaw.split('\n')) {
+              if (!line.trim()) continue;
+              try {
+                const a = JSON.parse(line) as Record<string, unknown>;
+                if (typeof a.answer_id === 'string' && a.answer_id.length > 0) {
+                  answersById.set(a.answer_id, a);
+                }
+              } catch {
+                // ignore malformed answer line
+              }
+            }
+          }
+          const judPath = join(realCellDir, 'judgments.ndjson');
+          if (!existsSync(judPath)) continue;
+          const realJudPath = assertRealPathInsideRoot(judPath, realRoot);
+          const judRaw = readFileSync(realJudPath, 'utf8');
+          pointers.push(relative(realRoot, realJudPath));
+          for (const [idx, line] of judRaw.split('\n').filter((l) => l.trim().length > 0).entries()) {
+            try {
+              const j = JSON.parse(line) as Record<string, unknown>;
+              // Only canonical gating judgments count as trials (skip descriptive views and repeat replicates).
+              if (j.view === 'descriptive') continue;
+              if (typeof j.judge_replicate === 'number' && j.judge_replicate > 0) continue;
+              const ans = typeof j.answer_id === 'string' ? answersById.get(j.answer_id) : undefined;
+              const isScored = j.outcome === undefined ? true : j.outcome === 'scored';
+              const passed = j.score === 1 || j.correct === true || j.pass === true;
+              const ansStop =
+                typeof ans?.stop_reason === 'string' && ans.stop_reason.trim().length > 0
+                  ? ans.stop_reason.trim()
+                  : 'submitted';
+              trials.push({
+                trial_id: String(j.answer_id ?? `${cell}#${idx}`),
+                task_id: String(ans?.question_id ?? j.question_id ?? j.answer_id ?? j.world ?? `${cell}-${idx}`),
+                arm: String(ans?.arm ?? ans?.realization_id ?? j.row ?? j.arm ?? cell),
+                model: String(ans?.reader ?? j.reader ?? 'unknown'),
+                stop: isScored ? ansStop : String(j.outcome ?? 'error'),
+                trace_present: isScored,
+                verdict_label: !isScored ? 'unknown' : passed ? 'pass' : 'fail',
+              });
+            } catch {
+              // ignore malformed judgment line
+            }
           }
         }
       }
-      if (judParts.length > 0) {
-        evidenceDigest = sha256Hex(raw + '\n' + judParts.join('\n'));
-      }
     }
+
+    const evidenceDigest = computeTerminalArtifactEvidenceDigest(
+      absTarget,
+      raw,
+      'weekly_settled',
+      realRoot,
+    );
 
     if (trials.length === 0 && worlds.length > 0) {
       for (const w of worlds) {
@@ -331,8 +427,8 @@ function parseDirectArtifactFile(
       }
     }
 
-    const gbrainObj = json.gbrain as { version?: string; commit?: string } | undefined;
-    const pin = `${gbrainObj?.version ?? 'unknown'}@${String(gbrainObj?.commit ?? 'unknown').slice(0, 12)}`;
+    const gbrainObj = json.gbrain as { release?: string; version?: string; commit?: string } | null | undefined;
+    const pin = `${gbrainObj?.release ?? gbrainObj?.version ?? 'unknown'}@${String(gbrainObj?.commit ?? 'unknown').slice(0, 12)}`;
     return {
       run_id: identity.run_id,
       authoritative_revision: identity.authoritative_revision,
@@ -493,10 +589,12 @@ export function parseRepoStudyArtifact(
   const stage0aPath = join(realTarget, 'stage0a-outcomes.json');
 
   if (existsSync(reportPath) && existsSync(resultsJsonlPath)) {
-    const reportRaw = readFileSync(reportPath, 'utf8');
+    const realReportPath = assertRealPathInsideRoot(reportPath, realRoot);
+    const realResultsPath = assertRealPathInsideRoot(resultsJsonlPath, realRoot);
+    const reportRaw = readFileSync(realReportPath, 'utf8');
     const report = JSON.parse(reportRaw) as Record<string, unknown>;
     const verdictDigest = sha256Hex(reportRaw);
-    const resultsRaw = readFileSync(resultsJsonlPath, 'utf8');
+    const resultsRaw = readFileSync(realResultsPath, 'utf8');
     const evidenceDigest = sha256Hex(resultsRaw);
     const lines = resultsRaw.split('\n').filter((l) => l.trim().length > 0);
     const gbrainBuild = report.gbrain_build as { version?: string; commit?: string } | undefined;
@@ -550,13 +648,13 @@ export function parseRepoStudyArtifact(
       run_id: sanitizeSafeId(String(report.experiment_id ?? basename(realTarget))),
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
-      verdict_file_path: reportPath,
+      verdict_file_path: realReportPath,
       manifest_digest: verdictDigest,
       evidence_digest: evidenceDigest,
       verdict_digest: verdictDigest,
-      safe_source_pointers: [relative(realRoot, reportPath), relative(realRoot, resultsJsonlPath)],
+      safe_source_pointers: [relative(realRoot, realReportPath), relative(realRoot, realResultsPath)],
       affected_pins: [pin],
-      stopped_or_censored: trials.some((t) => t.stop !== 'submitted' && t.stop !== 'completed'),
+      stopped_or_censored: trials.some((t) => !PRODUCT_STOP_REASONS.has(t.stop)),
       trials,
       study_kind: 'permissions_cat40',
     };
@@ -564,11 +662,14 @@ export function parseRepoStudyArtifact(
 
   // Case C: LoCoMo retrieval + judgment records (report.json + records/retrievals.jsonl + records/judgments.jsonl)
   if (existsSync(reportPath) && existsSync(retrievalsJsonlPath) && existsSync(judgmentsJsonlPath)) {
-    const reportRaw = readFileSync(reportPath, 'utf8');
+    const realReportPath = assertRealPathInsideRoot(reportPath, realRoot);
+    const realRetPath = assertRealPathInsideRoot(retrievalsJsonlPath, realRoot);
+    const realJudPath = assertRealPathInsideRoot(judgmentsJsonlPath, realRoot);
+    const reportRaw = readFileSync(realReportPath, 'utf8');
     const report = JSON.parse(reportRaw) as Record<string, unknown>;
     const verdictDigest = sha256Hex(reportRaw);
-    const retRaw = readFileSync(retrievalsJsonlPath, 'utf8');
-    const judRaw = readFileSync(judgmentsJsonlPath, 'utf8');
+    const retRaw = readFileSync(realRetPath, 'utf8');
+    const judRaw = readFileSync(realJudPath, 'utf8');
     const evidenceDigest = sha256Hex(retRaw + '\n' + judRaw);
 
     const retByQ = new Map<string, { recall_all_10?: boolean | number; packed_sources?: unknown[]; category?: string }>();
@@ -627,14 +728,14 @@ export function parseRepoStudyArtifact(
       run_id: sanitizeSafeId(String(report.experiment_id ?? basename(realTarget))),
       authoritative_revision: rev,
       trigger_kind: 'durable_completion',
-      verdict_file_path: reportPath,
+      verdict_file_path: realReportPath,
       manifest_digest: verdictDigest,
       evidence_digest: evidenceDigest,
       verdict_digest: verdictDigest,
       safe_source_pointers: [
-        relative(realRoot, reportPath),
-        relative(realRoot, retrievalsJsonlPath),
-        relative(realRoot, judgmentsJsonlPath),
+        relative(realRoot, realReportPath),
+        relative(realRoot, realRetPath),
+        relative(realRoot, realJudPath),
       ],
       affected_pins: [pin],
       stopped_or_censored: false,
@@ -645,18 +746,19 @@ export function parseRepoStudyArtifact(
 
   // Case D: Early-stopped Stage 0a outcomes file
   if (existsSync(stage0aPath)) {
-    const raw = readFileSync(stage0aPath, 'utf8');
+    const realStage0aPath = assertRealPathInsideRoot(stage0aPath, realRoot);
+    const raw = readFileSync(realStage0aPath, 'utf8');
     const doc = JSON.parse(raw) as Record<string, unknown>;
     const digest = sha256Hex(raw);
     return {
       run_id: sanitizeSafeId(basename(realTarget)),
       authoritative_revision: sanitizeRevision(digest.slice(0, 12)),
       trigger_kind: 'early_stop',
-      verdict_file_path: stage0aPath,
+      verdict_file_path: realStage0aPath,
       manifest_digest: digest,
       evidence_digest: digest,
       verdict_digest: digest,
-      safe_source_pointers: [relative(realRoot, stage0aPath)],
+      safe_source_pointers: [relative(realRoot, realStage0aPath)],
       affected_pins: [String(doc.status ?? 'stopped_stage0a')],
       stopped_or_censored: true,
       trials: [],
@@ -673,17 +775,18 @@ export function parseRepoStudyArtifact(
     return parseRepoStudyArtifact(join(realRel, artifactFile), realRoot);
   }
   if (existsSync(reportPath)) {
-    const raw = readFileSync(reportPath, 'utf8');
+    const realReportPath = assertRealPathInsideRoot(reportPath, realRoot);
+    const raw = readFileSync(realReportPath, 'utf8');
     const digest = sha256Hex(raw);
     return {
       run_id: sanitizeSafeId(basename(realTarget)),
       authoritative_revision: sanitizeRevision(digest.slice(0, 12)),
       trigger_kind: 'durable_completion',
-      verdict_file_path: reportPath,
+      verdict_file_path: realReportPath,
       manifest_digest: digest,
       evidence_digest: digest,
       verdict_digest: digest,
-      safe_source_pointers: [relative(realRoot, reportPath)],
+      safe_source_pointers: [relative(realRoot, realReportPath)],
       affected_pins: ['report-summary-only'],
       stopped_or_censored: false,
       trials: [],
@@ -872,10 +975,12 @@ export function runAdapterOnStudy(options: {
   }
 
   const outboxBefore = options.coordinator.outbox.length;
-  // Require inspected_traces > 0 (and not stopped/censored) before superseding prior support:
-  // no_evidence / early_stop / summary-only runs preserve prior support as unknown instead of retracting.
+  // Preserve prior support as unknown when no traces were inspected OR when a stopped/censored
+  // run observed zero findings (preventing false true_zero retraction), while still committing
+  // concrete positive findings (e.g. urgent_harm / defects) observed in inspected traces.
   const traceAvailable =
-    !analysis.record.coverage.stopped_or_censored && analysis.record.coverage.inspected_traces > 0;
+    analysis.record.coverage.inspected_traces > 0 &&
+    (!analysis.record.coverage.stopped_or_censored || analysis.record.findings.length > 0);
   const commitRes = options.coordinator.commitAnalysis({
     claim_key: claimRes.claim_key!,
     analysis_generation: generation,
@@ -929,10 +1034,56 @@ export function runAdapterOnStudy(options: {
   };
 }
 
+export interface DrainedQueueKey {
+  study_rel_path: string;
+  run_id: string;
+  evidence_digest: string;
+}
+
+/**
+ * Atomically drains only the exact reconciled entries from pending-queue.jsonl
+ * under the shared queue lock, re-reading the live file so concurrent hook appends
+ * and unparseable/corrupt lines are never dropped.
+ */
+export function commitQueueDrain(
+  queueFile: string,
+  drainedKeys: readonly DrainedQueueKey[],
+): number {
+  if (!existsSync(queueFile) || drainedKeys.length === 0) return 0;
+  const keySet = new Set(
+    drainedKeys.map((k) => `${k.study_rel_path}\u0000${k.run_id}\u0000${k.evidence_digest}`),
+  );
+  return withFileLock(`${queueFile}.lock`, () => {
+    if (!existsSync(queueFile)) return 0;
+    const rawLines = readFileSync(queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0);
+    const remainingLines: string[] = [];
+    let drained = 0;
+    for (const line of rawLines) {
+      try {
+        const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
+        const k = `${entry.study_rel_path ?? ''}\u0000${entry.envelope?.run_id ?? ''}\u0000${entry.envelope?.evidence_digest ?? ''}`;
+        if (keySet.has(k)) {
+          drained += 1;
+          continue;
+        }
+      } catch {
+        // Preserve corrupt queue lines so operators can inspect them instead of silently deleting data.
+      }
+      remainingLines.push(line);
+    }
+    if (drained > 0) {
+      const tmp = `${queueFile}.tmp-${process.pid}-${randomBytes(6).toString('hex')}`;
+      writeFileSync(tmp, remainingLines.length > 0 ? remainingLines.join('\n') + '\n' : '');
+      renameSync(tmp, queueFile);
+    }
+    return drained;
+  });
+}
+
 /**
  * Nightly missing-result reconciliation: drains pending-queue.jsonl entries (when present)
  * and scans terminal manifests/receipts/markers under a directory, reconciling every eligible
- * terminal run missing from coordinator claims.
+ * terminal run missing from coordinator claims and replaying pending outbox entries once rollback ends.
  */
 export function reconcileNightlyMissingResults(options: {
   manifestPaths: readonly string[];
@@ -945,49 +1096,70 @@ export function reconcileNightlyMissingResults(options: {
   canonicalDir?: string;
   allowOfflinePinFallback?: boolean;
   queueFile?: string;
+  deferQueueCommit?: boolean;
 }): {
   scanned: number;
   newly_reconciled: number;
   already_claimed: number;
   failed: number;
   queue_drained: number;
+  outbox_replayed: number;
+  drained_entries: DrainedQueueKey[];
   results: Array<{ path: string; status: string; claim_key?: string }>;
 } {
   const repoRoot = options.repoRoot ?? process.cwd();
-  const queueEntries: PendingQueueEntry[] = [];
+  const scope = options.scope ?? DEFAULT_SCOPE;
   const queuedPathSet = new Set<string>();
+  const results: Array<{ path: string; status: string; claim_key?: string }> = [];
+  let failed = 0;
 
   if (options.queueFile && existsSync(options.queueFile)) {
-    const lines = readFileSync(options.queueFile, 'utf8').split('\n').filter((l) => l.trim().length > 0);
-    for (const line of lines) {
+    const rawLines = withFileLock(`${options.queueFile}.lock`, () =>
+      existsSync(options.queueFile!)
+        ? readFileSync(options.queueFile!, 'utf8').split('\n').filter((l) => l.trim().length > 0)
+        : [],
+    );
+    for (const line of rawLines) {
       try {
-        const entry = JSON.parse(line) as PendingQueueEntry;
+        const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
         if (entry && typeof entry.study_rel_path === 'string' && entry.study_rel_path.length > 0) {
-          queueEntries.push(entry);
           queuedPathSet.add(entry.study_rel_path);
+        } else {
+          failed += 1;
+          results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
         }
       } catch {
-        // skip corrupt queue line
+        failed += 1;
+        results.push({ path: options.queueFile, status: 'error:corrupt_queue_entry' });
       }
     }
   }
 
   const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])].sort();
-  const results: Array<{ path: string; status: string; claim_key?: string }> = [];
-  const succeededPaths = new Set<string>();
+  const drainedEntries: DrainedQueueKey[] = [];
   let newlyReconciled = 0;
   let alreadyClaimed = 0;
-  let failed = 0;
 
   for (const p of allPaths) {
     try {
       const parsed = parseRepoStudyArtifact(p, repoRoot);
-      const scope = options.scope ?? DEFAULT_SCOPE;
       const claimKey = `${scope}::claim::${GBRAIN_EVALS_SUITE}::${parsed.run_id}::${parsed.authoritative_revision}`;
       const existing = options.coordinator.claims.get(claimKey);
-      if (existing && existing.active_generation !== null) {
+      if (
+        existing &&
+        existing.active_generation !== null &&
+        !existing.invalidated &&
+        existing.superseded_by_revision === null &&
+        existing.evidence_digest === parsed.evidence_digest &&
+        existing.verdict_digest === parsed.verdict_digest &&
+        existing.manifest_digest === parsed.manifest_digest
+      ) {
         alreadyClaimed += 1;
-        succeededPaths.add(p);
+        drainedEntries.push({
+          study_rel_path: p,
+          run_id: parsed.run_id,
+          evidence_digest: parsed.evidence_digest,
+        });
         results.push({ path: p, status: 'already_claimed', claim_key: claimKey });
         continue;
       }
@@ -1006,7 +1178,11 @@ export function reconcileNightlyMissingResults(options: {
       });
       if (res.ok) {
         newlyReconciled += 1;
-        succeededPaths.add(p);
+        drainedEntries.push({
+          study_rel_path: p,
+          run_id: parsed.run_id,
+          evidence_digest: parsed.evidence_digest,
+        });
         results.push({ path: p, status: res.status, claim_key: res.claim_key });
       } else {
         failed += 1;
@@ -1018,20 +1194,19 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
+  // Always sync consumer rollback state and replay pending outbox entries once rollback ends,
+  // even if all studies were already claimed while rollback was active.
+  const effectiveAuth = options.auth ?? defaultAuthPolicy(scope, options.audiences ?? DEFAULT_AUDIENCES);
+  const rolledBack = isConsumerRolledBack();
+  options.coordinator.consumerEnabled = !rolledBack;
+  let outboxReplayed = 0;
+  if (!rolledBack) {
+    outboxReplayed = options.coordinator.drainPendingOutbox(effectiveAuth).applied;
+  }
+
   let queueDrained = 0;
-  if (options.queueFile && existsSync(options.queueFile) && queueEntries.length > 0) {
-    const remaining: PendingQueueEntry[] = [];
-    for (const entry of queueEntries) {
-      if (succeededPaths.has(entry.study_rel_path)) {
-        queueDrained += 1;
-      } else {
-        remaining.push(entry);
-      }
-    }
-    writeFileSync(
-      options.queueFile,
-      remaining.length > 0 ? remaining.map((e) => JSON.stringify(e)).join('\n') + '\n' : '',
-    );
+  if (!options.deferQueueCommit && options.queueFile && drainedEntries.length > 0) {
+    queueDrained = commitQueueDrain(options.queueFile, drainedEntries);
   }
 
   return {
@@ -1040,6 +1215,8 @@ export function reconcileNightlyMissingResults(options: {
     already_claimed: alreadyClaimed,
     failed,
     queue_drained: queueDrained,
+    outbox_replayed: outboxReplayed,
+    drained_entries: drainedEntries,
     results,
   };
 }

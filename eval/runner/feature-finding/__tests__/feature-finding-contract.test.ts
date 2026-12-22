@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -34,6 +34,7 @@ import {
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
+  commitQueueDrain,
   defaultAuthPolicy,
   discoverTerminalReceiptPaths,
   enqueuePostResultHook,
@@ -1856,6 +1857,558 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       // Verify receiptPath helper still matches standard slug layout
       expect(receiptPath('before-after').endsWith('eval/reports/before-after/receipt.json')).toBe(true);
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('15. Child/sibling symlink containment, external runner path non-poisoning, atomic concurrent queue drain, and hook/adapter evidence_digest alignment', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-containment-'));
+    const outsideDir = mkdtempSync(join(tmpdir(), 'ff-outside-'));
+    try {
+      // 1. Block child/sibling symlink escapes in nightly and benchmark study directories
+      const externalSecret = join(outsideDir, 'external-outcomes.jsonl');
+      writeFileSync(externalSecret, JSON.stringify({ suite: 's', item: 'leak-1', pass: false, stop: 'submitted', harness: null }) + '\n');
+      const nightDir = join(tmp, 'eval/reports/nightly/sym-test');
+      mkdirSync(nightDir, { recursive: true });
+      writeFileSync(join(nightDir, 'night.json'), JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: null,
+      }));
+      symlinkSync(externalSecret, join(nightDir, 'outcomes.jsonl'));
+      expect(() => parseRepoStudyArtifact('eval/reports/nightly/sym-test/night.json', tmp)).toThrow(
+        /unsafe_study_symlink_outside_repo/,
+      );
+
+      const externalReport = join(outsideDir, 'external-report.json');
+      writeFileSync(externalReport, JSON.stringify({ experiment_id: 'escaped', gbrain_build: { version: '1.0', commit: '1234567' } }));
+      const benchDir = join(tmp, 'docs/benchmarks/sym-study');
+      mkdirSync(join(benchDir, 'records'), { recursive: true });
+      symlinkSync(externalReport, join(benchDir, 'report.json'));
+      writeFileSync(join(benchDir, 'records/results.jsonl'), JSON.stringify({ key: 'k1', arm: 'gbrain', run: { stop: 'submitted', tool_calls: [] } }) + '\n');
+      expect(() => parseRepoStudyArtifact('docs/benchmarks/sym-study', tmp)).toThrow(
+        /unsafe_study_symlink_outside_repo/,
+      );
+
+      // 2. External nightly/weekly-line output outside repoRoot is cleanly skipped without poisoning pending-queue.jsonl
+      const extNight = join(outsideDir, 'night.json');
+      writeFileSync(extNight, JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: null,
+      }));
+      const extHook = enqueuePostResultHook({
+        receiptPath: extNight,
+        category: 'nightly',
+        runStatus: 'completed',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+      });
+      expect(extHook.enqueued).toBe(false);
+      expect(extHook.reason).toBe('external_study_path_outside_repo_skipped');
+      expect(existsSync(join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl'))).toBe(false);
+
+      // 3. Hook and parseRepoStudyArtifact compute identical evidence_digest for nightly and weekly artifacts
+      const cleanNightDir = join(tmp, 'eval/reports/nightly/clean-2026-12-22');
+      mkdirSync(cleanNightDir, { recursive: true });
+      const cleanNightPath = join(cleanNightDir, 'night.json');
+      writeFileSync(cleanNightPath, JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: null,
+      }));
+      writeFileSync(join(cleanNightDir, 'outcomes.jsonl'), JSON.stringify({
+        schema: 'nightly-outcome/1',
+        night: '2026-12-22',
+        suite: 'smoke-a',
+        item: 'case-1',
+        reader: null,
+        trial: 1,
+        pass: true,
+        score: null,
+        stop: 'submitted',
+        harness: null,
+      }) + '\n');
+      const nightHook = enqueuePostResultHook({
+        receiptPath: cleanNightPath,
+        category: 'nightly',
+        runStatus: 'completed',
+        sourceHook: 'nightly',
+        repoRoot: tmp,
+      });
+      expect(nightHook.enqueued).toBe(true);
+      const parsedNight = parseRepoStudyArtifact('eval/reports/nightly/clean-2026-12-22/night.json', tmp);
+      expect(nightHook.envelope!.evidence_digest).toBe(parsedNight.evidence_digest);
+      // Claiming hook.envelope first and then running adapter MUST NOT quarantine as conflicting_evidence_digest
+      const coordAlign = new GBrainFeatureFindingCoordinator();
+      const authAlign = defaultAuthPolicy(DEFAULT_SCOPE, DEFAULT_AUDIENCES);
+      const preClaim = coordAlign.claimRun(nightHook.envelope!, authAlign, '2026-12-22T03:30:00Z');
+      expect(preClaim.status).toBe('claimed');
+      const afterAdapter = runAdapterOnStudy({
+        studyPath: 'eval/reports/nightly/clean-2026-12-22/night.json',
+        coordinator: coordAlign,
+        repoRoot: tmp,
+        producerId: 'gbrain-evals-nightly',
+        allowOfflinePinFallback: true,
+      });
+      expect(afterAdapter.ok).toBe(true);
+      expect(coordAlign.quarantine.length).toBe(0);
+
+      // 4. Atomic concurrent queue drain preserves newly appended entries and counts/preserves corrupt queue lines
+      const queueFile = join(tmp, 'eval/reports/.feature-finding/pending-queue.jsonl');
+      const r2Dir = join(tmp, 'eval/reports/conc-r2');
+      mkdirSync(r2Dir, { recursive: true });
+      const r2Path = join(r2Dir, 'receipt.json');
+      writeFileSync(r2Path, JSON.stringify({
+        schema_version: 2,
+        category: 'conc-r2',
+        run_status: 'completed',
+        verdict: 'pass',
+        n_total: 1,
+        n_scored: 1,
+        started_at: '2026-12-22T03:31:00Z',
+        data: { rows: [{ id: 'c1', pass: true }] },
+      }));
+      // Inject a corrupt line before reconciling cleanNightPath
+      appendFileSync(queueFile, '{not-valid-json\n');
+      const recDeferred = reconcileNightlyMissingResults({
+        manifestPaths: [],
+        coordinator: new GBrainFeatureFindingCoordinator(),
+        repoRoot: tmp,
+        queueFile,
+        deferQueueCommit: true,
+      });
+      expect(recDeferred.newly_reconciled).toBe(1);
+      expect(recDeferred.failed).toBe(1); // corrupt queue line counted, not silently ignored
+      // Simulate concurrent hook append arriving BEFORE commitQueueDrain runs
+      const concHook = enqueuePostResultHook({
+        receiptPath: r2Path,
+        category: 'conc-r2',
+        runStatus: 'completed',
+        sourceHook: 'receipt',
+        repoRoot: tmp,
+      });
+      expect(concHook.enqueued).toBe(true);
+      const drainedCount = commitQueueDrain(queueFile, recDeferred.drained_entries);
+      expect(drainedCount).toBe(1);
+      const remainingLines = readFileSync(queueFile, 'utf8').trim().split('\n');
+      expect(remainingLines.length).toBe(2); // corrupt line + concurrent conc-r2 entry both preserved
+      expect(remainingLines[0]).toBe('{not-valid-json');
+      expect(JSON.parse(remainingLines[1]!).study_rel_path).toBe('eval/reports/conc-r2/receipt.json');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  test('16. Real nightly Outcome & weekly SettledMarker/JudgmentRecord schemas, plus partial/early-stopped urgent_harm commits without false retraction', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-schemas-'));
+    try {
+      // 1. Nightly outcomes.jsonl with skipped + harness:{error} + passing boolean smoke + resumed duplicate key
+      const nightDir = join(tmp, 'eval/reports/nightly/real-outcome');
+      mkdirSync(nightDir, { recursive: true });
+      writeFileSync(join(nightDir, 'night.json'), JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        version: '0.60.841.0',
+        attempts: 1,
+        exit: null,
+      }));
+      writeFileSync(join(nightDir, 'outcomes.jsonl'), [
+        // Initial harness error row that was resumed and later passed
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'smoke', item: 'smoke-1', reader: null, trial: 1, pass: false, score: null, stop: 'error', harness: { error: '429 rate limit' } }),
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'smoke', item: 'smoke-1', reader: null, trial: 1, pass: true, score: null, stop: 'submitted', harness: null }),
+        // Skipped row and unrecovered harness row must stay trace_present=false
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'dev-qa', item: 'q-skip', reader: 'particle-1', trial: 1, pass: false, score: null, stop: null, harness: null, skipped: 'provider disabled' }),
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'dev-qa', item: 'q-harn', reader: 'particle-1', trial: 1, pass: false, score: null, stop: 'error', harness: { error: 'HTTP 503', cause: 'reader' } }),
+      ].join('\n') + '\n');
+
+      const parsedNight = parseRepoStudyArtifact('eval/reports/nightly/real-outcome/night.json', tmp);
+      expect(parsedNight.trials.length).toBe(3); // outcomeKey dedup merged smoke-1
+      const smokeRow = parsedNight.trials.find((t) => t.trial_id === 'smoke-1')!;
+      expect(smokeRow.trace_present).toBe(true);
+      expect(smokeRow.verdict_label).toBe('pass');
+      const skippedRow = parsedNight.trials.find((t) => t.trial_id === 'q-skip')!;
+      expect(skippedRow.trace_present).toBe(false);
+      expect(skippedRow.stop).toBe('skipped');
+      const harnessRow = parsedNight.trials.find((t) => t.trial_id === 'q-harn')!;
+      expect(harnessRow.trace_present).toBe(false);
+
+      // Nightly run where ALL rows are skipped/harness MUST NOT commit true_zero
+      const onlySkipDir = join(tmp, 'eval/reports/nightly/all-skip');
+      mkdirSync(onlySkipDir, { recursive: true });
+      writeFileSync(join(onlySkipDir, 'night.json'), JSON.stringify({
+        schema: 'nightly-night/1',
+        night: '2026-12-22',
+        tier: 'dev',
+        ref: 'master',
+        sha: '1798513af32df6ea',
+        attempts: 1,
+        exit: null,
+      }));
+      writeFileSync(join(onlySkipDir, 'outcomes.jsonl'), [
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'dev-qa', item: 'q1', reader: 'particle-1', trial: 1, pass: false, score: null, stop: null, harness: null, skipped: 'not built' }),
+        JSON.stringify({ schema: 'nightly-outcome/1', suite: 'dev-qa', item: 'q2', reader: 'particle-1', trial: 1, pass: false, score: null, stop: 'error', harness: { error: '503' } }),
+      ].join('\n') + '\n');
+      const skipRes = runAdapterOnStudy({
+        studyPath: 'eval/reports/nightly/all-skip/night.json',
+        coordinator: new GBrainFeatureFindingCoordinator(),
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(skipRes.status).toBe('unknown_trace_preserved_prior_support');
+      expect(skipRes.record!.coverage.inspected_traces).toBe(0);
+      expect(skipRes.record!.coverage.missing_evidence).toBe(2);
+
+      // 2. Weekly settled.json uses gbrain.release, filters descriptive/replicate judgments, joins answers.ndjson, marks judge_error uninspected
+      const weeklyDir = join(tmp, 'eval/reports/weekly-line/w51');
+      mkdirSync(join(weeklyDir, 'cells/cell-a'), { recursive: true });
+      writeFileSync(join(weeklyDir, 'settled.json'), JSON.stringify({
+        schema: 'gbrain-evals/weekly-line-settled/v1',
+        run_id: 'wl-2026-w51',
+        week: '2026-W51',
+        no_point: null,
+        gbrain: { release: '0.60.841.0', commit: '1798513af32df6ea' },
+        worlds: ['w1'],
+        steps: { cells: 1, rereads: 0, judgments: 2, harness_failures: 1 },
+        records: [],
+      }));
+      writeFileSync(join(weeklyDir, 'cells/cell-a/answers.ndjson'), [
+        JSON.stringify({ answer_id: 'ans-1', question_id: 'q-101', reader: 'claude-opus-5-5', arm: 'gbrain-hybrid', stop_reason: 'submitted' }),
+        JSON.stringify({ answer_id: 'ans-2', question_id: 'q-102', reader: 'claude-opus-5-5', arm: 'gbrain-hybrid', stop_reason: 'submitted' }),
+      ].join('\n') + '\n');
+      writeFileSync(join(weeklyDir, 'cells/cell-a/judgments.ndjson'), [
+        JSON.stringify({ answer_id: 'ans-1', judge_replicate: 0, view: 'gating', outcome: 'scored', score: 1 }),
+        JSON.stringify({ answer_id: 'ans-1', judge_replicate: 1, view: 'gating', outcome: 'scored', score: 0 }),
+        JSON.stringify({ answer_id: 'ans-1', judge_replicate: 0, view: 'descriptive', outcome: 'scored', score: 0 }),
+        JSON.stringify({ answer_id: 'ans-2', judge_replicate: 0, view: 'gating', outcome: 'judge_error', score: null }),
+      ].join('\n') + '\n');
+      const parsedWeekly = parseRepoStudyArtifact('eval/reports/weekly-line/w51/settled.json', tmp);
+      expect(parsedWeekly.affected_pins).toEqual(['0.60.841.0@1798513af32d']);
+      expect(parsedWeekly.trials.length).toBe(2); // excluded replicate=1 and view=descriptive
+      expect(parsedWeekly.trials[0]!.task_id).toBe('q-101');
+      expect(parsedWeekly.trials[0]!.model).toBe('claude-opus-5-5');
+      expect(parsedWeekly.trials[0]!.trace_present).toBe(true);
+      expect(parsedWeekly.trials[0]!.verdict_label).toBe('pass');
+      expect(parsedWeekly.trials[1]!.trace_present).toBe(false);
+      expect(parsedWeekly.trials[1]!.stop).toBe('judge_error');
+
+      // 3. Partial/early-stopped run with privacy_leaks AND Cat 40 study with turn_cap STILL commit urgent_harm/defect findings
+      const errReceiptDir = join(tmp, 'eval/reports/err-leak');
+      mkdirSync(errReceiptDir, { recursive: true });
+      writeFileSync(join(errReceiptDir, 'receipt.json'), JSON.stringify({
+        schema_version: 2,
+        category: 'err-leak',
+        run_status: 'error',
+        verdict: 'fail',
+        n_total: 2,
+        n_scored: 1,
+        started_at: '2026-12-22T03:32:00Z',
+        data: { rows: [{ id: 'p1', scenario: 'acl-revoke', privacy_leaks: ['leaked-doc'], pass: false }] },
+      }));
+      const coordLeak = new GBrainFeatureFindingCoordinator();
+      const leakRes = runAdapterOnStudy({
+        studyPath: 'eval/reports/err-leak/receipt.json',
+        coordinator: coordLeak,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(leakRes.ok).toBe(true);
+      expect(leakRes.status).toBe('committed');
+      expect(leakRes.outbox_emitted).toBeGreaterThan(0);
+      expect(coordLeak.findings.size).toBeGreaterThanOrEqual(1);
+      expect([...coordLeak.findings.values()].some((f) => f.summary_fields.kind === 'urgent_harm')).toBe(true);
+
+      // Cat 40 study with 1 normal turn_cap trial is NOT treated as run-level censorship
+      const catDir = join(tmp, 'docs/benchmarks/cat40-turncap');
+      mkdirSync(join(catDir, 'records'), { recursive: true });
+      writeFileSync(join(catDir, 'report.json'), JSON.stringify({
+        experiment_id: 'cat40-turncap',
+        gbrain_build: { version: '0.60.841.0', commit: '1798513af32df6ea' },
+      }));
+      writeFileSync(join(catDir, 'records/results.jsonl'), [
+        JSON.stringify({
+          key: 'k1',
+          arm: 'gbrain',
+          model: 'claude-opus-5-5',
+          task: 't1',
+          score: { success: true, output_leak: false, context_exposure: false, missed_evidence: [] },
+          run: { stop: 'submitted', turns: 6, tool_calls: [{ name: 'search', chars: 100 }, { name: 'search', chars: 100 }] },
+        }),
+        JSON.stringify({
+          key: 'k2',
+          arm: 'gbrain',
+          model: 'claude-opus-5-5',
+          task: 't2',
+          score: { success: false, output_leak: false, context_exposure: false, missed_evidence: [] },
+          run: { stop: 'turn_cap', turns: 8, tool_calls: [{ name: 'search', chars: 100 }, { name: 'search', chars: 100 }] },
+        }),
+      ].join('\n') + '\n');
+      const coordCat = new GBrainFeatureFindingCoordinator();
+      const catRes = runAdapterOnStudy({
+        studyPath: 'docs/benchmarks/cat40-turncap',
+        coordinator: coordCat,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(catRes.ok).toBe(true);
+      expect(catRes.status).toBe('committed');
+      expect(catRes.record!.coverage.stopped_or_censored).toBe(false);
+      expect(coordCat.findings.size).toBeGreaterThanOrEqual(1);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test('17. State-matrix unauthorized cells, retraction audience strip, strict revision/digest quarantine, CLI quarantine persistence, rollback reconcile replay, prototype-safe scope, lock recovery, and nested offline options', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'ff-hardening-'));
+    const prevRollback = process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+    const prevSkillEnv = process.env[SKILL_DIR_ENV_VAR];
+    try {
+      // 1. State-matrix cells: uncancelled upsert & tombstone MUST fail closed for unauthorized audience
+      const coord = new GBrainFeatureFindingCoordinator();
+      const authBoth = makeAuth(DEFAULT_SCOPE, ['priv', 'pub']);
+      const authNoPub = makeAuth(DEFAULT_SCOPE, ['priv']);
+      const c1 = coord.claimRun(makeEnv({ run_id: 'sm-run' }), authBoth, '2026-12-22T03:35:00Z');
+      coord.commitAnalysis({
+        claim_key: c1.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [makeContrib({ run_id: 'sm-run', audience_scopes: ['priv', 'pub'] })],
+        auth: authBoth,
+        nowUtc: '2026-12-22T03:35:01Z',
+      });
+      const fid = [...coord.findings.keys()][0]!;
+      const pubUpsert = coord.outbox.find((o) => o.audience === 'pub' && o.event_kind === 'upsert')!;
+      expect(coord.applyOutboxRecord(pubUpsert, authNoPub)).toBe('failed_closed');
+      expect(coord.consumerState.has('pub::' + fid)).toBe(false);
+
+      // Produce an uncancelled tombstone for 'pub', then try settling it under authNoPub
+      const coordTomb = new GBrainFeatureFindingCoordinator();
+      const ct = coordTomb.claimRun(makeEnv({ run_id: 'sm-tomb' }), authBoth, '2026-12-22T03:35:02Z');
+      coordTomb.commitAnalysis({
+        claim_key: ct.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [makeContrib({ run_id: 'sm-tomb', audience_scopes: ['priv', 'pub'] })],
+        auth: authBoth,
+        nowUtc: '2026-12-22T03:35:03Z',
+      });
+      coordTomb.invalidateSource(ct.claim_key!, 'source_removed', authBoth, '2026-12-22T03:35:04Z');
+      const pubTombstone = coordTomb.outbox.find((o) => o.audience === 'pub' && o.event_kind === 'tombstone')!;
+      expect(coordTomb.applyOutboxRecord(pubTombstone, authNoPub)).toBe('failed_closed');
+      expect(coordTomb.consumerState.has('pub::' + fid)).toBe(false);
+
+      // 2. Retraction strips unauthorized audience from retracted.audiences and emits content_free_revocation
+      coord.invalidateSource(c1.claim_key!, 'invalidated_after_acl_drop', authNoPub, '2026-12-22T03:35:05Z');
+      expect(coord.findings.get(fid)!.audiences).toEqual(['priv']);
+      expect(coord.outbox.some((o) => o.audience === 'pub' && o.event_kind === 'content_free_revocation')).toBe(true);
+
+      // 3. Out-of-order older revision without revisionSeq rejected; equal explicit revisionSeq rejected; verdict/manifest digest conflict quarantined
+      const coordRev = new GBrainFeatureFindingCoordinator();
+      const rNew = coordRev.claimRun(
+        makeEnv({ run_id: 'ooo-run', authoritative_revision: 'rev-0002', enqueued_at_utc: '2026-12-22T04:00:00Z' }),
+        authBoth,
+        '2026-12-22T04:00:00Z',
+      );
+      expect(rNew.status).toBe('claimed');
+      coordRev.commitAnalysis({
+        claim_key: rNew.claim_key!,
+        analysis_generation: formatAnalysisGeneration('adapter-1.0.0'),
+        skill_sha256: CANONICAL_SKILL_SHA256,
+        verdict_digest_after: SHA_V1,
+        trace_available: true,
+        contributions: [makeContrib({ run_id: 'ooo-run', authoritative_revision: 'rev-0002', audience_scopes: ['priv'] })],
+        auth: authBoth,
+        nowUtc: '2026-12-22T04:00:01Z',
+      });
+      const rOld = coordRev.claimRun(
+        makeEnv({ run_id: 'ooo-run', authoritative_revision: 'rev-0001', enqueued_at_utc: '2026-12-22T03:00:00Z' }),
+        authBoth,
+        '2026-12-22T04:00:02Z',
+      );
+      expect(rOld.status).toBe('stale_revision');
+
+      // Equal explicit revisionSeq for distinct authoritative_revision rejected
+      const rEq1 = coordRev.claimRun(makeEnv({ run_id: 'eq-run', authoritative_revision: 'rev-0001' }), authBoth, '2026-12-22T04:01:00Z', 1);
+      expect(rEq1.status).toBe('claimed');
+      const rEq2 = coordRev.claimRun(makeEnv({ run_id: 'eq-run', authoritative_revision: 'rev-0002' }), authBoth, '2026-12-22T04:01:01Z', 1);
+      expect(rEq2.status).toBe('stale_revision');
+
+      // Conflicting verdict_digest on existing claim quarantined
+      const rConflict = coordRev.claimRun(
+        makeEnv({ run_id: 'eq-run', authoritative_revision: 'rev-0001', verdict_digest: SHA_V2 }),
+        authBoth,
+        '2026-12-22T04:01:02Z',
+      );
+      expect(rConflict.status).toBe('quarantined');
+      expect(rConflict.reason).toBe('conflicting_verdict_digest');
+
+      // 4. Prototype-key scope ('constructor') rejected and fails closed everywhere without TypeError
+      const protoClaim = coordRev.claimRun(makeEnv({ scope: 'constructor' }), authBoth, '2026-12-22T04:02:00Z');
+      expect(protoClaim.status).toBe('rejected');
+      expect(protoClaim.reason).toBe('invalid_scope');
+      expect(coordRev.applyOutboxRecord({
+        outbox_id: 'ob_proto',
+        canonical_finding_id: 'constructor::eff::x',
+        scope: 'constructor',
+        finding_version: 1,
+        audience: 'priv',
+        event_kind: 'content_free_revocation',
+        delivered_fields_version: { state: 1 },
+        payload_hash: null,
+        created_at_utc: '2026-12-22T04:02:01Z',
+      }, authBoth)).toBe('failed_closed');
+      expect(coordRev.weeklyCrossSuiteSynthesis('constructor', 'priv', authBoth)).toEqual([]);
+
+      // 5. Cross-suite producer spoofing rejected
+      const defaultAuth = defaultAuthPolicy();
+      const spoof = coordRev.claimRun(
+        makeEnv({ suite: 'gstack-evals', producer_id: 'gbrain-evals-runner' }),
+        defaultAuth,
+        '2026-12-22T04:02:05Z',
+      );
+      expect(spoof.status).toBe('rejected');
+      expect(spoof.reason).toBe('unauthorized_producer_for_suite');
+
+      // 6. runWeeklyCrossSuiteSynthesis rejects peerClearedContributions with scope mismatch
+      const synBad = runWeeklyCrossSuiteSynthesis({
+        coordinator: coordRev,
+        scope: DEFAULT_SCOPE,
+        requiredCommonAudience: 'priv',
+        auth: authBoth,
+        canonicalDir: '',
+        peerClearedContributions: [
+          {
+            envelope: makeEnv({ scope: 'other-scope', suite: 'gstack-evals', producer_id: 'gstack-evals-runner' }),
+            contributions: [],
+            nowUtc: '2026-12-22T04:02:10Z',
+          },
+        ],
+      });
+      expect(synBad.peer_claims_ingested).toBe(0);
+      expect(synBad.peer_claims_rejected[0]!.reason).toBe('peer_scope_mismatch');
+
+      // 7. Reconcile quarantines mutated already-claimed receipt, CLI persists quarantine record,
+      //    and rollback recovery replays pending outbox even when all runs were already claimed.
+      const recDir = join(tmp, 'eval/reports/tamper-run');
+      mkdirSync(recDir, { recursive: true });
+      const recPath = join(recDir, 'receipt.json');
+      writeFileSync(recPath, JSON.stringify({
+        schema_version: 2,
+        category: 'tamper-run',
+        run_status: 'completed',
+        verdict: 'fail',
+        n_total: 1,
+        n_scored: 1,
+        started_at: '2026-12-22T04:03:00Z',
+        data: { rows: [{ id: 't1', privacy_leaks: ['leak'], pass: false }] },
+      }));
+      process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+      const coordRec = new GBrainFeatureFindingCoordinator();
+      const r1 = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/tamper-run/receipt.json'],
+        coordinator: coordRec,
+        repoRoot: tmp,
+      });
+      expect(r1.newly_reconciled).toBe(1);
+      expect(coordRec.consumerEnabled).toBe(false);
+      expect(coordRec.consumerState.size).toBe(0);
+      expect(coordRec.outbox.length).toBeGreaterThan(0);
+
+      // End rollback and run reconcile again with ONLY the already-claimed study -> replays outbox!
+      delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+      const rReplay = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/tamper-run/receipt.json'],
+        coordinator: coordRec,
+        repoRoot: tmp,
+      });
+      expect(rReplay.already_claimed).toBe(1);
+      expect(rReplay.outbox_replayed).toBeGreaterThan(0);
+      expect(coordRec.consumerEnabled).toBe(true);
+      expect(coordRec.consumerState.size).toBeGreaterThan(0);
+
+      // Now tamper the receipt in place -> reconcile MUST quarantine instead of short-circuiting already_claimed
+      writeFileSync(recPath, JSON.stringify({
+        schema_version: 2,
+        category: 'tamper-run',
+        run_status: 'completed',
+        verdict: 'pass',
+        n_total: 1,
+        n_scored: 1,
+        started_at: '2026-12-22T04:03:00Z',
+        data: { rows: [{ id: 't1', pass: true }] },
+      }));
+      const qBefore = coordRec.quarantine.length;
+      const rTamper = reconcileNightlyMissingResults({
+        manifestPaths: ['eval/reports/tamper-run/receipt.json'],
+        coordinator: coordRec,
+        repoRoot: tmp,
+      });
+      expect(rTamper.failed).toBe(1);
+      expect(rTamper.already_claimed).toBe(0);
+      expect(coordRec.quarantine.length).toBeGreaterThan(qBefore);
+
+      // CLI persists quarantine record across withStateLock on rejected/conflicting claims
+      const cliState2 = join(tmp, 'cli-q2.json');
+      const coordC2 = new GBrainFeatureFindingCoordinator();
+      const firstInRepo = runAdapterOnStudy({
+        studyPath: 'eval/reports/tamper-run/receipt.json',
+        coordinator: coordC2,
+        repoRoot: tmp,
+        allowOfflinePinFallback: true,
+      });
+      expect(firstInRepo.ok).toBe(true);
+      coordC2.saveToFile(cliState2);
+      const qCount = GBrainFeatureFindingCoordinator.withStateLock(cliState2, (c) => {
+        const before = c.quarantine.length;
+        const bad = c.claimRun(makeEnv({ scope: 'constructor' }), authBoth, '2026-12-22T04:04:00Z');
+        return { result: bad.status, persist: c.quarantine.length > before };
+      });
+      expect(qCount).toBe('rejected');
+      expect(GBrainFeatureFindingCoordinator.loadFromFile(cliState2).quarantine.length).toBe(1);
+
+      // 8. withStateLock recovers from 0-byte stale lockfile and releases lock on throw
+      const staleState = join(tmp, 'stale-lock-state.json');
+      const staleLock = staleState + '.lock';
+      writeFileSync(staleLock, '');
+      const past = new Date(Date.now() - 5_000);
+      utimesSync(staleLock, past, past);
+      expect(() =>
+        GBrainFeatureFindingCoordinator.withStateLock(staleState, () => {
+          throw new Error('intentional_worker_boom');
+        }),
+      ).toThrow(/intentional_worker_boom/);
+      expect(existsSync(staleLock)).toBe(false);
+
+      // 9. validateContractRecord forwards { canonicalDir: '' } to nested offline checks even when env var points to missing dir
+      process.env[SKILL_DIR_ENV_VAR] = join(tmp, 'nonexistent-skill-dir');
+      const nestedCheck = validateContractRecord('FindingContribution', makeContrib(), { canonicalDir: '' });
+      expect(nestedCheck.valid).toBe(true);
+    } finally {
+      if (prevRollback === undefined) delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+      else process.env.EVAL_FEATURE_FINDING_ROLLBACK = prevRollback;
+      if (prevSkillEnv === undefined) delete process.env[SKILL_DIR_ENV_VAR];
+      else process.env[SKILL_DIR_ENV_VAR] = prevSkillEnv;
       rmSync(tmp, { recursive: true, force: true });
     }
   });

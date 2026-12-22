@@ -145,9 +145,11 @@ export function computeLifecycleMetrics(trials: readonly GBrainLifecycleTrial[])
   const distinctArms = new Set(trials.map((t) => t.arm));
   const multiArmWithGbrain = distinctArms.size > 1 && [...distinctArms].some((a) => a.includes('gbrain'));
 
+  // Normal per-trial agent/product stops are real observed behavior (not run-level censorship).
+  const PRODUCT_STOP_REASONS = new Set(['submitted', 'completed', 'turn_cap', 'no_tool_call', 'context_overflow']);
   for (const t of trials) {
     taskCounts.set(t.task_id, (taskCounts.get(t.task_id) ?? 0) + 1);
-    if (t.stop !== 'submitted' && t.stop !== 'completed') {
+    if (!PRODUCT_STOP_REASONS.has(t.stop)) {
       stopped_or_censored_trials += 1;
     }
     if (!t.trace_present) {

@@ -12,12 +12,14 @@ import { dirname, join, resolve } from 'node:path';
 import {
   DEFAULT_AUDIENCES,
   DEFAULT_SCOPE,
+  commitQueueDrain,
   defaultAuthPolicy,
   discoverTerminalReceiptPaths,
   reconcileNightlyMissingResults,
   runAdapterOnStudy,
   runWeeklyCrossSuiteSynthesis,
 } from './adapter.ts';
+import { isValidScope } from './contract.ts';
 import { GBrainFeatureFindingCoordinator } from './coordinator.ts';
 import { buildRepoBackfillInventory } from './inventory.ts';
 
@@ -52,8 +54,9 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const res = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const quarantineBefore = coord.quarantine.length;
       const r = runAdapterOnStudy({ studyPath: study, coordinator: coord, scope });
-      return { result: r, persist: r.ok };
+      return { result: r, persist: r.ok || coord.quarantine.length > quarantineBefore };
     });
     console.log(JSON.stringify(res, null, 2));
     return res.ok ? 0 : 1;
@@ -66,14 +69,26 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const paths = discoverTerminalReceiptPaths(reportsDir, process.cwd());
     const out = GBrainFeatureFindingCoordinator.withStateLock(stateFile, (coord) => {
+      const quarantineBefore = coord.quarantine.length;
+      const consumerBefore = coord.consumerEnabled;
       const r = reconcileNightlyMissingResults({
         manifestPaths: paths,
         coordinator: coord,
         scope,
         queueFile,
+        deferQueueCommit: true,
       });
-      return { result: r, persist: r.newly_reconciled > 0 || r.queue_drained > 0 };
+      return {
+        result: r,
+        persist:
+          r.newly_reconciled > 0 ||
+          r.outbox_replayed > 0 ||
+          coord.quarantine.length > quarantineBefore ||
+          coord.consumerEnabled !== consumerBefore,
+      };
     });
+    // Drain pending-queue.jsonl ONLY after state.json has been atomically persisted.
+    out.queue_drained = commitQueueDrain(queueFile, out.drained_entries);
     console.log(JSON.stringify(out, null, 2));
     return out.failed === 0 ? 0 : 1;
   }
@@ -82,8 +97,14 @@ export function main(argv: readonly string[] = process.argv.slice(2)): number {
     const stateFile = flag(rest, '--state-file') ?? 'eval/reports/.feature-finding/state.json';
     const scope = flag(rest, '--scope') ?? DEFAULT_SCOPE;
     const audience = flag(rest, '--audience') ?? DEFAULT_AUDIENCES[0];
+    if (!isValidScope(scope)) {
+      console.error(`invalid_scope:${scope}`);
+      return 1;
+    }
     const auth = defaultAuthPolicy(scope, DEFAULT_AUDIENCES);
-    const allowed = auth.allowedAudiencesByScope[scope];
+    const allowed = Object.prototype.hasOwnProperty.call(auth.allowedAudiencesByScope, scope)
+      ? auth.allowedAudiencesByScope[scope]
+      : undefined;
     if (!allowed || !allowed.has(audience)) {
       console.error(`unauthorized_audience:${audience}`);
       return 1;

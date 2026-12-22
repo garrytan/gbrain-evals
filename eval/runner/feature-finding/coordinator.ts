@@ -5,23 +5,20 @@
 
 import { randomBytes } from 'node:crypto';
 import {
-  closeSync,
   existsSync,
   mkdirSync,
-  openSync,
   readFileSync,
   renameSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname } from 'node:path';
+import { withFileLock } from '../receipt.ts';
 import {
   CANONICAL_SKILL_SHA256,
   CONTRACT_VERSION,
   ISO_UTC_RE,
   SAFE_ID_RE,
   SAFE_REV_RE,
-  SCOPE_RE,
   SHA256_RE,
   VALID_FINDING_KINDS,
   VALID_FINDING_STATUSES,
@@ -34,6 +31,7 @@ import {
   compareAnalysisGenerations,
   containsSealedOrSecretMaterial,
   hasPathTraversalOrUnsafePointer,
+  isValidScope,
   sha256Hex,
   type AuthPolicy,
   type CanonicalFindingState,
@@ -83,7 +81,7 @@ export interface CoordinatorSnapshot {
   retry_failures: RetryFailureRecord[];
   consumer_applied_version: Array<[string, number]>;
   consumer_state: Array<[string, { version: number; kind: string; finding_id: string }]>;
-  latest_revision_by_run: Array<[string, { revision: string; seq: number; claim_key: string }]>;
+  latest_revision_by_run: Array<[string, { revision: string; seq: number; claim_key: string; enqueued_at_utc?: string }]>;
 }
 
 export interface WeeklySynthesisRow {
@@ -115,60 +113,19 @@ function isValidIsoUtc(ts: string): boolean {
   return ISO_UTC_RE.test(ts) && Number.isFinite(Date.parse(ts));
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code !== 'ESRCH';
+function getScopeAllowedAudiences(auth: AuthPolicy, scope: string): ReadonlySet<string> | undefined {
+  if (!isValidScope(scope)) return undefined;
+  if (!auth?.allowedAudiencesByScope || !Object.prototype.hasOwnProperty.call(auth.allowedAudiencesByScope, scope)) {
+    return undefined;
   }
+  const val = auth.allowedAudiencesByScope[scope];
+  return val && typeof val.has === 'function' ? val : undefined;
 }
 
-function acquireExclusiveLock(lockPath: string, timeoutMs = 5_000): () => void {
-  mkdirSync(dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + timeoutMs;
-  const payload = JSON.stringify({ pid: process.pid, at: Date.now() });
-  while (true) {
-    try {
-      const fd = openSync(lockPath, 'wx');
-      try {
-        writeFileSync(fd, payload);
-      } finally {
-        closeSync(fd);
-      }
-      return () => {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // already removed
-        }
-      };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        const raw = readFileSync(lockPath, 'utf8');
-        const info = JSON.parse(raw) as { pid?: number; at?: number };
-        const stale =
-          (typeof info.pid === 'number' && !isPidAlive(info.pid)) ||
-          (typeof info.at === 'number' && Date.now() - info.at > 60_000);
-        if (stale) {
-          try {
-            unlinkSync(lockPath);
-          } catch {
-            // another waiter removed it
-          }
-          continue;
-        }
-      } catch {
-        // race reading lock file
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`state_lock_timeout:${lockPath}`);
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-    }
-  }
+function parseNumberedRevision(rev: string): { prefix: string; num: number } | null {
+  const m = /^([a-zA-Z_-]+?)(d+)$/.exec(rev);
+  if (!m) return null;
+  return { prefix: m[1]!, num: Number(m[2]!) };
 }
 
 export class GBrainFeatureFindingCoordinator {
@@ -186,7 +143,7 @@ export class GBrainFeatureFindingCoordinator {
   public consumerEnabled = true;
   public consumerAppliedVersion = new Map<string, number>();
   public consumerState = new Map<string, { version: number; kind: string; finding_id: string }>();
-  public latestRevisionByRun = new Map<string, { revision: string; seq: number; claim_key: string }>();
+  public latestRevisionByRun = new Map<string, { revision: string; seq: number; claim_key: string; enqueued_at_utc?: string }>();
   public revokedAudiences = new Set<string>();
 
   private outboxSeq = 0;
@@ -202,7 +159,7 @@ export class GBrainFeatureFindingCoordinator {
     if (env.contract_version !== CONTRACT_VERSION) return { ok: false, reason: 'unsupported_contract_version' };
     if (env.is_discovery_output !== false) return { ok: false, reason: 'recursive_discovery_output_forbidden' };
     if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: 'invalid_suite' };
-    if (!SCOPE_RE.test(env.scope)) return { ok: false, reason: 'invalid_scope' };
+    if (!isValidScope(env.scope)) return { ok: false, reason: 'invalid_scope' };
     if (!SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
       return { ok: false, reason: 'malformed_run_id' };
     }
@@ -223,7 +180,11 @@ export class GBrainFeatureFindingCoordinator {
     if (!auth.allowedProducers.has(env.producer_id)) {
       return { ok: false, reason: 'unauthorized_producer' };
     }
-    const suiteProducers = auth.allowedProducersBySuite?.[env.suite];
+    const suiteProducers =
+      auth.allowedProducersBySuite &&
+      Object.prototype.hasOwnProperty.call(auth.allowedProducersBySuite, env.suite)
+        ? auth.allowedProducersBySuite[env.suite]
+        : undefined;
     if (suiteProducers && !suiteProducers.has(env.producer_id)) {
       return { ok: false, reason: 'unauthorized_producer_for_suite' };
     }
@@ -266,7 +227,38 @@ export class GBrainFeatureFindingCoordinator {
       return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
     }
 
-    if (latestForRun && revisionSeq !== undefined && revisionSeq < latestForRun.seq) {
+    if (latestForRun && revisionSeq !== undefined) {
+      const sameCommitted = latestForRun.claim_key === claimKey;
+      if ((!sameCommitted && revisionSeq <= latestForRun.seq) || (sameCommitted && revisionSeq < latestForRun.seq)) {
+        this.quarantine.push({
+          claim_key: claimKey,
+          scope: env.scope,
+          reason: 'stale_authoritative_revision',
+          recorded_at_utc: nowUtc,
+        });
+        return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
+      }
+    }
+
+    let maxSiblingSeq = latestForRun?.seq ?? 0;
+    let maxSiblingEnqueuedMs = latestForRun?.enqueued_at_utc ? Date.parse(latestForRun.enqueued_at_utc) : -1;
+    let collidingSeqSibling = false;
+    for (const c of this.claims.values()) {
+      if (c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id) {
+        if (c.revision_seq > maxSiblingSeq) maxSiblingSeq = c.revision_seq;
+        if (c.claim_key !== claimKey) {
+          if (revisionSeq !== undefined && c.revision_seq === revisionSeq) {
+            collidingSeqSibling = true;
+          }
+          if (c.enqueued_at_utc) {
+            const ms = Date.parse(c.enqueued_at_utc);
+            if (Number.isFinite(ms) && ms > maxSiblingEnqueuedMs) maxSiblingEnqueuedMs = ms;
+          }
+        }
+      }
+    }
+
+    if (!existing && collidingSeqSibling) {
       this.quarantine.push({
         claim_key: claimKey,
         scope: env.scope,
@@ -276,10 +268,29 @@ export class GBrainFeatureFindingCoordinator {
       return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
     }
 
-    let maxSiblingSeq = latestForRun?.seq ?? 0;
-    for (const c of this.claims.values()) {
-      if (c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id) {
-        if (c.revision_seq > maxSiblingSeq) maxSiblingSeq = c.revision_seq;
+    // When revisionSeq is omitted, reject out-of-order older revisions by enqueued_at_utc
+    // (or matching numbered revision prefix when timestamps are equal) so stale revisions
+    // cannot receive maxSiblingSeq + 1 and supersede newer committed claims.
+    if (!existing && revisionSeq === undefined && (latestForRun || maxSiblingEnqueuedMs > 0)) {
+      const envEnqueuedMs = Date.parse(env.enqueued_at_utc);
+      const olderByTimestamp =
+        maxSiblingEnqueuedMs > 0 && Number.isFinite(envEnqueuedMs) && envEnqueuedMs < maxSiblingEnqueuedMs;
+      let olderByNumberedRev = false;
+      if (latestForRun && (!Number.isFinite(envEnqueuedMs) || envEnqueuedMs === maxSiblingEnqueuedMs)) {
+        const curNum = parseNumberedRevision(env.authoritative_revision);
+        const latNum = parseNumberedRevision(latestForRun.revision);
+        if (curNum && latNum && curNum.prefix === latNum.prefix && curNum.num <= latNum.num) {
+          olderByNumberedRev = true;
+        }
+      }
+      if (olderByTimestamp || olderByNumberedRev) {
+        this.quarantine.push({
+          claim_key: claimKey,
+          scope: env.scope,
+          reason: 'stale_authoritative_revision',
+          recorded_at_utc: nowUtc,
+        });
+        return { status: 'stale_revision', claim_key: claimKey, reason: 'stale_authoritative_revision' };
       }
     }
 
@@ -310,6 +321,7 @@ export class GBrainFeatureFindingCoordinator {
         invalidation_reason: null,
         unknown_generations: [],
         superseded_by_revision: null,
+        enqueued_at_utc: env.enqueued_at_utc,
       });
       return { status: 'claimed', claim_key: claimKey };
     }
@@ -324,6 +336,28 @@ export class GBrainFeatureFindingCoordinator {
         recorded_at_utc: nowUtc,
       });
       return { status: 'quarantined', claim_key: claimKey, reason: 'conflicting_evidence_digest' };
+    }
+    if (existing.verdict_digest !== env.verdict_digest) {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: 'conflicting_verdict_digest',
+        existing_digest: existing.verdict_digest,
+        conflicting_digest: env.verdict_digest,
+        recorded_at_utc: nowUtc,
+      });
+      return { status: 'quarantined', claim_key: claimKey, reason: 'conflicting_verdict_digest' };
+    }
+    if (existing.manifest_digest !== env.manifest_digest) {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: 'conflicting_manifest_digest',
+        existing_digest: existing.manifest_digest,
+        conflicting_digest: env.manifest_digest,
+        recorded_at_utc: nowUtc,
+      });
+      return { status: 'quarantined', claim_key: claimKey, reason: 'conflicting_manifest_digest' };
     }
     return { status: 'existing', claim_key: claimKey };
   }
@@ -494,7 +528,11 @@ export class GBrainFeatureFindingCoordinator {
 
     const runKey = `${claim.scope}::run::${claim.suite}::${claim.run_id}`;
     const latestForRun = this.latestRevisionByRun.get(runKey);
-    if (latestForRun && claim.revision_seq < latestForRun.seq) {
+    if (
+      latestForRun &&
+      (claim.revision_seq < latestForRun.seq ||
+        (latestForRun.claim_key !== claim_key && claim.revision_seq <= latestForRun.seq))
+    ) {
       return { ok: false, status: 'rejected', reason: 'stale_authoritative_revision' };
     }
 
@@ -518,7 +556,7 @@ export class GBrainFeatureFindingCoordinator {
       return { ok: true, status: 'unknown_trace_preserved_prior_support' };
     }
 
-    const rawAllowed = auth.allowedAudiencesByScope[claim.scope];
+    const rawAllowed = getScopeAllowedAudiences(auth, claim.scope);
     if (!rawAllowed) return { ok: false, status: 'failed_closed', reason: 'scope_acl_unavailable' };
     const allowedAudiences = new Set([...rawAllowed].filter((a) => !this.isAudienceRevoked(claim.scope, a)));
 
@@ -621,6 +659,7 @@ export class GBrainFeatureFindingCoordinator {
       revision: claim.authoritative_revision,
       seq: claim.revision_seq,
       claim_key,
+      enqueued_at_utc: claim.enqueued_at_utc,
     });
 
     for (const fid of locks) {
@@ -639,7 +678,7 @@ export class GBrainFeatureFindingCoordinator {
     if (!auth || !auth.available) return { ok: false, affected: [] };
     const claim = this.claims.get(claimKey);
     if (!claim) return { ok: false, affected: [] };
-    const rawAllowed = auth.allowedAudiencesByScope[claim.scope];
+    const rawAllowed = getScopeAllowedAudiences(auth, claim.scope);
     if (!rawAllowed) return { ok: false, affected: [] };
     const allowedAudiences = new Set([...rawAllowed].filter((a) => !this.isAudienceRevoked(claim.scope, a)));
 
@@ -668,7 +707,7 @@ export class GBrainFeatureFindingCoordinator {
     nowUtc: string,
   ): { ok: boolean; revoked_findings: string[]; cancelled_deliveries: number } {
     if (!auth || !auth.available) return { ok: false, revoked_findings: [], cancelled_deliveries: 0 };
-    const rawAllowed = auth.allowedAudiencesByScope[scope];
+    const rawAllowed = getScopeAllowedAudiences(auth, scope);
     if (!rawAllowed) return { ok: false, revoked_findings: [], cancelled_deliveries: 0 };
 
     this.revokedAudiences.add(`${scope}::${removedAudience}`);
@@ -790,6 +829,7 @@ export class GBrainFeatureFindingCoordinator {
         state: 'retracted',
         support_count: 0,
         supporting_keys: [],
+        audiences: prev.audiences.filter((a) => !this.isAudienceRevoked(scope, a) && allowedAudiences.has(a)),
         delivered_fields_version: nextFieldVersions,
         material_digest: sha256Hex(`retracted:${findingId}:${nextVersion}`),
         retracted_at_utc: nowUtc,
@@ -980,7 +1020,7 @@ export class GBrainFeatureFindingCoordinator {
     if (!this.consumerEnabled) return 'consumer_disabled';
     if (this.cancelledOutboxIds.has(rec.outbox_id)) return 'ignored_cancelled';
     if (!auth || !auth.available) return 'failed_closed';
-    const allowed = auth.allowedAudiencesByScope[rec.scope];
+    const allowed = getScopeAllowedAudiences(auth, rec.scope);
     if (!allowed) return 'failed_closed';
 
     // Content-free revocations MUST settle even after the audience was stripped from allowedAudiencesByScope.
@@ -1022,7 +1062,7 @@ export class GBrainFeatureFindingCoordinator {
     auth: AuthPolicy,
   ): WeeklySynthesisRow[] {
     if (!auth || !auth.available) return [];
-    const allowed = auth.allowedAudiencesByScope[scope];
+    const allowed = getScopeAllowedAudiences(auth, scope);
     if (!allowed || !allowed.has(requiredCommonAudience) || this.isAudienceRevoked(scope, requiredCommonAudience)) {
       return [];
     }
@@ -1125,16 +1165,13 @@ export class GBrainFeatureFindingCoordinator {
     filePath: string,
     fn: (coord: GBrainFeatureFindingCoordinator) => { result: T; persist: boolean },
   ): T {
-    const release = acquireExclusiveLock(`${filePath}.lock`);
-    try {
+    return withFileLock(`${filePath}.lock`, () => {
       const coord = GBrainFeatureFindingCoordinator.loadFromFile(filePath);
       const { result, persist } = fn(coord);
       if (persist) {
         coord.saveToFile(filePath);
       }
       return result;
-    } finally {
-      release();
-    }
+    });
   }
 }

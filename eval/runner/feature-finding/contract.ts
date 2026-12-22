@@ -198,6 +198,7 @@ export interface ClaimRecord {
   invalidation_reason: string | null;
   unknown_generations: string[];
   superseded_by_revision: string | null;
+  enqueued_at_utc?: string;
 }
 
 export interface AuthPolicy {
@@ -256,6 +257,18 @@ export const VALID_COVERAGE_STATUSES: ReadonlySet<string> = new Set([
 ]);
 
 export const SCOPE_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
+export const FORBIDDEN_SCOPE_KEYS: ReadonlySet<string> = new Set([
+  'constructor',
+  'prototype',
+  '__proto__',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+]);
+
+export function isValidScope(scope: string): boolean {
+  return typeof scope === 'string' && SCOPE_RE.test(scope) && !FORBIDDEN_SCOPE_KEYS.has(scope.toLowerCase());
+}
 export const SAFE_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 export const SAFE_REV_RE = /^[A-Za-z0-9._:-]{7,64}$/;
 export const SHA256_RE = /^[a-f0-9]{64}$/;
@@ -710,7 +723,7 @@ export function validateContractRecord(
     if (rec.contract_version !== '1.0.0') errors.push('contract_version must be 1.0.0');
     if (rec.is_discovery_output !== false) errors.push('is_discovery_output must be false');
     if (!VALID_SUITES.has(String(rec.suite))) errors.push('invalid suite');
-    if (!SCOPE_RE.test(String(rec.scope))) errors.push('invalid scope');
+    if (!isValidScope(String(rec.scope))) errors.push('invalid scope');
     if (!SAFE_ID_RE.test(String(rec.run_id))) errors.push('invalid run_id');
     if (!SAFE_REV_RE.test(String(rec.authoritative_revision))) errors.push('invalid authoritative_revision');
     if (!VALID_TRIGGER_KINDS.has(String(rec.trigger_kind))) errors.push('invalid trigger_kind');
@@ -733,7 +746,7 @@ export function validateContractRecord(
     if (!SHA256_RE.test(String(rec.verdict_digest_after))) errors.push('invalid verdict_digest_after');
     if (Array.isArray(rec.findings)) {
       rec.findings.forEach((f, idx) => {
-        const sub = validateContractRecord('FindingContribution', f);
+        const sub = validateContractRecord('FindingContribution', f, options);
         if (!sub.valid) errors.push(...sub.errors.map((e) => `findings[${idx}]: ${e}`));
       });
     } else {
@@ -760,7 +773,7 @@ export function validateContractRecord(
         errors.push(`missing or invalid ${k}`);
       }
     }
-    if (typeof rec.scope === 'string' && !SCOPE_RE.test(rec.scope)) errors.push('invalid scope');
+    if (typeof rec.scope === 'string' && !isValidScope(rec.scope)) errors.push('invalid scope');
   } else if (defName === 'FindingContribution') {
     const required = [
       'canonical_finding_id', 'stable_id_components', 'scope', 'suite', 'run_id',
@@ -771,11 +784,11 @@ export function validateContractRecord(
     ];
     for (const k of required) if (!hasOwn(k)) errors.push(`missing ${k}`);
     if (hasOwn('stable_id_components')) {
-      const sub = validateContractRecord('StableIdComponents', rec.stable_id_components);
+      const sub = validateContractRecord('StableIdComponents', rec.stable_id_components, options);
       if (!sub.valid) errors.push(...sub.errors.map((e) => `stable_id_components: ${e}`));
     }
     if (!VALID_SUITES.has(String(rec.suite))) errors.push('invalid suite');
-    if (!SCOPE_RE.test(String(rec.scope))) errors.push('invalid scope');
+    if (!isValidScope(String(rec.scope))) errors.push('invalid scope');
     if (!VALID_FINDING_KINDS.has(String(rec.kind))) errors.push('invalid kind');
     if (!VALID_FINDING_STATUSES.has(String(rec.status))) errors.push('invalid status');
     if (rec.sealed_redaction_checked !== true) errors.push('sealed_redaction_checked must be true');
