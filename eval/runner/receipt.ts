@@ -769,6 +769,9 @@ export function isTerminalNightlyManifest(json: Record<string, unknown>): boolea
   return true;
 }
 
+/** A night run with --fake tests the plumbing and measures no model, so it is never evidence about gbrain. */
+export const isFakeNight = (json: Record<string, unknown>): boolean => json.schema === 'nightly-night/1' && json.fake === true;
+
 /** A nightly that ended with harness errors still ran to the end unless a suite itself failed or stopped partway. */
 function nightlyStoppedEarly(json: Record<string, unknown>): boolean {
   if (json.exit === null || json.exit === undefined) return false;
@@ -929,6 +932,7 @@ export function readTerminalArtifact(realPath: string, realRoot: string): Termin
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_json_artifact');
   const json = parsed as Record<string, unknown>;
   if (!isTerminalNightlyManifest(json)) throw new Error('non_terminal_nightly_manifest');
+  if (isFakeNight(json)) throw new Error('fake_night');
   const identity = deriveTerminalArtifactIdentity(relative(realRoot, realPath), json);
   const dir = dirname(realPath);
   const rows: TerminalArtifact['rows'] = [];
@@ -1033,7 +1037,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   } catch (err) {
     const message = err instanceof Error ? err.message : '';
     if (err instanceof SyntaxError || message === 'invalid_json_artifact') return { enqueued: false, reason: 'invalid_json_artifact' };
-    if (message === 'non_terminal_nightly_manifest') return { enqueued: false, reason: message };
+    if (message === 'non_terminal_nightly_manifest' || message === 'fake_night') return { enqueued: false, reason: message };
     if (message.startsWith('unsafe_study_symlink_outside_repo:')) return { enqueued: false, reason: 'external_study_symlink_outside_repo_skipped' };
     throw err;
   }

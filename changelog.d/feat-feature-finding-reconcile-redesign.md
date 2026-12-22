@@ -1,6 +1,7 @@
 ### Changed
 
 - `nightly-reconcile` records a run as clean only when the result says it passed, lists no errors or findings of its own, and every gbrain row says it passed. An unknown row format, missing rows or a failure nothing explains is recorded as unknown, with the reason in the output. Before, a failed run could be recorded as clean.
+- A night run with `--fake` is never evidence: it isn't queued, analyzed or counted. Before, one could be recorded as clean or withdraw a real finding.
 - It reads each result once, by the bytes that were queued. A rewritten result is reported as a conflict, and a missing one stays queued until its entry expires.
 - Every committed receipt has its own identity. Before, 25 of the 145 receipts it could see were refused as conflicts.
 - Results are found at any depth, compressed nightly rows are read, and `not_scanned` lists what was skipped.

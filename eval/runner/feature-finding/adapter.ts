@@ -21,6 +21,7 @@ import {
   checkoutId,
   deriveTerminalArtifactIdentity,
   enqueuePostResultHook,
+  isFakeNight,
   isPlainFileOrMissing,
   isTerminalNightlyManifest,
   PENDING_QUEUE_NAME,
@@ -389,7 +390,7 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
     trials.push({
       trial_id: String(row.item ?? row.item_id ?? row.id ?? `nightly-row-${idx}`),
       task_id: suite,
-      arm: String(row.arm ?? 'gbrain'),
+      arm: 'gbrain', // Every nightly row measures gbrain. Its own arm only says which suite and build.
       model: String(row.reader ?? row.model ?? 'unknown'),
       stop,
       trace_present: outcome !== undefined,
@@ -412,6 +413,13 @@ function parseNightlyTrials({ json, rows }: TerminalArtifact): GBrainLifecycleTr
     }
   }
   return trials;
+}
+
+/** When the night's manifest names the version of a suite, each of its rows must name the same one to count as proof. */
+function nightlyRowsNameTheirSuite({ json, rows }: TerminalArtifact): boolean {
+  const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
+  const versions = new Map(suites.map((s) => [s.id, s.digest]));
+  return rows.flatMap((r) => parseRowLines(r.text, () => {})).every(({ row }) => (versions.get(row.suite) ?? row.suite_digest) === row.suite_digest);
 }
 
 function parseWeeklyTrials({ json, rows, stopped_or_censored }: TerminalArtifact): GBrainLifecycleTrial[] {
@@ -544,6 +552,7 @@ function parseDirectArtifactFile(absTarget: string, relTarget: string, realRoot:
     const suites = Array.isArray(json.suites) ? (json.suites as Array<Record<string, unknown>>) : [];
     const nothingRan = suites.length > 0 && suites.every((s) => s.status === 'skipped' || s.status === 'not_built');
     const gaps = json.exit === null ? [] : [`nightly_exit: the night ended with ${String(json.exit)}`];
+    if (!nightlyRowsNameTheirSuite(artifact)) gaps.push('nightly_suite_version: a row does not name the version of the suite this night ran');
     return parsed('nightly_manifest', trials, `${String(json.version ?? 'unknown')}@${String(json.sha ?? 'unknown').slice(0, 12)}`, gaps, nothingRan);
   }
   if (artifact.artifact_kind === 'weekly_settled') {
@@ -1078,10 +1087,15 @@ export function narrowToCurrentReaders(options: {
   read?: readonly ParsedStudyArtifact[];
 }): void {
   const known = new Map((options.read ?? []).map((p) => [p.safe_source_pointers[0]!, p]));
-  const readersOf = (pointer: string): readonly string[] => {
+  const realRoot = realpathSync(options.repoRoot);
+  const readersOf = (pointers: readonly string[]): readonly string[] => {
+    const pointer = pointers[0]!;
     try {
       const p = known.get(pointer) ?? parseRepoStudyArtifact(pointer, options.repoRoot);
       known.set(pointer, p);
+      // A study is published only while all its files are, not just the report that names it.
+      const others = pointers.filter((path) => !p.safe_source_pointers.includes(path)).map((path) => ({ path, bytes: readFileSync(join(realRoot, path)) }));
+      if (!p.audience_labelled && others.length > 0 && !committedAsIs(realRoot, others)) return [DEFAULT_AUDIENCES[0]];
       // A label nobody knows is for no one. A queued result without a label was recorded for maintainers, wherever it is.
       return p.audience_labelled ? (p.audiences ?? []) : (options.audiences ?? p.audiences ?? [DEFAULT_AUDIENCES[0]]);
     } catch {
@@ -1090,7 +1104,7 @@ export function narrowToCurrentReaders(options: {
   };
   options.coordinator.narrowAudiences(
     options.scope,
-    (c) => (c.suite === GBRAIN_EVALS_SUITE ? readersOf(c.safe_source_pointers[0]!) : c.audience_scopes),
+    (c) => (c.suite === GBRAIN_EVALS_SUITE ? readersOf(c.safe_source_pointers) : c.audience_scopes),
     options.auth,
     isoUtcNow(options.nowUtc),
   );
@@ -1279,7 +1293,7 @@ export function reconcileNightlyMissingResults(options: {
   // An entry queued before checkouts were recorded is this checkout's only when the queue is its own, not a shared folder.
   const ownQueue = options.queueFile !== undefined && resolve(options.queueFile) === pendingQueueFile(repoRoot, '');
   const queued: QueuedResult[] = [];
-  const otherScope = { digests: new Set<string>(), paths: new Set<string>() };
+  const otherScope = { digests: new Set<string>(), paths: new Set<string>(), runs: new Set<string>() };
   // Entries this run leaves in the queue. A file that belongs to one is not analyzed until its entry is.
   const waiting: Array<Pick<QueuedResult, 'entry' | 'local'>> = [];
   for (const line of options.queueFile ? readQueueLines(options.queueFile) : []) {
@@ -1293,6 +1307,10 @@ export function reconcileNightlyMissingResults(options: {
       out.queued_for_other_scopes += 1;
       if (local) otherScope.paths.add(resolve(repoRoot, entry.study_rel_path));
       otherScope.digests.add(entry.envelope.evidence_digest).add(entry.envelope.manifest_digest);
+      otherScope.runs.add(entry.envelope.run_id);
+    } else if (entry.envelope.suite !== GBRAIN_EVALS_SUITE) {
+      waiting.push({ entry, local });
+      report(entry.study_rel_path, 'skipped:queued_for_another_suite');
     } else if (local || options.takeOverQueue) {
       const check = validateContractRecord('TriggerEnvelope', entry.envelope, { canonicalDir: options.canonicalDir });
       if (check.valid && coordinator.validateTrigger(entry.envelope, effectiveAuth).ok) queued.push({ entry, local });
@@ -1306,8 +1324,12 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  // A result already handled for another scope stays that scope's after its entry leaves the queue.
-  for (const c of coordinator.claims.values()) if (c.scope !== scope) otherScope.digests.add(c.evidence_digest).add(c.manifest_digest);
+  // A result already handled for another scope stays that scope's after its entry leaves the queue, rewritten or not.
+  for (const c of coordinator.claims.values()) {
+    if (c.scope === scope) continue;
+    otherScope.digests.add(c.evidence_digest).add(c.manifest_digest);
+    otherScope.runs.add(c.run_id);
+  }
 
   // 2. Read every result file once. A raw receipt comes before its redacted copy.
   const wanted = new Map<string, { path: string; root: string }>();
@@ -1387,11 +1409,18 @@ export function reconcileNightlyMissingResults(options: {
       continue;
     }
     // What took this entry's place: the file at its path now, or a later entry for the same path whose bytes were found.
-    const sibling = queued.find((o) => o.file && o.entry.checkout === q.entry.checkout && o.entry.study_rel_path === path);
+    // A result queued before this entry never did, so then this entry's own file is only missing.
+    const at = queued.indexOf(q);
+    const isEarlier = (f: ScannedResult) =>
+      queued.slice(0, at).some((o) => o.file === f) ||
+      [...coordinator.claims.values()].some((c) => c.scope === scope && sameBytes(c, f.parsed) && Date.parse(c.enqueued_at_utc ?? '') <= Date.parse(envelope.enqueued_at_utc));
+    const atPath = q.local ? files.get(resolve(repoRoot, path)) : undefined;
+    const inPlace = atPath && !isEarlier(atPath) ? atPath.parsed : undefined;
+    const sibling = queued.slice(at + 1).find((o) => o.file && o.entry.checkout === q.entry.checkout && o.entry.study_rel_path === path);
     const now = sibling
       ? { run_id: sibling.entry.envelope.run_id, revision: sibling.entry.envelope.authoritative_revision }
-      : q.local && files.has(resolve(repoRoot, path))
-        ? { run_id: files.get(resolve(repoRoot, path))!.parsed.run_id, revision: files.get(resolve(repoRoot, path))!.parsed.authoritative_revision }
+      : inPlace
+        ? { run_id: inPlace.run_id, revision: inPlace.authoritative_revision }
         : null;
     if (newerClaimed(envelope.run_id, envelope.authoritative_revision)) {
       report(path, 'superseded_before_analysis', claimId);
@@ -1432,7 +1461,7 @@ export function reconcileNightlyMissingResults(options: {
     const raw = rawAbs ? files.get(rawAbs) : undefined;
     // A result queued only for another scope is left to that scope, and so is its public copy. Unqueued files belong to the default scope.
     const heldForOther = (a: string | null, f?: ParsedStudyArtifact) =>
-      a !== null && (otherScope.paths.has(a) || (f !== undefined && [f.evidence_digest, f.manifest_digest].some((d) => otherScope.digests.has(d))));
+      a !== null && (otherScope.paths.has(a) || (f !== undefined && (otherScope.runs.has(f.run_id) || [f.evidence_digest, f.manifest_digest].some((d) => otherScope.digests.has(d)))));
     if (entries.length === 0 && (scope !== DEFAULT_SCOPE || heldForOther(abs, found) || heldForOther(rawAbs, raw?.parsed))) continue;
     if (raw && raw.parsed.run_id === found.run_id && raw.parsed.authoritative_revision === found.authoritative_revision) {
       drainEntries();
@@ -1642,7 +1671,8 @@ export function scanForResults(reportsDir: string, root: string = process.cwd())
       } else if (ent.name === 'report.json' && existsSync(join(dir, 'records'))) {
         skip(ent.name, 'study_folder_needs_analyze');
       } else if (ent.isFile() && isResultFileName(ent.name)) {
-        if (ent.name === 'night.json' && !isFinishedNight(full)) skip(ent.name, 'night_not_finished_or_unreadable');
+        const unusable = ent.name === 'night.json' ? unusableNight(full) : null;
+        if (unusable) skip(ent.name, unusable);
         else found.push(relative(root, full));
       }
     }
@@ -1662,12 +1692,13 @@ function isLinkToFile(path: string): boolean {
   }
 }
 
-function isFinishedNight(path: string): boolean {
+function unusableNight(path: string): string | null {
   try {
     const night = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown> | null;
-    return typeof night === 'object' && night !== null && !Array.isArray(night) && isTerminalNightlyManifest(night);
+    if (typeof night !== 'object' || night === null || Array.isArray(night) || !isTerminalNightlyManifest(night)) return 'night_not_finished_or_unreadable';
+    return isFakeNight(night) ? 'fake_night' : null;
   } catch {
-    return false;
+    return 'night_not_finished_or_unreadable';
   }
 }
 

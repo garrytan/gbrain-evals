@@ -119,6 +119,7 @@ describe('feature-finding reconcile', () => {
         ['a row from another night', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { night: '2026-12-21' })], UNKNOWN],
         ['a row from another build', night({ suites: [{ id: 'writers', items: 1, status: 'ran' }] }), [outcome('1', { sha: '0000000000000000' })], UNKNOWN],
         ['a row from another version of the suite', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1', { suite_digest: 'd2' })], UNKNOWN],
+        ['a row that names no version of the suite', night({ suites: [{ id: 'writers', items: 1, digest: 'd1', status: 'ran' }] }), [outcome('1')], UNKNOWN],
         ['a night that ended with harness errors', night({ exit: 'NIGHTLY_HARNESS' }), [outcome('1'), outcome('2')], UNKNOWN],
       ];
       for (const [name, manifest, rows, status] of nights) {
@@ -366,6 +367,114 @@ describe('feature-finding reconcile', () => {
       reconcile(tmp, '--reports-dir', 'nights');
       expect(audiences()).toEqual(['eval-maintainers']);
       expect([...stateOf(tmp).consumerState.values()].map((d) => d.kind)).toEqual(['upsert']);
+    });
+  });
+
+  test('a study whose files were edited after publication is no longer delivered to leads', () => {
+    withRepo((tmp) => {
+      const dir = join(tmp, 'docs/benchmarks/study');
+      cpSync(join(HERE, '../../../../docs/benchmarks/2026-12-09-locomo10-date-repack-v060829'), dir, { recursive: true });
+      const git = (...a: string[]) => execFileSync('git', ['-C', tmp, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', ...a], { stdio: 'pipe' });
+      git('init', '-q');
+      git('add', '-A');
+      git('commit', '-qm', 'publish');
+      const kindForLeads = (edit: () => void) => {
+        const coordinator = new GBrainFeatureFindingCoordinator();
+        process.env.EVAL_FEATURE_FINDING_ROLLBACK = '1';
+        try {
+          analyze(tmp, 'docs/benchmarks/study', coordinator);
+        } finally {
+          delete process.env.EVAL_FEATURE_FINDING_ROLLBACK;
+        }
+        mkdirSync(home(tmp), { recursive: true });
+        coordinator.saveToFile(join(home(tmp), 'state.json'));
+        edit();
+        reconcile(tmp);
+        return [...stateOf(tmp).consumerState].filter(([k]) => k.startsWith('gbrain-evals-leads')).map(([, d]) => d.kind);
+      };
+      expect(kindForLeads(() => {})).toEqual(['upsert']);
+      const records = join(dir, 'records/retrievals.jsonl');
+      expect(kindForLeads(() => writeFileSync(records, `${readFileSync(records, 'utf8')}\n`))).not.toContain('upsert');
+      git('checkout', '-q', '--', '.');
+      expect(kindForLeads(() => unlinkSync(records))).not.toContain('upsert');
+    });
+  });
+
+  test('a night run with --fake is never evidence: not queued, not clean, no finding, and it withdraws nothing', () => {
+    withRepo((tmp) => {
+      const nightAt = (dir: string, over: Json, rows: Json[]) => {
+        put(join(tmp, 'eval/reports', dir, 'outcomes.jsonl'), lines(rows));
+        return put(join(tmp, 'eval/reports', dir, 'night.json'), night(over));
+      };
+      const lost = ['1', '2'].map((item) => outcome(item, { pass: false, retrieved: 'all', delivered: 'partial' }));
+      const states = () => [...stateOf(tmp).findings.values()].map((f) => [f.state, f.support_count]);
+      const fake = nightAt('fake', { fake: true }, lost);
+      expect(enqueue(tmp, fake, { sourceHook: 'nightly' })).toMatchObject({ enqueued: false, reason: 'fake_night' });
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: [], out: { not_scanned: [{ path: 'eval/reports/fake/night.json', reason: 'fake_night' }] } });
+      expect(states()).toEqual([]);
+      expect(() => analyze(tmp, 'eval/reports/fake/night.json')).toThrow('fake_night');
+
+      nightAt('real', { fake: false }, lost);
+      reconcile(tmp);
+      nightAt('fake', { fake: true, attempts: 2 }, [outcome('1'), outcome('2')]);
+      expect(reconcile(tmp).statuses).toEqual(['already_claimed']);
+      expect(states()).toEqual([['active', 1]]);
+    });
+  });
+
+  test('a night missing one row still says why its other rows failed', () => {
+    withRepo((tmp) => {
+      const arm = 'writers@master';
+      put(join(tmp, 'eval/reports/n/night.json'), night({ suites: [{ id: 'writers', items: 3, status: 'ran' }] }));
+      put(join(tmp, 'eval/reports/n/outcomes.jsonl'), lines([outcome('1', { arm, pass: false }), outcome('2', { arm })]));
+      const [result] = reconcile(tmp).out.results;
+      expect(result.status).toBe(UNKNOWN);
+      expect(result.why.map((w: string) => w.split(':')[0])).toEqual(['missing_evidence', 'unexplained_failures']);
+    });
+  });
+
+  test('when only the first of two queued versions was copied, its failure is recorded and the second stays queued', () => {
+    for (const [first, second] of [[{}, {}], [{ revision: 'rev-0001' }, { revision: 'rev-0002' }], [{}, { run_id: 'run-2' }]] as Json[][]) {
+      withRepo((tmp) => {
+        const path = join(tmp, 'eval/reports/cat/receipt.json');
+        enqueue(tmp, put(path, receipt({ run_id: 'run-1', verdict: 'fail', data: leaking, ...first })), { nowUtc: '2099-12-22T10:00:00Z' });
+        const copied = readFileSync(path, 'utf8');
+        enqueue(tmp, put(path, receipt({ run_id: 'run-1', note: 'second', ...second })), { nowUtc: '2099-12-22T11:00:00Z' });
+        put(path, copied);
+        for (const drained of [1, 0]) {
+          expect(reconcile(tmp)).toMatchObject({ exit: 1, out: { queue_drained: drained } });
+          expect([...stateOf(tmp).findings.values()].map((f) => [f.state, f.support_count])).toEqual([['active', 1]]);
+          expect(queued(queueOf(tmp)).map((e) => e.envelope.enqueued_at_utc)).toEqual(['2099-12-22T11:00:00Z']);
+        }
+      });
+    }
+  });
+
+  test('another suite\'s queue entry is listed and left alone', () => {
+    withRepo((tmp) => {
+      enqueue(tmp, put(join(tmp, 'eval/reports/cat/receipt.json'), receipt({ run_id: 'run-1', verdict: 'fail', data: leaking })));
+      const [entry] = queued(queueOf(tmp));
+      const theirs = lines([{ ...entry, envelope: { ...entry.envelope, suite: 'gstack-evals', producer_id: 'gstack-evals-runner' } }]);
+      put(queueOf(tmp), theirs);
+      expect(reconcile(tmp)).toMatchObject({ exit: 0, statuses: ['skipped:queued_for_another_suite', 'skipped:waiting_for_its_queue_entry'], out: { queue_drained: 0 } });
+      expect(readFileSync(queueOf(tmp), 'utf8')).toBe(theirs);
+      expect(stateOf(tmp).claims.size).toBe(0);
+    });
+  });
+
+  test('a result handled for another scope stays there after it is rewritten', () => {
+    withRepo((tmp) => {
+      const body = receipt({ run_id: 'run-1', verdict: 'fail', data: leaking });
+      const path = put(join(tmp, 'eval/reports/cat/receipt.json'), body);
+      enqueue(tmp, path);
+      const [entry] = queued(queueOf(tmp));
+      put(queueOf(tmp), lines([{ ...entry, envelope: { ...entry.envelope, scope: 'other-scope' } }]));
+      reconcile(tmp, '--scope', 'other-scope');
+      put(path, JSON.stringify(body, null, 2));
+      const after = reconcile(tmp);
+      expect(after.statuses).toEqual([]);
+      expect(after.text).not.toContain('eval/reports/cat');
+      expect([...stateOf(tmp).findings.values()].map((f) => f.scope)).toEqual(['other-scope']);
     });
   });
 
