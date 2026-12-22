@@ -1215,6 +1215,7 @@ export function runAdapterOnStudy(options: {
 }
 
 export interface DrainedQueueKey {
+  scope: string;
   study_rel_path: string;
   run_id: string;
   evidence_digest: string;
@@ -1231,7 +1232,7 @@ export function commitQueueDrain(
 ): number {
   if (!existsSync(queueFile) || drainedKeys.length === 0) return 0;
   const keySet = new Set(
-    drainedKeys.map((k) => `${k.study_rel_path}\u0000${k.run_id}\u0000${k.evidence_digest}`),
+    drainedKeys.map((k) => `${k.scope}\u0000${k.study_rel_path}\u0000${k.run_id}\u0000${k.evidence_digest}`),
   );
   return withFileLock(`${queueFile}.lock`, () => {
     if (!existsSync(queueFile)) return 0;
@@ -1241,7 +1242,7 @@ export function commitQueueDrain(
     for (const line of rawLines) {
       try {
         const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
-        const k = `${entry.study_rel_path ?? ''}\u0000${entry.envelope?.run_id ?? ''}\u0000${entry.envelope?.evidence_digest ?? ''}`;
+        const k = `${entry.envelope?.scope ?? ''}\u0000${entry.study_rel_path ?? ''}\u0000${entry.envelope?.run_id ?? ''}\u0000${entry.envelope?.evidence_digest ?? ''}`;
         if (keySet.has(k)) {
           drained += 1;
           continue;
@@ -1290,6 +1291,7 @@ export function reconcileNightlyMissingResults(options: {
   const repoRoot = options.repoRoot ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd();
   const scope = options.scope ?? DEFAULT_SCOPE;
   const queuedPathSet = new Set<string>();
+  const otherScopePaths = new Set<string>();
   const snapshottedByPath = new Map<
     string,
     Array<{ key: DrainedQueueKey; authoritative_revision: string; enqueued_at_utc?: string }>
@@ -1306,12 +1308,24 @@ export function reconcileNightlyMissingResults(options: {
     for (const line of rawLines) {
       try {
         const entry = JSON.parse(line) as Partial<PendingQueueEntry>;
-        if (entry && typeof entry.study_rel_path === 'string' && entry.study_rel_path.length > 0) {
+        const entryScope = entry?.envelope?.scope;
+        if (
+          entry &&
+          typeof entry.study_rel_path === 'string' &&
+          entry.study_rel_path.length > 0 &&
+          typeof entryScope === 'string'
+        ) {
+          if (entryScope !== scope) {
+            otherScopePaths.add(entry.study_rel_path);
+            results.push({ path: entry.study_rel_path, status: 'skipped:queued_for_other_scope' });
+            continue;
+          }
           queuedPathSet.add(entry.study_rel_path);
           const list = snapshottedByPath.get(entry.study_rel_path) ?? [];
           if (entry.envelope?.run_id && entry.envelope?.evidence_digest) {
             list.push({
               key: {
+                scope,
                 study_rel_path: entry.study_rel_path,
                 run_id: entry.envelope.run_id,
                 evidence_digest: entry.envelope.evidence_digest,
@@ -1332,7 +1346,12 @@ export function reconcileNightlyMissingResults(options: {
     }
   }
 
-  const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])].sort();
+  // A receipt queued only for another scope is left to that scope, even when the scan also finds it or its public copy.
+  const heldForOtherScope = (p: string) => otherScopePaths.has(p) && !queuedPathSet.has(p);
+  const allPaths = [...new Set([...options.manifestPaths, ...queuedPathSet])]
+    .filter((p) => !heldForOtherScope(p))
+    .filter((p) => basename(p) !== 'receipt-public.json' || !heldForOtherScope(join(dirname(p), 'receipt.json')))
+    .sort();
   const effectiveAuth = options.auth ?? defaultAuthPolicy(scope, options.audiences ?? DEFAULT_AUDIENCES);
   if (!effectiveAuth.available) {
     failed = Math.max(1, failed + Math.max(1, allPaths.length));
@@ -1383,7 +1402,7 @@ export function reconcileNightlyMissingResults(options: {
   let alreadyClaimed = 0;
 
   const recordDrainedForPath = (p: string, runId: string, evidenceDigest: string) => {
-    drainedEntries.push({ study_rel_path: p, run_id: runId, evidence_digest: evidenceDigest });
+    drainedEntries.push({ scope, study_rel_path: p, run_id: runId, evidence_digest: evidenceDigest });
     // Also drain any pre-read snapshotted superseded queue entries for this same path
     // (e.g. attempt-1 before --resume overwrote night.json with attempt-2), while leaving
     // post-read concurrent appends untouched in commitQueueDrain. A different run whose bytes were

@@ -29,6 +29,16 @@ function flag(argv: readonly string[], name: string): string | undefined {
 }
 
 export function main(argv: readonly string[] = process.argv.slice(2)): number {
+  try {
+    return run(argv);
+  } catch (err) {
+    if (!(err instanceof Error) || !err.message.startsWith('invalid_state_file:')) throw err;
+    console.error(`${err.message} (not a feature-finding state file; left unchanged)`);
+    return 1;
+  }
+}
+
+function run(argv: readonly string[]): number {
   const [cmd, ...rest] = argv;
   if (cmd === 'inventory') {
     const repoRoot = resolve(flag(rest, '--repo-root') ?? process.env.EVAL_FEATURE_FINDING_REPO_ROOT ?? process.cwd());

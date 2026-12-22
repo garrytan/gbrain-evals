@@ -3339,4 +3339,60 @@ describe('gbrain-evals eval-feature-finding contract & E2E verification', () => 
       expect(clean.status).toBe('committed_true_zero');
     });
   });
+
+  test('25. a --state-file that is not a feature-finding state file is refused and left byte-identical', () => {
+    withTempRepo('ff-statefile-', (tmp) => {
+      const receipt = putReceipt(tmp, 'cat-alias', { run_id: 'run-alias', data: { rows: [{ id: 'a', pass: true }] } });
+      const files: Record<string, string> = {
+        'unrelated.json': '{"mine": 1}\n',
+        'near-miss.json': '{"schema_version":"1.0.0","claims":[],"findings":[]}\n',
+        'null.json': 'null\n',
+        'empty.json': '',
+      };
+      for (const [name, body] of Object.entries(files)) writeFileSync(join(tmp, name), body);
+      const targets = [receipt, ...Object.keys(files).map((name) => join(tmp, name))];
+      for (const stateFile of targets) {
+        const before = readFileSync(stateFile);
+        for (const argv of [['analyze', '--study', receipt], ['nightly-reconcile'], ['weekly-synthesis']]) {
+          expect(cliMain([...argv, '--state-file', stateFile, '--repo-root', tmp])).toBe(1);
+          expect(readFileSync(stateFile).equals(before)).toBe(true);
+        }
+        expect(() => new GBrainFeatureFindingCoordinator().saveToFile(stateFile)).toThrow(/invalid_state_file/);
+        expect(readFileSync(stateFile).equals(before)).toBe(true);
+      }
+
+      const fresh = join(tmp, 'fresh-state.json');
+      expect(cliMain(['analyze', '--study', receipt, '--state-file', fresh, '--repo-root', tmp])).toBe(0);
+      expect(cliMain(['analyze', '--study', receipt, '--state-file', fresh, '--repo-root', tmp])).toBe(0);
+      expect(GBrainFeatureFindingCoordinator.loadFromFile(fresh).claims.size).toBe(1);
+    });
+  });
+
+  test('26. reconcile leaves queue entries of other scopes queued and unclaimed', () => {
+    withTempRepo('ff-scope-', (tmp) => {
+      const body = { run_id: 'run-scope', data: { rows: [{ id: 'a', pass: true }] } };
+      const raw = putReceipt(tmp, 'cat-scope', body);
+      putReceipt(tmp, 'cat-scope', { ...body, redacted: true }, 'receipt-public.json');
+      const queueFile = enqueuePostResultHook({ receiptPath: raw, category: 'cat-scope', runStatus: 'completed', sourceHook: 'receipt', repoRoot: tmp }).queue_file!;
+      const queued = readFileSync(queueFile, 'utf8');
+      const stateFile = join(tmp, 'eval/reports/.feature-finding/state.json');
+      const claimScopes = () => [...GBrainFeatureFindingCoordinator.loadFromFile(stateFile).claims.values()].map((c) => c.scope);
+
+      expect(cliMain(['nightly-reconcile', '--scope', 'other-scope', '--repo-root', tmp])).toBe(0);
+      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
+      expect(claimScopes()).toEqual([]);
+
+      // The same run queued for both scopes: each reconcile claims and drains only its own entry.
+      const other = JSON.parse(queued);
+      other.envelope.scope = 'other-scope';
+      appendFileSync(queueFile, JSON.stringify(other) + '\n');
+      expect(cliMain(['nightly-reconcile', '--scope', 'other-scope', '--repo-root', tmp])).toBe(0);
+      expect(readFileSync(queueFile, 'utf8')).toBe(queued);
+      expect(claimScopes()).toEqual(['other-scope']);
+
+      expect(cliMain(['nightly-reconcile', '--repo-root', tmp])).toBe(0);
+      expect(readFileSync(queueFile, 'utf8').trim()).toBe('');
+      expect(claimScopes().sort()).toEqual([DEFAULT_SCOPE, 'other-scope']);
+    });
+  });
 });

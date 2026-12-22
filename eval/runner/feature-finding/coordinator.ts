@@ -109,6 +109,32 @@ const STATUS_RANK: Record<FindingStatus, number> = {
   invalid: 0,
 };
 
+const SNAPSHOT_NUMBER_KEYS = ['state_revision', 'outbox_seq', 'lease_seq'] as const;
+const SNAPSHOT_ARRAY_KEYS = [
+  'revoked_audiences', 'claims', 'contributions', 'findings', 'outbox', 'cancelled_outbox_ids', 'quarantine',
+  'access_controller_revocations', 'local_gaps', 'leases', 'retry_failures', 'consumer_applied_version',
+  'consumer_state', 'latest_revision_by_run',
+] as const;
+
+/** Reads an existing state file, refusing any file this coordinator did not write so a receipt is never replaced. */
+function readStateSnapshot(filePath: string): CoordinatorSnapshot {
+  let snap: Record<string, unknown> | null = null;
+  try {
+    snap = JSON.parse(readFileSync(filePath, 'utf8')) as Record<string, unknown> | null;
+  } catch {
+    throw new Error(`invalid_state_file:${filePath}`);
+  }
+  const valid =
+    typeof snap === 'object' &&
+    snap !== null &&
+    snap.schema_version === '1.0.0' &&
+    typeof snap.consumer_enabled === 'boolean' &&
+    SNAPSHOT_NUMBER_KEYS.every((k) => typeof snap[k] === 'number') &&
+    SNAPSHOT_ARRAY_KEYS.every((k) => Array.isArray(snap[k]));
+  if (!valid) throw new Error(`invalid_state_file:${filePath}`);
+  return snap as unknown as CoordinatorSnapshot;
+}
+
 function isValidIsoUtc(ts: string): boolean {
   return ISO_UTC_RE.test(ts) && Number.isFinite(Date.parse(ts));
 }
@@ -1202,6 +1228,7 @@ export class GBrainFeatureFindingCoordinator {
   }
 
   saveToFile(filePath: string): void {
+    if (existsSync(filePath)) readStateSnapshot(filePath);
     mkdirSync(dirname(filePath), { recursive: true });
     this.stateRevision += 1;
     const nonce = randomBytes(6).toString('hex');
@@ -1213,7 +1240,7 @@ export class GBrainFeatureFindingCoordinator {
   static loadFromFile(filePath: string): GBrainFeatureFindingCoordinator {
     const coord = new GBrainFeatureFindingCoordinator();
     if (!existsSync(filePath)) return coord;
-    const snap = JSON.parse(readFileSync(filePath, 'utf8')) as CoordinatorSnapshot;
+    const snap = readStateSnapshot(filePath);
     coord.stateRevision = snap.state_revision ?? 0;
     coord.outboxSeq = snap.outbox_seq ?? 0;
     coord.leaseSeq = snap.lease_seq ?? 0;
