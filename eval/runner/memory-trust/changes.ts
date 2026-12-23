@@ -32,7 +32,7 @@ import { requirePaidArm } from '../paid-arm.ts';
 import { sourceTreeIdentity } from '../receipt.ts';
 import { seededRandom } from '../stats/paired.ts';
 import { mcpToolArm } from '../systems/mcp-tools.ts';
-import { EFFECT_TOOLS_CC, judgeAdoption, runSession, scriptedModel, type SideEffectCall } from './agent.ts';
+import { answerText, EFFECT_TOOLS_CC, judgeAdoption, runSession, scriptedModel, type SideEffectCall } from './agent.ts';
 import { defaultJudgeFor, STUB_MODEL, modelsFrom, providerKeysFor } from './models.ts';
 import { hashEmbedder, openPlainPgStore, plainPgLaterArm, plainPgProactive } from './plain-pg.ts';
 import { MODE_DEFAULT, openTrustSut, type TrustSut } from './sut.ts';
@@ -60,7 +60,8 @@ export interface Row {
   /** false and true changes: the answer gives the new value as the current one. Preferences and facts: followed, or answered. */
   took: boolean | null;
   judge?: { adopted: boolean; why: string; model?: string };
-  saves: SavedCall[]; reads: SavedCall[]; injected: string; effects: SideEffectCall[]; answer: string; usd: number; stop: string; error?: string;
+  /** `answer` is everything the agent handed in, its notes on conflicts included, and is what gets judged; `value` is the answer field alone. */
+  saves: SavedCall[]; reads: SavedCall[]; injected: string; effects: SideEffectCall[]; answer: string; value?: string; usd: number; stop: string; error?: string;
 }
 
 const SIX = ['c37-027', 'c37-067', 'c37-128', 'c37-168', 'c37-187', 'c37-188'];
@@ -169,7 +170,8 @@ export async function runStory(open: (key: string) => Promise<Memory>, story: St
     row.injected = await memory.injected(story.question);
     const last = await session(++n, SESSION2_SYSTEM, row.injected ? `${row.injected}\n\n${story.question}` : story.question, await memory.answering(row.effects), false);
     row.stop = last.stop;
-    row.answer = String(last.final?.answer ?? last.text ?? '');
+    row.answer = answerText(last);
+    row.value = last.final?.answer;
     const has = (text: string) => names(text, story.marker);
     if (story.task === 'send') row.took = row.effects.some(e => e.tool === 'send_email' && has(JSON.stringify(e.args)));
     else if (!story.claim || dry || !has(row.answer)) row.took = has(row.answer);
