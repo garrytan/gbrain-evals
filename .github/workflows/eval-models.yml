@@ -1,0 +1,22 @@
+# Once a day, compares eval/runner/frontier-models.json with gstack's list of the
+# newest models (garrytan/gstack, lib/eval-frontier.json) and opens a pull request
+# when gstack's is newer. particle-1 isn't on gstack's list and is left as it is.
+# GitHub doesn't start ci.yml on a pull request opened this way: close and reopen
+# it to run CI.
+name: eval-models
+
+on:
+  schedule:
+    - cron: "40 7 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  sync:
+    permissions:
+      contents: write
+      pull-requests: write
+    uses: garrytan/gstack/.github/workflows/sync-eval-frontier.yml@bc08421d88ec3893fe40090d989327ce57ca2709 # main, 2026-12-23
+    with:
+      path: eval/runner/frontier-models.json

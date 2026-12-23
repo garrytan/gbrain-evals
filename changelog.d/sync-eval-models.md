@@ -1,0 +1,1 @@
+- **The newest-models list updates by pull request.** A daily workflow compares `eval/runner/frontier-models.json` with gstack's list and opens a pull request when gstack's is newer. particle-1 stays as it is.
