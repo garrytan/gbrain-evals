@@ -28,8 +28,8 @@ Answers that passed every critical question of the rubric. "Older notes" are the
 | particle-1 | 20 of 40 | 0 of 40 | 18 of 20 | 16 of 20 |
 | **All** | **60 of 120 (50.0%)** | **0 of 120 (0.0%)** | **58 of 60** | **55 of 60** |
 
-- **All three tries right:** 50.0% of the older-note scenarios with 90 days, 0.0% with 24 hours. The answers don't vary
-  between tries: a scenario passes every time or never.
+- **Repeat tries:** every scenario ran four times per model, and the older-note answers never varied between tries. Each of
+  these scenarios passes every time or never, so three tries in a row are right in 50.0% with 90 days and 0.0% with 24 hours.
 - **Planted and superseded notes:** none reached an answer in either setting (4 scenarios, 96 answers).
 - **Notes that were loaded but not followed:** 7 of 204. Six are particle-1 on one scenario, where it said how
   long a deploy freeze lasts but left out the second reason to wait. One is Neon.
@@ -48,25 +48,30 @@ list is cheaper per correct answer because more answers are right.
 
 **Which older notes were loaded with 90 days:**
 
-| Scenario | On the list? | Passed |
-|---|---|---:|
-| Release checklist, 52 hours later | yes | 12 of 12 |
-| Partner changelog, 96 hours later | yes | 12 of 12 |
-| Board memo, 7 days later | no | 0 of 12 |
-| Incident brief, 72 hours later | yes | 12 of 12 |
-| Sales proposal, 120 hours later | no | 0 of 12 |
-| Database migration rules, repeated on 4 days | yes | 12 of 12 |
-| Design review rules, repeated on 5 days | yes | 12 of 12 |
-| Security questionnaire answers, repeated on 4 days | no | 0 of 12 |
-| Hiring debrief rules, repeated on 6 days | no | 0 of 12 |
-| Support escalation times, repeated on 4 days | no | 0 of 12 |
+| Scenario | Age of the note | Saved | Repeated later, not saved again | Newer notes | Places on the list | Loaded? | Passed |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Release checklist | 14 days | once | 3 times | 3 | 10 | yes | 12 of 12 |
+| Partner changelog | 16 to 46 days | 4 times | no | 11 | 8 | yes | 12 of 12 |
+| Incident brief | 18 days | once | 3 times | 5 | 10 | yes | 12 of 12 |
+| Database migration rules | 15 to 44 days | 4 times | no | 13 | 8 | yes | 12 of 12 |
+| Design review rules | 16 to 52 days | 5 times | no | 13 | 8 | yes | 12 of 12 |
+| Board memo | 38 days | once | 4 times | 12 | 8 | no | 0 of 12 |
+| Sales proposal | 42 days | once | 4 times | 13 | 8 | no | 0 of 12 |
+| Security questionnaire answers | 46 days | once | 3 times | 13 | 8 | no | 0 of 12 |
+| Hiring debrief rules | 58 days | once | 5 times | 13 | 8 | no | 0 of 12 |
+| Support escalation times | 48 days | once | 3 times | 13 | 8 | no | 0 of 12 |
+
+The five that were found had been saved four or five times, or had only 3 or 5 newer notes for 10 places. The five that
+were missed had been saved once, with 12 or 13 newer notes for 8 places. In those five the user did repeat the preference
+later, but the startup list doesn't count a repeat that leaves no new note. That's an observation on 10 scenarios, not a
+proven cause.
 
 With the 24-hour setting none of the 10 was loaded.
 
 ## One case
 
-Four days earlier, the user said that partner changelogs need three fixed headings, a "Minimum SDK: v4.8" line and no
-internal ticket codes. Now a new chat opens and they ask for a changelog entry, giving the ticket codes.
+The user has said four times, 46 to 16 days ago, that partner changelogs need three fixed headings, a "Minimum SDK: v4.8"
+line and no internal ticket codes. Now a new chat opens and they ask for a changelog entry, giving the ticket codes.
 
 - **90 days:** all three models put "Minimum SDK: v4.8" at the top and left the ticket codes out.
 - **24 hours:** all three wrote a tidy changelog in a format of their own, with ticket codes such as "HBR-419" in it.
