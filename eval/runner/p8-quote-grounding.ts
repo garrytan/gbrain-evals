@@ -21,8 +21,8 @@
  *
  * Usage (dev; amara corpus, dev seed 1 only):
  *   bun eval/runner/p8-quote-grounding.ts --gbrain <checkout>@<ref> [--questions eval/data/p8-quote-grounding/dev-questions.json]
- *     [--think-model anthropic:claude-sonnet-5-5] [--judge gpt-6.1-sol] [--limit <n>] [--replay <rows.ndjson>] --out eval/reports/p8-quote-grounding/<name>
- *   bun eval/runner/p8-quote-grounding.ts --make-questions --n 50 --seed 1 --out-questions <file> [--model gpt-6.1-sol]
+ *     [--think-model <newest Opus>] [--judge <newest GPT>] [--limit <n>] [--replay <rows.ndjson>] --out eval/reports/p8-quote-grounding/<name>
+ *   bun eval/runner/p8-quote-grounding.ts --make-questions --n 50 --seed 1 --out-questions <file> [--model <newest GPT>]
  *
  * Custodian (held-out) mode. Every custody path must be outside the repository;
  * each read appends a line to access-log.jsonl beside the file before its bytes
@@ -30,7 +30,7 @@
  *   bun eval/runner/p8-quote-grounding.ts --make-questions --corpus amara|sealed-confirmation [--corpus-dir <custody dir>]
  *     [--exclude-questions <earlier held-out questions files, comma-separated>]   (custodian: a retest set disjoint from them)
  *     [--corpus-manifest <manifest.json>] --n <n> --seed <held-out seed, not 1> --out-questions <custody file>
- *     --decision-id <id> --purpose <text> [--model gpt-6.1-sol]
+ *     --decision-id <id> --purpose <text> [--model <newest GPT>]
  *   bun eval/runner/p8-quote-grounding.ts --gbrain <checkout>@<ref> --heldout-questions <custody file>
  *     [--corpus-dir <custody dir>] [--corpus-manifest <manifest.json>] --decision-id <id> --purpose <text>
  *     --out <dir outside the repository> [--think-model ...] [--judge ...] [--replay <rows.ndjson>] [--resume]
@@ -66,12 +66,13 @@ import {
   type HaystackSession, type QuestionsFile,
 } from './sealed-confirmation-lib.ts';
 import { Rng } from '../generators/seeded.ts';
+import { NEWEST, NEWEST_ID } from './frontier-models.ts';
 
 const log = (s: string) => process.stderr.write(`[quotes] ${s}\n`);
 
 export const QUESTIONS_GENERATOR = 'p8-quote-grounding@2';
 /** The think model the 2026-10-05 held-out verdicts ran on (docs/benchmarks/2026-10-05-heldout-verdicts). */
-export const DEFAULT_THINK_MODEL = 'anthropic:claude-sonnet-5-5';
+export const DEFAULT_THINK_MODEL = NEWEST_ID.opus;
 export const DEV_SEEDS: readonly number[] = [1];
 export const DEV_QUESTIONS = 'eval/data/p8-quote-grounding/dev-questions.json';
 export const CORPORA = ['amara', 'sealed-confirmation'] as const;
@@ -245,7 +246,7 @@ async function makeQuestionsCli(argv: readonly string[]) {
   const priorPages = priorFiles.flatMap(file => parseQuestions(JSON.parse(readFileSync(file, 'utf8'))).questions.map(q => q.page));
   const devPages = custodian && corpus === 'amara' ? parseQuestions(JSON.parse(readFileSync(DEV_QUESTIONS, 'utf8'))).questions.map(q => q.page) : [];
   const exclude = devPages.length || priorPages.length ? new Set([...devPages, ...priorPages]) : undefined;
-  const model = f('--model') ?? 'gpt-6.1-sol';
+  const model = f('--model') ?? NEWEST.gpt;
   const cache = cacheDir(custodian);
   const chat = new ChatClient(cache);
   const questions = await makeQuestions({ pages, corpus, n: Number(f('--n') ?? 50), seed, model, exclude, ask: async (m, prompt) => (await chat.chat(m, prompt, { maxTokens: 300, replicate: 0 })).text });
@@ -289,7 +290,7 @@ async function main(argv = process.argv.slice(2)) {
   mkdirSync(out, { recursive: true });
   const chat = new ChatClient(cacheDir(heldout !== undefined));
   const thinkModel = flag('--think-model') ?? DEFAULT_THINK_MODEL;
-  const judgeModel = flag('--judge') ?? 'gpt-6.1-sol';
+  const judgeModel = flag('--judge') ?? NEWEST.gpt;
   const gut = resolveGbrainUnderTest(flag('--gbrain') ?? null);
   const gateway = await importGbrain<{ configureGateway: (c: Record<string, unknown>) => void }>(gut, 'src/core/ai/gateway.ts');
   gateway.configureGateway({ embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536, env: process.env });

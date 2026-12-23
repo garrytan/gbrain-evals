@@ -3,6 +3,7 @@
  * BEAM keeps the judge its pinned harness fixes, and the scripts that reproduce the October 5 dev phase pin the models
  * that phase ran on instead of taking the new defaults.
  */
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -15,9 +16,9 @@ const track = (over: Partial<Track> = {}): Track => ({
 });
 
 describe('harness dev lane models', () => {
-  test('a dev cell reads with claude-opus-5-5 and is judged by gpt-6.1-sol, except BEAM, whose harness fixes its judge', () => {
-    expect(devSpec(track(), 8000, {}, 10).models).toEqual({ answer: 'anthropic:claude-opus-5-5', judge: 'openai:gpt-6.1-sol' });
-    expect(devSpec(track({ dataset: 'beam', split: '100k' }), 8000, {}, 10).models).toEqual({ answer: 'anthropic:claude-opus-5-5', judge: 'gemini:gemini-3.5-flash' });
+  test('a dev cell reads with the newest Opus and is judged by the newest GPT, except BEAM, whose harness fixes its judge', () => {
+    expect(devSpec(track(), 8000, {}, 10).models).toEqual({ answer: NEWEST_ID.opus, judge: NEWEST_ID.gpt });
+    expect(devSpec(track({ dataset: 'beam', split: '100k' }), 8000, {}, 10).models).toEqual({ answer: NEWEST_ID.opus, judge: 'gemini:gemini-3.5-flash' });
   });
 
   test('a track can name its own answer model and judge (--answer, --judge)', () => {

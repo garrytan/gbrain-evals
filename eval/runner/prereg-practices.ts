@@ -15,7 +15,7 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { isAbsolute, join, relative, resolve } from 'node:path';
-import { SUSPENDED_SINCE, SUSPENSION_RULE, suspendedModelProblem } from './model-defaults.ts';
+import { SUSPENDED_SINCE, SUSPENSION_RULE, supersededModelProblem, suspendedModelProblem } from './model-defaults.ts';
 import type { ManifestEntry, OrderProblem } from './prereg.ts';
 
 export const PRACTICES_CUTOFF = '2026-11-19';
@@ -172,6 +172,23 @@ export function checkModels(entry: PracticeEntry): string[] {
     }
   });
   return problems;
+}
+
+/** From this date a new campaign's models are the newest of each family (Garry, 2026-12-23). */
+export const NEWEST_SINCE = '2026-12-23';
+
+/**
+ * The models of an entry registered from NEWEST_SINCE on that are not on the newest list. A compared system's own
+ * default is not judged here. These only warn (docs/warn-only-checks.json,
+ * `newest-models`): a new model can come out while a campaign runs.
+ */
+export function outdatedModels(entry: PracticeEntry): string[] {
+  if (!isText(entry.registered) || entry.registered < NEWEST_SINCE || !Array.isArray(entry.models)) return [];
+  return entry.models.flatMap((m: unknown) => {
+    if (!isObject(m) || !isText(m.model) || m.role === 'system-internal') return [];
+    const problem = supersededModelProblem(m.model);
+    return problem ? [`${problem}; a new campaign uses the newest`] : [];
+  });
 }
 
 function checkInterim(tier: string, look: unknown): string[] {

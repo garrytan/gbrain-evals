@@ -10,9 +10,7 @@ import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writ
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
 
-allowSuspendedExceptions('memory-qa lme-s reader and judge');
 const STATE_DIRS = { W10_STATE_DIR: join(tmpdir(), `w10-particle-test-${process.pid}`), W10_PARTICLE_STATE_DIR: join(tmpdir(), `w10-particle-state-${process.pid}`) };
 Object.assign(process.env, STATE_DIRS);
 const { ARMS, r1 } = await import('../../eval/runner/batch/w10.ts');
@@ -26,9 +24,11 @@ const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'w10-particle-')); dirs
 const ENV = ['PARTICLE_API_KEY', 'PARTICLE_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'] as const;
 const saved = Object.fromEntries(ENV.map(k => [k, process.env[k]]));
 const realFetch = globalThis.fetch;
+/** The finished study's judge is gpt-4o, which OpenAI's real host no longer gets, so the judge calls go to a stand-in. */
+const JUDGE_HOST = 'judge.localhost';
 beforeEach(() => {
   for (const k of ENV) delete process.env[k];
-  Object.assign(process.env, { PARTICLE_API_KEY: 'test-key', OPENAI_API_KEY: 'test' });
+  Object.assign(process.env, { PARTICLE_API_KEY: 'test-key', OPENAI_API_KEY: 'test', OPENAI_BASE_URL: `http://${JUDGE_HOST}/v1` });
 });
 afterEach(() => {
   globalThis.fetch = realFetch;
@@ -50,11 +50,11 @@ function serve(particle: Reply[]) {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     seen.push({ host: url.hostname, body: JSON.parse(String(init?.body)) });
-    const r = url.hostname === 'api.particle.ai' ? particle.shift() : url.hostname === 'api.openai.com' ? { body: JUDGE_YES } : undefined;
+    const r = url.hostname === 'api.particle.ai' ? particle.shift() : url.hostname === JUDGE_HOST ? { body: JUDGE_YES } : undefined;
     if (!r) throw new Error(`unexpected request to ${url.hostname}`);
     return new Response(JSON.stringify(r.body), { status: r.status ?? 200, headers: { 'content-type': 'application/json', ...r.headers } });
   }) as typeof fetch;
-  return { particle: () => seen.filter(s => s.host === 'api.particle.ai'), openai: () => seen.filter(s => s.host === 'api.openai.com') };
+  return { particle: () => seen.filter(s => s.host === 'api.particle.ai'), openai: () => seen.filter(s => s.host === JUDGE_HOST) };
 }
 
 const solBodies = () => ARMS['w10b-sol-notes'].build().bodies;

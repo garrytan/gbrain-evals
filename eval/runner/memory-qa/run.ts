@@ -111,8 +111,8 @@ import { gbrainSpecFrom, HELD_GBRAIN_DEFAULTS, importGbrain, overlaySummary, pro
 import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
 import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '../metrics.ts';
 import { loadCorpus, occurrenceId, renderSessionPage, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
-import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
-import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
+import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER as LEGACY_QA_DEFAULT_READER, factsReaderPrompt, latestDate, packSessions, readerPrompt, repeatsTrap, unresolvedRelativeTime, type SavedFact } from './qa.ts';
+import { anthropicMaxTokens, CALIBRATED_JUDGE_SETTINGS, ChatClient, DEFAULT_READER, chatWithReceipts, checkEffort, crossFamilyJudgeProblem, defaultJudgeFor, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, judgeTemperature, normalizeChatModel, sendsTemperature, tailVerdicts, VERDICT_RULE, type ChatLike, type VerdictPath } from './qa-v2.ts';
 import { directUpstreamIdentity, qaCacheRoot, resolveRunnerUpstream, runnerQaCacheRoot } from './qa-cache.ts';
 import { noQaDefault } from '../suspended-models.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
@@ -324,7 +324,7 @@ export function parseRunArgs(argv: string[]): RunArgs {
     shard: { index: si, count: sn }, output: resolve(output), argv,
     qa: (() => {
       const mode = (one('--qa') ?? 'none') as 'none' | 'reader' | 'think';
-      const reader = one('--reader') ?? DEFAULT_READER[benchmark] ?? (mode === 'none' ? '' : noQaDefault(benchmark, '--reader'));
+      const reader = one('--reader') ?? (mode === 'none' ? (LEGACY_QA_DEFAULT_READER[benchmark] ?? '') : (DEFAULT_READER[benchmark] ?? noQaDefault(benchmark, '--reader')));
       const thinkModel = one('--think-model') ?? systems.DEFAULT_THINK_MODEL;
       const answerModel = mode === 'think' ? thinkModel : reader;
       const judge = one('--judge') ?? (mode === 'none' ? (LEGACY_QA_DEFAULT_JUDGE[benchmark] ?? '') : (defaultJudgeFor(benchmark, answerModel) ?? noQaDefault(benchmark, '--judge')));

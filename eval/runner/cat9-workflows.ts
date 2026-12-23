@@ -107,6 +107,7 @@ import {
   type Cat9SetupStep,
   type GbrainExec,
 } from './cat9-checks.ts';
+import { NEWEST } from './frontier-models.ts';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
@@ -289,7 +290,7 @@ export interface RunCat9Options extends Cat9Config {
 }
 
 export const CAT9_CATEGORY = 'cat9-workflows';
-export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
+export const DEFAULT_JUDGE_MODEL = NEWEST.gpt;
 
 // ─── Runner ──────────────────────────────────────────────────────────
 

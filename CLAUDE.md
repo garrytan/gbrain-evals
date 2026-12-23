@@ -67,7 +67,7 @@ Use tables and charts when they improve understanding. Keep original charts with
 - **Keep large archives out of git.** A compressed receipt archive over 5 MiB, or a results change adding more than 25 MiB in all, goes to a GitHub Release with `bun eval/runner/receipt-artifacts.ts publish`, which pins its URL, sha256 and size in `docs/receipts-manifest.json` under `external_archives`; recounts read it through `fetchReceiptArchive`, which refuses mismatched bytes. CI's `added-files` job refuses a large added file unless `scripts/added-file-allowlist.json` lists its path and blob id with a reason. [docs/receipt-archives.md](docs/receipt-archives.md) has the steps. Never rewrite history to remove an archive already committed.
 - **Disclose missing evidence.** A historical table without raw results stays historical. New measurements belong beside it, with their own date and code identity.
 - **Protect private data.** Public examples use the fictional corpora or generic placeholders. Do not publish real personal notes, names or secrets.
-- **Plan the eval loop before spending.** Every preregistration registered on or after 2026-11-19 follows the team's eval-loop practices page (`software-factory/evals/eval-loop-practices.md` in the team drive), and `bun eval/runner/prereg.ts` refuses its registry entry in CI unless it carries them as fields ([PREREGISTRATION-TEMPLATE.md](docs/benchmarks/PREREGISTRATION-TEMPLATE.md#registry-entry) has the shape): the `decision` each outcome changes, a pilot per arm in `pilots` on at most a tenth of that arm's budget showing the part under test ran, the judge passes and the units can be supplied, a `judge_check` (at least 100 labelled outputs for a plan frozen on or after 2026-11-22 and 40 for one frozen earlier, kappa of at least 0.6, a judge from another model family, errors read per arm) or the reason there is no model judge, and an `interim_look` at half the units with O'Brien-Fleming bounds at the plan's own alpha and a futility stop when `paid_tier` is `over-500`. A quick look (`paid_tier: "quick-look"`) carries only its question, decision and stop rule, and publishes no number. The results page the entry names carries one `Settled call:` line, the ship-or-kill call the result settled or `none`, and never its cost, which goes to the private ledger. Any Markdown file under `docs/` whose name contains `prereg` or ends in `-protocol.md` counts as a preregistration and needs a registry entry. Entries and preregistration files older than the check are listed in [preregistrations-grandfathered.json](docs/benchmarks/preregistrations-grandfathered.json) and keep their rules; CI refuses any name on that list that wasn't in the repository when the list was first committed.
+- **For published numbers, and tests that decide what ships, plan the eval loop before spending.** A private experiment on saved cases needs no registry entry: keep to its budget, use the right model and settings, give every arm the same cases, grade blind and make a few quick test calls first. Every preregistration registered on or after 2026-11-19 follows the team's eval-loop practices page (`software-factory/evals/eval-loop-practices.md` in the team drive), and `bun eval/runner/prereg.ts` refuses its registry entry in CI unless it carries them as fields ([PREREGISTRATION-TEMPLATE.md](docs/benchmarks/PREREGISTRATION-TEMPLATE.md#registry-entry) has the shape): the `decision` each outcome changes, a pilot per arm in `pilots` on at most a tenth of that arm's budget showing the part under test ran, the judge passes and the units can be supplied, a `judge_check` (at least 100 labelled outputs for a plan frozen on or after 2026-11-22 and 40 for one frozen earlier, kappa of at least 0.6, a judge from another model family, errors read per arm) or the reason there is no model judge, and an `interim_look` at half the units with O'Brien-Fleming bounds at the plan's own alpha and a futility stop when `paid_tier` is `over-500`. A quick look (`paid_tier: "quick-look"`) carries only its question, decision and stop rule, and publishes no number. The results page the entry names carries one `Settled call:` line, the ship-or-kill call the result settled or `none`, and never its cost, which goes to the private ledger. Any Markdown file under `docs/` whose name contains `prereg` or ends in `-protocol.md` counts as a preregistration and needs a registry entry. Entries and preregistration files older than the check are listed in [preregistrations-grandfathered.json](docs/benchmarks/preregistrations-grandfathered.json) and keep their rules; CI refuses any name on that list that wasn't in the repository when the list was first committed.
 
 - **Report `pass^3` consistency beside `pass@1` (`eval/runner/stats/pass-k.ts`).** Use the shared helper in `eval/runner/stats/pass-k.ts` on multi-trial capability and reliability suites to report exact unbiased `pass@1` alongside `pass^3` (unbiased combinatorial `C(c, k) / C(n, k)` when `n >= k`, plus exact plug-in `p^k` and cluster-aware paired bootstrap 95% confidence intervals) so fragile single-trial passes stay distinct from repeatable reliability.
 - **Use `--bineval` binary YES/NO position-swapped pairwise judging with code pre-filters (`eval/runner/stats/bineval.ts`).** New pairwise LLM-judge comparisons default to the shared helper in `eval/runner/stats/bineval.ts`, which decomposes rubrics into atomic YES/NO questions, runs every LLM-judged pair in both `(A, B)` and `(B, A)` presentation orders (any order flip resolves fail-closed to `cant_tell`), enforces cross-family judging and suspended-model refusals (no model judges its own provider family, `particle-1` never judges counted cells, and suspended `gpt-4o`/`gpt-5.4-mini` models are refused), and runs deterministic code-grader pre-filters before spending judge tokens.
@@ -175,90 +175,32 @@ the weekly `stable` tag, the `latest-stable` alias or this repository's `package
 
 ### Choose models
 
-gbrain and gstack are built for frontier models, so every new model-comparison run (Cat 40 Model Ladder, answer-model
-benchmarks and any paid agent-task eval) tests them on the newest frontier Opus and Gemini Neon, today
-`claude-opus-5-6` and `gemini-4-neon` (replacing `claude-opus-5-5` as active frontier Opus on 2026-12-22 and
-`gpt-6.2-sol` on 2026-12-06 for new and upcoming evals), plus `particle-1` as the primary low-cost model. These rules
-follow the gbrain project rule of 2026-10-07, Garry's decision of 2026-10-31 that the newest frontier Opus and
-`particle-1` are the primary models, his rule of 2026-11-01 that evals test gbrain and gstack on frontier models, his
-2026-12-01 addition of `gemini-4-neon`, his 2026-12-06 direction replacing `gpt-6.2-sol` with `gemini-4-neon`, and his
-2026-12-22 upgrade to `claude-opus-5-6`. Frozen or in-flight preregistrations, explicit 5.5 controls, and published
-rows keep their original models.
+Every new run uses the newest frontier models in every role, always (Garry, 2026-12-23): agents, readers and optimizers
+under test, judges, labellers and panel seats. [frontier-models.json](eval/runner/frontier-models.json) names the newest
+model of each family and every live default reads it, so moving to a new model is one edit there, plus its price in
+`eval/runner/budget-ledger.ts`. A new judge or reader starts a new series: never put its numbers in one table or trend
+with the old one's.
 
-- **Run the primary models: `claude-opus-5-6` and the newest Particle model, today `particle-1` (Garry, 2026-10-31; upgraded to Opus 5.6 on 2026-12-22).**
-  Every model-comparison run includes both as readers or agents, and its first table shows both with cost per correct
-  answer. A campaign already preregistered adds particle-1 at its next amendment. particle-1 is Particle AI's low-cost
-  model, called as `particle:particle-1` through `https://api.particle.ai/v1` with `PARTICLE_API_KEY` (Chat Completions
-  only; responses name it `particle-ai/particle-1`). Send `reasoning_effort` explicitly (counted cells use `high`, its
-  default, unless the campaign fixes one effort for every reader) and an output limit with room for reasoning; the
-  receipt records the effort sent and effective, the limit and the weight version. A runner with no `particle:` route
-  lists particle-1 under `models_not_run` with the reason. First paired numbers:
-  [particle replay](docs/benchmarks/2026-11-01-longmemeval-particle-replay/REPORT.md).
-- **Always run the newest frontier Opus and Gemini Neon (replacing `gpt-6.2-sol`).** Today's counted frontier readers
-  for new and upcoming evals are `claude-opus-5-6` and `gemini-4-neon`, as `FRONTIER_READERS` in
-  `eval/runner/systems/baselines.ts` names them, and the ledger prices both. `anthropic:claude-opus-5-5` and
-  `openai:gpt-6.2-sol` stay priced and routable in the ledger and runner tables for frozen or in-flight campaigns,
-  historical recounts, explicit 5.5 control comparisons, and explicit OpenAI/Codex harness tests. `gemini:gemini-4-neon` runs through Google's OpenAI-compatible Chat Completions endpoint
-  (`https://generativelanguage.googleapis.com/v1beta/openai` with `GEMINI_API_KEY`), with a 32,768-token output floor
-  for thinking and `high` default effort (`medium` on full-context and agent baselines). The workload sweep's model check
-  requires every model in `FRONTIER_READERS`. Before a run, check which models are newest (`bun scripts/model-freshness.ts`
-  reads the OpenAI, Anthropic, Gemini and Particle model lists) and add any that the run doesn't already include. Register
-  a price for a new model in `eval/runner/budget-ledger.ts` so the ledger can reserve it.
-- **particle-1 never judges a counted cell.** Counted judges stay protocol-matched (for example `gpt-6.1-sol` for Cat 40
-  Hard), within the gpt-4o suspension below. particle-1 becomes the default reader and agent for a development loop
-  once it passes that loop's preregistered agreement test; development judges are the ones the dataset's harness fixes,
-  else a cross-family frontier judge (such as `gpt-6.3-astra` or `claude-opus-5-6`).
-- **Sonnet and Haiku are not models under test (Garry, 2026-11-01).** A comparison run no longer needs them. Never run
-  one as an agent, reader, answer model, optimizer or optimization target, never use one as a stand-in for a frontier
-  model, and never spend a run on transfer between them. The exception is a run that asks a question about that tier
-  and says so in its preregistration or brief.
-- **Judges are separate from the models under test.** A protocol's judge stays. Where the protocol leaves the judge
-  open, a cheaper judge is fine, Sonnet and Haiku included, as long as no model judges its own family's rows: a Claude
-  judge never grades a Claude model's answers, a GPT judge never grades a GPT model's, and a Google/Gemini judge never
-  grades `gemini-4-neon`'s counted rows (use a non-Google judge such as `openai:gpt-6.3-astra` or
-  `anthropic:claude-opus-5-6`). R138 blind three-family model panels exclude the judge's provider family and keep Google
-  voters off `gemini-4-neon` sensitivity checks.
-- **Fable is for smoke tests only (Garry, 2026-10-07).** Opus 5.6 is the top Anthropic model in counted runs. Run
-  Fable only in small smoke tests (for example a pre-merge agent smoke), never in paid counted cells, practice
-  rounds or held-out runs. A run already preregistered with Fable records the change and its reason in the
-  preregistration before any new cell runs.
-- **Do not run older generations** (for example Sonnet 4.6 next to Sonnet 5.5, GPT-5.x next to GPT-6.x, Haiku 4.5,
-  older Opus). The one exception is a single older model that is the only shared link to the previous eval's
-  results. If a model that appears in both runs already gives that link, add no older model. `gpt-4.1-mini` runs
-  only under this exception, as the bridge to earlier BEAM runs. That bridge retires on OpenAI on 2027-01-14, the same
-  day as LongMemEval's and LoCoMo's official judge `gpt-4o-2024-08-06` (Azure OpenAI serves both until 2027-04-14), so
-  their instruments in `eval/runner/memory-qa/instruments.ts` are marked `historical`: published scores keep the judge
-  that produced them, `judge-repeat` and `judgeAnswer` never fall back to either, and re-scoring a frozen run names its
-  judge with `--judge`. The Q1 cell runners still pick these judges by name (while `run-systems` now defaults to the
-  calibrated cross-family frontier pair via `defaultJudgeFor`), so after 2027-01-14 those Q1 cell runners fail at the
-  judge step until they move to a successor. A successor canonical judge needs an agreement check against the old one (100 labelled outputs, kappa at
-  least 0.6) before its numbers count.
-- **Do not run gpt-5.4-mini.** Never base a product change, gate or release decision on a gpt-5.4-mini-only finding.
-- **gpt-4o and gpt-4o-mini are suspended (Garry, 2026-11-21).** A campaign registered on or after 2026-11-21 uses no
-  gpt-4o model, of any snapshot and `gpt-4o-mini` included, in a role we choose: an arm, a reader or agent, a judge, a
-  simulator, an extractor or embedder we configure, a bridge to earlier results or a protocol-fixed comparison. Its
-  registry entry lists every model it runs with its role in `models`
-  ([PREREGISTRATION-TEMPLATE.md](docs/benchmarks/PREREGISTRATION-TEMPLATE.md#registry-entry) has the shape), and
-  `bun eval/runner/prereg.ts` in CI and `attestPreregistration` at launch refuse a suspended model in that list with an
-  error that names this rule. They read the list, not the runner's code, so the list must match the models the runner
-  calls. A compared system's shipped default, such as the extraction model a comparator's server runs out of
-  the box, is tested as shipped: list it with role `system-internal` and the system's name. Campaigns registered before
-  the date keep the models they preregistered, and published rows measured with gpt-4o stay as history. LongMemEval's
-  official judge is `gpt-4o-2024-08-06` and the suspension has no judge exception, so a new LongMemEval campaign that
-  needs the official judge gets a decision before it registers.
-- **Report the models people use first** after the primary models' first table. A reader-matched comparison with a
-  published system keeps that system's reader. Note a ceiling (a model at 100% on every arm cannot show a difference)
-  rather than counting it as a win or a tie.
-- **Preregistered gates keep their model list.** Frozen or in-flight preregistrations and published rows keep the
-  models they named. To change the models of an existing preregistered gate, record the change and its reason in the
-  preregistration before any new cell runs. A new or amended preregistered program moving off Sonnet or Haiku tests
-  Opus 5.6, Gemini 4 Neon and, where the runner has a route, particle-1.
-- **Defaults follow the same rules.** A live category's default models are current-generation models, and its default
-  models under test are frontier models, never Sonnet or Haiku. `test/eval/model-defaults.test.ts` holds both, for
-  single defaults and for comparison sets. A default that keeps an older model, or a Sonnet or Haiku model under test,
-  on purpose (a frozen protocol, a mirror of gbrain's own default, or a dated move that waits on named follow-up work)
-  is a named exception with its reason in `eval/runner/model-defaults.ts`. Changing a default is a new receipt
-  identity: never pool its results with the old model's.
+- **Test on the newest Opus, Gemini Neon and Particle models,** today `claude-opus-5-6`, `gemini-4-neon` and
+  `particle-1`. The first table of a model comparison shows Opus and particle-1 with cost per correct answer.
+- **Judge with the newest model of another family:** `gpt-6.3-astra`, or `claude-opus-5-6` for OpenAI's own rows. This
+  covers benchmarks with an official judge too. No model judges its own family, `particle-1` never judges a counted
+  cell, and a blind panel leaves out the judge's family and keeps Google voters off `gemini-4-neon`.
+- **These keep another model:** a finished or running study and its published rows, gbrain's own default and a compared
+  system's own default (tested as shipped), a pinned outside harness, a cheaper model that is what the eval measures,
+  and the judges gbrain itself calls until garrytan/gbrain#13105 lands. `DEFAULT_MODEL_EXCEPTIONS` in
+  `eval/runner/model-defaults.ts` lists them with reasons; a default missing from it that falls behind the list warns.
+- **Never in a new run:** `gpt-4o`, `gpt-4o-mini` and `gpt-5.4-mini`, whose calls are refused, and `gpt-6.2-sol`. Fable
+  runs only in small smoke tests. Sonnet and Haiku are under test only when the run asks about that tier.
+- **List every model with its role** in the registry entry's `models`
+  ([shape](docs/benchmarks/PREREGISTRATION-TEMPLATE.md#registry-entry)); a compared system's own default has role
+  `system-internal`.
+- **Calling them.** `particle:particle-1` uses `https://api.particle.ai/v1` with `PARTICLE_API_KEY`, Chat Completions
+  only; send `reasoning_effort` (`high` in counted cells) and an output limit with room for reasoning.
+  `gemini:gemini-4-neon` uses Google's OpenAI-compatible endpoint with `GEMINI_API_KEY`, `high` effort and at least
+  32,768 output tokens. A runner with no route for one of the primary models lists it under `models_not_run` with the
+  reason.
+- **Read a ceiling as a ceiling.** A model at 100% on every arm can't show a difference; it is neither a win nor a tie.
 
 To add a category, follow the "Add a category" checklist in [eval/CONTRIBUTING.md](eval/CONTRIBUTING.md): registry row and preregistered promotion rules first, the shared hermetic environment, the paid-arm guard, the scorer mutation kit and the bug ledger.
 
@@ -286,6 +228,14 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-23: Every new run uses the newest models in every role
+
+"Choose models" is rewritten around one list, `eval/runner/frontier-models.json`, after Garry Tan's direction of
+2026-12-23. Judges move too: a benchmark's official judge no longer stays in a new run, Cat 40 Hard's `gpt-6.1-sol`
+included. gpt-4o is refused with no exception. The dated history of earlier model changes is in the entries below. The
+eval-loop bullet under "Evidence rules" now says first that it covers published numbers and tests that decide what
+ships, and what a private experiment keeps instead.
 
 ### 2026-12-22: Lists that only describe something warn (GST-7173)
 

@@ -43,7 +43,7 @@
  * Usage:
  *   bun eval/runner/line-grammar-junk-audit.ts fetch-vault                       download and verify the vault
  *   bun eval/runner/line-grammar-junk-audit.ts --gbrain <checkout>@<ref> --output <dir> [--corpora lme-s,locomo,blue-book]
- *     [--sample-seed 1] [--sample-size 300] [--frame list|minted] [--judges claude-sonnet-5-5,gpt-6.1-sol]
+ *     [--sample-seed 1] [--sample-size 300] [--frame list|minted] [--judges <newest Opus>,<newest GPT>]
  *     [--pilot | --limit N] [--no-judge] [--work <dir>] [--paid --budget-usd N | --paid --budget-run-id <id>]
  * Resumable: <work>/docs.jsonl holds one line per written page and <work>/labels.jsonl one per (line, judge); --work
  * defaults to --output in dev runs.
@@ -60,12 +60,13 @@ import { custodyInput, openP5Brain, p5Receipt } from './p5-brain.ts';
 import { Checkpoint, chatText, closePaid, firstJsonObject, flagValue, limitFlag, openPaid, runPool, seededSample, selectUnits, type PaidSession } from './p5-agent.ts';
 import { receiptCost, type RunSummary } from './budget-ledger.ts';
 import { writeReceipt } from './receipt.ts';
+import { NEWEST } from './frontier-models.ts';
 
 export const CATEGORY = 'line-grammar-junk-audit';
 export const DEV_SEEDS: readonly number[] = [1, 2, 3];
 export const CORPORA = ['lme-s', 'locomo', 'blue-book'] as const;
 export type CorpusId = typeof CORPORA[number];
-export const DEFAULT_JUDGES = ['claude-sonnet-5-5', 'gpt-6.1-sol'];
+export const DEFAULT_JUDGES = [NEWEST.opus, NEWEST.gpt];
 export const PARTITION_SALT = 'p5-h3-partition-v1';
 export const JUDGE_PROMPT_VERSION = 'p5-h3-judge-v1';
 const REPO = resolve(import.meta.dir, '../..');

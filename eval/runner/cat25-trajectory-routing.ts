@@ -104,6 +104,7 @@ import {
   type FailureOrigin,
 } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
+import { NEWEST, newestJudgeFor } from './frontier-models.ts';
 
 // Isolate GBRAIN_HOME so a developer's ~/.gbrain/config.json can't leak
 // model/gateway config into the run.
@@ -268,9 +269,9 @@ export const NEGATIVE_CONTROL_RATIO = 0.5;
 
 // ─── Models ──────────────────────────────────────────────────────────
 
-export const DEFAULT_THINK_MODEL = 'claude-opus-5-6';
+export const DEFAULT_THINK_MODEL = NEWEST.opus;
 const THINK_MODEL = process.env.CAT25_MODEL ?? DEFAULT_THINK_MODEL;
-export const JUDGE_MODEL = 'claude-haiku-5-5';
+export const JUDGE_MODEL = newestJudgeFor(THINK_MODEL);
 export const THINK_TEMPERATURE = 0;
 
 // ─── Paths ───────────────────────────────────────────────────────────

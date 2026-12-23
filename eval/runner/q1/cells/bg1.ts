@@ -34,7 +34,7 @@
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { chatPrice, reservationUsd } from '../../budget-ledger.ts';
+import { chatPrice, PARTICLE_PRICE_BEFORE_2026_12_23, reservationUsd } from '../../budget-ledger.ts';
 import { BG1_KEPT_UNITS, BG1_WAVE_A } from '../../memory-qa/bg1-names.ts';
 import { DEFAULT_ROUTE_CAPS } from '../../metering-proxy.ts';
 import type { ScoreboardMessage } from '../scoreboard-errors.ts';
@@ -62,8 +62,8 @@ export const stage1SmokeLeaseUsd = (smoke: readonly CellDefinition[]) =>
 /** The stage 1 cap (Amendment 1): the larger of the estimate over 0.75 and the smoke leases, rounded up to the dollar, at most the ceiling. */
 export const stage1CapUsd = (estimateUsd: number, smokeLeaseUsd: number) =>
   Math.min(STAGE1_CAP_CEILING_USD, Math.max(Math.ceil(estimateUsd / STAGE1_CAP_SHARE), Math.ceil(smokeLeaseUsd)));
-/** A model's list price (budget-ledger chatPrice, which also holds the Gemini rows). */
-export const listPrice = (model: string) => { const p = chatPrice(model); if (!p) throw new Error(`no list price for ${model} in eval/runner/budget-ledger.ts`); return p; };
+/** A model's list price (budget-ledger chatPrice, which also holds the Gemini rows), particle-1's as it was when these cells were planned. */
+export const listPrice = (model: string) => { const p = model === 'particle:particle-1' ? PARTICLE_PRICE_BEFORE_2026_12_23 : chatPrice(model); if (!p) throw new Error(`no list price for ${model} in eval/runner/budget-ledger.ts`); return p; };
 
 export const OPUS = 'anthropic:claude-opus-5-5';
 export const SOL = 'openai:gpt-6.1-sol';

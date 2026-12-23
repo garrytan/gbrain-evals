@@ -6,9 +6,9 @@
  * evidence_not_delivered, which counts as an upstream miss (wrong_ranking when
  * the gold was retrieved, else retrieval_miss), never as a reasoning cause.
  *
- * The labeller is cross-family: GPT-6.1 Sol labels Claude rows, and Opus 5.5
- * labels GPT and particle-1 rows. The label set is built from rows that Opus 5.5
- * and GPT-6 Astra, both at high effort, label the same way. Row text is fenced
+ * The labeller is cross-family: the newest GPT labels Claude rows, and the newest
+ * Opus labels GPT and particle-1 rows. The label set is built from rows that both, at high effort, label the same way.
+ * A production path's name holds its model's id, so labels from two models never share a path. Row text is fenced
  * as untrusted data, the reply must name a cause from the taxonomy, and private
  * or sealed rows are never sent. The client is injected: tests use a fake, and
  * the CLI builds the real one only inside a paid run.
@@ -20,19 +20,20 @@ import type { DoubleLabel } from './agreement.ts';
 import { classify, deliveryUnknown } from './classify.ts';
 import { CAUSES, MODEL_CAUSES, UNCLASSIFIED, type Cause, type Tag } from './taxonomy.ts';
 import { EVAL_FAILURE_SCHEMA, type CauseLabel, type EvalFailure } from './types.ts';
+import { NEWEST, NEWEST_ID } from '../frontier-models.ts';
 
 export interface LabellerSpec { model: string; effort: string; path: string }
 
 export const PRODUCTION_LABELLERS: Record<string, LabellerSpec> = {
-  anthropic: { model: 'openai:gpt-6.1-sol', effort: 'medium', path: 'sol-labels-claude-rows' },
-  openai: { model: 'anthropic:claude-opus-5-5', effort: 'medium', path: 'opus-labels-gpt-rows' },
-  particle: { model: 'anthropic:claude-opus-5-5', effort: 'medium', path: 'opus-labels-particle-rows' },
+  anthropic: { model: NEWEST_ID.gpt, effort: 'medium', path: `${NEWEST.gpt}-labels-claude-rows` },
+  openai: { model: NEWEST_ID.opus, effort: 'medium', path: `${NEWEST.opus}-labels-gpt-rows` },
+  particle: { model: NEWEST_ID.opus, effort: 'medium', path: `${NEWEST.opus}-labels-particle-rows` },
 };
 /** The fallback for a production path whose held-out kappa is under 0.6 (GBEV-3, 2026-11-09). */
-export const ASTRA_LABELLER: LabellerSpec = { model: 'openai:gpt-6-astra', effort: 'high', path: 'astra-fallback' };
+export const ASTRA_LABELLER: LabellerSpec = { model: NEWEST_ID.gpt, effort: 'high', path: `${NEWEST.gpt}-fallback` };
 export const LABEL_SET_LABELLERS: readonly LabellerSpec[] = [
-  { model: 'anthropic:claude-opus-5-5', effort: 'high', path: 'labelset-opus' },
-  { model: 'openai:gpt-6-astra', effort: 'high', path: 'labelset-astra' },
+  { model: NEWEST_ID.opus, effort: 'high', path: 'labelset-opus' },
+  { model: NEWEST_ID.gpt, effort: 'high', path: 'labelset-astra' },
 ];
 export const LABEL_MAX_TOKENS = 16_000;
 /** The labeller's answer when the delivered context lacks the evidence; resolveChoice maps it to an upstream cause. */

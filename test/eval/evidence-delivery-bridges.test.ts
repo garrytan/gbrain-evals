@@ -19,9 +19,6 @@ import { openLabels, toLmeRows } from '../../eval/runner/sealed-confirmation.ts'
 import { READER_MODEL as SEALED_READER_MODEL } from '../../eval/runner/sealed-confirmation.ts';
 import { RENDERER, fixture } from '../support/evidence-delivery-fixture.ts';
 import { sha256 } from '../../eval/runner/evidence-delivery/data.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('sealed confirmation reader and judge', 'evidence-delivery E1 readers');
 
 const { manifest } = loadDecisionManifest();
 const SONNET = 'anthropic:claude-sonnet-4-6';
@@ -182,15 +179,14 @@ describe('every paid call goes through the budget ledger', () => {
 
   const openAiReply = (text: string) => new Response(JSON.stringify({ model: 'gpt-4o-2024-08-06', choices: [{ message: { content: text } }], usage: { prompt_tokens: 500, completion_tokens: 1 } }), { status: 200, headers: { 'content-type': 'application/json' } });
 
-  test('the official judge is reserved and reconciled at the snapshot price', async () => {
+  test('the official judge is gpt-4o, so a new paid call is refused before it is sent or reserved', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'ed-ledger-'));
     const run = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: join(dir, 'l.json'), programCapUsd: 10 });
-    guard = installPaidRequestGuard(run, { fetchImpl: (async () => openAiReply('Yes')) as unknown as typeof fetch });
-    const r = await officialJudge({ question_id: 'q', question_type: 'multi-session', question: 'Q', answer: 'A' }, 'resp');
-    expect(r).toMatchObject({ off_judge_correct: true });
-    const s = run.summary();
-    expect(s).toMatchObject({ requests: 1, charged_reservations: 0, input_tokens: 500, output_tokens: 1 });
-    expect(s.actual_usd).toBeCloseTo((500 * 2.5 + 10) / 1e6, 12);
+    let sent = 0;
+    guard = installPaidRequestGuard(run, { fetchImpl: (async () => { sent++; return openAiReply('Yes'); }) as unknown as typeof fetch });
+    await expect(officialJudge({ question_id: 'q', question_type: 'multi-session', question: 'Q', answer: 'A' }, 'resp')).rejects.toThrow('suspended');
+    expect(sent).toBe(0);
+    expect(run.summary()).toMatchObject({ requests: 0, actual_usd: 0 });
   });
 
   test('a refused reservation stops the judge instead of being retried or scored', async () => {
@@ -210,10 +206,9 @@ describe('every paid call goes through the budget ledger', () => {
       judgeRunner: { BudgetLedger: class { constructor() {} } },
     };
     const ctx = { g: fakeG, manifest, manifestSha: 'm', header: { gbrain: { commit: 'c' } }, frozenSha: 'f', store: f.store, questions: new Map([[f.q.question_id, f.q]]), renderer: RENDERER, dataset: f.dataset, clusters: {}, outDir: '/unused', set: 'pilot', readerModel: SONNET, evalsCommit: 'e', smoke: true } as unknown as E1Context;
-    const dir = mkdtempSync(join(tmpdir(), 'ed-ledger-'));
-    const run = BudgetRun.open({ runner: 'test', budgetUsd: 1, ledgerPath: join(dir, 'l.json'), programCapUsd: 10 });
-    guard = installPaidRequestGuard(run, { fetchImpl: (async () => openAiReply('no')) as unknown as typeof fetch });
-    const row = await runJob(ctx, { q: f.q, arm: 'page' });
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async () => openAiReply('no')) as unknown as typeof fetch;
+    const row = await runJob(ctx, { q: f.q, arm: 'page' }).finally(() => { globalThis.fetch = realFetch; });
     expect(row.tokens).toMatchObject({ product_encoding: 10, provider_input: 1000, provider_output: 40 });
     expect(row).toMatchObject({ primary: 1, confirmation: 0, arm: 'page' });
     fakeG.gateway.chat = async () => { throw new BudgetExceededError('cap'); };

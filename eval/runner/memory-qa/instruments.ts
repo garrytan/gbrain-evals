@@ -46,6 +46,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { MemoryQuestion } from './corpus.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 
 export type Parsed = { ok: true; value: number } | { ok: false; reason: string };
 
@@ -95,17 +96,17 @@ export const JUDGE_RETIREMENT = { openai: '2027-01-14', azure: '2027-04-14', mod
  * changing-facts labels (docs/benchmarks/2026-11-29-human-labelled-judge-check.md):
  *   - gemini:gemini-4-neon (low thinking, temperature 0) for Anthropic, OpenAI and Particle readers:
  *     LME kappa 0.952 / 0.828 (vs gpt-4o 0.913 / 0.809), changing facts 0.753, session pages 0.785;
- *   - anthropic:claude-opus-5-5 for Google/Gemini readers (27/27 on LME GPT-reader slice, changing facts 0.828),
- *     with openai:gpt-6.2-astra (LME 0.878 / 0.789, changing facts 0.751) as a calibrated cross-family alternative.
+ *   - the newest Opus for Google/Gemini readers. The check measured claude-opus-5-5 (27/27 on LME GPT-reader slice,
+ *     changing facts 0.828); claude-opus-5-6 has not been checked against the human labels.
  *
  * Replaces retiring gpt-4o-2024-08-06 / gpt-4o-mini / gpt-4.1-mini live defaults ahead of OpenAI's 2027-01-14
  * retirement while keeping each instrument's pinned historical canonical_judge for recounts and explicit --bridge runs.
  */
 export const CALIBRATED_JUDGE_CALIBRATION_DOC = 'docs/benchmarks/2026-11-29-human-labelled-judge-check.md';
 /** Human-calibrated primary judge for non-Google readers (419 LME labels + 180 changing-facts labels, 2026-11-29). */
-export const CALIBRATED_JUDGE_PRIMARY = 'gemini:gemini-4-neon';
+export const CALIBRATED_JUDGE_PRIMARY = NEWEST_ID.gemini;
 /** Cross-family default judge for Google/Gemini readers (checked on the Nov 29 GPT-reader LME slice and 180 changing-facts labels; full >=100 Gemini-reader LME check pending Gemini-reader rows). */
-export const CALIBRATED_JUDGE_FOR_GOOGLE = 'anthropic:claude-opus-5-5';
+export const CALIBRATED_JUDGE_FOR_GOOGLE = NEWEST_ID.opus;
 
 /** Request settings matching the Nov 29 human-labelled calibration check for gemini:gemini-4-neon. */
 export const CALIBRATED_JUDGE_SETTINGS: Readonly<Record<string, { effort: string; temperature: number; max_tokens: number }>> = Object.freeze({

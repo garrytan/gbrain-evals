@@ -39,7 +39,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
-import { budgetOptionsFrom, priceRequest, receiptCost, startPaidRun, usageCost } from '../budget-ledger.ts';
+import { budgetOptionsFrom, PARTICLE_PRICE_BEFORE_2026_12_23, priceRequest, receiptCost, startPaidRun, usageCost } from '../budget-ledger.ts';
 import { runCompare, type CompareOutput } from '../compare.ts';
 import { holmAdjusted } from '../stats/paired.ts';
 import { ChatClient, chatWithReceipts, type ChatLike, type ChatResultV2 } from '../memory-qa/qa-v2.ts';
@@ -207,7 +207,7 @@ export function assertFitsParticleWindow(id: string, text: ReaderText, outputLim
 // ─── Run (paid) ─────────────────────────────────────────────────────
 
 /** The ledger's list price for one response's usage: what the budget guard settles. */
-export const particleUsd = (usage: unknown) => usageCost(priceRequest(PARTICLE_URL, { model: 'particle-1', messages: [] })!, { usage })?.usd ?? 0;
+export const particleUsd = (usage: unknown) => usageCost({ ...priceRequest(PARTICLE_URL, { model: 'particle-1', messages: [] })!, ...PARTICLE_PRICE_BEFORE_2026_12_23 }, { usage })?.usd ?? 0;
 const judgeUsd = (usage: unknown) => usageCost(priceRequest(OPENAI_URL, { model: JUDGE.slice('openai:'.length), messages: [] })!, { usage })?.usd ?? 0;
 
 export interface Judgment { verdict: boolean | null; raw: string | null; error: string | null; skipped?: string }

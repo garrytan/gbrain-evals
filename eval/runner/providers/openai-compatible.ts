@@ -35,6 +35,7 @@
  */
 import { BudgetExceededError, priceRequest } from '../budget-ledger.ts';
 import { responseMeta, type ReceiptRequest, type ResponseMeta } from '../usage-receipt.ts';
+import { NEWEST_ID, withNewest } from '../frontier-models.ts';
 
 export interface CompatModel {
   /** The id a request sends. */
@@ -72,6 +73,8 @@ export interface CompatProvider {
   models: Readonly<Record<string, CompatModel>>;
 }
 
+const likeCompat = (row: CompatModel, id: string, from: string): CompatModel => ({ ...row, request_id: id, response_model: row.response_model.replace(from, id) });
+
 export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
   particle: {
     label: 'Particle',
@@ -84,7 +87,7 @@ export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
     supports_prompt_cache_key: true,
     supports_temperature: false,
     source: 'docs.particle.ai and GET /v1/models, checked 2026-10-31',
-    models: {
+    models: withNewest('limits', {
       'particle-1': {
         request_id: 'particle-1',
         response_model: 'particle-ai/particle-1',
@@ -94,7 +97,7 @@ export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
         output_floor: 16_000,
         efforts: { none: 'none', minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'high', max: 'max', ultra: 'max' },
       },
-    },
+    }, likeCompat),
   },
   gemini: {
     label: 'Gemini',
@@ -107,7 +110,7 @@ export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
     supports_prompt_cache_key: false,
     supports_temperature: true,
     source: 'ai.google.dev/gemini-api/docs/openai and aistudio.google.com/docs/long-context (gemini-4-neon: 1,048,576 context, 65,536 default output, thinking levels minimal->low/low/medium/high/xhigh), checked 2026-12-01',
-    models: {
+    models: withNewest('limits', {
       'gemini-4-neon': {
         request_id: 'gemini-4-neon',
         response_model: 'gemini-4-neon',
@@ -117,7 +120,7 @@ export const COMPAT_PROVIDERS: Readonly<Record<string, CompatProvider>> = {
         output_floor: 32_768,
         efforts: { minimal: 'low', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh' },
       },
-    },
+    }, likeCompat),
   },
 };
 
@@ -175,7 +178,7 @@ export function compatModelRow(providerName: string, modelName: string): { provi
 }
 
 /** The models every model-comparison run includes (plan GST-605, decision B). A runner lists any it cannot route under `models_not_run`. */
-export const PRIMARY_MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1'] as const;
+export const PRIMARY_MODELS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.particle];
 
 export interface ModelNotRun { model: string; reason: string }
 

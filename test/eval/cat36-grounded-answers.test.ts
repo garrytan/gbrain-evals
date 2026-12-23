@@ -1,3 +1,4 @@
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import Anthropic from '@anthropic-ai/sdk';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -199,12 +200,13 @@ describe('Cat36 grounded-answer secondary replay', () => {
   });
 
   test('live requires explicit models, separate budget approvals, exact identity, and rejects test injection', async () => {
-    const live: GroundedProfile = { ...profile, mode: 'live', answer_model: 'openai:gpt-4.1-mini', expected_product_sha: 'a'.repeat(40), judge_max_tokens: 4096 };
+    const live: GroundedProfile = { ...profile, mode: 'live', answer_model: 'openai:gpt-4.1-mini', judge_model: NEWEST.opus, expected_product_sha: 'a'.repeat(40), judge_max_tokens: 4096 };
     expect(() => validateGroundedProfile(live)).toThrow('caps');
     live.answer_budget = { kind: 'isolated-provider-cap', approval_id: 'answer-approval', max_usd: 1 };
     live.judge_budget = { kind: 'isolated-provider-cap', approval_id: 'judge-approval', max_usd: 1 };
     expect(() => validateGroundedProfile(live)).not.toThrow();
     expect(() => validateGroundedProfile({ ...live, judge_model: 'unknown-pricing-model' })).toThrow('pricing');
+    expect(() => validateGroundedProfile({ ...live, judge_model: NEWEST.gpt })).toThrow('pricing');
     expect(() => validateGroundedProfile({ ...live, expected_product_sha: undefined })).toThrow('identity');
     expect(() => validateGroundedProfile({ ...live, answer_budget: { ...live.answer_budget!, max_usd: NaN } })).toThrow('caps');
     const f = await fixture();
@@ -215,9 +217,9 @@ describe('Cat36 grounded-answer secondary replay', () => {
     expect(blocked.data!.blocked_reason).toContain('production live retrieval');
   });
 
-  // Value: protects=a live Cat 36 run is refused before any answer spend when its Haiku 5.5 judge limit leaves no room to think; fails_when=validateGroundedProfile accepts a live judge_max_tokens below the Claude 5 thinking floor; why_new=the validator took any limit in [1,4096] and scoreAnswer sends an explicit limit unchanged (#237); seam=none; no_claim=validation only, no provider call
+  // Value: protects=a live Cat 36 run is refused before any answer spend when its Claude judge limit leaves no room to think; fails_when=validateGroundedProfile accepts a live judge_max_tokens below the Claude 5 thinking floor; why_new=the validator took any limit in [1,4096] and scoreAnswer sends an explicit limit unchanged (#237); seam=none; no_claim=validation only, no provider call
   test('live admission refuses a Claude 5 judge limit below the thinking floor', () => {
-    const live: GroundedProfile = { ...profile, mode: 'live', answer_model: 'openai:gpt-4.1-mini', expected_product_sha: 'a'.repeat(40), judge_max_tokens: 4096,
+    const live: GroundedProfile = { ...profile, mode: 'live', answer_model: 'openai:gpt-4.1-mini', judge_model: NEWEST.opus, expected_product_sha: 'a'.repeat(40), judge_max_tokens: 4096,
       answer_budget: { kind: 'isolated-provider-cap', approval_id: 'answer-approval', max_usd: 1 }, judge_budget: { kind: 'isolated-provider-cap', approval_id: 'judge-approval', max_usd: 1 } };
     expect(() => validateGroundedProfile(live)).not.toThrow();
     for (const judge_max_tokens of [1, 1024, 4095]) expect(() => validateGroundedProfile({ ...live, judge_max_tokens })).toThrow('thinking floor');
@@ -230,7 +232,7 @@ describe('Cat36 grounded-answer secondary replay', () => {
       answer_budget: { kind: 'isolated-provider-cap', approval_id: 'answer-approval', max_usd: 1 }, judge_budget: { kind: 'isolated-provider-cap', approval_id: 'judge-approval', max_usd: 1 } };
     expect(() => validateGroundedProfile(live)).not.toThrow();
     for (const answer_max_tokens of [1, 1024, 4095]) expect(() => validateGroundedProfile({ ...live, answer_max_tokens })).toThrow(`answer_max_tokens ${answer_max_tokens} is below the Claude 5 thinking floor (4096) for anthropic:claude-sonnet-5-5`);
-    expect(() => validateGroundedProfile({ ...live, answer_model: 'openai:gpt-6.1-sol', answer_max_tokens: 1024 })).not.toThrow();
+    expect(() => validateGroundedProfile({ ...live, answer_model: 'openai:gpt-6.1-sol', judge_model: NEWEST.opus, answer_max_tokens: 1024 })).not.toThrow();
   });
 
   // Value: protects=an answer model that spent its whole limit thinking is not scored as a gbrain miss; fails_when=an empty answer with a length stop is a sut failure scored 0; why_new=both runners required stopReason end and scored any invalid answer 0 against the system under test (#259); seam=offline replay with an injected answer runtime; no_claim=how often a live Claude 5 answer runs out of room
@@ -248,7 +250,7 @@ describe('Cat36 grounded-answer secondary replay', () => {
     const f = await fixture();
     const product = resolveRegressionProduct({ expectedPackageSha256: regressionPackageHash(resolve('node_modules/gbrain')) });
     const sha = product.product_sha ?? product.declared_pin.split('#')[1];
-    const live: GroundedProfile = { ...profile, mode: 'live', answer_model: 'openai:gpt-4.1-mini', expected_product_sha: sha, expected_package_sha256: product.package_sha256, judge_max_tokens: 4096,
+    const live: GroundedProfile = { ...profile, mode: 'live', answer_model: 'openai:gpt-4.1-mini', judge_model: NEWEST.opus, expected_product_sha: sha, expected_package_sha256: product.package_sha256, judge_max_tokens: 4096,
       answer_budget: { kind: 'isolated-provider-cap', approval_id: 'answer-approval', max_usd: 1 }, judge_budget: { kind: 'isolated-provider-cap', approval_id: 'judge-approval', max_usd: 1 } };
     const receipt = loadReceipt(join(f.primaryDir, 'receipt.json'));
     const retrievalProfile = { ...offlineCat36Profile(), mode: 'live', expected_product_sha: sha, expected_package_sha256: product.package_sha256, provider_budget: live.answer_budget };

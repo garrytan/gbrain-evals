@@ -1,7 +1,8 @@
 /**
  * The gpt-4o suspension at call time (eval/runner/suspended-models.ts): the shared chat client and the ledger's request
- * pricing refuse a gpt-4o call, and a gpt-5.4-mini one, bound for a provider's real host, unless a named frozen protocol
- * covers the model; the memory-qa runners no longer fall back to gpt-4o; and the messy-company generator prices
+ * pricing refuse a gpt-4o call, and a gpt-5.4-mini one, bound for a provider's real host, with no exception; a paid call
+ * on a model that is only out of date is sent with one warning; the metering proxy refuses the harness's own gpt-4o calls;
+ * the memory-qa runners have no gpt-4o fallback; and the messy-company generator prices
  * gemini-4-argon as the ledger does. Keyless: refused calls stop before fetch, and the allowed path hits a stub.
  */
 import { afterAll, describe, expect, test } from 'bun:test';
@@ -12,35 +13,31 @@ import { BudgetExceededError, BudgetRun, CHAT_PRICE_OVERRIDES, closeLedgers, ini
 import { ChatClient } from '../../eval/runner/memory-qa/qa-v2.ts';
 import { parseRunArgs } from '../../eval/runner/memory-qa/run.ts';
 import { parseRunArgs as parseSystemsArgs } from '../../eval/runner/memory-qa/run-systems.ts';
-import { SUSPENDED_EXCEPTION_ENV, suspendedCallProblem } from '../../eval/runner/suspended-models.ts';
+import { suspendedCallProblem, warnIfSuperseded } from '../../eval/runner/suspended-models.ts';
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
+import { MeteringProxy } from '../../eval/runner/metering-proxy.ts';
 import { PRICES as MESSY_PRICES } from '../../eval/generators/messy-company/llm.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'suspended-model-calls-'));
 afterAll(() => { closeLedgers(); rmSync(tmp, { recursive: true, force: true }); });
+const realFetch = globalThis.fetch;
 const ledger = (name: string) => { const path = join(tmp, name); initLedger({ ledgerPath: path }); return path; };
 const body = (model: string) => ({ model, messages: [{ role: 'user', content: 'Q?' }], max_tokens: 16 });
 
 describe('suspended models at call time', () => {
   test('gpt-4o in any snapshot or prefix, and gpt-5.4-mini, are refused; current models pass', () => {
-    for (const m of ['gpt-4o', 'openai:gpt-4o-2024-08-06', 'gpt-4o-mini', 'openrouter:openai/gpt-4o', 'gpt-5.4-mini', 'openai:gpt-5.4-mini']) expect(suspendedCallProblem(m, {})).toBeTruthy();
-    for (const m of ['gpt-6.2-sol', 'openai:gpt-4.1-mini', 'anthropic:claude-opus-5-5', 'particle:particle-1']) expect(suspendedCallProblem(m, {})).toBeNull();
+    for (const m of ['gpt-4o', 'openai:gpt-4o-2024-08-06', 'gpt-4o-mini', 'openrouter:openai/gpt-4o', 'gpt-5.4-mini', 'openai:gpt-5.4-mini']) expect(suspendedCallProblem(m)).toBeTruthy();
+    for (const m of ['gpt-6.2-sol', 'openai:gpt-4.1-mini', 'anthropic:claude-opus-5-5', 'particle:particle-1']) expect(suspendedCallProblem(m)).toBeNull();
   });
 
-  test('a named exception (frozen protocol or pinned harness) allows only the models it lists; any other name, or gpt-5.4-mini, stays refused', () => {
-    const lmeS = { [SUSPENDED_EXCEPTION_ENV]: 'memory-qa lme-s reader and judge' };
-    expect(suspendedCallProblem('gpt-4o-2024-08-06', lmeS)).toBeNull();
-    expect(suspendedCallProblem('openai:gpt-4o-2024-08-06', lmeS)).toBeNull();
-    expect(suspendedCallProblem('gpt-4o-mini', lmeS)).toBeTruthy();
-    expect(suspendedCallProblem('gpt-4o-mini', { [SUSPENDED_EXCEPTION_ENV]: 'memory-qa fixture reader and judge' })).toBeNull();
-    expect(suspendedCallProblem('gpt-4o', { [SUSPENDED_EXCEPTION_ENV]: 'memory-qa lme-s reader and judge' })).toBeTruthy();
-    expect(suspendedCallProblem('gpt-4o', { [SUSPENDED_EXCEPTION_ENV]: 'memory-qa lme-s reader and judge, evidence-delivery E1 readers' })).toBeNull();
-    expect(suspendedCallProblem('gpt-4o', { [SUSPENDED_EXCEPTION_ENV]: 'not an exception' })).toBeTruthy();
-    expect(suspendedCallProblem('gpt-5.4-mini', lmeS)).toBeTruthy();
+  test('a model that is only out of date gets one warning per process; the newest and unlisted families get none', () => {
+    const lines: string[] = [];
+    for (const m of ['anthropic:claude-opus-4-1', 'anthropic:claude-opus-4-1', NEWEST_ID.opus, NEWEST_ID.gpt, NEWEST_ID.gemini, 'xai:grok-4.7', 'openai:text-embedding-3-small']) warnIfSuperseded(m, l => { if (l.includes('is not one of the newest models')) lines.push(l); });
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('claude-opus-4-1 is not one of the newest models');
   });
 
   test('a paid run\'s request guard refuses a suspended model before it reserves or sends, without marking the run exhausted; pricing still answers for reports', async () => {
-    const saved = process.env[SUSPENDED_EXCEPTION_ENV];
-    delete process.env[SUSPENDED_EXCEPTION_ENV];
     let sent = 0;
     const run = BudgetRun.open({ runner: 'suspended-model-test', budgetUsd: 1, ledgerPath: ledger('ledger.sqlite') });
     const guard = installPaidRequestGuard(run, { fetchImpl: (async () => { sent++; return Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1 } }); }) as unknown as typeof fetch });
@@ -51,25 +48,23 @@ describe('suspended models at call time', () => {
       expect(sent).toBe(0);
       expect(guard.exhausted).toBe(false);
       expect(priceRequest('https://api.openai.com/v1/chat/completions', body('gpt-4o-2024-08-06'))).toMatchObject({ model: 'gpt-4o-2024-08-06' });
-    } finally {
-      guard.uninstall();
-      if (saved !== undefined) process.env[SUSPENDED_EXCEPTION_ENV] = saved;
-    }
+    } finally { guard.uninstall(); }
   });
 
-  test('under a named exception the guard reserves and sends the frozen protocol\'s model', async () => {
-    const saved = process.env[SUSPENDED_EXCEPTION_ENV];
-    process.env[SUSPENDED_EXCEPTION_ENV] = 'memory-qa lme-s reader and judge';
+  test('the metering proxy refuses the harness\'s own gpt-4o calls and still forwards a compared system\'s', async () => {
     let sent = 0;
-    const run = BudgetRun.open({ runner: 'suspended-model-allowed', budgetUsd: 1, ledgerPath: ledger('ledger-allowed.sqlite') });
-    const guard = installPaidRequestGuard(run, { fetchImpl: (async () => { sent++; return Response.json({ usage: { prompt_tokens: 1, completion_tokens: 1 } }); }) as unknown as typeof fetch });
+    const lease = BudgetRun.openLease({ runId: 'suspended-proxy', leaseUsd: 1, ledgerPath: join(tmp, 'ledger-proxy.sqlite') });
+    const fetchImpl = (async () => { sent++; return Response.json({ choices: [], usage: { prompt_tokens: 1, completion_tokens: 1 } }); }) as unknown as typeof fetch;
+    const proxy = new MeteringProxy({ fetchImpl, policy: { lease, env: { OPENAI_API_KEY: 'keyless-test' } } });
+    proxy.start();
+    const post = (slot: string) => realFetch(`http://127.0.0.1:${proxy.port}/${slot}/openai/v1/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...body('gpt-4o-2024-08-06'), max_completion_tokens: 16 }) });
     try {
-      expect((await fetch('https://api.openai.com/v1/chat/completions', { method: 'POST', body: JSON.stringify(body('gpt-4o-2024-08-06')) })).status).toBe(200);
+      const refused = await post('judge');
+      expect([refused.status, await refused.text()]).toEqual([403, expect.stringContaining('suspended')]);
+      expect(sent).toBe(0);
+      expect((await post('ext-extract-first')).status).toBe(200);
       expect(sent).toBe(1);
-    } finally {
-      guard.uninstall();
-      if (saved === undefined) delete process.env[SUSPENDED_EXCEPTION_ENV]; else process.env[SUSPENDED_EXCEPTION_ENV] = saved;
-    }
+    } finally { proxy.stop(); }
   });
 
   test('the shared chat client refuses a suspended model bound for the real host before any fetch, and still talks to a stub', async () => {

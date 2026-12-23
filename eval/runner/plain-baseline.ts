@@ -19,6 +19,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { budgetOptionsFrom, receiptCost, startPaidRun } from './budget-ledger.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 export interface PlainReply { text: string; finish: string | null; input_tokens: number; output_tokens: number; response_model: string | null; error: string | null; attempts: number }
 
@@ -114,7 +115,7 @@ const sha256 = (s: string | Buffer) => createHash('sha256').update(s).digest('he
 
 /** <date>-<transcript_id>.txt to transcript id; the writer reads only these renderings, never gold files. */
 /** The model a plain-baseline run calls when --model is left out: the newest frontier Opus, never Sonnet or Haiku (CLAUDE.md "Choose models"). */
-export const DEFAULT_PLAIN_MODEL = 'anthropic:claude-opus-5-5';
+export const DEFAULT_PLAIN_MODEL = NEWEST_ID.opus;
 export const transcriptIdOf = (file: string) => file.replace(/\.txt$/, '').replace(/^\d{4}-\d{2}-\d{2}-/, '');
 
 export const cat35PlainPrompt = (transcript: string) => CAT35_PLAIN_INSTRUCTION + '\n\n<transcript>\n' + transcript + '\n</transcript>';

@@ -77,6 +77,7 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 import { cachedOpenAIEmbedder, PG_EMBED_DIMS } from '../cat40/pg-arm.ts';
 import { DecideError, renderOperatorMessage } from '../decisions/errors.ts';
 import { loadSplit } from '../decisions/splits.ts';
@@ -797,7 +798,7 @@ export function runConfigText(def: CellDefinition, arm: ArmDefinition, ctx: { in
   const cell = Object.fromEntries(Object.entries(rest).filter(([k]) => !(LAUNCH_CONTROL_FIELDS as readonly string[]).includes(k)));
   const counter = arm.mode === 'packed' || arm.mode === 'native-default' ? readerCounter(arm.readers).identity : arm.mode === 'full-context' ? arm.readers.map(r => ({ reader: r, ...readerTokenizer(r) })) : null;
   const prompt = arm.mode === 'full-context' ? PROMPTS.rehydrated : arm.mode === 'agent' && def.system === 'baseline-file-agent' ? PROMPTS.agent : arm.mode === 'agent' && def.system === 'gbrain-defaults' ? (def.launch?.env.GBRAIN_F6 === '1' ? PROMPTS['gbrain-agent-f6'] : PROMPTS['gbrain-agent']) : arm.mode === 'packed' || arm.mode === 'native-default' ? PROMPTS.native : null;
-  const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : arm.mode === 'agent' ? arm.readers.filter(r => r === 'gemini:gemini-4-neon') : [];
+  const raised = arm.mode === 'packed' || arm.mode === 'native-default' || arm.mode === 'full-context' ? arm.readers.filter(r => readerMaxTokens(r) !== READER_MAX_TOKENS) : arm.mode === 'agent' ? arm.readers.filter(r => ['gemini:gemini-4-neon', NEWEST_ID.gemini].includes(r)) : [];
   return JSON.stringify({
     schema: RUN_CONFIG_SCHEMA, cell_id: arm.cell_id, run_cell: def.id, cell, arm,
     instrument: { id: ctx.instrument.id, sha256: ctx.instrument.sha256, judge: def.descriptive_view === false ? null : ctx.instrument.canonical_judge },

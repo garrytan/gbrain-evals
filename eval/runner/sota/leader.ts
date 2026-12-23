@@ -38,6 +38,7 @@ import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { instrumentFor } from '../memory-qa/instruments.ts';
 import { READER_TEMPLATE } from '../memory-qa/qa-v2.ts';
 import { readRecords, type AnswerRecord } from '../memory-qa/records.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 import { judgeFor } from '../nightly/adapters.ts';
 import { qaPromptVersion } from '../nightly/judge-cache.ts';
 import { frontierInstrumentId, paidGuard, readerMaxTokens, runCell } from '../q1/cell.ts';
@@ -120,7 +121,7 @@ export function leaderRows(out: string, cell: string, at = new Date().toISOStrin
         throw new Error(`${arm}: ${a.reader} read with output limit ${staleLimit}, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
       }
       const recordedLimit = configLimit ?? attemptLimits[0];
-      if (l.mode === 'agent' && a.reader === 'gemini:gemini-4-neon' && recordedLimit === undefined) {
+      if (l.mode === 'agent' && ['gemini:gemini-4-neon', NEWEST_ID.gemini].includes(a.reader) && recordedLimit === undefined) {
         throw new Error(`${arm}: ${a.reader} has no recorded agent output limit, and today's ${l.system} limit is ${spec.max_tokens}; its rows would be stale, so buy them again`);
       }
       const j = judgments.find(x => x.answer_id === a.answer_id && x.instrument_id === frontierInstrumentId(instrument.id, spec.judge));

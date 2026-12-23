@@ -1,3 +1,4 @@
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import type Anthropic from '@anthropic-ai/sdk';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -312,7 +313,7 @@ describe('native category routing and accounting, offline nonpublishable', () =>
     expect(report.publishable).toBe(false);
   });
 
-  test('Cat5 and Cat9 judge calls carry the protocol judge model the Anthropic client serves', async () => {
+  test('Cat5 and Cat9 judge calls carry the protocol judge model, the newest GPT', async () => {
     const models: unknown[] = [];
     await runSituationRecallProgrammatic({ ...inputs(catalog('cat5')), mode: 'offline' }, { judgeClient: client(request => { models.push(request.model); return response([{ type: 'tool_use', name: 'classify_claim', input: { label: 'supported', rationale: 'Test.' } }]); }) });
     await runSituationRecallProgrammatic({ ...inputs(catalog('cat9')), mode: 'offline' }, dependencies({ judgeClient: client(request => {
@@ -321,7 +322,7 @@ describe('native category routing and accounting, offline nonpublishable', () =>
     }) }));
     expect(models.length).toBeGreaterThanOrEqual(2);
     expect(new Set(models)).toEqual(new Set([PROTOCOL_JUDGE_MODEL]));
-    expect(PROTOCOL_JUDGE_MODEL).toBe('claude-haiku-5-5');
+    expect(PROTOCOL_JUDGE_MODEL).toBe(NEWEST.gpt);
   });
 
   test('Cat9 judge failures retain the native error denominator', async () => {

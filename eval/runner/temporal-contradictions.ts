@@ -49,6 +49,7 @@ import {
   DEV_SEEDS, PHRASING_A, PHRASING_A2, PHRASING_A3, TEMPORAL_EDGES_GENERATOR_VERSION, employersAt, generateTemporalEdgesWorld, validatePhrasing,
   type PhrasingTemplates, type TePerson, type TemporalEdgesWorld,
 } from '../generators/temporal-edges-gen.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 export type SubLedger = 'dated' | 'out_of_order' | 'undated';
 const hashInt = (s: string) => parseInt(createHash('sha256').update(s).digest('hex').slice(0, 8), 16);
@@ -127,7 +128,7 @@ async function asofExact(brain: Brain, world: TemporalEdgesWorld): Promise<{ n: 
 }
 
 /** The --models default for dev runs; counted runs name their models and are certified per model. */
-export const DEFAULT_DEV_MODEL = 'anthropic:claude-opus-5-5';
+export const DEFAULT_DEV_MODEL = NEWEST_ID.opus;
 
 export interface ModelRun {
   model: string; run: number; seed: number; phase_status: string; phase_detail: string; totals: Record<string, number>;

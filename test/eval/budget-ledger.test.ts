@@ -113,7 +113,7 @@ describe('pricing', () => {
   test('particle-1 is priced on both Particle hosts and settles from OpenAI chat usage, reasoning inside completion_tokens', () => {
     const body = { model: 'particle-1', max_tokens: 1024, messages: [{ role: 'user', content: 'x'.repeat(900) }] };
     for (const host of ['api.particle.ai', 'us.api.particle.ai']) {
-      expect(priceRequest(`https://${host}/v1/chat/completions`, body)).toMatchObject({ provider: 'particle', model: 'particle-1', kind: 'chat', input: 0.25, output: 1, cache_read: 0.03, maxOutputTokens: 1024 });
+      expect(priceRequest(`https://${host}/v1/chat/completions`, body)).toMatchObject({ provider: 'particle', model: 'particle-1', kind: 'chat', input: 0.07, output: 0.5, cache_read: 0.03, maxOutputTokens: 1024 });
     }
     // With no output limit Particle generates up to 32,000 tokens (docs.particle.ai/models), so that is reserved, not 4,096.
     expect(priceRequest('https://api.particle.ai/v1/chat/completions', { model: 'particle-1', messages: [] })!.maxOutputTokens).toBe(32_000);
@@ -123,10 +123,10 @@ describe('pricing', () => {
     // The usage of the 2026-10-31 live memory-qa reader smoke: 330 prompt tokens, 70 completion tokens, 39 of them reasoning.
     const smoke = usageCost(p, { usage: { prompt_tokens: 330, completion_tokens: 70, total_tokens: 400, prompt_tokens_details: { cached_tokens: 0 }, completion_tokens_details: { reasoning_tokens: 39 } } })!;
     expect(smoke).toMatchObject({ input_tokens: 330, output_tokens: 70 });
-    expect(smoke.usd).toBeCloseTo((330 * 0.25 + 70 * 1) / 1e6, 12);
+    expect(smoke.usd).toBeCloseTo((330 * 0.07 + 70 * 0.5) / 1e6, 12);
     // docs.particle.ai/usage-billing's example: the cached prefix is part of prompt_tokens and bills at the cached rate.
     const cached = usageCost(p, { usage: { prompt_tokens: 18234, completion_tokens: 412, total_tokens: 18646, prompt_tokens_details: { cached_tokens: 16384 }, completion_tokens_details: { reasoning_tokens: 256 } } })!;
-    expect(cached.usd).toBeCloseTo(((18234 - 16384) * 0.25 + 16384 * 0.03 + 412 * 1) / 1e6, 12);
+    expect(cached.usd).toBeCloseTo(((18234 - 16384) * 0.07 + 16384 * 0.03 + 412 * 0.5) / 1e6, 12);
     expect(() => priceRequest('https://api.particle.ai/v1/chat/completions', { model: 'glm-5.3-flash', max_tokens: 5, messages: [] })).toThrow('no chat price for particle:glm-5.3-flash');
     expect(priceRequest('https://api.particle.ai/v1/models', undefined)).toBeNull();
   });
@@ -246,7 +246,7 @@ describe('ledger', () => {
     const entries = read(path).entries;
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ status: 'reconciled', input_tokens: 330, output_tokens: 70 });
-    expect(entries[0].actual_usd).toBeCloseTo((330 * 0.25 + 70 * 1) / 1e6, 12);
+    expect(entries[0].actual_usd).toBeCloseTo((330 * 0.07 + 70 * 0.5) / 1e6, 12);
     expect(run.close()).toMatchObject({ requests: 1, input_tokens: 330, output_tokens: 70 });
   });
 

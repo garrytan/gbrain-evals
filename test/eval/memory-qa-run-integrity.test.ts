@@ -16,9 +16,6 @@ import { loadCorpus } from '../../eval/runner/memory-qa/corpus.ts';
 import { ChatClient, VERDICT_RULE } from '../../eval/runner/memory-qa/qa-v2.ts';
 import * as memoryQa from '../../eval/runner/memory-qa/run.ts';
 import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('memory-qa lme-s reader and judge', 'memory-qa fixture reader and judge');
 
 const ROOT = join(import.meta.dir, '../..');
 const dirs: string[] = [];
@@ -42,7 +39,7 @@ const PARTICLE_OK = {
   choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: '85 dollars.' } }],
   usage: { prompt_tokens: 330, completion_tokens: 86, total_tokens: 416, prompt_tokens_details: { cached_tokens: 256 }, completion_tokens_details: { reasoning_tokens: 49 } },
 };
-const OPENAI_YES = { model: 'gpt-4o-mini', choices: [{ finish_reason: 'stop', message: { content: 'yes' } }], usage: { prompt_tokens: 300, completion_tokens: 1 } };
+const OPENAI_YES = { model: 'gpt-4.1-mini', choices: [{ finish_reason: 'stop', message: { content: 'yes' } }], usage: { prompt_tokens: 300, completion_tokens: 1 } };
 const ANTHROPIC_OK = { id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: '85 dollars' }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 100, output_tokens: 10 } };
 const ANTHROPIC_YES = { ...ANTHROPIC_OK, content: [{ type: 'text', text: 'Yes' }], usage: { input_tokens: 100, output_tokens: 1 } };
 
@@ -76,7 +73,7 @@ describe('gbrain think on the legacy memory-system lane (#210)', () => {
   // Value: protects=a --system gbrain --qa think row answers relative dates against the conversation's own time, as run.ts's think lane does; fails_when=run-systems.ts calls think without referenceDate, so think answers against the day the run happens, or records no qa_reference_date; why_new=only run.ts's think lane got the reference date (#207), and the memory-system harness's legacy lane kept the run date (#210); seam=systems.runArm over the fixture with real gbrain think and a mocked provider; no_claim=a real model's answer quality
   test('think is asked for the latest session date and each row records the date think reports', async () => {
     const mock = serve();
-    const { rows } = await systems.runArm(systems.parseRunArgs(['--benchmark', 'fixture', '--system', 'gbrain', '--embed', 'hash', '--qa', 'think', '--judge', 'openai:gpt-4o-mini', '--limit', '2',
+    const { rows } = await systems.runArm(systems.parseRunArgs(['--benchmark', 'fixture', '--system', 'gbrain', '--embed', 'hash', '--qa', 'think', '--judge', 'openai:gpt-4.1-mini', '--limit', '2',
       ...paidArgs(), '--output', join(tmp(), 'out')]));
     const corpus = loadCorpus('fixture');
     const latest = (conv: string) => corpus.conversations.find(c => c.id === conv)!.sessions.map(s => s.date!).sort().pop()!;
@@ -100,8 +97,8 @@ describe('a paid run the budget ledger stopped (#216)', () => {
   // Value: protects=a caller (decide.ts, a shootout cell, an operator) learns that a paid run stopped at the ledger and why; fails_when=a guard stop leaves run_status partial with exit 0 and no reason in the receipt; why_new=the stop was reported only as summary.stopped with the process exiting 0 (#216); seam=the run.ts CLI in a child process, refused before any request is sent; no_claim=run-systems.ts's own entry point, which run.ts dispatches memory-system cells to
   test('the cap or an unpriceable host stops the run with the refusal as stop_reason and exit 3, and a rerun that can pay resumes the stopped question', async () => {
     const cases = [
-      { name: 'unpriced host', args: ['--reader', 'openai:gpt-4o-mini', '--judge', 'gemini:gemini-4-neon'], budget: 1, env: { OPENAI_BASE_URL: 'https://unpriced.invalid/v1', GEMINI_API_KEY: 'keyless-test' }, reason: 'https://unpriced.invalid is not a host the ledger can price' },
-      { name: 'cap', args: ['--reader', 'anthropic:claude-opus-5-5', '--judge', 'openai:gpt-4o-mini', '--qa-max-tokens', '4096'], budget: 0.06, env: {} as Record<string, string>, reason: 'over its $0.06 budget' },
+      { name: 'unpriced host', args: ['--reader', 'openai:gpt-4.1-mini', '--judge', 'gemini:gemini-4-neon'], budget: 1, env: { OPENAI_BASE_URL: 'https://unpriced.invalid/v1', GEMINI_API_KEY: 'keyless-test' }, reason: 'https://unpriced.invalid is not a host the ledger can price' },
+      { name: 'cap', args: ['--reader', 'anthropic:claude-opus-5-5', '--judge', 'openai:gpt-4.1-mini', '--qa-max-tokens', '4096'], budget: 0.06, env: {} as Record<string, string>, reason: 'over its $0.06 budget' },
     ];
     const runs = cases.map(c => ({ ...c, out: join(tmp(), 'out'), cache: join(tmp(), 'qa-cache') })).map(c => ({ ...c,
       argv: ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--limit', '1', ...c.args, ...paidArgs(c.budget), '--output', c.out] }));
@@ -165,12 +162,12 @@ describe('the run config hash covers how the reading lane judges (#248)', () => 
   // Value: protects=a resumed memory-qa run never pools verdicts judged through another path or at another output limit; fails_when=runConfigHash leaves out the judging path or the limit each reader and judge call is sent; why_new=Claude 5 judges moved from a 10-token to a 2,000-token verdict (#228) without changing the run config, so a partial run resumed across that change mixed both (#248); seam=runConfigPreimage, and readAndJudge through a mocked fetch for what is actually sent; no_claim=other runners' run config hashes
   test('the preimage names the judging path and each call\'s output limit as sent, and those are the limits the client sends', async () => {
     const gut = resolveGbrainUnderTest(null), corpus = loadCorpus('fixture');
-    const args = (judge: string, reader = 'openai:gpt-4o-mini', extra: string[] = []) => memoryQa.parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', reader, '--judge', judge, ...extra, '--output', join(tmp(), 'out')]);
+    const args = (judge: string, reader = 'openai:gpt-4.1-mini', extra: string[] = []) => memoryQa.parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', reader, '--judge', judge, ...extra, '--output', join(tmp(), 'out')]);
     const reading = (a: memoryQa.RunArgs) => memoryQa.runConfigPreimage(a, gut, corpus).reading;
     expect(reading(args('anthropic:claude-sonnet-5-5'))).toEqual({ judging: 'qa-v2 judgeResponse', verdict: VERDICT_RULE, judge_max_tokens_sent: 2000, reader_max_tokens_sent: 1024 });
     expect(reading(args('openai:gpt-4o-2024-08-06'))).toMatchObject({ judge_max_tokens_sent: 10 });
-    expect(reading(args('openai:gpt-4o-mini', 'particle:particle-1'))).toMatchObject({ reader_max_tokens_sent: 16_000 });
-    expect(reading(args('openai:gpt-4o-mini', 'openai:gpt-6.1-sol', ['--qa-max-tokens', '512']))).toMatchObject({ reader_max_tokens_sent: 2000 });
+    expect(reading(args('openai:gpt-4.1-mini', 'particle:particle-1'))).toMatchObject({ reader_max_tokens_sent: 16_000 });
+    expect(reading(args('openai:gpt-4.1-mini', 'openai:gpt-6.1-sol', ['--qa-max-tokens', '512']))).toMatchObject({ reader_max_tokens_sent: 2000 });
     const a = args('anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol');
     expect(memoryQa.runConfigHash(a, gut, corpus)).toBe(createHash('sha256').update(JSON.stringify(memoryQa.runConfigPreimage(a, gut, corpus))).digest('hex'));
     const retrievalOnly = memoryQa.parseRunArgs(['--benchmark', 'fixture', '--output', join(tmp(), 'none')]);
@@ -189,7 +186,7 @@ describe('usage by role after a resumed budget stop (#251)', () => {
   // Value: protects=a resumed run's reading-lane usage counts each answer's tokens once; fails_when=usage.by_role sums every row in rows.ndjson, so a budget-stopped row's paid reader and the rerun's cached replay of it both count; why_new=by_role summed all rows while counts and summary read each question's latest row (#251); seam=runArm with a mocked fetch, the judge's request refused by a ledger stop on the first attempt (the reader's upstream stays the same, so its reply replays from the cache); no_claim=the ledger's dollar cost, which attempts[].usd carries per attempt
   test('the stopped row\'s reader and its cached replay count once, and the receipt records what the lane sends', async () => {
     const out = join(tmp(), 'run');
-    const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4o-mini', '--limit', '1', ...paidArgs(), '--output', out];
+    const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4.1-mini', '--limit', '1', ...paidArgs(), '--output', out];
     serve();
     const served = globalThis.fetch;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {

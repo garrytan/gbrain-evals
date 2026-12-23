@@ -27,7 +27,7 @@ class ModelRefusal(RuntimeError):
 
 
 class AnthropicLLM(LLM):
-    def __init__(self, model: str = "claude-sonnet-5-5"):
+    def __init__(self, model: str):
         import anthropic
 
         self._client = anthropic.Anthropic(max_retries=0)

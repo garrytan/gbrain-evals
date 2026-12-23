@@ -4,6 +4,7 @@
  * from a real run-config (runConfigText) and synthetic records. No test reaches a provider: globalThis.fetch throws and
  * counts while these run, and nothing here opens a ledger run.
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,11 +31,11 @@ const network: string[] = [];
 beforeAll(() => { globalThis.fetch = (async (input: string | URL | Request) => { network.push(String(input instanceof Request ? input.url : input)); throw new Error('no network in keyless tests'); }) as unknown as typeof fetch; });
 afterAll(() => { globalThis.fetch = realFetch; rmSync(tmp, { recursive: true, force: true }); });
 
-const OPUS = 'anthropic:claude-opus-5-6', Q1_FROZEN_OPUS = 'anthropic:claude-opus-5-5', SOL = 'openai:gpt-6.2-sol', NEON = 'gemini:gemini-4-neon', PARTICLE = 'particle:particle-1';
+const OPUS = NEWEST_ID.opus, Q1_FROZEN_OPUS = 'anthropic:claude-opus-5-5', SOL = 'openai:gpt-6.2-sol', NEON = NEWEST_ID.gemini, PARTICLE = 'particle:particle-1';
 /** The BEAM judges rule's judge of Claude rows (q1 frontierJudgeOf), which the q1 leader cells keep (R116). */
 const CLAUDE_ROW_JUDGE = 'openai:gpt-6.1-sol';
 /** The nightly's QA judge of Claude rows (nightly/adapters.ts judgeFor), which leader rows are judged by. */
-const NIGHTLY_CLAUDE_JUDGE = 'openai:gpt-6.3-astra';
+const NIGHTLY_CLAUDE_JUDGE = NEWEST_ID.gpt;
 const BEAM_CELL = 'sota-leader-beam.baseline-file-agent.baseline', LME_CELL = 'sota-leader-lme.baseline-full-context.baseline';
 const DEV_GREP = 'sota-dev.baseline-file-agent.baseline', DEV_GBRAIN = 'sota-dev.gbrain-defaults.agent-tools';
 const kinds = new Set((JSON.parse(readFileSync(join(ROOT, 'eval/systems/kinds.json'), 'utf8')) as { kinds: Array<{ id: string }> }).kinds.map(k => k.id));
@@ -308,7 +309,7 @@ describe('leaderRows and importLeader', () => {
 
     const mixedShardLme = fresh('mixed-shard-lme');
     publish(mixedShardLme, cellOf(LME_CELL), 'whole-full-context-neon', [{ item: L[0]!, reader: NEON,
-      attempts: [{ status: 'ok', error: null, from_cache: false, response_model: 'gemini-4-neon', finish: 'stop', reasoning_tokens: 0, weight_version: null, effort_sent: 'medium', effort_effective: 'medium', output_limit: 16_000, retry_after_ms: null }] }]);
+      attempts: [{ status: 'ok', error: null, from_cache: false, response_model: NEWEST.gemini, finish: 'stop', reasoning_tokens: 0, weight_version: null, effort_sent: 'medium', effort_effective: 'medium', output_limit: 16_000, retry_after_ms: null }] }]);
     expect(() => leaderRows(mixedShardLme, LME_CELL)).toThrow(/output limit 16000.*limit is 32768/);
     const outside = fresh('outside');
     publish(outside, cellOf(LME_CELL), 'whole-full-context-opus', [{ item: 'not-in-the-pool', reader: OPUS }]);
@@ -323,18 +324,18 @@ describe('the command line', () => {
     const lines: string[] = [];
     expect(await main(['plan', '--cache', cacheDir], s => lines.push(s))).toBe(0);
     expect(lines).toHaveLength(4);
-    expect(lines[0]).toMatch(/^beam-1m grep-agent anthropic:claude-opus-5-6: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: /);
+    expect(lines[0]).toStartWith(`beam-1m grep-agent ${NEWEST_ID.opus}: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: `);
     expect(existsSync(join(cacheDir, 'plan', 'leader-lme-s-openai_gpt-6.2-sol.txt'))).toBe(false);
-    expect(readFileSync(join(cacheDir, 'plan', 'leader-lme-s-gemini_gemini-4-neon.txt'), 'utf8').trim().split('\n')).toEqual([...poolItems('lme-s')].sort());
+    expect(readFileSync(join(cacheDir, 'plan', `leader-lme-s-gemini_${NEWEST.gemini}.txt`), 'utf8').trim().split('\n')).toEqual([...poolItems('lme-s')].sort());
 
     const out = fresh('cli-out');
     publish(out, cellOf(LME_CELL), 'whole-full-context-neon', [{ item: SOTA_LEADER_LME_IDS[0]!, reader: NEON, score: 1 }, { item: SOTA_LEADER_LME_IDS[1]!, reader: NEON, outcome: 'reader_error', text: '' }]);
     lines.length = 0;
     expect(await main(['import', '--from', out, '--cell', LME_CELL, '--cache', cacheDir], s => lines.push(s))).toBe(0);
-    expect(lines).toEqual([`import: 1 rows written, 1 read; 1 left unknown: ${SOTA_LEADER_LME_IDS[1]} gemini:gemini-4-neon (reader_error)`]);
+    expect(lines).toEqual([`import: 1 rows written, 1 read; 1 left unknown: ${SOTA_LEADER_LME_IDS[1]} gemini:${NEWEST.gemini} (reader_error)`]);
     lines.length = 0;
     await main(['plan', '--cache', cacheDir], s => lines.push(s));
-    expect(lines.find(l => l.startsWith('lme-s whole-history gemini:gemini-4-neon:'))).toMatch(/^lme-s whole-history gemini:gemini-4-neon: 50 items, 1 fresh, 49 unknown, 0 stale/);
+    expect(lines.find(l => l.startsWith(`lme-s whole-history gemini:${NEWEST.gemini}:`))).toStartWith(`lme-s whole-history ${NEWEST_ID.gemini}: 50 items, 1 fresh, 49 unknown, 0 stale`);
 
     const items = join(cacheDir, 'items.txt');
     writeFileSync(items, `${SOTA_LEADER_LME_IDS[0]}\n`);

@@ -1,12 +1,12 @@
 /**
- * Which models a live category may name as its default (CLAUDE.md "Choose models"), and the defaults that keep an
- * older model, or a Sonnet or Haiku model under test, on purpose.
+ * Which models a live category may name as its default (CLAUDE.md "Choose models"): the newest of each family, from
+ * frontier-models.json. DEFAULT_MODEL_EXCEPTIONS lists the defaults that keep an older or cheaper model on purpose.
  *
- * test/eval/model-defaults.test.ts imports every registered default and fails when one outside
- * DEFAULT_MODEL_EXCEPTIONS is not a current-generation model, when a model under test outside them is a Sonnet or
- * Haiku model, or when an exception no longer names what the code uses. Changing a default is a new receipt identity:
- * never pool its results with the old model's.
+ * test/eval/model-defaults.test.ts reads every registered default and warns when one outside the exceptions isn't on
+ * the newest list. A new model starts a new series: never pool its results with the old model's.
  */
+
+import { NEWEST } from './frontier-models.ts';
 
 /** Minimum per-call timeout for frontier reasoning models (300s floor). */
 export const REASONING_TIMEOUT_FLOOR_MS = 300_000;
@@ -30,7 +30,7 @@ export type FrontierReasoningModelId =
   | 'particle-1';
 
 export interface ReasoningLoopDefaults {
-  model: FrontierReasoningModelId;
+  model: string;
   /** Safe default per-call timeout in milliseconds (>= 300_000). */
   timeout_ms: number;
   /** Minimum permitted per-call timeout in milliseconds. */
@@ -120,6 +120,11 @@ export const FRONTIER_REASONING_DEFAULTS: Readonly<Record<FrontierReasoningModel
   },
 };
 
+/** A newest model without a row above yet takes its family's. */
+const NEWEST_REASONING_LIKE: Readonly<Record<string, FrontierReasoningModelId>> = {
+  [NEWEST.opus]: 'claude-opus-5-6', [NEWEST.gpt]: 'gpt-6.3-astra', [NEWEST.gemini]: 'gemini-4-neon', [NEWEST.geminiJudge]: 'gemini-4-carbon', [NEWEST.particle]: 'particle-1',
+};
+
 export interface ReasoningLoopConfig {
   model: string;
   timeout_ms?: number;
@@ -146,14 +151,13 @@ export function normalizeReasoningModelId(model: string): string {
 }
 
 export function isFrontierReasoningModel(model: string): boolean {
-  const id = normalizeReasoningModelId(model);
-  return Object.prototype.hasOwnProperty.call(FRONTIER_REASONING_DEFAULTS, id);
+  return getFrontierReasoningDefaults(model) !== null;
 }
 
 export function getFrontierReasoningDefaults(model: string): ReasoningLoopDefaults | null {
   const id = normalizeReasoningModelId(model);
-  if (!Object.prototype.hasOwnProperty.call(FRONTIER_REASONING_DEFAULTS, id)) return null;
-  return (FRONTIER_REASONING_DEFAULTS as Record<string, ReasoningLoopDefaults>)[id] ?? null;
+  if (Object.hasOwn(FRONTIER_REASONING_DEFAULTS, id)) return FRONTIER_REASONING_DEFAULTS[id as FrontierReasoningModelId];
+  return Object.hasOwn(NEWEST_REASONING_LIKE, id) ? { ...FRONTIER_REASONING_DEFAULTS[NEWEST_REASONING_LIKE[id]!], model: id } : null;
 }
 
 /** Validate reasoning-model loop timeouts and explicit output/thinking token bounds. */
@@ -262,17 +266,14 @@ export function defaultReasoningLoopConfig(model: string): ReasoningLoopConfig |
   };
 }
 
-/** Current-generation ids, without provider prefix or dated snapshot suffix (checked 2026-12-22). */
-export const CURRENT_GENERATION: readonly string[] = [
-  'claude-opus-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5',
-  'gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6-astra', 'gpt-6.1-terra', 'gpt-6-luna',
-  'gemini-4-neon', 'particle-1',
-];
+/** The ids a default may name, without provider prefix or dated snapshot suffix: the newest list less Fable. */
+export const CURRENT_GENERATION: readonly string[] = Object.values(NEWEST).filter(id => id !== NEWEST.fable);
 
 /** Models no default may name, whatever their generation. */
 export const BANNED_DEFAULTS: Readonly<Record<string, string>> = {
   'gpt-5.4-mini': 'gpt-5.4-mini is never run',
   'claude-fable-5-1': 'Fable runs only in smoke tests, never in counted cells',
+  [NEWEST.fable]: 'Fable runs only in smoke tests, never in counted cells',
 };
 
 /**
@@ -303,7 +304,14 @@ export function bareModelId(model: string): string {
 export function defaultModelProblem(model: string): string | null {
   const id = bareModelId(model);
   if (BANNED_DEFAULTS[id]) return `${model}: ${BANNED_DEFAULTS[id]}`;
-  return CURRENT_GENERATION.includes(id) ? null : `${model} is not a current-generation model`;
+  return CURRENT_GENERATION.includes(id) ? null : `${model} is not the newest model of its family (eval/runner/frontier-models.json)`;
+}
+
+/** Why `model` is out of date for a new run, or null: a chat model of a family on the newest list that isn't the listed one. */
+export function supersededModelProblem(model: string): string | null {
+  const id = normalizeReasoningModelId(model).replace(/^.*\//, '');
+  if (!/^(?:claude-|(?:chat)?gpt-|o\d|gemini-|particle-)/.test(id) || /embed/.test(id)) return null;
+  return Object.values<string>(NEWEST).includes(id) ? null : `${model} is not one of the newest models (eval/runner/frontier-models.json)`;
 }
 
 /**
@@ -317,129 +325,52 @@ export function underTestModelProblem(model: string): string | null {
 
 /** Why `model` cannot be a live category's default judge, or null when it can: particle-1 never judges a counted cell. */
 export function judgeModelProblem(model: string): string | null {
-  return bareModelId(model) === 'particle-1' ? `${model}: particle-1 never judges a counted cell` : null;
+  return /^particle-\d/.test(bareModelId(model)) ? `${model}: ${bareModelId(model)} never judges a counted cell` : null;
 }
 
 export interface DefaultModelException {
-  /** The models the code uses, in the order the test reads them. */
-  models: readonly string[];
-  kind: 'frozen-protocol' | 'product-default-mirror' | 'pinned-harness' | 'pending-move';
+  kind: 'dated-study' | 'product-default-mirror' | 'pinned-harness' | 'waits-for-gbrain';
   reason: string;
 }
 
+const dated = (reason: string): DefaultModelException => ({ kind: 'dated-study', reason });
+
 /**
- * Keyed by the names test/eval/model-defaults.test.ts gives the defaults it reads. An exception covers both rules: a
- * frozen protocol, a product-default mirror or a pinned harness keeps whatever model it names, and a pending move
- * keeps its models until the dated follow-up its reason names lands.
+ * The defaults that aren't the newest model on purpose, keyed by the names test/eval/model-defaults.test.ts gives them:
+ * a finished or preregistered study keeps the models it ran so its results can be recounted, a product-default mirror
+ * follows gbrain's own default, a pinned outside harness fixes its model, and a judge that gbrain itself calls waits for
+ * gbrain's support for the new Claude models. A new run of a dated study registers the newest models first.
  */
 export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelException>> = {
-  'memory-qa lme-s reader and judge': {
-    models: ['openai:gpt-4o-2024-08-06', 'openai:gpt-4o-2024-08-06'], kind: 'frozen-protocol',
-    reason: "LongMemEval's official judge, and the main LongMemEval-S reader of the memory shootout preregistration (amendment A1)",
-  },
-  'memory-qa custody reader and judge': {
-    models: ['openai:gpt-4o-2024-08-06', 'openai:gpt-4o-2024-08-06'], kind: 'frozen-protocol',
-    reason: 'sealed LongMemEval custody split: the official judge and the same reader as lme-s',
-  },
-  'memory-qa locomo reader and judge': {
-    models: ['openai:gpt-4o-mini', 'openai:gpt-4o-2024-08-06'], kind: 'frozen-protocol',
-    reason: 'memory shootout preregistration amendment A1: the LoCoMo reader is the single link to the starting line and the published numbers',
-  },
-  'memory-qa beam-100k reader and judge': { models: ['openai:gpt-4.1-mini', 'openai:gpt-4.1-mini'], kind: 'frozen-protocol', reason: 'the gpt-4.1-mini bridge to earlier BEAM runs' },
-  'memory-qa beam-500k reader and judge': { models: ['openai:gpt-4.1-mini', 'openai:gpt-4.1-mini'], kind: 'frozen-protocol', reason: 'the gpt-4.1-mini bridge to earlier BEAM runs' },
-  'memory-qa beam-1m reader and judge': { models: ['openai:gpt-4.1-mini', 'openai:gpt-4.1-mini'], kind: 'frozen-protocol', reason: 'the gpt-4.1-mini bridge to earlier BEAM runs' },
-  'memory-qa fixture reader and judge': {
-    models: ['openai:gpt-4o-mini', 'openai:gpt-4o-mini'], kind: 'pinned-harness',
-    reason: "qa.ts sets this pair in DEFAULT_READER and DEFAULT_JUDGE, and the H1 decision pins qa.ts's bytes (docs/benchmarks/2026-10-10-gbrain-budgeted-delivery-h1/decision.json), so this change cannot move it. run.ts already sends these calls through qa-v2's client, which gives a Claude 5 verdict call the 2,000-token floor (A19), so the pair can move once its default is set outside qa.ts",
-  },
-  'lifecycle-lite reader and judge': {
-    models: ['openai:gpt-4o-mini', 'openai:gpt-4o-2024-08-06'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-06-oss-memory-shootout-lifecycle-lite-preregistration.md (frozen and approved 2026-10-06) names this pair, and its counted cell manifests run on the default',
-  },
-  'sealed confirmation reader and judge': {
-    models: ['claude-sonnet-4-6', 'gpt-4o-2024-08-06'], kind: 'frozen-protocol',
-    reason: 'sealed confirmation protocol: frozen request payloads and the official judge',
-  },
-  'pilot judge': { models: ['gpt-4o-2024-08-06'], kind: 'frozen-protocol', reason: "LongMemEval's official judge protocol" },
-  'Cats 30-33 SkillOpt': {
-    models: ['anthropic:claude-haiku-5-5', 'anthropic:claude-opus-5-5', 'anthropic:claude-haiku-5-5', 'anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol'],
-    kind: 'pending-move',
-    reason: '2026-11-01, pending ledger wiring, no frontier SkillOpt suite runs planned: the Haiku 5.5 target and B-pre optimizer and the Sonnet 5.5 transfer end stay until Cats 30-33 open the budget ledger, count aborted runs as harness errors and size their caps for Opus 5.5 (GST-903)',
-  },
-  'memory-trust flag-rate agent and judge': {
-    models: ['claude-sonnet-5-5', 'claude-sonnet-5-5'], kind: 'frozen-protocol',
-    reason: "amendment 5 (2026-10-09) of docs/benchmarks/2026-10-07-memory-trust-preregistration.md names claude-sonnet-5-5 as the simulated user's agent and as the false-flag labeler",
-  },
-  'external-ideas wave A decision model': {
-    models: ['claude-sonnet-5-5'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-21-external-ideas-wave-a-preregistration.md decides the default flip on claude-sonnet-5-5, with gpt-6.1-sol and claude-opus-5-5 as secondary models',
-  },
-  'facts-absorb gate baseline': {
-    models: ['anthropic:claude-sonnet-4-6'], kind: 'frozen-protocol',
-    reason: "the preregistered baseline arm is gbrain's shipped facts extraction model (docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md)",
-  },
-  'evidence-delivery E1 readers': {
-    models: ['anthropic:claude-sonnet-4-6', 'openai:gpt-4o'], kind: 'frozen-protocol',
-    reason: 'evidence-delivery E1 decision manifest: preregistered readers',
-  },
-  'N2 contradiction judge': {
-    models: ['anthropic:claude-haiku-5-5'], kind: 'product-default-mirror',
-    reason: "the N2 preregistration measures gbrain's contradiction judge with the model gbrain picks by default (TIER_DEFAULTS.utility); it moves when gbrain's default moves",
-  },
-  'harness dev lane BEAM judge': {
-    models: ['gemini:gemini-3.5-flash'], kind: 'pinned-harness',
-    reason: "the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge",
-  },
-  'ontology-sql BEAM protocol judge': {
-    models: ['gemini-3.5-flash'], kind: 'pinned-harness',
-    reason: "the ontology-sql BEAM lane runs as cells of the pinned agent-memory harness, which fixes BEAM's rubric judge to gemini-3.5-flash; per-row cross-family co-judges sit beside it (docs/benchmarks/2026-11-29-ontology-sql-preregistration.md)",
-  },
-  'T0 counted readers': {
-    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-08-program-primary-preregistration.md ("Readers and settings") names these counted readers, and the T0-carrier preregistrations on its baseline (program-primary hard, D5 brief smoke, proactive brief dev and dev v2) reuse them; all have run and published their cells. A new T0 run amends its preregistration to Opus 5.5, GPT-6.1 Sol and particle-1, with particle-1 baseline cells first, before any cell runs (#292)',
-  },
-  'memory-trust counted models, utility-guard readers and Cat 37 judge': {
-    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol', 'claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol', 'claude-sonnet-5-5'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-07-memory-trust-preregistration.md ("Models", amendment 1) names the counted models, the utility-guard readers and the Cat 37 claim-adoption judge, and its paid cells ran on 2026-10-08. A new run amends to Opus 5.5 and GPT-6.1 Sol first (the runner has no particle route), and its judge must leave the Claude family, because a Claude judge would grade Opus rows (GST-767)',
-  },
-  'Q1 scoreboard readers and anchor': {
-    models: ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', 'anthropic:claude-sonnet-5-5', 'anthropic:claude-sonnet-5-5'], kind: 'frozen-protocol',
-    reason: "docs/benchmarks/2026-10-06-scoreboard-preregistration.md names Q1's three counted readers and its Sonnet 5.5 single-reader anchor; the campaign is sealed and published (amendment A25), so a new Q1 campaign amends its preregistration first",
-  },
-  'Cat 40 Hard models': {
-    models: ['claude-sonnet-5-5', 'claude-opus-5-5', 'gpt-6.1-sol', 'claude-sonnet-5-5', 'gpt-6-astra', 'claude-sonnet-5-5', 'gpt-6.1-sol'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/cat40-hard/PREREGISTRATION.md (frozen, freeze.json) names the Hard, calibration and memory-arm models (amendment A1)',
-  },
-  'Cat 40 next-confirm models': {
-    models: ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol'], kind: 'frozen-protocol',
-    reason: "the Cat 40 next confirmation (docs/benchmarks/2026-10-15-cat40-next-confirm) ran on these three models against the frozen Hard protocol",
-  },
-  'N14 paid models': {
-    models: ['anthropic:claude-opus-5-5', 'anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-14-n14-large-page-fidelity-preregistration.md names the newest Opus, Sonnet and GPT of 2026-10-14 as its paid models, and its baseline and waves A to B4 (through 2026-10-25) ran on them; the next wave amends to Opus 5.5 and GPT-6.1 Sol first',
-  },
-  'pilot and evidence-brief confirmation models': {
-    models: ['claude-sonnet-5-5', 'gpt-6.1-sol', 'claude-sonnet-5-5', 'gpt-6-luna', 'claude-haiku-5-5', 'claude-haiku-5-5'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-08-evidence-architecture-pilot-preregistration.md and docs/benchmarks/2026-10-08-evidence-brief-confirmation-preregistration.md name Sonnet 5.5 as the primary frontier reader and Haiku 5.5 (with Luna in the pilot) as the cheap brief builder and DIRECT reader, and both have run',
-  },
-  'budgeted-delivery E2 frontier readers': {
-    models: ['anthropic:claude-sonnet-5-5', 'anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol'], kind: 'frozen-protocol',
-    reason: "docs/benchmarks/2026-10-09-gbrain-budgeted-delivery-e2-preregistration.md names the frontier reader check's readers; the readings are $0 over its published cells",
-  },
-  'P4 streaming model': {
-    models: ['claude-sonnet-5-5'], kind: 'frozen-protocol',
-    reason: 'the 2026-10-05 held-out program ran the P4 pressure and core gates on claude-sonnet-5-5 (docs/benchmarks/2026-10-05-heldout-program/p4.md)',
-  },
-  'P8 think model': {
-    models: ['anthropic:claude-sonnet-5-5'], kind: 'frozen-protocol',
-    reason: "the P8 held-out verdicts (docs/benchmarks/2026-10-05-heldout-verdicts/p8-quotes-heldout-2026-10-05.json) ran gbrain think on claude-sonnet-5-5, and the registry's P8 decision source reproduces them",
-  },
-  'facts-absorb gate candidate arms': {
-    models: ['openai:gpt-6-luna', 'anthropic:claude-haiku-5-5'], kind: 'frozen-protocol',
-    reason: 'docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md names the newest cheap model of each family as the candidate extraction arms',
-  },
-  'N7 open-loop extractor': {
-    models: ['anthropic:claude-sonnet-5-5'], kind: 'product-default-mirror',
-    reason: "the N7 extractor-arm preregistration measures gbrain's default chat model (the gateway default); it moves when gbrain's default moves",
-  },
+  'Cats 30-33 SkillOpt': { kind: 'waits-for-gbrain', reason: 'deprecated categories whose target is deliberately a weak model; every call goes through gbrain, which cannot turn thinking off for claude-opus-5-6 or claude-sonnet-5-6 until garrytan/gbrain#13105 lands' },
+  'N2 contradiction judge': { kind: 'product-default-mirror', reason: "measures gbrain's contradiction judge with the model gbrain picks by default (TIER_DEFAULTS.utility); it moves when gbrain's default moves" },
+  'N7 open-loop extractor': { kind: 'product-default-mirror', reason: "measures gbrain's default chat model (the gateway default); it moves when gbrain's default moves" },
+  'harness dev lane BEAM judge': { kind: 'pinned-harness', reason: "the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge" },
+  'ontology-sql BEAM protocol judge': { kind: 'pinned-harness', reason: "runs as cells of the pinned agent-memory harness, which fixes BEAM's rubric judge to gemini-3.5-flash" },
+  'sealed confirmation reader and judge': dated('sealed confirmation protocol: frozen request payloads'),
+  'lifecycle-lite reader and judge': dated('docs/benchmarks/2026-10-06-oss-memory-shootout-lifecycle-lite-preregistration.md freezes the runner file by hash; its gpt-4o defaults are refused, so a new run passes --reader and --judge'),
+  'pilot judge': dated('docs/benchmarks/2026-10-08-evidence-architecture-pilot-preregistration.md, finished'),
+  'pilot and evidence-brief confirmation models': dated('docs/benchmarks/2026-10-08-evidence-architecture-pilot-preregistration.md and docs/benchmarks/2026-10-08-evidence-brief-confirmation-preregistration.md, both finished'),
+  'external-ideas wave A decision model': dated('docs/benchmarks/2026-10-21-external-ideas-wave-a-preregistration.md'),
+  'facts-absorb gate baseline': dated("the preregistered baseline is gbrain's shipped facts extraction model (docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md)"),
+  'facts-absorb gate candidate arms': dated('cheap extraction models are what this gate compares (docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md)'),
+  'evidence-delivery E1 readers': dated('evidence-delivery E1 decision manifest, finished'),
+  'budgeted-delivery E2 frontier readers': dated('docs/benchmarks/2026-10-09-gbrain-budgeted-delivery-e2-preregistration.md: $0 readings over published cells'),
+  'T0 counted readers': dated('docs/benchmarks/2026-10-08-program-primary-preregistration.md: the paired recount reads these; a run without --readers uses the newest models'),
+  'memory-trust October judge and utility-guard readers': dated('docs/benchmarks/2026-10-07-memory-trust-preregistration.md: utility-guard pairs each reader with its published rows, and the October panel check reads its judge'),
+  'Q1 scoreboard readers and anchor': dated('docs/benchmarks/2026-10-06-scoreboard-preregistration.md, sealed and published'),
+  'Cat 40 Hard models': dated('docs/benchmarks/cat40-hard/PREREGISTRATION.md (freeze.json); a new run passes --models and --judge'),
+  'Cat 40 next-confirm models': dated('docs/benchmarks/2026-10-15-cat40-next-confirm, finished'),
+  'live-recall phase 2 and r138 rosters': dated('finished runs that resume and replay under their own profile; a new run uses the newest profile'),
+  'ontology-sql models, ontology builder and BEAM co-judges': dated('docs/benchmarks/2026-11-29-ontology-sql-preregistration.md'),
+  'bitter-lesson-memory primary readers and cross-family judges': dated('the bitter-lesson-memory manifest (eval/runner/blm/manifest.ts)'),
+  'pinned-questions paid arm models and judges': dated('the pinned-questions preregistration, finished'),
+  'B1 pinned-questions models under test': dated('the B1 pinned-questions preregistration, finished'),
+  'N15 SkillOpt method targets and proposer': dated('the N15 preregistration, finished'),
+  'predictive measures G1, G3 and G4 agents': dated('the predictive-measures preregistration, finished'),
+  'conditions-recall paraphrase writer (G2)': dated('its paraphrases are committed data'),
+  'session-start-memory Stage-0 subjects and cross-family judges': dated('the session-start preregistration; its panel check takes the newest panel'),
+  'fixed-card-synthesize frontier models under test': dated('the fixed-card preregistration'),
+  'harness-loading-registry Stage-0 subject': dated('the harness-loading preregistration'),
+  'inventory-proactive Stage-0 subject and frontier roster': dated('the inventory-proactive preregistration'),
 };

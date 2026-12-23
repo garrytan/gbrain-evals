@@ -6,6 +6,7 @@
  * harness rows split by cause: particle-1's own provider errors are fails, shared-stage failures leave the item unpaired,
  * and so does a gbrain tool error, on either reader's row, whose embedding or retrieval provider returned a 429 or 5xx.
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -288,7 +289,7 @@ describe('the report files', () => {
 });
 
 describe("particle-1's agreement with claude-opus-5-6", () => {
-  const both = ['claude-opus-5-6', 'particle-1'];
+  const both = [NEWEST.opus, 'particle-1'];
   const labelled = (reader: string, labels: boolean[], o: Partial<Outcome> = {}) => labels.map((pass, i) => row({ reader, item: `item-${i}`, pass, score: pass ? 1 : 0, ...o }));
   /** Labels for a 2x2 table: both pass, only particle-1 passes, only Opus passes, both fail. */
   const table = (bp: number, co: number, ro: number, bf: number) => ({
@@ -296,9 +297,9 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
     opus: [...Array(bp).fill(true), ...Array(co).fill(false), ...Array(ro).fill(true), ...Array(bf).fill(false)] as boolean[],
   });
   /** Both readers' rows for one suite from a table. */
-  const pair = (t: ReturnType<typeof table>, suite = 'suite-a') => [...labelled('claude-opus-5-6', t.opus, { suite }), ...labelled('particle-1', t.particle, { suite })];
+  const pair = (t: ReturnType<typeof table>, suite = 'suite-a') => [...labelled(NEWEST.opus, t.opus, { suite }), ...labelled('particle-1', t.particle, { suite })];
   const a = table(10, 1, 2, 7);
-  const opusA = a.opus.flatMap((pass, i) => [1, 2, 3].map(trial => row({ reader: 'claude-opus-5-6', item: `item-${i}`, trial, pass: trial === 1 ? pass : !pass })));
+  const opusA = a.opus.flatMap((pass, i) => [1, 2, 3].map(trial => row({ reader: NEWEST.opus, item: `item-${i}`, trial, pass: trial === 1 ? pass : !pass })));
   opusA[0] = { ...opusA[0]!, pass: false, harness: { error: 'provider 529' } };
   opusA[1] = { ...opusA[1]!, pass: true };
   const rowsA = [...opusA, ...labelled('particle-1', a.particle), row({ reader: 'particle-1', item: 'item-20', pass: true }), row({ reader: 'particle-1', item: 'item-21', skipped: 'not scheduled' }),
@@ -354,7 +355,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
 
   test('a particle-1 crash is a fail, never a dropped item; an item Opus has no counted trial for is unpaired, and more than 10% unpaired is not measured', () => {
     const crashed = (labels: boolean[], suite: string) => labels.map((pass, i) => row({ reader: 'particle-1', item: `item-${i}`, suite, pass, score: pass ? 1 : 0, ...(pass ? {} : { harness: { error: 'particle-1 crashed' } }) }));
-    const opus = (suite: string) => labelled('claude-opus-5-6', a.opus, { suite });
+    const opus = (suite: string) => labelled(NEWEST.opus, a.opus, { suite });
     const ag = nightAgreement(twoSuites, [...opus('suite-a'), ...crashed(a.particle, 'suite-a'), ...opus('suite-b'), ...crashed(a.particle, 'suite-b')])!;
     expect(ag.suites[0]).toMatchObject({ items: 20, both_pass: 10, candidate_only: 1, reference_only: 2, both_fail: 7, candidate_harness: 9, unpaired: 0 });
     expect(ag.verdict).toBe('pass');
@@ -376,7 +377,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
     const opus = [true, false, true, false, true, false, true, false, true, false, true, false, true, false, true, true, true, true, true, true];
     const particle = (suite: string) => opus.map((pass, i) => i < 14 ? row({ suite, reader: 'particle-1', item: `item-${i}`, pass, score: pass ? 1 : 0 })
       : row({ suite, reader: 'particle-1', item: `item-${i}`, pass: false, score: 0, harness: { error: 'budget stop: Particle answered 402' } }));
-    const rows = ['suite-a', 'suite-b'].flatMap(suite => [...labelled('claude-opus-5-6', opus, { suite }), ...particle(suite)]);
+    const rows = ['suite-a', 'suite-b'].flatMap(suite => [...labelled(NEWEST.opus, opus, { suite }), ...particle(suite)]);
     const capped = nightAgreement({ ...twoSuites, exit: 'NIGHTLY_CAP_STOP' }, rows)!;
     expect(capped.suites[0]).toMatchObject({ items: 20, both_pass: 7, candidate_only: 0, reference_only: 6, both_fail: 7, candidate_harness: 6, unpaired: 0 });
     expect([capped.verdict, capped.reason]).toEqual(['not_measured', "the night ended with NIGHTLY_CAP_STOP, so the items it never reached are not particle-1's fails"]);
@@ -385,7 +386,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
   });
 
   test('qualified reader names match, and a suite a --fake night skipped schedules nothing', () => {
-    const qualified = manifest([{ id: 'suite-a', readers: ['anthropic:claude-opus-5-6', 'particle:particle-1'], k: 1 }, { id: 'suite-b', readers: ['anthropic:claude-opus-5-6', 'particle:particle-1'], k: 1 }]);
+    const qualified = manifest([{ id: 'suite-a', readers: [NEWEST_ID.opus, 'particle:particle-1'], k: 1 }, { id: 'suite-b', readers: [NEWEST_ID.opus, 'particle:particle-1'], k: 1 }]);
     const rename = (r: Outcome) => ({ ...r, reader: r.reader === 'particle-1' ? 'particle:particle-1' : `anthropic:${r.reader}` });
     expect(nightAgreement(qualified, [...pair(a), ...pair(a, 'suite-b')].map(rename))!.verdict).toBe('pass');
     const fake = manifest([{ id: 'suite-a', readers: both, status: 'skipped', reason: 'needs gbrain 773a29ee' }, { id: 'suite-k', readers: ['fake'] }], { fake: true });
@@ -398,12 +399,12 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
     const same = nightAgreement(night, pair({ particle: Array(40).fill(true), opus: Array(40).fill(true) }))!;
     expect(same.pooled).toMatchObject({ items: 40, raw: 1, kappa: null });
     expect([same.counted.mean_kappa, same.verdict]).toEqual([null, 'fail']);
-    const crash = nightAgreement(night, [...labelled('claude-opus-5-6', [true]), row({ reader: 'particle-1', item: 'item-0', harness: { error: 'network' } })])!;
+    const crash = nightAgreement(night, [...labelled(NEWEST.opus, [true]), row({ reader: 'particle-1', item: 'item-0', harness: { error: 'network' } })])!;
     expect(crash.suites[0]).toMatchObject({ measured: true, items: 1, reference_only: 1, candidate_harness: 1 });
-    expect(nightAgreement(night, [...labelled('claude-opus-5-6', [true]), row({ reader: 'particle-1', item: 'item-0', skipped: 'not scheduled' })])!.suites)
+    expect(nightAgreement(night, [...labelled(NEWEST.opus, [true]), row({ reader: 'particle-1', item: 'item-0', skipped: 'not scheduled' })])!.suites)
       .toEqual([{ suite: 'suite-a', measured: false, scheduled: 1, unpaired: 1, reason: 'no particle-1 row that ran' }]);
-    expect(nightAgreement(night, labelled('particle-1', [true, false]))!.suites).toEqual([{ suite: 'suite-a', measured: false, scheduled: 2, unpaired: 2, reason: 'no counted claude-opus-5-6 rows' }]);
-    const apart = nightAgreement(night, [row({ reader: 'claude-opus-5-6', item: 'x' }), row({ reader: 'particle-1', item: 'y' })])!;
+    expect(nightAgreement(night, labelled('particle-1', [true, false]))!.suites).toEqual([{ suite: 'suite-a', measured: false, scheduled: 2, unpaired: 2, reason: `no counted ${NEWEST.opus} rows` }]);
+    const apart = nightAgreement(night, [row({ reader: NEWEST.opus, item: 'x' }), row({ reader: 'particle-1', item: 'y' })])!;
     expect(apart.suites).toEqual([{ suite: 'suite-a', measured: false, scheduled: 2, unpaired: 2, reason: 'no item both readers answered' }]);
     expect([apart.verdict, apart.reason]).toEqual(['not_measured', 'no item both readers answered']);
     expect(nightAgreement(manifest([{ id: 'suite-a' }]), trials([3, 1]))).toBeNull();
@@ -420,9 +421,9 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
   test('report.md and summary.json carry the agreement section on a night with particle-1 rows, and leave it out otherwise', () => {
     const night = manifest([{ id: 'suite-a', readers: both, k: 1 }, { id: 'suite-b', readers: both, k: 1 }, { id: 'suite-c', readers: both, status: 'error', reason: 'the runner refused particle-1' }]);
     const { summary, md } = reportOf(night, [...pair(a), ...pair(a, 'suite-b'), row({ suite: 'suite-c', reader: 'particle-1', harness: { error: 'refused' } })]);
-    expect(summary.agreement).toMatchObject({ candidate: 'particle-1', reference: 'claude-opus-5-6', min_kappa: 0.6, min_raw: 0.85, min_suite_items: 20, min_items: 40, max_unpaired: 0.1, verdict: 'pass', reason: null });
-    expect(md).toContain('## particle-1 agreement with claude-opus-5-6');
-    expect(md).toContain('**Passes: kappa 0.694 (item-weighted mean over 2 suites), raw agreement 85.0%, over 40 items.** particle-1 passes 55.0% of them and claude-opus-5-6 60.0%, a gap of -5.0 points.');
+    expect(summary.agreement).toMatchObject({ candidate: 'particle-1', reference: NEWEST.opus, min_kappa: 0.6, min_raw: 0.85, min_suite_items: 20, min_items: 40, max_unpaired: 0.1, verdict: 'pass', reason: null });
+    expect(md).toContain(`## particle-1 agreement with ${NEWEST.opus}`);
+    expect(md).toContain(`**Passes: kappa 0.694 (item-weighted mean over 2 suites), raw agreement 85.0%, over 40 items.** particle-1 passes 55.0% of them and ${NEWEST.opus} 60.0%, a gap of -5.0 points.`);
     expect(md).toContain('Pooled kappa over every measured suite, for reference only: 0.694 over 40 items. Unpaired items: 1 of 41 scheduled.');
     expect(md).toContain('| suite-a | 20 | yes | 85.0% | 0.694 | 55.0% | 60.0% | -5.0 | 0 | 0 |');
     expect(md).toContain('- suite-c: not measured, error: the runner refused particle-1');
@@ -438,13 +439,13 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
     const small = reportOf(twoSuites, [...pair(a), ...pair(table(10, 1, 2, 6), 'suite-b')]).md;
     expect(small).toContain('**Not measured: 20 paired items in suites with at least 20, fewer than 40.**');
     expect(small).toContain('| suite-b | 19 | no (under 20) |');
-    const none = reportOf(one, [...labelled('claude-opus-5-6', [true]), row({ reader: 'particle-1', item: 'item-0', skipped: 'not scheduled' })]).md;
+    const none = reportOf(one, [...labelled(NEWEST.opus, [true]), row({ reader: 'particle-1', item: 'item-0', skipped: 'not scheduled' })]).md;
     expect(none).toContain('**Not measured: no item both readers answered.**\n\n- suite-a: not measured, no particle-1 row that ran');
   });
 
   /** Both readers on suite-a from table a, and beam-1m-hard from table a plus items Opus passed whose particle-1 rows are the given harness rows. */
   const withHarness = (harness: Array<NonNullable<Outcome['harness']>>, opus = [...a.opus, true, true]) => [...pair(a),
-    ...labelled('claude-opus-5-6', opus, { suite: 'beam-1m-hard' }), ...labelled('particle-1', a.particle, { suite: 'beam-1m-hard' }),
+    ...labelled(NEWEST.opus, opus, { suite: 'beam-1m-hard' }), ...labelled('particle-1', a.particle, { suite: 'beam-1m-hard' }),
     ...harness.map((h, i) => row({ suite: 'beam-1m-hard', reader: 'particle-1', item: `item-${20 + i}`, pass: false, score: null, stop: null, finish_reason: null, harness: h }))];
   const beamNight = manifest([{ id: 'suite-a', readers: both, k: 1 }, { id: 'beam-1m-hard', readers: both, k: 1 }]);
   const rerankStop = 'memory-qa exited 3:   next: ask the user: make the reranker reachable (provider key and endpoint for voyage:rerank-3-lite) and rerun the same command, which resumes; or pass --reranker off to measure without reranking on purpose and say so in the preregistration — stop until they answer';
@@ -471,7 +472,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
   test('a judge error, on either reader, leaves the item unpaired with the judge cause', () => {
     const judged = [{ error: 'judge: openai:gpt-6-astra replied with no verdict' }, { error: 'openai 500: The server had an error', cause: 'judge' as const }];
     expect(judged.map(h => harnessCause(h))).toEqual(['judge', 'judge']);
-    const rows = withHarness(judged).map(r => (r.suite === 'suite-a' && r.reader === 'claude-opus-5-6' && r.item === 'item-0' ? { ...r, pass: false, harness: { error: 'judge_error: truncated verdict' } } : r));
+    const rows = withHarness(judged).map(r => (r.suite === 'suite-a' && r.reader === NEWEST.opus && r.item === 'item-0' ? { ...r, pass: false, harness: { error: 'judge_error: truncated verdict' } } : r));
     const ag = nightAgreement(beamNight, rows)!;
     expect(ag.suites.map(s => (s as { unpaired_causes: object }).unpaired_causes)).toEqual([{ judge: 1 }, { judge: 2 }]);
     expect(ag.suites[1]).toMatchObject({ items: 20, candidate_harness: 0, unpaired: 2 });
@@ -500,7 +501,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
   const searchError = (message: string, cause?: ProviderCause): ToolError => ({ tool: 'search', code: null, refused: false, message, ...(cause ? { cause } : {}) });
   /** Both suites from table a, plus a beam-1m-hard item per error where the other reader passes and `on`'s row failed on that search error. */
   const withSearchErrors = (errors: ToolError[], on = 'particle-1') => [...pair(a),
-    ...labelled('claude-opus-5-6', a.opus, { suite: 'beam-1m-hard' }), ...labelled('particle-1', a.particle, { suite: 'beam-1m-hard' }),
+    ...labelled(NEWEST.opus, a.opus, { suite: 'beam-1m-hard' }), ...labelled('particle-1', a.particle, { suite: 'beam-1m-hard' }),
     ...errors.flatMap((e, i) => both.map(reader => row({ suite: 'beam-1m-hard', reader, item: `item-${20 + i}`, stop: 'answered',
       ...(reader === on ? { pass: false, score: null, tool_errors: [e] } : { pass: true, score: 1 }) })))];
   const embed429 = 'import failed: [embed(openai:text-embedding-3-large)] Rate limit reached for text-embedding-3-large in organization org-test on tokens per min (TPM): Limit 1000000, Used 998214, Requested 4096. Please try again in 245ms. (429)';
@@ -521,7 +522,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
   });
 
   test("(b) the same provider error on Opus's counted row leaves the item unpaired too, because it says nothing about either reader", () => {
-    const ag = nightAgreement(beamNight, withSearchErrors([searchError(embed429), embed429Cut], 'claude-opus-5-6'))!;
+    const ag = nightAgreement(beamNight, withSearchErrors([searchError(embed429), embed429Cut], NEWEST.opus))!;
     expect(ag.suites[1]).toMatchObject({ items: 20, both_pass: 10, candidate_only: 1, reference_only: 2, both_fail: 7, scheduled: 22, unpaired: 2, unpaired_causes: { embedding: 2 } });
     expect([ag.unpaired, ag.unpaired_causes, ag.verdict]).toEqual([2, { embedding: 2 }, 'pass']);
   });
@@ -532,7 +533,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
     const ag = nightAgreement(beamNight, withSearchErrors(retrieval.map(m => searchError(m))))!;
     expect(ag.suites[1]).toMatchObject({ items: 20, candidate_harness: 0, scheduled: 23, unpaired: 3, unpaired_causes: { retrieval: 3 } });
     expect([ag.unpaired, ag.unpaired_causes]).toEqual([3, { retrieval: 3 }]);
-    expect(nightAgreement(beamNight, withSearchErrors([searchError(retrieval[0]!)], 'claude-opus-5-6'))!.unpaired_causes).toEqual({ retrieval: 1 });
+    expect(nightAgreement(beamNight, withSearchErrors([searchError(retrieval[0]!)], NEWEST.opus))!.unpaired_causes).toEqual({ retrieval: 1 });
   });
 
   test("(d) a gbrain error with no provider 429 or 5xx marker stays gbrain's, a fail for the reader whose row it is", () => {
@@ -543,7 +544,7 @@ describe("particle-1's agreement with claude-opus-5-6", () => {
     const ag = nightAgreement(beamNight, withSearchErrors(own.map(m => searchError(m))))!;
     expect(ag.suites[1]).toMatchObject({ items: 24, reference_only: 6, candidate_harness: 0, unpaired: 0, unpaired_causes: {} });
     expect([ag.unpaired, ag.verdict]).toEqual([0, 'fail']);
-    expect(nightAgreement(beamNight, withSearchErrors([searchError(own[0]!)], 'claude-opus-5-6'))!.suites[1]).toMatchObject({ items: 21, candidate_only: 2, unpaired: 0 });
+    expect(nightAgreement(beamNight, withSearchErrors([searchError(own[0]!)], NEWEST.opus))!.suites[1]).toMatchObject({ items: 21, candidate_only: 2, unpaired: 0 });
   });
 
   test('every provider marker docs/nightly.md lists names a cause, and a retry-exhaustion message counts through the error it quotes', () => {

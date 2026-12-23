@@ -4,8 +4,8 @@
 FROM node:24.18.0-bookworm-slim
 
 ARG BUN_VERSION=1.4.2
-ARG CLAUDE_CODE_VERSION=2.1.285
-ARG CODEX_VERSION=0.160.0
+ARG CLAUDE_CODE_VERSION=2.1.357
+ARG CODEX_VERSION=0.180.0
 # ripgrep comes from its GitHub release, never apt, pinned to the version and x86_64 sha256 that CI and the eval VMs
 # install (eval/systems/install-ripgrep.sh), plus the release's aarch64 build for arm64 Docker hosts. A failed download,
 # a hash mismatch or another architecture fails the build.

@@ -14,6 +14,9 @@
  *       [--exclude-family <csv>] [--min-families <n>] [--preregistration <path>]
  *       [--scorecard <path>] [--external-votes <jsonl>]
  *
+ * `--panel active` (the default with --judge) seats the newest models with at least three families; `--panel r131` (the
+ * default without it) replays the 2026-11-30 panel.
+ *
  * It runs on the machine that holds the run, because the questions, gold answers and answers come from private
  * notes. A voter sees the question, the gold answer and the answer with every page slug and bracketed citation
  * replaced, and no page text. API-routed voters (Google, OpenAI, Anthropic) run through stats/panel-run.ts (paid
@@ -33,7 +36,7 @@ import { ledgerStatus } from '../budget-ledger.ts';
 import { loadManifest } from '../prereg.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { seededRandom } from '../stats/paired.ts';
-import { CANT_TELL, familyOf, labelWithPanel, PANEL_MAX_FAILED_SHARE, panelFor, panelJudgeCheck, panelPrompt, parsePanelReply, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter } from '../stats/panel.ts';
+import { CANT_TELL, familyOf, labelWithPanel, PANEL_MAX_FAILED_SHARE, panelFor, panelJudgeCheck, panelPreset, panelPrompt, parsePanelReply, type PanelForOptions, type PanelItem, type PanelMember, type PanelTask, type Voter } from '../stats/panel.ts';
 import { flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import type { AnswerRecord, JudgeRecord, Task } from './task-arms.ts';
 import { assertJudge, judgeFor, normalizeModelId, SUPPORTED_MODELS } from './task-judge.ts';
@@ -477,8 +480,10 @@ export async function main(argv: string[]) {
       .filter(Boolean),
   );
   const minFamiliesRaw = flag(argv, '--min-families');
+  const panelName = flag(argv, '--panel') ?? (flag(argv, '--judge') === undefined ? 'r131' : 'active');
   const minFamilies = minFamiliesRaw !== undefined ? Number(minFamiliesRaw) : undefined;
   const panelOptions: PanelForOptions = {
+    ...panelPreset(panelName),
     ...(excludeFamilies.length ? { excludeFamilies } : {}),
     ...(minFamilies !== undefined ? { minFamilies } : {}),
   };
@@ -533,6 +538,7 @@ export async function main(argv: string[]) {
     console.log(JSON.stringify({
       preregistration,
       judge: panelJudge,
+      panel: panelName,
       models: selectedModels,
       voters: voters.map(m => m.model),
       api_voters: apiVoters.map(m => m.model),
@@ -589,7 +595,7 @@ export async function main(argv: string[]) {
     const failedVotes = Object.fromEntries(panel.voters.map(m => [m.model, panel.labels.filter(l => l.votes.find(v => v.model === m.model)?.label == null).length]));
     const voterSources = Object.fromEntries(panel.voters.map(m => [m.model, externalSet.has(m.model) ? 'external' : 'api']));
     const base = {
-      preregistration, attestation: r.attestation, window: r.window && { unit: r.window.unit }, keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge: panelJudge, voters: panel.voters.map(m => m.model), voter_sources: voterSources,
+      preregistration, attestation: r.attestation, window: r.window && { unit: r.window.unit }, keyless: r.upstream !== null, source_fingerprint: r.sourceFingerprint, judge: panelJudge, panel: panelName, voters: panel.voters.map(m => m.model), voter_sources: voterSources,
       ...(extLoaded ? { external_votes: { sha256: extLoaded.sha256, models: extLoaded.models } } : {}),
       ...(verifiedScorecards.length ? { scorecards: verifiedScorecards } : {}),
       ...(excludeFamilies.length ? { exclude_families: excludeFamilies } : {}),

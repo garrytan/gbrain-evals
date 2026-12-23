@@ -6,7 +6,7 @@
  *
  * Reads OpenAI's, Anthropic's and Particle's model lists (free metadata endpoints), finds the newest model of each
  * family the eval rules name (Opus, Sonnet and GPT for counted runs; Fable, which runs only in smoke tests; Particle),
- * and compares them with the models a run will call (default: the 2026-10 follow-up round's set). Prints a fix
+ * and compares them with the models a run will call (default: the newest-models list, eval/runner/frontier-models.json). Prints a fix
  * command for every problem. The rules are CLAUDE.md's "Choose models".
  *
  * Particle lists each model once per service tier: the default tier, and a `flex` tier at half the price. Its own
@@ -29,13 +29,11 @@
  */
 import { createHash } from 'node:crypto';
 import { chatPrice } from '../eval/runner/budget-ledger.ts';
+import { NEWEST_ID } from '../eval/runner/frontier-models.ts';
 import { assertMetered, compatBaseUrl, compatRequest } from '../eval/runner/providers/openai-compatible.ts';
 
-export const ROUND_MODELS = [
-  'anthropic:claude-opus-5-6', 'anthropic:claude-sonnet-5-5', 'anthropic:claude-fable-5-1',
-  'openai:gpt-6.1-sol', 'openai:gpt-6-luna', 'openai:gpt-5.4', 'openai:gpt-4o-2024-08-06',
-  'gemini:gemini-4-neon', 'particle:particle-1',
-];
+/** What a new run calls: the newest-models list without Haiku and Fable, which no counted run needs. */
+export const ROUND_MODELS: string[] = [NEWEST_ID.opus, NEWEST_ID.sonnet, NEWEST_ID.gpt, NEWEST_ID.gemini, NEWEST_ID.geminiJudge, NEWEST_ID.particle];
 
 /** USD per 1M tokens. */
 export interface ListedPrice { input: number; cache_read: number | null; output: number }
@@ -144,7 +142,7 @@ export function assess(called: string[], listed: ListedModel[], priced: (id: str
   for (const c of called) {
     const id = c.split(':').pop()!;
     if (id === 'gpt-5.4-mini') blocking.push(`${c} is never run (CLAUDE.md "Choose models"): drop it from the run`);
-    if (/^claude-fable-/.test(id)) warnings.push(`${c} is Fable: smoke tests only, never paid counted cells, practice rounds or held-out runs (Opus 5.5 is the top counted Anthropic model)`);
+    if (/^claude-fable-/.test(id)) warnings.push(`${c} is Fable: smoke tests only, never paid counted cells, practice rounds or held-out runs (the newest Opus is the top counted Anthropic model)`);
     if (id === 'gpt-4.1-mini') warnings.push(`${c} runs only as the single bridge to an earlier eval's results (earlier BEAM runs); drop it if another model already links the two runs`);
     if (!priced(c)) blocking.push(`${c} has no price: register it in CHAT_PRICE_OVERRIDES in eval/runner/budget-ledger.ts (and pass --price-input/--price-output to harnesses that read gbrain's table), with the provider's pricing page as the source`);
     if (c.startsWith('gemini:')) {

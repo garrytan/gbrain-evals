@@ -258,7 +258,7 @@ describe('live-recall R54 readers and R138 cross-family judges (GST-5195)', () =
     expect((r138JcErr as LiveRecallAbort).code).toBe('LR_JUDGE_CHECK');
     expect((r138JcErr as LiveRecallAbort).detail).toContain('cannot use legacy 2-family judge-check');
 
-    const legacyEst = await tasksMain(['estimate', '--fixture', '--freeze', freezePath, '--smoke', join(tmp, 'missing-smoke')]);
+    const legacyEst = await tasksMain(['estimate', '--fixture', '--freeze', freezePath, '--smoke', join(tmp, 'missing-smoke'), '--judge-profile', 'legacy']);
     expect(legacyEst).toBe(2);
     const badProfileEst = await tasksMain(['estimate', '--fixture', '--freeze', freezePath, '--smoke', join(tmp, 'missing-smoke'), '--judge-profile', 'nope']);
     expect(badProfileEst).toBe(2);

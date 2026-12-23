@@ -467,7 +467,7 @@ describe('runner receipts + payload provenance (findings -02/-03/-06 + WS0 recei
     const paidRequests = r.requests.filter(x => x.startsWith('POST '));
     expect(paidRequests).toContain('POST https://api.anthropic.com/v1/messages');
     expect(r.entries.length).toBe(paidRequests.length);
-    expect(r.entries.map(x => x.description)).toContain('anthropic:claude-opus-5-5 chat');
+    expect(r.entries.map(x => x.description)).toContain(`${DEFAULT_THINK_MODEL} chat`);
     expect(r.receipt.cost?.basis).toContain(`${paidRequests.length} paid requests`);
     expect(r.receipt.resolved_config?.chat_model).toBe(DEFAULT_THINK_MODEL);
   }, 240_000);

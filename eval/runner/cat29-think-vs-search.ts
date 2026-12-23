@@ -101,12 +101,13 @@ import { acceptsTemperature, anthropicModelId, judgeClientFor, judgeTransport } 
 import { fitAnthropicRequest, temperatureSent, toolChoiceSent, withThinkingRoom } from './anthropic-request.ts';
 import { budgetOptionsFrom, receiptCost, startPaidRun, type BudgetOptions } from './budget-ledger.ts';
 import { attestPreregistration, type Attestation } from './prereg.ts';
+import { NEWEST, NEWEST_ID } from './frontier-models.ts';
 
 export const CAT29_CATEGORY = 'cat29-think-vs-search';
 
 /** Pinned think model — recorded in resolved_config; ThinkResult.modelUsed is echoed back. */
-export const THINK_MODEL = 'anthropic:claude-opus-5-6';
-export const JUDGE_MODEL = 'claude-haiku-5-5';
+export const THINK_MODEL = NEWEST_ID.opus;
+export const JUDGE_MODEL = NEWEST.gpt;
 /** v3 (2026-09-28): pairwise prompt, nonce-fenced answers (audit B-29-01, B-JDG-01). */
 export const RUBRIC_VERSION = 'cat29-v3';
 export const THINK_TEMPERATURE = 0;

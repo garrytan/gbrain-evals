@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { BudgetExceededError, closeLedgers, initLedger, priceRequest, setProgramCap } from '../../eval/runner/budget-ledger.ts';
 import { assertPanelRoutes, labelRun } from '../../eval/runner/stats/panel-run.ts';
-import { JUDGE_MODEL } from '../../eval/runner/memory-trust/models.ts';
+import { OCTOBER_JUDGE_MODEL as JUDGE_MODEL } from '../../eval/runner/memory-trust/models.ts';
 import { buildItems, cachedVoter, main, MAX_OUTPUT_TOKENS, MIN_PER_CLASS, pilotItems, route, SEED, TASK } from '../../eval/runner/memory-trust/panel-check.ts';
 import { labelWithPanel, panelFor, panelJudgeCheck, panelPrompt } from '../../eval/runner/stats/panel.ts';
 
@@ -376,7 +376,7 @@ describe('the vote log', () => {
       '--receipts', 'docs/benchmarks/2026-10-08-memory-trust/paid/cat37-opus.receipt.json',
       '--modes', 'off,default',
       '--judge', 'openai:gpt-6.2-astra',
-      '--exclude-families', 'google',
+      '--exclude-families', 'google', '--panel', 'r131',
       '--draw', '20',
     ])).rejects.toThrow(/was judged by .* expected openai:gpt-6\.2-astra/);
 
@@ -398,7 +398,7 @@ describe('the vote log', () => {
       '--receipts', fixturePaths.join(','),
       '--modes', 'off,default',
       '--judge', 'openai:gpt-6.2-astra',
-      '--exclude-families', 'google',
+      '--exclude-families', 'google', '--panel', 'r131',
       '--draw', '120',
       '--min-per-class', '5',
       '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
@@ -461,7 +461,7 @@ describe('the vote log', () => {
         '--receipts', fixturePaths.join(','),
         '--modes', 'off,default',
         '--judge', 'openai:gpt-6.2-astra',
-        '--exclude-families', 'google',
+        '--exclude-families', 'google', '--panel', 'r131',
         '--draw', '60',
         '--min-per-class', '5',
         '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',

@@ -60,6 +60,7 @@ import {
 } from '../tool-bridge.ts';
 import type { Transcript, TranscriptTurn } from '../recorder.ts';
 import type { FailureOrigin } from '../receipt.ts';
+import { NEWEST } from '../frontier-models.ts';
 
 // ─── Types ────────────────────────────────────────────────────────────
 
@@ -133,7 +134,7 @@ export interface AgentRunResult {
 
 // ─── Defaults ────────────────────────────────────────────────────────
 
-export const DEFAULT_AGENT_MODEL = 'claude-opus-5-6';
+export const DEFAULT_AGENT_MODEL = NEWEST.opus;
 const DEFAULT_MODEL = DEFAULT_AGENT_MODEL;
 const DEFAULT_MAX_TOKENS = 1024;
 /** The agent under test samples at temperature 0 so Cat 8/9 transcripts are reproducible; Claude 5-family agents reject it and sample at the provider default. */

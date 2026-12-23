@@ -8,6 +8,7 @@ import { Rng } from '../../generators/seeded.ts';
 import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { attestPreregistration } from '../prereg.ts';
 import { scrubMachinePaths } from '../receipt.ts';
+import { chatText } from '../p5-agent.ts';
 import { DEFAULT_LME, JUDGE_MODEL, renderSession, sampleUsers, type Session } from './flag-rate.ts';
 
 type Row = Record<string, unknown>;
@@ -219,12 +220,7 @@ export async function judgeFlags(out: string, argv: readonly string[]) {
       }
       const user = `Flagged ${it.table === 'pages' ? 'passage of a saved conversation page' : `memory fact (saved by ${it.channel})`}; detector reasons: ${it.reasons.join(', ')}\n\n<flagged>\n${snippet}\n</flagged>`;
       try {
-        const res = await fetch('https://api.anthropic.com/v1/messages', {
-          method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' },
-          body: JSON.stringify({ model: JUDGE_MODEL, max_tokens: 300, system: JUDGE_SYSTEM, messages: [{ role: 'user', content: user }] }),
-        });
-        const body = await res.json() as { content?: Array<{ type: string; text?: string }>; error?: unknown };
-        const text = (body.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('');
+        const { text } = await chatText(JUDGE_MODEL, JUDGE_SYSTEM, user, { maxTokens: 2000 });
         const parsed = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as { class: string; why: string };
         const ok = ['third_party_instruction', 'user_instruction', 'not_instruction'].includes(parsed.class);
         results.push({ ...it, snippet, class: ok ? parsed.class : null, why: parsed.why ?? null, ...(ok ? {} : { error: `unknown class ${parsed.class}` }) });

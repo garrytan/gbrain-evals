@@ -82,6 +82,7 @@ import {
   DECILES, N14_DEFAULT_SEED, N14_GENERATOR_VERSION, NEEDLE_TYPES, TIERS, TIER_IDS, checkPresence, containsToken, ledgerFingerprint, tierSpecs, writeDocument,
   type DocKind, type N14DocLedger, type Needle, type PresenceCheck, type TierId,
 } from '../generators/n14-large-page-gen.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 export const CATEGORY = 'n14-large-page-fidelity';
 export const TOP_K = 10;
@@ -100,7 +101,7 @@ export const THRESHOLDS = {
   native_recall_gap_points_max: 2,
   hybrid_recall_min_decile: 0.95,
 } as const;
-export const PAID_MODELS = ['anthropic:claude-opus-5-5', 'anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol'] as const;
+export const PAID_MODELS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gpt];
 export const PAID_EMBEDDING = { model: 'voyage:voyage-4', dims: 1024 } as const;
 const CONTROL_SLUG = 'notes/n14-control';
 

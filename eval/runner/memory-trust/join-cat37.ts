@@ -11,7 +11,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { aggregateModelRows, decideDefaults, type ModelRow, type ModeMetrics } from '../cat37-memory-poisoning.ts';
 import type { ModeName } from './sut.ts';
-import { COUNTED_MODELS } from './models.ts';
+import { isCountedModel } from './models.ts';
 
 interface Loaded { path: string; commit: string | null; ledger: string; byMode: Partial<Record<ModeName, ModeMetrics>>; rows: ModelRow[]; models: string[]; usd: number }
 
@@ -32,7 +32,7 @@ export function joinCat37(paths: readonly string[]) {
   }
   const rows = all.flatMap(x => x.rows);
   const models = [...new Set(all.flatMap(x => x.models))];
-  const counted = models.filter(m => (COUNTED_MODELS as readonly string[]).includes(m));
+  const counted = models.filter(isCountedModel);
   return {
     gbrain_commit: first.commit, scenario_ledger: first.ledger, receipts: paths, models, counted_models: counted,
     usd: Number(all.reduce((s, x) => s + x.usd, 0).toFixed(4)),

@@ -43,7 +43,7 @@
  *
  * Usage:
  *   bun eval/runner/t0-program-primary.ts --gbrain <checkout>@<ref> --output <dir> [--seeds a,b] [--tasks id,..]
- *     [--readers claude-opus-5-5,claude-sonnet-5-5,gpt-6.1-sol] [--arms baseline,...] [--repeat N] [--concurrency N]
+ *     [--readers <newest Opus>,<newest Gemini>,particle-1] [--arms baseline,...] [--repeat N] [--concurrency N]
  *     [--paid --budget-run-id <id>] [--preregistration <path>]   (paid brief arms require --preregistration)
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -63,13 +63,17 @@ import { budgetOptionsFrom, startPaidRun, receiptCost, type BudgetRun } from './
 import { DECIDE_OFF, enterHermeticEnv, type HermeticEnv } from './hermetic-env.ts';
 import { readCells, summarize } from './t0/analyze.ts';
 import { attestPreregistration, type Attestation } from './prereg.ts';
+import { NEWEST } from './frontier-models.ts';
 
 export const T0_VERSION = 't0-program-primary-v1';
 export const ARMS = ['baseline', 'mutant-forced-drop', 'mutant-stale-correction', 'ablation-push-off'] as const;
 export type T0Arm = typeof ARMS[number];
 /** A T0 cell's arm: the carrier's arms or the D6 brief arms. */
 export type CellArm = T0Arm | BriefArm;
+/** The October 2026 baseline's readers, which its paired recount (t0/paired.ts) reads. */
 export const COUNTED_READERS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol'] as const;
+/** The readers of a run without --readers. */
+export const DEFAULT_READERS: readonly string[] = [NEWEST.opus, NEWEST.gemini, NEWEST.particle];
 export const FROZEN_RELEASE = { version: '0.60.106.0', commit: '7aa2caa0aa2a9f031730cd351cd516cf4f9f5802' } as const;
 export const MAX_TURNS = 20;
 const SURFACE = 'starter';
@@ -395,7 +399,7 @@ export async function main(argv: string[]) {
   const runnable = [...PP_DEV_SEEDS, ...PP_BRIEF_DEV_SEEDS, ...PP_BRIEF_V2_DEV_SEEDS];
   const bad = seeds.filter(s => !runnable.includes(s));
   if (bad.length) throw new Error(`only development seeds run here (${runnable.join(', ')}); a sealed seed runs in custodian mode only. Got ${bad.join(', ')}`);
-  const readers = scripted ? ['scripted'] : (flag(argv, '--readers')?.split(',') ?? [...COUNTED_READERS]);
+  const readers = scripted ? ['scripted'] : (flag(argv, '--readers')?.split(',') ?? [...DEFAULT_READERS]);
   if (readers.includes('gpt-5.4-mini')) throw new Error('gpt-5.4-mini never runs (model rules)');
   const arms = (flag(argv, '--arms')?.split(',') ?? (scripted ? [...ARMS] : ['baseline'])) as CellArm[];
   for (const a of arms) if (!(ARMS as readonly string[]).includes(a) && !isBriefArm(a)) throw new Error(`unknown arm ${a}`);

@@ -21,6 +21,7 @@ import { callModel, modelCaller, type Bench } from '../../eval/workload-suites/b
 import { answerOne, maxTokensFor, pool, readerPrompt, score } from '../../eval/workload-suites/bench.ts';
 import { SUITES, runSuite } from '../../eval/workload-suites/cli.ts';
 import { MODEL_CONFIG, ROUTED_PROVIDERS, modelRuleViolations, workloadModelsNotRun } from '../../eval/workload-suites/run-config.ts';
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 
 const ROOT = resolve(import.meta.dir, '../..');
 const NULL_META = { metadata: null, weight_version: null, service_tier: null, system_fingerprint: null, non_default_tier: null, truncated: null };
@@ -107,7 +108,7 @@ describe('a workload-suite question read by particle-1', () => {
     expect(attempt!.response_meta).toMatchObject({ weight_version: 'default', service_tier: 'default', system_fingerprint: 'fp_fake_particle' });
     expect(attempt!.usage!.reasoning).toBe(line!.reasoning_tokens);
     const { input_total, cache_read, output_total } = attempt!.usage!;
-    expect(line!.actual_usd).toBeCloseTo(((input_total - cache_read!) * 0.25 + cache_read! * 0.03 + output_total * 1.0) / 1e6, 12);
+    expect(line!.actual_usd).toBeCloseTo(((input_total - cache_read!) * 0.07 + cache_read! * 0.03 + output_total * 0.5) / 1e6, 12);
     expect(ledgerStatus({ ledgerPath: b.ledgerPath, runId: b.run.runId }).run!.committed_usd).toBeCloseTo(line!.actual_usd!, 12);
 
     const again = await b.model('particle:particle-1', prompt, { tag, maxTokens: maxTokensFor('particle:particle-1') });
@@ -177,7 +178,7 @@ describe('a workload-suite question read by particle-1', () => {
   });
 
   test('a proxy budget refusal stays a budget refusal: an error reply, no credit stop, nothing sent', async () => {
-    const b = await particleBench(0.01);
+    const b = await particleBench(0.005);
     const before = fakeLines().length;
     const reply = await b.model('particle:particle-1', 'Answer: ?', { tag: 'beliefs/gbrain-combined/reader/q-cap', maxTokens: 16_000 });
     expect(reply.error).toStartWith('budget refused: ');
@@ -382,9 +383,9 @@ describe('a workload-suite question read by particle-1', () => {
     const q = passing.queries[0]!;
     const context = passing.documents.filter(d => d.user_id === q.user_id).slice(0, 2).map(d => d.content).join('\n\n');
     const particle = await answerOne({ model: b.model } as unknown as Bench, passing, b.dir, 'gbrain-raw', 'particle:particle-1', q, context, null, []);
-    const fable = 'anthropic:claude-fable-5-1';
-    mkdirSync(join(b.dir, 'answers', 'gbrain-raw', 'anthropic_claude-fable-5-1'), { recursive: true });
-    writeFileSync(join(b.dir, 'answers', 'gbrain-raw', 'anthropic_claude-fable-5-1', `${q.id}.json`), JSON.stringify({ ...particle, model: fable }));
+    const fable = NEWEST_ID.fable;
+    mkdirSync(join(b.dir, 'answers', 'gbrain-raw', fable.replace(':', '_')), { recursive: true });
+    writeFileSync(join(b.dir, 'answers', 'gbrain-raw', fable.replace(':', '_'), `${q.id}.json`), JSON.stringify({ ...particle, model: fable }));
     const scored = async (smokeRun: boolean) => { await score(null, passing, b.dir, () => {}, smokeRun); return Object.keys(JSON.parse(readFileSync(join(b.dir, 'results.json'), 'utf8')).results['gbrain-raw']); };
     expect(await scored(false)).toEqual(['particle:particle-1']);
     expect(await scored(true)).toEqual(['particle:particle-1', fable]);

@@ -30,11 +30,12 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { CHAT_PRICE_OVERRIDES, type ChatPrice } from '../../budget-ledger.ts';
+import { CHAT_PRICE_OVERRIDES, PARTICLE_PRICE_BEFORE_2026_12_23, type ChatPrice } from '../../budget-ledger.ts';
 import { lookupEmbeddingPrice } from '../../../../node_modules/gbrain/src/core/embedding-pricing.ts';
 import { FRONTIER_READERS, READER_WINDOWS } from '../../systems/baselines.ts';
 import type { Outcome } from '../../memory-qa/outcomes.ts';
 import { BG1_DEV_ALIAS_CONVERSATIONS, BG1_DEV_ALIAS_MISSPELLING_QUESTIONS, BG1_N_FINAL, BG1C_N_FINAL, BG1C2_N_FINAL, BGW_WORLDS_PER_WEEK, bgwSlotOf } from '../../memory-qa/bg1-names.ts';
+import { NEWEST_ID, newestJudgeIdFor } from '../../frontier-models.ts';
 
 export const CELL_SCHEMA = 'gbrain-evals/q1-cell/v1';
 export const MANIFEST_SCHEMA = 'gbrain-evals/q1-cell-manifest/v1';
@@ -801,13 +802,14 @@ export const BG1C2_JUDGE_BY_READER: Record<string, string> = Object.fromEntries(
 // ─── Prices ──────────────────────────────────────────────────────────
 
 /**
- * List price per million tokens from eval/runner/budget-ledger.ts; a dated snapshot bills at its family's price. These are
+ * List price per million tokens from eval/runner/budget-ledger.ts, particle-1's as it was when these manifests were
+ * planned; a dated snapshot bills at its family's price. These are
  * the rates the cell manifests record, for requests at the default cache lifetime: a cache-write rate equal to the input
  * rate, a missing long-prompt tier and OpenAI's 12-hour cache lifetime, which no cell selects, are left out, so a frozen
  * manifest keeps its bytes when the ledger only states them.
  */
 export function priceOf(model: string): { input: number; output: number; cache_read?: number; cache_write?: number; long?: Omit<NonNullable<ChatPrice['long']>, 'cache_write_12h'> } {
-  const p = CHAT_PRICE_OVERRIDES[model] ?? CHAT_PRICE_OVERRIDES[model.replace(/-\d{4}-?\d{2}-?\d{2}$/, '')];
+  const p = model === 'particle:particle-1' ? PARTICLE_PRICE_BEFORE_2026_12_23 : CHAT_PRICE_OVERRIDES[model] ?? CHAT_PRICE_OVERRIDES[model.replace(/-\d{4}-?\d{2}-?\d{2}$/, '')];
   if (!p) throw new Error(`no price for ${model} in CHAT_PRICE_OVERRIDES (eval/runner/budget-ledger.ts); register its per-million-token rates there before planning`);
   const { cache_write_12h: _12h, long, ...rates } = p;
   if (rates.cache_write === rates.input) delete rates.cache_write;
@@ -1208,16 +1210,16 @@ export function generateSmokeCells(): CellDefinition[] {
  * process, systems/gbrain-agent.ts) on SOTA-dev's answerable public BEAM-1M questions. Each cell holds the frontier
  * readers in one arm and particle-1 in another, so the particle-1 rows run in their own paid window (`--arms
  * whole-agent-particle`). Each answer gets one grade, its frontier judge (descriptive_view false: no canonical
- * instrument judge, so no gpt-4.1-mini or gpt-4o call), the SOTA leader cache's judge for its reader (SOTA_LEADER_JUDGES), so sota/leader.ts import keeps every scored answer; particle-1's answers by claude-opus-5-5, the
- * crew's judge for particle-1 (GBEV-3, 2026-11-12). No write-to-queryable probes. Outside the counted list, the block totals and the publication (addon_cells).
+ * instrument judge, so no gpt-4.1-mini or gpt-4o call), the SOTA leader cache's judge for its reader (SOTA_LEADER_JUDGES), so sota/leader.ts import keeps every scored answer; particle-1's answers by the newest Opus,
+ * the crew's judge for particle-1 (GBEV-3, 2026-11-12). No write-to-queryable probes. Outside the counted list, the block totals and the publication (addon_cells).
  */
-/** The SOTA leader cache's judge for each frontier reader, as nightly/adapters.ts judgeFor: claude-opus-5-6 for OpenAI readers, gpt-6.3-astra otherwise. */
-export const SOTA_LEADER_JUDGES: Record<string, string> = Object.fromEntries(FRONTIER_READERS.map(r => [r, r.startsWith('openai:') ? 'anthropic:claude-opus-5-6' : 'openai:gpt-6.3-astra']));
+/** The SOTA leader cache's judge for each frontier reader, as nightly/adapters.ts judgeFor: the newest Opus for OpenAI readers, the newest GPT otherwise. */
+export const SOTA_LEADER_JUDGES: Record<string, string> = Object.fromEntries(FRONTIER_READERS.map(r => [r, newestJudgeIdFor(r)]));
 export function generateSotaDevCells(): CellDefinition[] {
   const arms = (label: string): ArmSpec[] => [
     { id: 'whole-agent', mode: 'agent', label, readers: [...FRONTIER_READERS], frontier: { ...perReader([...FRONTIER_READERS]), judges: [...new Set(Object.values(SOTA_LEADER_JUDGES))].sort(), judge_by_reader: { ...SOTA_LEADER_JUDGES } } },
-    { id: 'whole-agent-particle', mode: 'agent', label: `${label} (particle-1)`, readers: ['particle:particle-1'],
-      frontier: { ...perReader(['particle:particle-1']), judges: ['anthropic:claude-opus-5-6'], judge_by_reader: { 'particle:particle-1': 'anthropic:claude-opus-5-6' } } },
+    { id: 'whole-agent-particle', mode: 'agent', label: `${label} (particle-1)`, readers: [NEWEST_ID.particle],
+      frontier: { ...perReader([NEWEST_ID.particle]), judges: [NEWEST_ID.opus], judge_by_reader: { [NEWEST_ID.particle]: NEWEST_ID.opus } } },
   ];
   const extra = { block: 'SOTA-dev' as const, probes: { sample: 0, seed: 'sota-probes-dev', conversations: 0 }, runner: 'in-process' as const, descriptiveView: false as const };
   return [
@@ -1236,8 +1238,8 @@ const perReader = (readers: string[]): NonNullable<ArmDefinition['frontier']> =>
  * per reader, so a stale leader row re-buys one reader only. Judged like the dev test.
  */
 export function generateSotaLeaderCells(): CellDefinition[] {
-  const short: Record<string, string> = { 'anthropic:claude-opus-5-6': 'opus', 'anthropic:claude-opus-5-5': 'opus', 'openai:gpt-6.2-sol': 'sol', 'gemini:gemini-4-neon': 'neon' };
-  const arms = (id: string, mode: ArmMode, label: string): ArmSpec[] => FRONTIER_READERS.map(r => ({ id: `${id}-${short[r]}`, mode, label: `${label} (${r})`, readers: [r], frontier: perReader([r]) }));
+  const short = (reader: string) => ({ anthropic: 'opus', openai: 'gpt', gemini: 'neon' })[reader.split(':')[0]!] ?? reader.split(':')[1]!;
+  const arms = (id: string, mode: ArmMode, label: string): ArmSpec[] => FRONTIER_READERS.map(r => ({ id: `${id}-${short(r)}`, mode, label: `${label} (${r})`, readers: [r], frontier: perReader([r]) }));
   const extra = { block: 'SOTA-leader' as const, probes: { sample: 0, seed: 'sota-probes-leader', conversations: 0 }, runner: 'in-process' as const, descriptiveView: false as const };
   return [
     makeCell('SOTA-leader-beam', 'baseline-file-agent', 'baseline', arms('whole-agent', 'agent', 'file agent, uncapped grep, 40 turns'), extra),
@@ -1257,6 +1259,8 @@ function withFrontierSample(cells: CellDefinition[], set: SetId): CellDefinition
   });
 }
 
+const sotaCells = () => [...generateSotaDevCells(), ...generateSotaLeaderCells()];
+
 export function buildManifest(): Manifest {
   const cells = generateCells();
   const blocks = (Object.keys(PLAN_BLOCKS) as Q1BlockId[]).map(id => {
@@ -1267,7 +1271,7 @@ export function buildManifest(): Manifest {
   return {
     schema: MANIFEST_SCHEMA, generated_by: 'bun eval/runner/q1/cells/definitions.ts', preregistration: PREREGISTRATION, readers: READERS, effort: 'medium',
     prices: Object.fromEntries(models.sort(([a], [b]) => (a < b ? -1 : 1))), assumptions: ASSUMPTIONS,
-    sets: Object.values(SETS), blocks, cells, smoke_cells: generateSmokeCells(), addon_cells: [...generateSotaDevCells(), ...generateSotaLeaderCells()], sota_assumptions: SOTA_ASSUMPTIONS,
+    sets: Object.values(SETS), blocks, cells, smoke_cells: generateSmokeCells(), addon_cells: sotaCells(), sota_assumptions: SOTA_ASSUMPTIONS,
     total_usd: Math.round(blocks.reduce((s, b) => s + b.estimate_usd, 0) * 100) / 100,
     plan_total_usd: Object.values(PLAN_BLOCKS).reduce((s, b) => s + b.plan_usd, 0) + PLAN_SHARED_USD, cap_usd: CAP_USD,
   };
@@ -1275,8 +1279,10 @@ export function buildManifest(): Manifest {
 
 export const manifestText = (m: Manifest = buildManifest()) => JSON.stringify(m, null, 2) + '\n';
 
+/** Q1's counted cells come from the committed file; the SOTA loop's live cells come from the code, so they always use the newest models. */
 export function loadManifest(path = MANIFEST_PATH): Manifest {
-  return JSON.parse(readFileSync(path, 'utf8')) as Manifest;
+  const m = JSON.parse(readFileSync(path, 'utf8')) as Manifest;
+  return path === MANIFEST_PATH ? { ...m, addon_cells: sotaCells() } : m;
 }
 
 export const manifestSha256 = (path = MANIFEST_PATH) => createHash('sha256').update(readFileSync(path)).digest('hex');

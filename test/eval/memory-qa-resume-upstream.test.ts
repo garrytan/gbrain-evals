@@ -6,6 +6,7 @@
  * while same-upstream resumes succeed (including across verified proxy port restarts).
  * Keyless: all provider calls hit local loopback servers or mocked fetch; no real API call is sent.
  */
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -18,9 +19,6 @@ import { chatUpstream, directUpstreamIdentity, resolveRunnerUpstream } from '../
 import * as memoryQa from '../../eval/runner/memory-qa/run.ts';
 import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
 import { keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('memory-qa fixture reader and judge');
 
 const dirs: string[] = [];
 const tmp = () => {
@@ -237,7 +235,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
 
       // 1) Initial rehearsal run behind keylessProxy1.
       const first = await systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${keylessProxy1.port}`, '--output', out,
       ]));
       expect(first.receipt.run_status).toBe('complete');
@@ -247,7 +245,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
 
       // 2) Same verified upstream on a DIFFERENT ephemeral port (keylessProxy2) resumes cleanly.
       const resumed = await systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${keylessProxy2.port}`, '--output', out,
       ]));
       expect(resumed.receipt.run_status).toBe('complete');
@@ -255,14 +253,14 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
 
       // 3) Paid proxy reusing the rehearsal --output fails closed visibly before sending any request or altering rows.
       await expect(systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${paidProxy.port}`, '--output', out,
       ]))).rejects.toThrow(/holds rows from a different run configuration \(upstream mismatch: recorded proxy:keyless, current proxy:paid\)/);
       expect(readFileSync(join(out, 'rows.ndjson'), 'utf8')).toBe(rowsBefore);
 
       // 4) Direct paid run reusing the keyless proxy --output also fails closed visibly.
       await expect(systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', ...paidArgs(), '--output', out,
       ]))).rejects.toThrow(/holds rows from a different run configuration \(upstream mismatch: recorded proxy:keyless, current paid\)/);
 
@@ -270,7 +268,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       process.env.SHOOTOUT_KEYLESS_UPSTREAM = stubUrl;
       const freshPaidOut = join(tmp(), 'paid-with-stale-keyless-env');
       await expect(systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${paidProxy.port}`, '--output', freshPaidOut,
       ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set while the metering proxy reports paid upstreams/);
       expect(existsSync(join(freshPaidOut, 'run-config.json'))).toBe(false);
@@ -278,7 +276,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       // 6) Stale SHOOTOUT_KEYLESS_UPSTREAM on a direct paid run-systems call also refuses before writing run-config.json or manifest.json.
       const directStaleOut = join(tmp(), 'direct-paid-with-stale-keyless-env');
       await expect(systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', ...paidArgs(), '--output', directStaleOut,
       ]))).rejects.toThrow(/SHOOTOUT_KEYLESS_UPSTREAM is set without any provider base URL override/);
       expect(existsSync(join(directStaleOut, 'run-config.json'))).toBe(false);
@@ -304,7 +302,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     const reusedPort = kp.port;
     try {
       const rKeyless = await systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${reusedPort}`, '--output', join(tmp(), 'sp-keyless-out'),
       ]));
       expect(rKeyless.receipt.run_status).toBe('complete');
@@ -324,7 +322,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     pp.start();
     try {
       const rPaid = await systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${reusedPort}`, '--output', join(tmp(), 'sp-paid-out'),
       ]));
       expect(rPaid.receipt.run_status).toBe('complete');
@@ -350,7 +348,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     const unvOut = join(tmp(), 'unverified-proxy-out');
     try {
       const first = await systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
       ]));
       expect(first.receipt.upstream_identity).toBe('proxy:unverified');
@@ -360,7 +358,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
       const unvHash = createHash('sha256').update(resolve(unvOut)).digest('hex').slice(0, 12);
       expect(existsSync(join(sharedCache, `unverified-${unvHash}`))).toBe(true);
       await expect(systems.runArm(systems.parseRunArgs([
-        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+        '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
         '--limit', '1', '--provider-proxy', `http://127.0.0.1:${unverifiedServer.port}`, '--output', unvOut,
       ]))).rejects.toThrow(/cannot resume with an unverified --provider-proxy/);
     } finally {
@@ -408,7 +406,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     mkdirSync(orphanRunOut, { recursive: true });
     writeFileSync(join(orphanRunOut, 'rows.ndjson'), JSON.stringify({ id: 'q1', qa_score: 1 }) + '\n');
     await expect(memoryQa.runArm(memoryQa.parseRunArgs([
-      '--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'gemini:gemini-4-neon',
+      '--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', NEWEST_ID.gemini,
       '--limit', '1', ...paidArgs(), '--output', orphanRunOut,
     ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
     expect(existsSync(join(orphanRunOut, 'run-config.json'))).toBe(false);
@@ -417,7 +415,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     mkdirSync(orphanSysOut, { recursive: true });
     writeFileSync(join(orphanSysOut, 'attempts.ndjson'), JSON.stringify({ id: 'q1', attempt: 1, outcome: 'scored' }) + '\n');
     await expect(systems.runArm(systems.parseRunArgs([
-      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
       '--limit', '1', ...paidArgs(), '--output', orphanSysOut,
     ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
     expect(existsSync(join(orphanSysOut, 'run-config.json'))).toBe(false);
@@ -426,7 +424,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     mkdirSync(join(orphanArmOut, 'arms', 'arm-1'), { recursive: true });
     writeFileSync(join(orphanArmOut, 'arms', 'arm-1', 'attempts.ndjson'), JSON.stringify({ id: 'q1', attempt: 1, outcome: 'scored' }) + '\n');
     await expect(systems.runArm(systems.parseRunArgs([
-      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
       '--limit', '1', ...paidArgs(), '--output', orphanArmOut,
     ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
     expect(existsSync(join(orphanArmOut, 'run-config.json'))).toBe(false);
@@ -435,7 +433,7 @@ describe('memory-qa/run-systems.ts resume upstream binding', () => {
     mkdirSync(join(orphanRetOut, 'retrievals'), { recursive: true });
     writeFileSync(join(orphanRetOut, 'retrievals', 'rows.ndjson'), JSON.stringify({ id: 'q1' }) + '\n');
     await expect(systems.runArm(systems.parseRunArgs([
-      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', 'gemini:gemini-4-neon',
+      '--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'openai:gpt-6.2-sol', '--judge', NEWEST_ID.gemini,
       '--limit', '1', ...paidArgs(), '--output', orphanRetOut,
     ]))).rejects.toThrow(/without run-config\.json; refusing to adopt rows/);
     expect(existsSync(join(orphanRetOut, 'run-config.json'))).toBe(false);

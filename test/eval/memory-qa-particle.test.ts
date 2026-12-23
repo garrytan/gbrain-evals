@@ -16,9 +16,6 @@ import { UPSTREAM_DEADLINE_MS } from '../../eval/runner/metering-proxy.ts';
 import { parseRunArgs, readAndJudge, runArm, type MemoryQaRow, type RunArgs } from '../../eval/runner/memory-qa/run.ts';
 import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
 import { sumUsage, type UsageReceipt } from '../../eval/runner/usage-receipt.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('memory-qa lme-s reader and judge', 'memory-qa fixture reader and judge');
 
 const dirs: string[] = [];
 const tmp = () => { const d = mkdtempSync(join(tmpdir(), 'memory-qa-particle-')); dirs.push(d); return d; };
@@ -42,7 +39,7 @@ const PARTICLE_OK = {
   choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'In May 2023.', reasoning_content: 'The user said May.' } }],
   usage: { prompt_tokens: 330, completion_tokens: 86, total_tokens: 416, prompt_tokens_details: { cached_tokens: 256 }, completion_tokens_details: { reasoning_tokens: 49 } },
 };
-const JUDGE_YES = { model: 'gpt-4o-mini', choices: [{ finish_reason: 'stop', message: { content: 'yes' } }], usage: { prompt_tokens: 300, completion_tokens: 1 } };
+const JUDGE_YES = { model: 'gpt-4.1-mini', choices: [{ finish_reason: 'stop', message: { content: 'yes' } }], usage: { prompt_tokens: 300, completion_tokens: 1 } };
 
 type Reply = { status?: number; body: unknown; headers?: Record<string, string> };
 /** Mock fetch: Particle requests get `particle` in order, OpenAI requests get a judge "yes". Records every request. */
@@ -58,7 +55,7 @@ function serve(particle: Reply[]) {
   return { seen, particle: () => seen.filter(s => s.host === 'api.particle.ai'), openai: () => seen.filter(s => s.host === 'api.openai.com') };
 }
 
-const qa = (over: Partial<RunArgs['qa']> = {}): RunArgs['qa'] => ({ mode: 'reader', reader: 'particle:particle-1', judge: 'openai:gpt-4o-mini', runs: 1, sessions: 5, budgetTokens: null, thinkModel: 'anthropic:claude-sonnet-5-5', context: 'sessions', ...over });
+const qa = (over: Partial<RunArgs['qa']> = {}): RunArgs['qa'] => ({ mode: 'reader', reader: 'particle:particle-1', judge: 'openai:gpt-4.1-mini', runs: 1, sessions: 5, budgetTokens: null, thinkModel: 'anthropic:claude-sonnet-5-5', context: 'sessions', ...over });
 const q = { id: 'q1', conversation: 'c1', question: 'When did I move?', category: 'temporal-reasoning', gold: ['s1'], abstention: false, answer: 'May 2023' } as never;
 const SENT = { effort_sent: 'high', effort_effective: 'high', output_limit_field: 'max_completion_tokens', output_limit: 16_000, temperature_sent: null, seed_sent: null };
 const NULL_META = { metadata: null, weight_version: null, service_tier: null, system_fingerprint: null, non_default_tier: null, truncated: null };
@@ -78,8 +75,8 @@ describe('Anthropic and OpenAI calls are unchanged', () => {
         : { choices: [{ message: { content: 'yes' }, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
     }) as typeof fetch;
     const c = new ChatClient(tmp(), () => 0);
-    await c.chat('openai:gpt-4o-2024-08-06', 'READ', { maxTokens: 1024, replicate: 0 });
-    await c.chat('openai:gpt-4o-mini', 'JUDGE', { maxTokens: 10, replicate: 0 });
+    await c.chat('openai:gpt-4.1-mini', 'READ', { maxTokens: 1024, replicate: 0 });
+    await c.chat('openai:gpt-4.1-mini', 'JUDGE', { maxTokens: 10, replicate: 0 });
     await c.chat('openai:gpt-6.1-sol', 'READ', { maxTokens: 1024, replicate: 1 });
     await c.chat('anthropic:claude-sonnet-5-5', 'READ', { maxTokens: 1024, replicate: 0 });
     await c.chat('anthropic:claude-sonnet-4-6', 'JUDGE', { maxTokens: 10, replicate: 0 });
@@ -89,8 +86,8 @@ describe('Anthropic and OpenAI calls are unchanged', () => {
     const out = await c.chat('openai:gpt-4.1-mini', 'JUDGE', { maxTokens: 1024, replicate: 0, temperature: 0, system: 'SYS', attempt: 1 });
     // Captured from main d8a01dfd (qa-v2 and qa.ts send the first five identically).
     expect(sent).toEqual([
-      'https://api.openai.com/v1/chat/completions {"model":"gpt-4o-2024-08-06","messages":[{"role":"user","content":"READ"}],"temperature":0,"max_tokens":1024}',
-      'https://api.openai.com/v1/chat/completions {"model":"gpt-4o-mini","messages":[{"role":"user","content":"JUDGE"}],"temperature":0,"max_tokens":10}',
+      'https://api.openai.com/v1/chat/completions {"model":"gpt-4.1-mini","messages":[{"role":"user","content":"READ"}],"temperature":0,"max_tokens":1024}',
+      'https://api.openai.com/v1/chat/completions {"model":"gpt-4.1-mini","messages":[{"role":"user","content":"JUDGE"}],"temperature":0,"max_tokens":10}',
       'https://api.openai.com/v1/chat/completions {"model":"gpt-6.1-sol","messages":[{"role":"user","content":"READ"}],"max_completion_tokens":2000}',
       'https://api.anthropic.com/v1/messages {"model":"claude-sonnet-5-5","max_tokens":1024,"messages":[{"role":"user","content":"READ"}]}',
       'https://api.anthropic.com/v1/messages {"model":"claude-sonnet-4-6","max_tokens":10,"temperature":0,"messages":[{"role":"user","content":"JUDGE"}]}',
@@ -278,7 +275,7 @@ describe('the particle route in qa-v2', () => {
 
   test('a particle judge in run.ts records what each attempt sent, the answer\'s identity and the usage a failed attempt reported', async () => {
     const yes = { ...PARTICLE_OK, choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'yes' } }] };
-    const args: Omit<Parameters<typeof readAndJudge>[0], 'chat'> = { benchmark: 'lme-s', qa: qa({ reader: 'openai:gpt-4o-mini', judge: 'particle:particle-1' }), q, think: null, prompt: 'P', countTokens: null };
+    const args: Omit<Parameters<typeof readAndJudge>[0], 'chat'> = { benchmark: 'lme-s', qa: qa({ reader: 'openai:gpt-4.1-mini', judge: 'particle:particle-1' }), q, think: null, prompt: 'P', countTokens: null };
     const mock = serve([{ status: 503, body: { error: { message: 'overloaded' } } }, { body: yes }]);
     const row = await readAndJudge({ ...args, chat: new ChatClient(tmp(), () => 0) });
     expect(mock.particle()).toHaveLength(2);
@@ -336,7 +333,7 @@ describe('the particle route in qa-v2', () => {
     expect(() => parseRunArgs(['--benchmark', 'fixture', '--system', 'fake', '--reader', 'particle:particle-1', '--reader-effort', 'none', '--output', out])).toThrow('--reader-effort sets the reading lane\'s reader');
     delete process.env.PARTICLE_API_KEY;
     await expect(cell('--reader', 'particle:particle-1')).rejects.toThrow('PARTICLE_API_KEY is not set');
-    await expect(cell('--reader', 'openai:gpt-4o-mini', '--judge', 'particle:particle-1')).rejects.toThrow('PARTICLE_API_KEY is not set');
+    await expect(cell('--reader', 'openai:gpt-4.1-mini', '--judge', 'particle:particle-1')).rejects.toThrow('PARTICLE_API_KEY is not set');
     expect(existsSync(out)).toBe(false);
     expect(mock.seen).toHaveLength(0);
   });
@@ -369,7 +366,7 @@ describe('the budget stop', () => {
     process.env.GBRAIN_EVALS_QA_CACHE = join(tmp(), 'qa-cache');
     const mock = serve([{ body: PARTICLE_OK }, { status: 402, body: { error: { message: 'insufficient balance' } } }]);
     const out = join(tmp(), 'run');
-    const { receipt, rows } = await runArm(parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4o-mini',
+    const { receipt, rows } = await runArm(parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4.1-mini',
       ...paidArgs('run-stop'), '--output', out]));
     expect(mock.particle()).toHaveLength(2);
     expect(mock.openai()).toHaveLength(1);
@@ -388,7 +385,7 @@ describe('the budget stop', () => {
   test('run.ts: a stop on the last question leaves the run partial, and the rerun that answers it reads complete although the stopped row stays in the file, counting each question once', async () => {
     process.env.GBRAIN_EVALS_QA_CACHE = join(tmp(), 'qa-cache');
     const out = join(tmp(), 'run');
-    const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4o-mini', '--limit', '2', ...paidArgs('last-stop'), '--output', out];
+    const argv = ['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', 'oracle', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4.1-mini', '--limit', '2', ...paidArgs('last-stop'), '--output', out];
     serve([{ body: PARTICLE_OK }, { status: 402, body: { error: { message: 'insufficient balance' } } }]);
     const first = await runArm(parseRunArgs(argv));
     expect([first.rows.length, first.receipt.run_status, (first.receipt.summary as { stopped?: string }).stopped]).toEqual([2, 'partial', 'budget']);
@@ -402,7 +399,7 @@ describe('the budget stop', () => {
   test('run-systems.ts: reader calls leave receipts, and a credit 402 ends the question as budget_not_run and stops the cell', async () => {
     process.env.GBRAIN_EVALS_QA_CACHE = join(tmp(), 'qa-cache');
     const mock = serve([{ body: PARTICLE_OK }, { status: 402, body: { error: { message: 'insufficient balance' } } }]);
-    const { receipt, rows } = await systems.runArm(systems.parseRunArgs(['--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4o-mini',
+    const { receipt, rows } = await systems.runArm(systems.parseRunArgs(['--benchmark', 'fixture', '--system', 'fake', '--qa', 'reader', '--reader', 'particle:particle-1', '--judge', 'openai:gpt-4.1-mini',
       ...paidArgs('systems-stop'), '--output', join(tmp(), 'systems')]));
     expect(mock.particle()).toHaveLength(2);
     expect(mock.openai()).toHaveLength(1);

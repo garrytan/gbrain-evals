@@ -272,7 +272,7 @@ export function cs1Estimate(def: Pick<CellDefinition, 'set' | 'system'> & { conf
 export function cs1PeakReservation(c: Pick<CellDefinition, 'set' | 'system'> & { configuration?: string }): { usd: number; by: string } {
   const L = F6_ASSUMPTIONS.lease, s = ALL_SETS[c.set], plan = planOf(c);
   const one = (model: string, inputBytes: number, maxOut: number, cacheWritePremium = false) =>
-    reservationUsd({ provider: model.split(':')[0], model: model.slice(model.indexOf(':') + 1), kind: 'chat', ...(CHAT_PRICE_OVERRIDES[model] ?? priceOf(model)), inputTokens: inputBytes + 64, maxOutputTokens: maxOut, cacheWritePremium });
+    reservationUsd({ provider: model.split(':')[0], model: model.slice(model.indexOf(':') + 1), kind: 'chat', ...(model === 'particle:particle-1' ? priceOf(model) : CHAT_PRICE_OVERRIDES[model] ?? priceOf(model)), inputTokens: inputBytes + 64, maxOutputTokens: maxOut, cacheWritePremium });
   const largest = c.set === 'CS1' ? CS1_LARGEST_WORLD_TOKENS : s.corpus_tokens / s.conversations;
   const calls: Array<[string, number]> = c.system === 'baseline-file-agent'
     ? [[`file agent: one first turn per reader at once (${CS1_READERS.length})`, CS1_READERS.reduce((n, r) => n + (F6_ASSUMPTIONS.agent_first_turn_usd[r] ?? F6_ASSUMPTIONS.agent_first_turn_usd.default), 0)]]

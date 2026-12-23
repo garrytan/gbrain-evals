@@ -23,7 +23,6 @@ import { cat36RuntimeSourceId } from '../../eval/runner/cat36-production.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION } from '../../eval/runner/receipt.ts';
 import { normalizeNativeProbeError } from '../../eval/runner/situation-recall-native.ts';
 import { ALL_SEEDS, DEFAULT_PAIRS } from '../../eval/runner/cat33-skillopt-transfer.ts';
-import { JUDGE_MODEL } from '../../eval/runner/longmemeval-answers.ts';
 
 const SHA = 'a'.repeat(40), CANDIDATE = 'b'.repeat(40), HASH = 'c'.repeat(64);
 const domains = ['constraints', 'preferences', 'commitments', 'changing-decisions', 'causal-context'];
@@ -196,7 +195,7 @@ describe('full situation recall coverage inventory', () => {
     }));
     expect(validateRegressionManifest(manifest).filter(error => error.startsWith('cat33: '))).toEqual([]);
     const lme = (SITUATION_RECALL_INVENTORY.native_contracts as unknown as Record<string, { registration_prerequisites: string[] }>)['longmemeval-answers'];
-    expect(lme.registration_prerequisites.find(line => line.includes('judge_model='))).toContain(`judge_model=${JUDGE_MODEL},`);
+    expect(lme.registration_prerequisites.find(line => line.includes('judge_model='))).toContain('judge_model=the newest GPT in eval/runner/frontier-models.json');
   });
 
   test('release validation discovers a new category even with a freshly hashed old inventory', () => {

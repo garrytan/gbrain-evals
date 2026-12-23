@@ -1,5 +1,7 @@
 # Preregistration template
 
+This is for published numbers and for tests that decide what ships. A private experiment on saved cases doesn't need it.
+
 Copy this file to `docs/benchmarks/YYYY-MM-DD-<name>-preregistration.md`, fill every section, add a registry entry in a file under `preregistrations.d/` in the same commit (shape under [Registry entry](#registry-entry)), and push before the first paid or gating request. Runners call `attestPreregistration` (`eval/runner/prereg.ts`), which refuses when the file is uncommitted, edited or not on `origin`, and write the attestation into the receipt. CI checks that every listed result file was added after its preregistration, that every new preregistration file has a registry entry, and that every new entry carries the eval-loop practice fields (`eval/runner/prereg-practices.ts`).
 
 A quick look (at most $100 paid, finished within a day, after a keyless dry run) needs only a three-line preregistration file (question, decision, stop rule) and a registry entry that repeats them, and it publishes no number. Anything that publishes a number or ships a cut is a counted run and fills every section here.
@@ -24,7 +26,7 @@ gbrain commit, gbrain-evals commit, dataset or fixture identity with hashes, see
 
 ## Arms
 
-Each arm with exact model ids, reasoning effort, output limits, temperature, prompts (by hash) and settings. Which arm is the comparator.
+Each arm with exact model ids (the newest of each family, from [frontier-models.json](../../eval/runner/frontier-models.json)), reasoning effort, output limits, temperature, prompts (by hash) and settings. Which arm is the comparator.
 
 ## Metric and denominator
 

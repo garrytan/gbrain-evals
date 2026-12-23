@@ -55,6 +55,7 @@ import { CALIBRATED_JUDGE_PRIMARY } from './memory-qa/instruments.ts';
 import { answerId, type AnswerRecord, type JudgmentRecord } from './scoreboard.ts';
 import type { Outcome } from './memory-qa/outcomes.ts';
 import { writeSyntheticReceipt } from '../../test/eval/fixtures/scoreboard/synthetic.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '../..');
 export const SUBCOMMANDS = ['check', 'fixture', 'explain', 'doctor', 'plan', 'smoke', 'run', 'status', 'judge', 'render', 'dispute'] as const;
@@ -587,7 +588,7 @@ export async function fixture(a: Args): Promise<Result> {
     });
     const rows = readFileSync(join(cellDir, 'rows.ndjson'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as Record<string, any>);
     const receipt = JSON.parse(readFileSync(join(cellDir, 'receipt.json'), 'utf8')) as Record<string, any>;
-    const reader = String(receipt.qa?.reader ?? 'openai:gpt-4o-mini'), judge = String(receipt.qa?.judge ?? CALIBRATED_JUDGE_PRIMARY);
+    const reader = String(receipt.qa?.reader ?? NEWEST_ID.opus), judge = String(receipt.qa?.judge ?? CALIBRATED_JUDGE_PRIMARY);
     await stage('answers and judgments (shared records)', async () => {
       const answers: AnswerRecord[] = rows.map(r => ({ answer_id: answerId('fixture-cell', r.id, reader, 0), cell_id: 'fixture-cell', realization_id: 'real-fixture-cell', question_id: r.id, conversation: r.conversation ?? '', system: r.system ?? 'fake',
         arm: r.policy ?? 'vendor-default', reader, replicate: 0, context_sha256: r.qa_context?.prompt_sha256 ?? sha256(String(r.qa_prompt ?? '')), text: String(r.qa_answer ?? ''), usage: { input: r.qa_input_tokens ?? 0, output: r.qa_output_tokens ?? 0, cache_read: 0, cache_write: 0 },

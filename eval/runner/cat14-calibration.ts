@@ -46,7 +46,7 @@
  *                    that echoes expectations back.
  *
  * JUDGING:
- *   live     — a BLIND A/B judge (Haiku, temperature 0). The judge sees the
+ *   live     — a BLIND A/B judge (the newest GPT). The judge sees the
  *              question, the profile's bias tags + pattern statements (needed
  *              to judge relevance), and the two answers under neutral
  *              "Answer A"/"Answer B" labels. It NEVER sees probe notes,
@@ -119,6 +119,7 @@ import { acceptsTemperature, anthropicModelId, judgeClientFor, judgeTransport } 
 import { budgetOptionsFrom, receiptCost, startPaidRun } from './budget-ledger.ts';
 import { attestPreregistration } from './prereg.ts';
 import { seededRandom } from './stats/paired.ts';
+import { NEWEST } from './frontier-models.ts';
 
 // ─── Fixture types ──────────────────────────────────────────────────
 
@@ -238,8 +239,8 @@ function argFlag(name: string): string | undefined {
   const i = process.argv.indexOf(name);
   return i >= 0 ? process.argv[i + 1] : undefined;
 }
-export const DEFAULT_THINK_MODEL = 'claude-opus-5-6';
-export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
+export const DEFAULT_THINK_MODEL = NEWEST.opus;
+export const DEFAULT_JUDGE_MODEL = NEWEST.gpt;
 /** `--model` / `--judge-model` override the env vars, which override the defaults. */
 const THINK_MODEL = anthropicModelId(argFlag('--model') ?? process.env.CAT14_MODEL ?? DEFAULT_THINK_MODEL);
 const JUDGE_MODEL = argFlag('--judge-model') ?? process.env.CAT14_JUDGE_MODEL ?? DEFAULT_JUDGE_MODEL;

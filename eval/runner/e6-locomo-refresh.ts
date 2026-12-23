@@ -5,6 +5,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import {
   BudgetRun,
   chatPrice,
+  PARTICLE_PRICE_BEFORE_2026_12_23,
   closeRun,
   installPaidRequestGuard,
   ledgerPaths,
@@ -773,8 +774,9 @@ export function isSafetyStop(finish: string | null | undefined, error?: string |
   return false;
 }
 
+/** List-price cost of an answer; particle-1's at the price its published rows were bought at. */
 export function priceFromUsage(model: string, u: NormalizedUsage): number {
-  const p = chatPrice(model);
+  const p = model === 'particle:particle-1' ? PARTICLE_PRICE_BEFORE_2026_12_23 : chatPrice(model);
   if (!p) throw new Error(`no chat price registered for ${model}`);
   const totalIn = u.input + u.cache_read + u.cache_write;
   const r = p.long && totalIn > p.long.above_input_tokens ? p.long : p;

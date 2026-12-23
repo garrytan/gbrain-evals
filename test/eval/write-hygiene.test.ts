@@ -1733,7 +1733,7 @@ describe('write-hygiene 2026 frontier eval-loop upgrades and --scale harder prof
               expect(sends).toBe(2);
               expect(res.inputTokens).toBe(run.summary().input_tokens);
               expect(res.outputTokens).toBe(run.summary().output_tokens);
-              expect(res.costUsd).toBeCloseTo(0.000035, 6);
+              expect(res.costUsd).toBeCloseTo(0.000012, 6);
               if (status === 429) {
                 expect(res.costUsd).toBeCloseTo(run.summary().actual_usd, 6);
               } else {

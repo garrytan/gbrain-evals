@@ -82,7 +82,7 @@ import { gbrainSpecFrom, HELD_GBRAIN_DEFAULTS, importGbrain, overlaySummary, pro
 import { EmbeddingCache, makeCachingTransport } from '../longmemeval-cache.ts';
 import { ndcgAtK, recallAllAtK, recallAnyAtK, uniqueInOrder, percentile } from '../metrics.ts';
 import { isoSessionDate, loadCorpus, occurrenceId, sha256, type Corpus, type MemoryQuestion, type Session } from './corpus.ts';
-import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE } from './qa.ts';
+import { DEFAULT_JUDGE as LEGACY_QA_DEFAULT_JUDGE, DEFAULT_READER as LEGACY_QA_DEFAULT_READER } from './qa.ts';
 import { CALIBRATED_JUDGE_SETTINGS, ChatClient, DEFAULT_READER, chatWithReceipts, crossFamilyJudgeProblem, defaultJudgeFor, factsReaderPrompt, hasChatRoute, hasJudgeRoute, isCompatModel, judgeKeyEnvFor, judgeResponse, normalizeChatModel, packSessions, readerPrompt, repeatsTrap, approxTokens, sessionDateKey, tailVerdicts, unresolvedRelativeTime, type SavedFact, type VerdictPath } from './qa-v2.ts';
 import { compatProviderRow, compatRequest, modelsNotRun } from '../providers/openai-compatible.ts';
 import type { UsageReceipt } from '../usage-receipt.ts';
@@ -96,7 +96,7 @@ import { armHash, armsDir, ContextStore, contextKey, expandArms, loadArms, recip
 export const READER_ONLY = 'none';
 
 /** The model gbrain `think` answers with in `--qa think` when `--think-model` is absent: the newest frontier Opus (CLAUDE.md "Choose models"). */
-export const DEFAULT_THINK_MODEL = 'anthropic:claude-opus-5-6';
+export const DEFAULT_THINK_MODEL = NEWEST_ID.opus;
 
 /** A recipe context packed for one question: the prompt and its frozen meta. */
 interface RecipeBuild { prompt: string; meta: Record<string, unknown> }
@@ -115,6 +115,7 @@ import { directUpstreamIdentity, qaCacheRoot, resolveRunnerUpstream, runnerQaCac
 import { noQaDefault } from '../suspended-models.ts';
 import { Sanitizer, SanitizerLeakError } from '../systems/sanitize.ts';
 import { policyKnobs, SystemError, type CapabilityRecord, type Item, type MemorySystem, type RetrievalPolicy, type RetrieveResult, type SessionInput } from '../systems/types.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 
 export interface RunArgs {
   benchmark: string;
@@ -280,7 +281,7 @@ export function parseRunArgs(argv: string[]): RunArgs {
     shard: { index: si, count: sn }, output: resolve(output), argv,
     qa: (() => {
       const mode = (one('--qa') ?? (arms?.readers.length ? 'reader' : 'none')) as 'none' | 'reader' | 'think';
-      const reader = one('--reader') ?? DEFAULT_READER[benchmark] ?? ((one('--qa') ?? 'none') === 'none' || arms?.readers.length ? '' : noQaDefault(benchmark, '--reader'));
+      const reader = one('--reader') ?? (mode === 'none' || arms?.readers.length ? (LEGACY_QA_DEFAULT_READER[benchmark] ?? '') : (DEFAULT_READER[benchmark] ?? noQaDefault(benchmark, '--reader')));
       const thinkModel = one('--think-model') ?? DEFAULT_THINK_MODEL;
       const answerModel = mode === 'think' ? thinkModel : reader;
       const explicitJudge = one('--judge');

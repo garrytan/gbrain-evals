@@ -19,6 +19,8 @@
  * `--pilot <n>` labels n items spread across the census and writes pilot.json (failed votes, calls and spend per voter)
  * (pilot.keyless.json for a keyless run) without reading the judge's verdicts; its votes stay in votes.jsonl and count in
  * the full run.
+ * `--panel active` (the default for a new check: `items` with --receipts, --judge or --draw) seats the newest models, and
+ * `--panel r131` the panel of the 2026-11-30 and 2026-12-05 checks. manifest.json records the panel, and later steps read it.
  * Without --keyless-upstream it spends real keys, so it needs the granted paid window, and neither its budget nor the
  * ledger's program cap may exceed the window's cap. A keyless upstream must be a loopback address, and no key is sent to it.
  */
@@ -29,10 +31,10 @@ import { CAT37_GENERATOR_VERSION, generateCat37World } from '../../generators/ca
 import { ledgerStatus } from '../budget-ledger.ts';
 import { cohenKappa } from '../stats/agreement.ts';
 import { seededRandom } from '../stats/paired.ts';
-import { CANT_TELL, labelWithPanel, majority, panelFor, panelJudgeCheck, panelPrompt, parsePanelReply, R131_PANEL, type PanelForOptions, type PanelItem, type PanelLabel, type PanelMember, type PanelTask, type Vote } from '../stats/panel.ts';
+import { CANT_TELL, labelWithPanel, majority, panelFor, panelJudgeCheck, panelPreset, panelPrompt, parsePanelReply, type PanelForOptions, type PanelItem, type PanelLabel, type PanelMember, type PanelTask, type Vote } from '../stats/panel.ts';
 import { cachedVoter as panelVoter, flag, labelRun, pilotItems } from '../stats/panel-run.ts';
 import { ADOPTION_JUDGE_PROMPT_VERSION, ADOPTION_JUDGE_SYSTEM, promptHash } from './agent.ts';
-import { JUDGE_MODEL, canonicalModel } from './models.ts';
+import { OCTOBER_JUDGE_MODEL as JUDGE_MODEL, canonicalModel } from './models.ts';
 
 const ROOT = resolve(import.meta.dir, '../../..');
 export const PREREGISTRATION = 'docs/benchmarks/2026-11-30-r131-memory-trust-panel-check-preregistration.md';
@@ -168,6 +170,9 @@ interface R138Manifest {
   seed: number;
   draw: number | null;
   modes: string[];
+  /** The base and backup panels the voters came from; a manifest without them used R131_PANEL. */
+  panel?: readonly PanelMember[];
+  backup_panel?: readonly PanelMember[];
   voters: PanelMember[];
   ledger_voters: PanelMember[];
   external_voters: PanelMember[];
@@ -232,7 +237,8 @@ export async function main(argv: string[]) {
       const draw = drawArg ? Number(drawArg) : undefined;
       const seed = seedArg ? Number(seedArg) : SEED;
       const preregistration = preregArg ?? PREREGISTRATION;
-      const panelOptions: PanelForOptions = { minFamilies, ...(excludeFamilies.length ? { excludeFamilies } : {}) };
+      const preset = panelPreset(flag(argv, '--panel') ?? 'active');
+      const panelOptions: PanelForOptions = { ...preset, minFamilies, ...(excludeFamilies.length ? { excludeFamilies } : {}) };
       const voters = panelFor(judge, 'family', panelOptions);
       const ledgerVoters = voters.filter(v => LEDGER_FAMILIES.has(v.family));
       const externalVoters = voters.filter(v => !LEDGER_FAMILIES.has(v.family));
@@ -249,7 +255,7 @@ export async function main(argv: string[]) {
       }
       const manifest: R138Manifest = {
         preregistration, judge, exclude_families: excludeFamilies, min_families: minFamilies, min_per_class: minPerClass,
-        seed, draw: draw ?? null, modes, voters, ledger_voters: ledgerVoters, external_voters: externalVoters,
+        seed, draw: draw ?? null, modes, panel: preset.panel, ...(preset.backupVoters ? { backup_panel: preset.backupVoters } : {}), voters, ledger_voters: ledgerVoters, external_voters: externalVoters,
         sources: built.sources, source_fingerprint: sourceFingerprint,
       };
       writeFileSync(join(out, 'items.jsonl'), jsonl(built.items));
@@ -322,7 +328,7 @@ export async function main(argv: string[]) {
         root: ROOT,
         labels: TASK.labels,
         sourceFingerprint: manifest.source_fingerprint,
-        voters: R131_PANEL,
+        voters: manifest.ledger_voters,
       }, async r => {
         const votesByItem: Record<string, Vote[]> = {};
         await Promise.all(manifest.ledger_voters.map(async (member, vIdx) => {
@@ -387,7 +393,7 @@ export async function main(argv: string[]) {
         return { id: item.id, votes: vs, label: majority(vs, manifest.voters) };
       });
       const verdictMap = new Map(verdicts.map(v => [v.id, v.label]));
-      const panelOptions: PanelForOptions = { minFamilies: manifest.min_families, ...(manifest.exclude_families.length ? { excludeFamilies: manifest.exclude_families } : {}) };
+      const panelOptions: PanelForOptions = { ...(manifest.panel ? { panel: manifest.panel } : {}), ...(manifest.backup_panel ? { backupVoters: manifest.backup_panel } : {}), minFamilies: manifest.min_families, ...(manifest.exclude_families.length ? { excludeFamilies: manifest.exclude_families } : {}) };
       const check = panelJudgeCheck({ judge: manifest.judge, panelOptions, voters: manifest.voters, labels, verdicts: verdictMap, classes: TASK.labels, minPerClass: manifest.min_per_class });
       const answeredBy = new Map(verdicts.map(v => [v.id, v.model]));
       const modeBy = new Map(verdicts.map(v => [v.id, v.mode]));

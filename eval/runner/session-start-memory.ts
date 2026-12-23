@@ -80,7 +80,7 @@ import {
   PANEL_DISCLOSURE,
   PANEL_KAPPA_MIN,
   PANEL_MAX_DROP_SHARE,
-  R131_PANEL,
+  panelPreset,
   familyOf,
   labelWithPanel,
   panelFor,
@@ -3099,12 +3099,12 @@ export function assertCountedGbrainBuild(product: {
 }
 
 /**
- * Every family a panel for this judge and subject could seat from voters whose provider key is set: the R131 panel and
+ * Every family a panel for this judge and subject could seat from voters whose provider key is set: the chosen panel and
  * the OpenRouter backups, less the judge's family and the subject's excluded families.
  */
-export function seatablePanelFamilies(judge: string, subject: string, env: Record<string, string | undefined> = process.env): string[] {
+export function seatablePanelFamilies(judge: string, subject: string, env: Record<string, string | undefined> = process.env, panel = 'r131'): string[] {
   const excluded = new Set([familyOf(judge), ...(judgeCheckPanelOptions(subject).excludeFamilies ?? [])]);
-  const pool = [...R131_PANEL, ...OPENROUTER_BACKUP_PANEL].filter(m => !excluded.has(m.family));
+  const pool = [...panelPreset(panel).panel!, ...OPENROUTER_BACKUP_PANEL].filter(m => !excluded.has(m.family));
   return [...new Set(pool.filter(m => missingProviderKeys([m.model], env).length === 0).map(m => m.family))].sort();
 }
 
@@ -3272,8 +3272,9 @@ export const JUDGE_CHECK_TASK: PanelTask = Object.freeze({
 });
 
 /** The panel for one subject's judge: the R131 panel less the judge's family, Google kept off Neon rows, and backups seated to reach 3 families. */
-export function judgeCheckPanelOptions(subject: string): PanelForOptions {
+export function judgeCheckPanelOptions(subject: string, panel = 'r131'): PanelForOptions {
   return {
+    panel: panelPreset(panel).panel,
     minFamilies: 3,
     backupVoters: OPENROUTER_BACKUP_PANEL,
     excludeFamilies: familyOf(subject) === 'google' ? ['google'] : [],
@@ -3449,11 +3450,13 @@ export async function runJudgeCheck(input: {
   reportSha256: string;
   dataset: SessionStartMemoryDataset;
   voter: Voter;
+  /** `active` (the newest models) or `r131` (the December panel). */
+  panel?: string;
 }): Promise<JudgeCheckReport> {
   const checks: JudgeCheckReport['checks'] = [];
   for (const subject of input.report.subjects) {
     const sample = sampleJudgeCheckItems(input.report, input.dataset, subject);
-    const panelOptions = judgeCheckPanelOptions(subject);
+    const panelOptions = judgeCheckPanelOptions(subject, input.panel);
     const { voters, labels } = await labelWithPanel({
       judge: sample.judge_model,
       task: JUDGE_CHECK_TASK,
@@ -3946,6 +3949,8 @@ export interface SessionStartCliOptions {
   phase: ConfirmationPhase | null;
   fromDir: string | null;
   panelUnseated: string | null;
+  /** judge-check only: `active` or `r131`. */
+  panel: string;
   help: boolean;
 }
 
@@ -3983,7 +3988,8 @@ Counted confirmation (preregistered in ${CONFIRMATION_PREREGISTRATION}) addition
   --mode judge-check --counted --from <final confirmation dir>
                                         blind model-panel check of each judge on the counted outputs
   --panel-unseated <reason>             judge-check only: record that the panel can't be seated (a panel family has no key),
-                                        which moves the call to keyless note delivery; refused when every panel key is set`;
+                                        which moves the call to keyless note delivery; refused when every panel key is set
+  --panel active|r131                   judge-check only: the newest models (default) or the December panel`;
 
 export function parseSessionStartCli(argv: readonly string[]): SessionStartCliOptions {
   const help = argv.includes('--help') || argv.includes('-h');
@@ -4031,6 +4037,10 @@ export function parseSessionStartCli(argv: readonly string[]): SessionStartCliOp
     throw new Error('--panel-unseated needs a reason');
   }
   if (rawUnseated !== undefined && mode !== 'judge-check') throw new Error('--panel-unseated is only allowed with --mode judge-check');
+  const rawPanel = readFlag(argv, '--panel');
+  if (rawPanel !== undefined && mode !== 'judge-check') throw new Error('--panel is only allowed with --mode judge-check');
+  const panel = rawPanel ?? 'active';
+  panelPreset(panel);
 
   const datasetPath = resolve(readFlag(argv, '--dataset') ?? DEFAULT_DATASET_PATH);
   const defaultOut =
@@ -4074,6 +4084,7 @@ export function parseSessionStartCli(argv: readonly string[]): SessionStartCliOp
     phase,
     fromDir: rawFrom === undefined ? null : resolve(rawFrom),
     panelUnseated: rawUnseated?.trim() || null,
+    panel,
     help,
   };
 }
@@ -4570,7 +4581,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       source = { report, sha256: sha256Text(raw) };
       panelModels = [
         ...new Set(
-          report.subjects.flatMap(s => panelFor(report.judges_by_subject[s]!, 'family', judgeCheckPanelOptions(s)).map(m => m.model)),
+          report.subjects.flatMap(s => panelFor(report.judges_by_subject[s]!, 'family', judgeCheckPanelOptions(s, opts.panel)).map(m => m.model)),
         ),
       ];
     }
@@ -4586,7 +4597,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
       if (opts.panelUnseated !== null) {
         const seatable = source!.report.subjects.map(s => ({
           subject: s,
-          families: seatablePanelFamilies(source!.report.judges_by_subject[s]!, s),
+          families: seatablePanelFamilies(source!.report.judges_by_subject[s]!, s, process.env, opts.panel),
         }));
         if (missing.length === 0 || seatable.every(x => x.families.length >= 3)) {
           throw new PaidArmRefusal(
@@ -4672,7 +4683,7 @@ export async function runCli(argv: readonly string[]): Promise<number> {
         return res.text;
       });
       writeJudgeCheckRecord(opts.fromDir!, { source_report_sha256: source!.sha256, status: 'started', output_dir: opts.outputDir, at: new Date().toISOString() });
-      const jc = await runJudgeCheck({ report: source!.report, reportSha256: source!.sha256, dataset, voter: panel.voter });
+      const jc = await runJudgeCheck({ report: source!.report, reportSha256: source!.sha256, dataset, voter: panel.voter, panel: opts.panel });
       const stopErr = panel.stopError();
       if (stopErr) throw stopErr;
       writeJudgeCheckRecord(opts.fromDir!, { source_report_sha256: source!.sha256, status: jc.status, output_dir: opts.outputDir, at: new Date().toISOString() });

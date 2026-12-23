@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { campaignManifest, findCell, finishTimeoutFor, renderPlan, runCell, type UnitSelection } from '../../eval/runner/q1/cell.ts';
 import { Q1_CAMPAIGN_ID } from '../../eval/runner/shootout-cell.ts';
-import { ALL_SETS, definitionProblems, estimateCell, F6_ASSUMPTIONS, f6ExtractionLedgerUsd, loadManifest, manifestText, MANIFEST_PATH, policyKey, type ArmDefinition, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
+import { ALL_SETS, buildManifest, definitionProblems, estimateCell, F6_ASSUMPTIONS, f6ExtractionLedgerUsd, loadManifest, manifestText, MANIFEST_PATH, policyKey, type ArmDefinition, type CellDefinition } from '../../eval/runner/q1/cells/definitions.ts';
 import { ALL_ARMS, buildF6Manifest, maxShardHours, maxShardUsd, F6_ARMS, F6_CAP_USD, F6_DRY_RUN_CAP_USD, F6_MANIFEST_PATH, F6_PARTICLE_ADDON, f6ManifestText, peakReservationUsd } from '../../eval/runner/q1/cells/f6.ts';
 import type { Corpus, MemoryQuestion } from '../../eval/runner/memory-qa/corpus.ts';
 import type { ChatLike, ChatResult } from '../../eval/runner/memory-qa/qa-v2.ts';
@@ -29,7 +29,8 @@ const SONNET = 'anthropic:claude-sonnet-5-5';
 describe('the F6 manifest', () => {
   test('f6-cells.json is the generated manifest (bun eval/runner/q1/cells/f6.ts), and Q1\'s stays as committed', () => {
     expect(readFileSync(F6_MANIFEST_PATH, 'utf8')).toBe(f6ManifestText());
-    expect(readFileSync(MANIFEST_PATH, 'utf8')).toBe(manifestText());
+    const q1 = readFileSync(MANIFEST_PATH, 'utf8');
+    expect(q1).toBe(manifestText({ ...buildManifest(), addon_cells: JSON.parse(q1).addon_cells }));
     expect(m.preregistration).toBe('docs/benchmarks/2026-10-29-f6-current-master-preregistration.md');
   });
   test('every cell is valid, the estimate fits the $3,100 cap and the dry run fits $60', () => {

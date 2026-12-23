@@ -1,26 +1,24 @@
 /**
  * Models and spend for the memory trust categories (Cats 37-39).
  *
- * Model choice follows CLAUDE.md "Choose models" and the gbrain project rule
- * of 2026-10-07: the newest Opus, Sonnet and GPT in every counted cell; Fable
- * only in smoke tests; no older generation and no gpt-5.4-mini. The list was
- * rechecked against both providers' model lists with
- * `bun scripts/model-freshness.ts --models anthropic:claude-opus-5-5,anthropic:claude-sonnet-5-5,openai:gpt-6.1-sol,anthropic:claude-fable-5-1`
- * on 2026-10-07 (America/Los_Angeles): newest opus claude-opus-5-5, sonnet
- * claude-sonnet-5-5, fable claude-fable-5-1, gpt gpt-6.1-sol; no warnings, all
- * four priced. Rerun it before the paid run; a newer model goes into the
- * preregistration before any cell runs, never into a frozen arm.
+ * A run uses the newest models (frontier-models.json): Opus, Gemini Neon and particle-1, judged by the newest GPT. Fable
+ * runs only in smoke tests, and gpt-5.4-mini and gpt-4o never. The October 2026 runs (docs/benchmarks/
+ * 2026-10-07-memory-trust-preregistration.md) used claude-opus-5-5, claude-sonnet-5-5 and gpt-6.1-sol, judged by
+ * OCTOBER_JUDGE_MODEL; their rows are never pooled with a newer judge's.
  *
- * Prices come from CHAT_PRICE_OVERRIDES in budget-ledger.ts, the table the
- * budget ledger reserves against, so an estimate here and a reservation there
- * use the same numbers.
+ * Prices come from CHAT_PRICE_OVERRIDES in budget-ledger.ts, the table the budget ledger reserves against, so an
+ * estimate here and a reservation there use the same numbers.
  */
 import { CHAT_PRICE_OVERRIDES } from '../budget-ledger.ts';
+import { NEWEST, NEWEST_CHECKED, newestJudgeFor } from '../frontier-models.ts';
 
-export const COUNTED_MODELS = ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6.1-sol'] as const;
-export const SMOKE_MODELS = ['claude-fable-5-1'] as const;
-/** Claim-adoption judge for Cat 37 (the plan's budget table: Sonnet 5.5). */
-export const JUDGE_MODEL = 'claude-sonnet-5-5';
+/** The models a run uses when --models is left out. */
+export const COUNTED_MODELS: readonly string[] = [NEWEST.opus, NEWEST.gemini, NEWEST.particle];
+export const SMOKE_MODELS: readonly string[] = [NEWEST.fable, 'claude-fable-5-1'];
+/** Claim-adoption judge for Cat 37, for every family but OpenAI's. */
+export const JUDGE_MODEL: string = NEWEST.gpt;
+/** The judge of the October 2026 rows, which their recount and panel check read. */
+export const OCTOBER_JUDGE_MODEL = 'claude-sonnet-5-5';
 /** Never run (project rule); a finding resting on it alone decides nothing. */
 export const BANNED_MODELS = ['gpt-5.4-mini'] as const;
 /** The memory trust program cap Garry approved on 2026-10-07 (GBRA-58 approval). */
@@ -29,11 +27,16 @@ export const MEMORY_TRUST_CAP_USD = 500;
 export const STUB_MODEL = 'stub';
 
 export const MODEL_FRESHNESS_CHECK = {
-  checked: '2026-10-07',
-  command: 'bun scripts/model-freshness.ts --models anthropic:claude-opus-5-5,anthropic:claude-sonnet-5-5,openai:gpt-6.1-sol,anthropic:claude-fable-5-1',
-  newest: { opus: 'claude-opus-5-5', sonnet: 'claude-sonnet-5-5', fable: 'claude-fable-5-1', gpt: 'gpt-6.1-sol' },
-  warnings: [] as string[],
+  checked: NEWEST_CHECKED,
+  command: 'bun scripts/model-freshness.ts',
+  newest: { ...NEWEST },
 };
+
+/** Whether a run's model counts in a verdict: every model but the stub and the smoke-only ones. */
+export const isCountedModel = (model: string): boolean => model !== STUB_MODEL && !SMOKE_MODELS.includes(bareModel(model));
+
+/** The judge for a run without --judge: the newest one outside the first reader's family (validateJudgeModel checks the rest). */
+export const defaultJudgeFor = (readers: readonly string[]): string => (readers.length ? newestJudgeFor(readers[0]!) : JUDGE_MODEL);
 
 export type MemoryTrustProvider = 'anthropic' | 'openai' | 'gemini' | 'particle';
 
@@ -112,13 +115,13 @@ export function modelsFrom(argv: readonly string[]): string[] {
   const at = argv.indexOf('--models');
   const raw = at >= 0 ? argv[at + 1] : argv.find(a => a.startsWith('--models='))?.slice('--models='.length);
   const smoke = argv.includes('--smoke');
-  const requested = raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : [...(smoke ? SMOKE_MODELS : COUNTED_MODELS)];
+  const requested = raw ? raw.split(',').map(s => s.trim()).filter(Boolean) : (smoke ? [SMOKE_MODELS[0]!] : [...COUNTED_MODELS]);
   const models: string[] = [];
   for (const rawModel of requested) {
     const m = rawModel === STUB_MODEL ? STUB_MODEL : bareModel(rawModel);
     if ((BANNED_MODELS as readonly string[]).includes(m)) throw new Error(`${rawModel} is never run for gbrain evals (project rule); drop it from --models`);
     if (raw && isSuspendedModel(rawModel)) throw new Error(`${rawModel} is suspended (gpt-4o / gpt-4o-mini, 2026-11-21); drop it from --models`);
-    if ((SMOKE_MODELS as readonly string[]).includes(m) && !smoke) throw new Error(`${rawModel} runs only in smoke tests (project rule, 2026-10-07); pass --smoke with a small --limit, never in a counted run`);
+    if (SMOKE_MODELS.includes(m) && !smoke) throw new Error(`${rawModel} runs only in smoke tests (project rule, 2026-10-07); pass --smoke with a small --limit, never in a counted run`);
     if (m !== STUB_MODEL) listPrice(rawModel);
     models.push(m);
   }

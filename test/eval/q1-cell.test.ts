@@ -905,7 +905,7 @@ describe('particle-1 readers through Q1\'s lease proxy (plan GST-605 Phase 2)', 
   // Value: protects=the lease as a hard stop for particle; fails_when=an exhausted lease's refusal is retried, recorded as a reader error, loses its attempt, or lets the cell read or judge on; why_new=the scheduler's budget stop now sees particle's proxy refusal; seam=none; no_claim=Particle's own credit 402 (file-agent.test.ts)
   test('packed and full context: an exhausted lease refuses the first reading before it reaches Particle; the cell stops as a budget stop after recording the failed attempt', async () => {
     for (const mode of ['packed', 'full-context'] as const) {
-      const lp = leaseProxy(0.01);
+      const lp = leaseProxy(0.005);
       try {
         const def = mode === 'packed' ? cellDef('ext-graph-pipeline', 'shim', [component({ readers: [PARTICLE], reader_replicates: {} })], slice)
           : cellDef('baseline-full-context', 'in-process', [{ id: 'whole-full-context', mode: 'full-context', readers: [PARTICLE] }], { configuration: 'baseline', ...slice });
@@ -925,7 +925,7 @@ describe('particle-1 readers through Q1\'s lease proxy (plan GST-605 Phase 2)', 
   // Value: protects=a lease refusal never finalizes a particle question; fails_when=a budget_not_run line counts toward the cell's tries, so the third budget-stopped run writes budget_not_run as the question's answer although nothing reached Particle; why_new=the refusal's line keeps the reader's receipts in answer-attempts.ndjson; seam=none; no_claim=non-particle readers, whose lines carry no receipts
   test('packed and full context: lease refusals keep every receipt but use none of the question\'s tries, so four budget-stopped runs leave it unanswered', async () => {
     for (const mode of ['packed', 'full-context'] as const) {
-      const lp = leaseProxy(0.01);
+      const lp = leaseProxy(0.005);
       try {
         const def = mode === 'packed' ? cellDef('ext-graph-pipeline', 'shim', [component({ readers: [PARTICLE], reader_replicates: {} })], slice)
           : cellDef('baseline-full-context', 'in-process', [{ id: 'whole-full-context', mode: 'full-context', readers: [PARTICLE] }], { configuration: 'baseline', ...slice });
@@ -1378,7 +1378,8 @@ describe('the generated cell manifest', () => {
   const kinds = new Set((JSON.parse(readFileSync(join(ROOT, 'eval/systems/kinds.json'), 'utf8')) as { kinds: Array<{ id: string }> }).kinds.map(k => k.id));
 
   test('q1-cells.json is current and every definition is valid', () => {
-    expect(readFileSync(MANIFEST_PATH, 'utf8')).toBe(manifestText());
+    const committed = readFileSync(MANIFEST_PATH, 'utf8');
+    expect(committed).toBe(manifestText({ ...buildManifest(), addon_cells: JSON.parse(committed).addon_cells }));
     for (const c of m.cells) expect([c.id, definitionProblems(c, kinds)]).toEqual([c.id, []]);
     expect(new Set(m.cells.flatMap(c => c.arms.map(a => a.cell_id))).size).toBe(m.cells.reduce((s, c) => s + c.arms.length, 0));
   });

@@ -5,6 +5,7 @@
  * --fake end to end on a two-item slice with every key blanked and a dead upstream (that last test needs a gbrain clone in
  * NIGHTLY_GBRAIN_CLONE; it builds an overlay and a worktree there).
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -54,16 +55,16 @@ describe('tiers and the ancestor check', () => {
   test('matrix: every suite, both frontier readers, k = 3 on agent suites and 1 on QA; smoke: every item once; nightly tier defaults to gemini-4-neon', () => {
     const m = plan('--tier', 'matrix');
     expect(m.length).toBe(devset.suites.length);
-    expect(m.find(r => r.suite.id === 'cat40-hard-m')).toMatchObject({ readers: ['claude-opus-5-6', 'gemini-4-neon'], k: 3, items: devset.suites.find(s => s.id === 'cat40-hard-m')!.items });
-    expect(m.find(r => r.suite.id === 'lme-s-hard')).toMatchObject({ readers: ['claude-opus-5-6', 'gemini-4-neon'], k: 1 });
+    expect(m.find(r => r.suite.id === 'cat40-hard-m')).toMatchObject({ readers: [NEWEST.opus, NEWEST.gemini], k: 3, items: devset.suites.find(s => s.id === 'cat40-hard-m')!.items });
+    expect(m.find(r => r.suite.id === 'lme-s-hard')).toMatchObject({ readers: [NEWEST.opus, NEWEST.gemini], k: 1 });
     expect(plan('--tier', 'smoke').every(r => r.k === 1)).toBe(true);
-    expect(plan('--tier', 'smoke', '--suites', 'cat40-hard-m')[0]?.readers).toEqual(['claude-opus-5-6', 'gemini-4-neon']);
-    expect(TIERS.nightly.readers).toEqual(['gemini-4-neon']);
-    expect(runsReader({ kind: 'agent' }, 'gemini-4-neon')).toBe(true);
+    expect(plan('--tier', 'smoke', '--suites', 'cat40-hard-m')[0]?.readers).toEqual([NEWEST.opus, NEWEST.gemini]);
+    expect(TIERS.nightly.readers).toEqual([NEWEST.gemini]);
+    expect(runsReader({ kind: 'agent' }, NEWEST.gemini)).toBe(true);
     expect(runsReader({ kind: 'agent' }, 'particle-1')).toBe(false);
     const saved = { fake: false, suites: [{ id: 'cat40-hard-m', digest: m.find(r => r.suite.id === 'cat40-hard-m')!.digest, k: 3, readers: ['claude-opus-5-5', 'gpt-6.2-sol'], status: 'pending' as const }] };
     expect(resumePlan(m, saved).find(r => r.suite.id === 'cat40-hard-m')?.readers).toEqual(['claude-opus-5-5', 'gpt-6.2-sol']);
-    expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'claude-opus-5-5': 'gpt-6.3-astra', 'gemini-4-neon': 'gpt-6.3-astra' });
+    expect(suiteJudges({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', NEWEST.gemini])).toEqual({ 'claude-opus-5-5': NEWEST.gpt, [NEWEST.gemini]: NEWEST.gpt });
   });
 
   test('nightly resume and reports refuse old rows after the suite changes', () => {
@@ -140,16 +141,16 @@ describe('adapter commands', () => {
   test('readers and judges: GPT-6 Astra judges Claude and particle-1 rows, so the two share a judge, and Claude Opus 5.5 judges GPT rows', () => {
     expect(qualifiedModel('claude-opus-5-5')).toBe('anthropic:claude-opus-5-5');
     expect(qualifiedModel('gpt-6.1-sol')).toBe('openai:gpt-6.1-sol');
-    expect(judgeFor('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
-    expect(judgeFor('particle-1')).toBe('openai:gpt-6.3-astra');
-    expect(judgeFor('particle:particle-1')).toBe('openai:gpt-6.3-astra');
-    expect(judgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-6');
-    expect(qualifiedModel('gemini-4-neon')).toBe('gemini:gemini-4-neon');
-    expect(judgeFor('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
-    expect(judgeFor('gemini:gemini-4-neon')).toBe('openai:gpt-6.3-astra');
-    expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-6');
-    expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.3-astra');
+    expect(judgeFor('claude-opus-5-5')).toBe(NEWEST_ID.gpt);
+    expect(judgeFor('particle-1')).toBe(NEWEST_ID.gpt);
+    expect(judgeFor('particle:particle-1')).toBe(NEWEST_ID.gpt);
+    expect(judgeFor('gpt-6.2-sol')).toBe(NEWEST_ID.opus);
+    expect(qualifiedModel(NEWEST.gemini)).toBe(NEWEST_ID.gemini);
+    expect(judgeFor(NEWEST.gemini)).toBe(NEWEST_ID.gpt);
+    expect(judgeFor(NEWEST_ID.gemini)).toBe(NEWEST_ID.gpt);
+    expect(cat40JudgeFor('claude-opus-5-5')).toBe(NEWEST.gpt);
+    expect(cat40JudgeFor('gpt-6.2-sol')).toBe(NEWEST.opus);
+    expect(cat40JudgeFor(NEWEST.gemini)).toBe(NEWEST.gpt);
   });
 
   test('Cat 40: the gbrain-hard arm on world M with the dev set\'s tasks; scripted on keyword-only slots on a fake night; the paid night joins the ledger run', () => {
@@ -157,7 +158,7 @@ describe('adapter commands', () => {
     const dirs = { root: '/r', slots: '/s', cells: '/c' };
     const paid = cat40Commands(run, ctx(), '/cache/world/world.json', dirs);
     expect(paid.cells.join(' ')).toContain('--arms gbrain --gbrain-label gbrain-hard --tasks H1-02,H1-03 --repeat 3');
-    expect(paid.cells.join(' ')).toContain('--models claude-opus-5-5,gpt-6.1-sol --judge gpt-6.1-sol --budget-run-id nightly:2026-11-09:master-x --budget-ledger /ledger.sqlite');
+    expect(paid.cells.join(' ')).toContain(`--models claude-opus-5-5,gpt-6.1-sol --judge ${NEWEST.gpt} --budget-run-id nightly:2026-11-09:master-x --budget-ledger /ledger.sqlite`);
     expect(paid.world[1]!.join(' ')).toContain('--mode hard --seed 20261021 --knobs ' + join(ROOT, 'docs/benchmarks/cat40-hard/knobs.frozen.json') + ' --scale large');
     expect(paid.slots).toHaveLength(5);
     expect([paid.cells, ...paid.slots].every(cmd => cmd.includes('--dev-set'))).toBe(true);
@@ -182,26 +183,26 @@ describe('adapter commands', () => {
   });
 
   test('Cat 40 on a paid night: one cells run per reader in its own directory, each judged by another family; a fake night runs one scripted command', () => {
-    const run = suiteRun('cat40-hard-m', ['H1-02'], { k: 3, readers: ['claude-opus-5-5', 'gemini-4-neon'] });
+    const run = suiteRun('cat40-hard-m', ['H1-02'], { k: 3, readers: ['claude-opus-5-5', NEWEST.gemini] });
     const dirs = { root: '/r', slots: '/s', cells: '/c' };
     const groups = cat40CellGroups(run, ctx(), '/w', dirs);
-    expect(groups.map(g => g.cells)).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
-    expect(groups[0]!.cmd.join(' ')).toContain('--models claude-opus-5-5 --judge gpt-6.3-astra');
+    expect(groups.map(g => g.cells)).toEqual(['/c/claude-opus-5-5', `/c/${NEWEST.gemini}`]);
+    expect(groups[0]!.cmd.join(' ')).toContain(`--models claude-opus-5-5 --judge ${NEWEST.gpt}`);
     expect(groups[0]!.cmd).not.toContain('--compact-context');
-    expect(groups[1]!.cmd.join(' ')).toContain('--models gemini-4-neon --judge gpt-6.3-astra');
+    expect(groups[1]!.cmd.join(' ')).toContain(`--models ${NEWEST.gemini} --judge ${NEWEST.gpt}`);
     expect(groups[1]!.cmd).toContain('--compact-context');
     expect(() => checkRunnerFlags(groups[1]!.cmd.slice(groups[1]!.cmd.indexOf('--dev-set')))).not.toThrow();
     expect(() => checkRunnerFlags(groups[0]!.cmd.slice(groups[0]!.cmd.indexOf('--dev-set')))).not.toThrow();
-    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768;compact_context=1' });
-    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['gemini:gemini-4-neon'])).toEqual({ 'gemini:gemini-4-neon': 'output_floor=32768;compact_context=1' });
-    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5', 'gemini-4-neon'])).toEqual({ 'gemini-4-neon': 'output_floor=32768' });
-    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['gemini:gemini-4-neon'])).toEqual({ 'gemini:gemini-4-neon': 'output_floor=32768' });
+    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, ['claude-opus-5-5', NEWEST.gemini])).toEqual({ [NEWEST.gemini]: 'output_floor=32768;compact_context=1' });
+    expect(suiteReaderSettings({ id: 'cat40-hard-m', kind: 'agent' }, [NEWEST_ID.gemini])).toEqual({ [NEWEST_ID.gemini]: 'output_floor=32768;compact_context=1' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5', NEWEST.gemini])).toEqual({ [NEWEST.gemini]: 'output_floor=32768' });
+    expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, [NEWEST_ID.gemini])).toEqual({ [NEWEST_ID.gemini]: 'output_floor=32768' });
     expect(suiteReaderSettings({ id: 'lme-s-hard', kind: 'qa' }, ['claude-opus-5-5'])).toBeUndefined();
-    const qualGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gemini:gemini-4-neon'] }), ctx(), '/w', dirs);
+    const qualGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: [NEWEST_ID.gemini] }), ctx(), '/w', dirs);
     expect(qualGroups[0]!.cmd).toContain('--compact-context');
-    expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', '/c/gemini-4-neon']);
+    expect(groups.map(g => g.cmd.at(g.cmd.indexOf('--out') + 1))).toEqual(['/c/claude-opus-5-5', `/c/${NEWEST.gemini}`]);
     const solGroups = cat40CellGroups(suiteRun('cat40-hard-m', ['H1-02'], { k: 1, readers: ['gpt-6.2-sol'] }), ctx(), '/w', dirs);
-    expect(solGroups[0]!.cmd.join(' ')).toContain('--models gpt-6.2-sol --judge claude-opus-5-6');
+    expect(solGroups[0]!.cmd.join(' ')).toContain(`--models gpt-6.2-sol --judge ${NEWEST.opus}`);
     const fake = cat40CellGroups(run, ctx({ fake: true, paid: null }), '/w', dirs);
     expect(fake).toHaveLength(1);
     expect(fake[0]!.cells).toBe('/c');
@@ -220,7 +221,7 @@ describe('adapter commands', () => {
   test('QA: gbrain\'s own defaults, real embeddings, one reader and its cross-family judge, the --ids filter; the fake night uses the fake system', () => {
     const run = suiteRun('beam-1m-hard');
     const cmd = qaCommand(run, ctx(), 'gpt-6.1-sol', '/ids.txt', '/out').join(' ');
-    expect(cmd).toContain('--benchmark beam-1m --split dev --gbrain /g@' + 'c'.repeat(40) + ' --gbrain-defaults --embed real --qa reader --reader openai:gpt-6.1-sol --judge anthropic:claude-opus-5-6 --ids /ids.txt --paid --budget-run-id');
+    expect(cmd).toContain('--benchmark beam-1m --split dev --gbrain /g@' + 'c'.repeat(40) + ` --gbrain-defaults --embed real --qa reader --reader openai:gpt-6.1-sol --judge anthropic:${NEWEST.opus} --ids /ids.txt --paid --budget-run-id`);
     expect(qaCommand(run, ctx({ fake: true, paid: null }), 'fake', '/ids.txt', '/out').slice(3)).toEqual(['--benchmark', 'beam-1m', '--system', 'fake', '--ids', '/ids.txt', '--output', '/out']);
   });
 

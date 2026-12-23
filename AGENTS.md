@@ -4,25 +4,14 @@ Read [CLAUDE.md](CLAUDE.md) before any task. It is the operating guide for every
 Cursor, Capy, Claude Code and others. It covers the repository map, evidence rules, running and publishing work, model
 selection and how to match a change to a useful test.
 
-Model selection, in short (full rules in [CLAUDE.md, "Choose models"](CLAUDE.md#choose-models)): gbrain and gstack are
-built for frontier models, so every new model-comparison run tests them on the newest frontier Opus and Gemini Neon
-(today `claude-opus-5-6` and `gemini-4-neon`, replacing `claude-opus-5-5` as active frontier Opus and `gpt-6.2-sol`
-for new/upcoming evals), plus `particle-1` as the primary low-cost model. The primary models are `claude-opus-5-6` and
-`particle-1`, and a run's first table shows both with cost per correct answer. Sonnet and Haiku are no longer required,
-and they are never models under test (agents, readers, optimization targets) or stand-ins for a frontier model, unless
-a run asks a question about that tier and says so. Judges are separate: a protocol's judge stays, and a cheaper judge is
-fine where the protocol allows one, as long as no model judges its own family's rows (so no Google model judges
-`gemini-4-neon`'s counted rows — use a non-Google judge such as `openai:gpt-6.3-astra` or `anthropic:claude-opus-5-6`,
-and blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks).
-`claude-opus-5-5` and `gpt-6.2-sol` stay priced and routable for explicit control comparisons, OpenAI/Codex harness
-tests, frozen or in-flight preregistrations, and published historical rows, which keep their original models.
-particle-1 never judges a counted cell, and it reads for development loops that it has passed an agreement test
-for. Fable runs only in smoke tests, never in counted cells. A run drops older generations unless one is the single link
-to the previous eval's results (`gpt-4.1-mini` only as that bridge to earlier BEAM runs), and it never runs
-gpt-5.4-mini. gpt-4o and gpt-4o-mini are suspended (Garry, 2026-11-21): a campaign registered on or after that date
-uses neither in any role we choose, judges included, its registry entry lists every model with its role, and CI and
-the launch check refuse a suspended one in that list. A compared system's shipped default is tested as shipped (role
-`system-internal`), and earlier campaigns and published rows keep their models.
+Model selection, in short (full rules in [CLAUDE.md, "Choose models"](CLAUDE.md#choose-models)): every new run uses the
+newest frontier models in every role, always: models under test, judges, labellers and panel seats.
+[frontier-models.json](eval/runner/frontier-models.json) names them, today `claude-opus-5-6`, `gemini-4-neon` and
+`particle-1` under test, and `gpt-6.3-astra` as judge (`claude-opus-5-6` for OpenAI's own rows). No model judges its own
+family, and particle-1 never judges a counted cell. A new judge or reader starts a new series, never mixed with old
+numbers. Never use gpt-4o, gpt-4o-mini, gpt-5.4-mini or gpt-6.2-sol in a new run; Fable only in small smoke tests;
+Sonnet and Haiku are under test only when the run asks about that tier. Finished and running studies, published rows,
+product and competitor defaults tested as shipped, and pinned outside harnesses keep their models.
 
 gbrain build, in short (full rules in [CLAUDE.md, "Choose the gbrain build"](CLAUDE.md#choose-the-gbrain-build)): every new run
 measures gbrain's newest release tag on master at launch (`bun eval/runner/gbrain-pin.ts bump` moves the pin), an
@@ -35,6 +24,11 @@ claim instead of appending an update beside it, and add the changelog entry in t
 README's current state is three parts: what gbrain does, current results, and how gbrain compares with other systems.
 
 ## Changelog
+
+### 2026-12-23: Every new run uses the newest models in every role
+
+The model summary now points to one list, `eval/runner/frontier-models.json`, and covers judges and panels as well as
+the models under test (Garry Tan, 2026-12-23). A protocol's judge no longer stays in a new run.
 
 ### 2026-12-22: Wire anthropic:claude-opus-5-6 as the active frontier Opus model
 

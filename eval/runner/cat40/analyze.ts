@@ -43,7 +43,7 @@
  */
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import type { CellRecord } from '../cat40-model-ladder.ts';
-import { CHAT_PRICE_OVERRIDES, ledgerStatus } from '../budget-ledger.ts';
+import { CHAT_PRICE_OVERRIDES, ledgerStatus, PARTICLE_PRICE_BEFORE_2026_12_23 } from '../budget-ledger.ts';
 import { provider } from './loop.ts';
 import { canonicalCells, gridProblems, isV2, readRecords, type CellRecordV2, type CellView } from './records.ts';
 import { HARD_STOP_KINDS, KNOB_PRIORITY, type HardStopKind } from '../../generators/hard/schema.ts';
@@ -119,6 +119,7 @@ export function cellCostBuckets(r: CellRecord): CostBuckets {
   const b: CostBuckets = { uncached_input: 0, cache_write: 0, cache_read: 0, output: 0, gbrain_provider_calls: r.gbrain_internal?.usd ?? 0, unsplit: 0, total: 0 };
   let p: (typeof CHAT_PRICE_OVERRIDES)[string] | undefined;
   try { p = CHAT_PRICE_OVERRIDES[`${provider(r.model)}:${r.model}`]; } catch { p = undefined; }
+  if (r.model === 'particle-1' && r.started_at < '2026-12-23') p = PARTICLE_PRICE_BEFORE_2026_12_23;
   if (r.provider === 'scripted') { /* no agent cost */ }
   else if (!p || !r.run.usage) b.unsplit = r.total_usd - b.gbrain_provider_calls;
   else {
