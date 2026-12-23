@@ -4,7 +4,7 @@
  * retrieval rows (docs/plans/2026-11-17-readme-baselines/PREREG.md).
  *
  *   bun eval/runner/lme-plain-hybrid.ts --out <dir> --budget-usd <n> [--budget-ledger <path>] [--budget-run-id <id>]
- *     [--concurrency 6] [--limit N] [--embed-cache <path>]
+ *     [--concurrency 6] [--ids <file>] [--limit N] [--embed-cache <path>]
  *
  * The system is `PlainHybridSystem` (eval/runner/systems/baselines.ts, the scoreboard's `baseline-hybrid`): one row per
  * session, Postgres full-text plus pgvector over `text-embedding-3-large` at 1,536 dimensions, reciprocal-rank fusion.
@@ -25,6 +25,7 @@ import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { budgetOptionsFrom, startPaidRun } from './budget-ledger.ts';
 import { cachedOpenAIEmbedder, type Embedder } from './cat40/pg-arm.ts';
+import { readIdsFile } from './memory-qa/run-systems.ts';
 import { loadLmeS, LME_S_FILE, type Conversation, type MemoryQuestion } from './memory-qa/corpus.ts';
 import { recallAllAtK, recallAnyAtK } from './metrics.ts';
 import { PlainHybridSystem } from './systems/baselines.ts';
@@ -132,7 +133,8 @@ async function main(argv: string[]) {
   const corpus = loadLmeS();
   const sanitizer = new Sanitizer(corpus, SANITIZER_SALT);
   const convs = new Map(corpus.conversations.map(c => [c.id, c]));
-  const todo = corpus.questions.filter(q => !done.has(q.id)).slice(0, limit);
+  const ids = flag(argv, '--ids') ? new Set(readIdsFile(flag(argv, '--ids')!)) : null;
+  const todo = corpus.questions.filter(q => (!ids || ids.has(q.id)) && !done.has(q.id)).slice(0, limit);
   const { run, guard } = startPaidRun('lme-plain-hybrid', { ...budgetOptionsFrom(argv), estimateUsd: 0.016 * todo.length });
   const embed: Embedder = cachedOpenAIEmbedder(cachePath);
   const started = new Date().toISOString();

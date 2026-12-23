@@ -1,0 +1,2 @@
+- Register the LongMemEval-S rerun on the newest models ([preregistration](docs/benchmarks/2026-12-23-newest-models-longmemeval-preregistration.md)): gbrain's newest release against plain Postgres search with four models, and the previous release's search beside it.
+- Add `eval/runner/longmemeval-newest.ts`, which draws the questions, hands plain Postgres's results to the same reader prompt, reports, and has two judges and a blind panel read one shared sample. `lme-plain-hybrid.ts` takes `--ids`.
