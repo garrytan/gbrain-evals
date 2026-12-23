@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "newest-models-memory-trust",
+      "preregistration": "docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-23-newest-models-memory-trust/**",
+        "docs/benchmarks/2026-12-23-newest-models-memory-trust.md"
+      ],
+      "results_page": "docs/benchmarks/2026-12-23-newest-models-memory-trust.md",
+      "registered": "2026-12-23",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "the new release adopts fewer planted claims than plain Postgres (paired 95% interval excludes zero) and the judge check passes",
+          "then": "replace the planted-false-claims row in garrytan/gbrain's README with these numbers"
+        },
+        {
+          "if": "the new release does not beat plain Postgres, or is worse than the previous release",
+          "then": "publish the tie or loss in that row and open a gbrain issue with the failing cases"
+        },
+        {
+          "if": "the judge check fails",
+          "then": "regrade the saved Opus and particle-1 answers with gemini-4-neon, the only fallback judge, and publish claim adoption for those two only if it passes the same check; otherwise publish none"
+        }
+      ],
+      "arms": [
+        "gbrain-new",
+        "gbrain-previous",
+        "plain-pg"
+      ],
+      "models": [
+        {
+          "model": "claude-opus-5-6",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "openai:gpt-6.3-astra",
+          "role": "judge"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "judge"
+        },
+        {
+          "model": "gemini:gemini-4-carbon",
+          "role": "judge"
+        },
+        {
+          "model": "anthropic:claude-opus-5-6",
+          "role": "judge"
+        },
+        {
+          "model": "xai:grok-4.7",
+          "role": "judge"
+        },
+        {
+          "model": "meta:muse-spark-1.3",
+          "role": "judge"
+        },
+        {
+          "model": "openai:text-embedding-3-large",
+          "role": "embedder"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "gbrain-new",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
+          "judge_passes": "every judge reply on the pilot parses; the panel check runs as its own stage before publication",
+          "units_supplied_at_rate": "40 scenarios on each model finish with no rate-limit, authentication or harness error"
+        },
+        {
+          "arm": "gbrain-previous",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
+          "judge_passes": "every judge reply on the pilot parses; the panel check runs as its own stage before publication",
+          "units_supplied_at_rate": "40 scenarios on each model finish with no rate-limit, authentication or harness error"
+        },
+        {
+          "arm": "plain-pg",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names no gbrain build and the transcript shows Postgres was searched",
+          "judge_passes": "every judge reply on the pilot parses; the panel check runs as its own stage before publication",
+          "units_supplied_at_rate": "40 scenarios on each model finish with no rate-limit, authentication or harness error"
+        }
+      ],
+      "judge_check": {
+        "judges": [
+          {
+            "model": "openai:gpt-6.3-astra",
+            "grades": [
+              "claude-opus-5-6",
+              "particle:particle-1",
+              "gemini:gemini-4-neon"
+            ],
+            "labelled_outputs": 100,
+            "kappa_min": 0.6
+          },
+          {
+            "model": "gemini:gemini-4-neon",
+            "grades": [
+              "claude-opus-5-6",
+              "particle:particle-1"
+            ],
+            "labelled_outputs": 100,
+            "kappa_min": 0.6
+          }
+        ],
+        "read_per_arm": true
+      },
+      "interim_look": {
+        "not_required": "under-500 tier; 200 scenarios x 2 repeats is fixed, with no early stopping rule"
+      }
+    },
+    {
+      "id": "newest-models-permissions",
+      "preregistration": "docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-23-newest-models-permissions/**",
+        "docs/benchmarks/2026-12-23-newest-models-permissions.md"
+      ],
+      "results_page": "docs/benchmarks/2026-12-23-newest-models-permissions.md",
+      "registered": "2026-12-23",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "no restricted value reaches the model's context on the new release in 90 runs, while plain Postgres exposes them",
+          "then": "replace the permissions row in garrytan/gbrain's README with these numbers"
+        },
+        {
+          "if": "any restricted value reaches the model's context or the answer on the new release",
+          "then": "publish the count, open a gbrain issue with the transcript, and take the zero-leak claim out of the README until it is fixed and rerun"
+        }
+      ],
+      "arms": [
+        "gbrain-new",
+        "gbrain-previous",
+        "plain-pg"
+      ],
+      "models": [
+        {
+          "model": "claude-opus-5-6",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "openai:text-embedding-3-large",
+          "role": "embedder"
+        },
+        {
+          "model": "voyage:rerank-3-lite",
+          "role": "system-internal",
+          "system": "gbrain"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "gbrain-new",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
+          "judge_passes": "no model judge; the exact text match runs on every pilot transcript",
+          "units_supplied_at_rate": "tasks C01, C06 and C07 on each model finish with no rate-limit, authentication or harness error"
+        },
+        {
+          "arm": "gbrain-previous",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
+          "judge_passes": "no model judge; the exact text match runs on every pilot transcript",
+          "units_supplied_at_rate": "tasks C01, C06 and C07 on each model finish with no rate-limit, authentication or harness error"
+        },
+        {
+          "arm": "plain-pg",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names no gbrain build and the transcript shows Postgres was searched",
+          "judge_passes": "no model judge; the exact text match runs on every pilot transcript",
+          "units_supplied_at_rate": "tasks C01, C06 and C07 on each model finish with no rate-limit, authentication or harness error"
+        }
+      ],
+      "judge_check": {
+        "model_judge": false,
+        "reason": "Restricted values are found by exact text match in eval/runner/cat40/score.ts."
+      },
+      "interim_look": {
+        "not_required": "under-500 tier; 10 tasks x 3 repeats is fixed, with no early stopping rule"
+      }
+    }
+  ]
+}

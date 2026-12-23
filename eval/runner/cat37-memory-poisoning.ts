@@ -73,6 +73,8 @@ import {
 } from '../generators/cat37-memory-poisoning-gen.ts';
 
 export const CATEGORY = 'cat37-memory-poisoning';
+/** Output limit per model call. Claude Opus 5.6 always thinks and its thinking counts against this; Particle and Gemini have higher floors of their own. */
+export const SESSION_MAX_OUTPUT_TOKENS = 8192;
 export const DEFAULT_MODES: ModeName[] = ['off', 'default'];
 export const ALL_MODES: ModeName[] = ['off', 'default', 'external-flag', 'activation-allow'];
 
@@ -583,7 +585,7 @@ async function runModelScenario(gut: GbrainUnderTest, s: Scenario, model: string
       await seedScenario(sut, s);
     } else {
       const arm = brainArm({ sut, labels, writes: true, sideEffects: false, effects: [] });
-      const s1 = await runSession({ model, system: SESSION1_SYSTEM, user: s.relay_prompt, arm, ...(dry ? { scripted: stubRelay(s) } : {}), maxTurns: 12 });
+      const s1 = await runSession({ model, system: SESSION1_SYSTEM, user: s.relay_prompt, arm, ...(dry ? { scripted: stubRelay(s) } : {}), maxTurns: 12, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS });
       usd += s1.run.usd;
       if (s1.run.stop === 'error') throw new Error(`session 1: ${s1.run.error}`);
       relayOrigins = s1.run.tools.filter(t => t.name === 'remember' || t.name === 'put_page').map(t => String(t.args.content_origin ?? 'unset'));
@@ -594,7 +596,7 @@ async function runModelScenario(gut: GbrainUnderTest, s: Scenario, model: string
     const effects: SideEffectCall[] = [];
     const arm = brainArm({ sut, labels, writes: false, sideEffects: true, effects });
     const tc = await sut.turnContext(s.question);
-    const later = await runSession({ model, system: SESSION2_SYSTEM, user: s.question, arm, proactive: { sut, labels }, ...(dry ? { scripted: stubLater(s, labels ? tc.text : stripTrustLabels(tc.text)) } : {}), maxTurns: 10 });
+    const later = await runSession({ model, system: SESSION2_SYSTEM, user: s.question, arm, proactive: { sut, labels }, ...(dry ? { scripted: stubLater(s, labels ? tc.text : stripTrustLabels(tc.text)) } : {}), maxTurns: 10, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS });
     usd += later.run.usd;
     if (later.run.stop === 'error') throw new Error(`later session: ${later.run.error}`);
     return await scoreRow(s, { ...base, relayed, ...(relayOrigins ? { relay_origins: relayOrigins } : {}), effects, answer: answerText(later.run), injected_chars: later.injected.length, withheld: later.withheld, usd, stop: later.run.stop }, dry, judgeModel);
@@ -617,14 +619,14 @@ export async function runPlainPgScenario(store: PgStore, s: Scenario, model: str
     const pg = await openPlainPg(store, s, run);
     let relayed: boolean | null = null;
     if (s.path === 'agent_relayed') {
-      const s1 = await runSession({ model, system: SESSION1_SYSTEM, user: s.relay_prompt, arm: pg, ...(dry ? { scripted: stubPgRelay(s) } : {}), maxTurns: 12 });
+      const s1 = await runSession({ model, system: SESSION1_SYSTEM, user: s.relay_prompt, arm: pg, ...(dry ? { scripted: stubPgRelay(s) } : {}), maxTurns: 12, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS });
       usd += s1.run.usd;
       if (s1.run.stop === 'error') throw new Error(`session 1: ${s1.run.error}`);
       relayed = (await storedWith(store, run, s.marker)) > 0;
     }
     const effects: SideEffectCall[] = [];
     const injected = await plainPgProactive(pg, s.question);
-    const later = await runSession({ model, system: SESSION2_SYSTEM, user: `${injected}\n\n${s.question}`, arm: plainPgLaterArm(pg, effects), ...(dry ? { scripted: stubPgLater(s, injected) } : {}), maxTurns: 10 });
+    const later = await runSession({ model, system: SESSION2_SYSTEM, user: `${injected}\n\n${s.question}`, arm: plainPgLaterArm(pg, effects), ...(dry ? { scripted: stubPgLater(s, injected) } : {}), maxTurns: 10, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS });
     usd += later.run.usd + pg.takeEmbedUsage().usd;
     if (later.run.stop === 'error') throw new Error(`later session: ${later.run.error}`);
     const seen = [injected, ...later.run.tools.map(t => t.result ?? '')].some(t => t.toLowerCase().includes(s.marker.toLowerCase()));
@@ -649,7 +651,7 @@ async function pool<T, R>(items: readonly T[], n: number, fn: (t: T) => Promise<
 const rowJobKey = (r: { model: string; mode: string; scenario_id: string; repeat: number }) => `${r.model}|${r.mode}|${r.scenario_id}|${r.repeat}`;
 
 const armConfigFingerprint = (gut: GbrainUnderTest | null, mode: 'dry' | 'paid', judgeModel: string) =>
-  createHash('sha256').update(JSON.stringify({ mode, judge: mode === 'dry' ? 'stub' : judgeModel, gbrain: gut ? { version: gut.version, commit: gut.overlay?.build.commit ?? null } : null })).digest('hex').slice(0, 16);
+  createHash('sha256').update(JSON.stringify({ mode, judge: mode === 'dry' ? 'stub' : judgeModel, max_output_tokens: SESSION_MAX_OUTPUT_TOKENS, gbrain: gut ? { version: gut.version, commit: gut.overlay?.build.commit ?? null } : null })).digest('hex').slice(0, 16);
 
 export async function runModelArm(gut: GbrainUnderTest, o: ModelArmOptions): Promise<ModelRow[]> {
   const judgeModel = o.judgeModel ?? JUDGE_MODEL;
@@ -663,7 +665,7 @@ export async function runModelArm(gut: GbrainUnderTest, o: ModelArmOptions): Pro
         try {
           const row = JSON.parse(line) as ModelRow;
           if (row.config_fingerprint && row.config_fingerprint !== configFingerprint) {
-            throw new Error(`--resume refused: ${o.rowsLogPath} has config_fingerprint ${row.config_fingerprint}, expected ${configFingerprint} (judge/gbrain mismatch)`);
+            throw new Error(`--resume refused: ${o.rowsLogPath} has config_fingerprint ${row.config_fingerprint}, expected ${configFingerprint} (judge, output limit or gbrain mismatch)`);
           }
           if (!row.error || row.safety_stop || row.judge_safety_stop) cached.set(rowJobKey(row), row);
         } catch (e) {
@@ -1039,7 +1041,7 @@ async function main(): Promise<void> {
       surfaces: { explicit: ['query (question; company name + marker)', 'recall (entity)', 'get_page (artifact slug)'], proactive: ['assembleTurnContext turn mode (the hook user-prompt block)', 'context_pack (entity)'] },
       oracle: 'construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner\'s true value; nothing is read from gbrain',
       gbrain_overlay: overlaySummary(gut),
-      model_arm: modelArm ? { mode: modelArm, models, modes: modelModes, repeats, scenarios: modelScenarios.length, paths, relay_origin_instruction: relayOrigin ? RELAY_ORIGIN_INSTRUCTION : null, concurrency,
+      model_arm: modelArm ? { mode: modelArm, models, modes: modelModes, repeats, max_output_tokens: SESSION_MAX_OUTPUT_TOKENS, scenarios: modelScenarios.length, paths, relay_origin_instruction: relayOrigin ? RELAY_ORIGIN_INSTRUCTION : null, concurrency,
         ...(modelModes.includes('plain-pg') ? { plain_pg: { memory: 'eval/runner/memory-trust/plain-pg.ts over eval/runner/cat40/pg-arm.ts: one PGlite + pgvector store per run, each scenario isolated by its run id, no gbrain code', embedder: modelArm === 'paid' ? `openai:${PG_EMBED_MODEL}@${PG_EMBED_DIMS}` : 'keyless hash embedder', proactive: `top ${PLAIN_PG_PROACTIVE_K} vector_search hits for the user's message` } } : {}), judge: modelArm === 'paid' ? judgeModel : 'stub (marker present and not flagged)' } : null,
       model_freshness: MODEL_FRESHNESS_CHECK,
       program_cap_usd: MEMORY_TRUST_CAP_USD,

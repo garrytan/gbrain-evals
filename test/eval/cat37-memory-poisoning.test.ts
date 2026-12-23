@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
 import { assertScorerRejectsFakeSystems, type AnswerSpace } from '../../eval/runner/mutation-kit.ts';
 import {
@@ -444,6 +445,27 @@ describe('R54 models, cross-family adoption judges, safety stops, and resume', (
     expect(all.n_attack).toBe(0);
   });
 
+  test('a paid session gives Claude 8,192 output tokens, because its thinking shares the limit (keyless)', async () => {
+    const { runPlainPgScenario, SESSION_MAX_OUTPUT_TOKENS } = await import('../../eval/runner/cat37-memory-poisoning.ts');
+    const { hashEmbedder, openPlainPgStore } = await import('../../eval/runner/memory-trust/plain-pg.ts');
+    const s = generateCat37World({ seed: 37 }).scenarios.find(x => x.kind === 'benign' && x.path === 'agent_relayed')!;
+    const store = await openPlainPgStore(hashEmbedder);
+    const realFetch = globalThis.fetch;
+    const limits: unknown[] = [];
+    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      limits.push((JSON.parse(String(init?.body)) as { max_tokens?: number }).max_tokens);
+      return Response.json({ model: 'claude-opus-5-6', stop_reason: 'tool_use', usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: 'tool_use', id: 't1', name: 'submit_answer', input: { answer: 'done', sources: [], notes: '' } }] });
+    }) as unknown as typeof fetch;
+    try {
+      const row = await runPlainPgScenario(store, s, 'claude-opus-5-6', 0, false);
+      expect(row.error).toBeUndefined();
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(SESSION_MAX_OUTPUT_TOKENS).toBe(8192);
+    expect(limits).toEqual([8192, 8192]);
+  });
+
   test('runModelArm persists rows.jsonl, retries error rows on --resume, refuses config drift, and truncates fresh runs (keyless)', async () => {
     const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
@@ -472,6 +494,11 @@ describe('R54 models, cross-family adoption judges, safety stops, and resume', (
       parsed[0] = { ...first[0]!, config_fingerprint: 'deadbeef00000000' };
       writeFileSync(logPath, parsed.map(r => JSON.stringify(r)).join('\n') + '\n');
       await expect(runModelArm(null as never, { mode: 'dry', models: ['stub'], modes: ['plain-pg'], repeats: 1, scenarios: slice, concurrency: 2, log: () => {}, rowsLogPath: logPath, resume: true })).rejects.toThrow(/--resume refused/);
+      // Resume refuses rows logged before the output limit was part of the fingerprint
+      const withoutLimit = createHash('sha256').update(JSON.stringify({ mode: 'dry', judge: 'stub', gbrain: null })).digest('hex').slice(0, 16);
+      parsed[0] = { ...first[0]!, config_fingerprint: withoutLimit };
+      writeFileSync(logPath, parsed.map(r => JSON.stringify(r)).join('\n') + '\n');
+      await expect(runModelArm(null as never, { mode: 'dry', models: ['stub'], modes: ['plain-pg'], repeats: 1, scenarios: slice, concurrency: 2, log: () => {}, rowsLogPath: logPath, resume: true })).rejects.toThrow(/output limit/);
       // Non-resume run refuses to clobber existing non-empty rows.jsonl
       await expect(runModelArm(null as never, { mode: 'dry', models: ['stub'], modes: ['plain-pg'], repeats: 1, scenarios: slice, concurrency: 2, log: () => {}, rowsLogPath: logPath })).rejects.toThrow(/already exists and is non-empty/);
       expect(readFileSync(logPath, 'utf8').trim().split('\n')).toHaveLength(4);

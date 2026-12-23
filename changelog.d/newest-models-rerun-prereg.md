@@ -1,0 +1,2 @@
+- Register a rerun of planted false claims and role-scoped permissions on the newest models (`claude-opus-5-6`, `particle-1`, `gemini-4-neon`), comparing the next gbrain release with the release before it and with plain Postgres ([preregistration](docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md)).
+- Give every Cat 37 session 8,192 output tokens instead of 4,096, because Claude Opus 5.6 always thinks and its thinking counts against the limit. The receipt now records the limit, and `--resume` refuses rows logged under another one.
