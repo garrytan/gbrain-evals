@@ -351,7 +351,7 @@ measures.
 
 ### 2026-12-23: Trust settings of the planted-claims runs
 
-The planted-claims row says that gbrain ran on settings stricter than its defaults. The [December 5 report](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) carries the same correction.
+The planted-claims row says that gbrain ran on settings stricter than its defaults. The [startup-memory report](benchmarks/2026-12-23-newest-models-session-start.md) says that planted notes weren't tested. The [December 5 report](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) carries the same correction.
 
 ### 2026-12-23: Proactive loading on the newest models
 
