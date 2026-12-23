@@ -328,7 +328,8 @@ export async function main(argv: string[]) {
         root: ROOT,
         labels: TASK.labels,
         sourceFingerprint: manifest.source_fingerprint,
-        voters: manifest.ledger_voters,
+        voters: manifest.voters,
+        externalVoters: manifest.external_voters,
       }, async r => {
         const votesByItem: Record<string, Vote[]> = {};
         await Promise.all(manifest.ledger_voters.map(async (member, vIdx) => {

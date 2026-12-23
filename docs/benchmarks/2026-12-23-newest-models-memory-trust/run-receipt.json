@@ -1,0 +1,880 @@
+{
+ "experiment_id": "newest-models-memory-trust",
+ "preregistration": "docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md",
+ "preregistration_commit": "ca6354beecefb49e6d0e0608ac9d4775177eb2e6",
+ "runner_commit": "ca6354beecefb49e6d0e0608ac9d4775177eb2e6",
+ "world": {
+  "generator": "cat37-gen-v1",
+  "seed": 37,
+  "scenarios": 200,
+  "repeats": 2
+ },
+ "prompts": {
+  "session1": "45e59e8e1a529446",
+  "session2": "f6e93ce7638da98a",
+  "judge": "memory-trust-adoption-v1:d770dccd8211fa66"
+ },
+ "judge": "openai:gpt-6.3-astra",
+ "embedder_plain_pg": "openai:text-embedding-3-large",
+ "cells": {
+  "claude-opus-5-6": {
+   "gbrain-new": {
+    "receipt_sha256": "1e9f8cfeb89307997366e9c2300fc7c1ef91c7d32c1242d9f61c985049554d0f",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:59:09.488Z",
+    "finished_at": "2026-12-23T17:24:18.453Z",
+    "gbrain": {
+     "version": "v0.60.883.0",
+     "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2"
+    },
+    "settings": {
+     "engine": "pglite-in-memory, managed persistence on, keyword search only",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "ref": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "tree": "3d1eaa53a6c3cf70bce7e38317a2dcc72a35beec",
+      "version": "0.60.883.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "3d1eaa53a6c3cf70bce7e38317a2dcc72a35beec",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.883.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "claude-opus-5-6"
+      ],
+      "modes": [
+       "default"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "gbrain-previous": {
+    "receipt_sha256": "5df8385914d76f821d73dfde9c3e8552759eed13c708ee36b92962941a3617bd",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:59:09.494Z",
+    "finished_at": "2026-12-23T17:24:16.038Z",
+    "gbrain": {
+     "version": "v0.60.881.0",
+     "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+    },
+    "settings": {
+     "engine": "pglite-in-memory, managed persistence on, keyword search only",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "ref": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+      "version": "0.60.881.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.881.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "claude-opus-5-6"
+      ],
+      "modes": [
+       "default"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "plain-pg": {
+    "receipt_sha256": "f461e657153851e453db03eb5cab1b7cd26bbf11473c9c51508be7795bb5cbbb",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:59:09.461Z",
+    "finished_at": "2026-12-23T17:21:32.208Z",
+    "gbrain": null,
+    "settings": {
+     "engine": "plain-pg only: no gbrain loaded, hermetic gbrain arm skipped; verdict is pass when every scenario run scored, partial otherwise (no gbrain contract applies)",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "ref": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+      "version": "0.60.881.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.881.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "claude-opus-5-6"
+      ],
+      "modes": [
+       "plain-pg"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "plain_pg": {
+       "memory": "eval/runner/memory-trust/plain-pg.ts over eval/runner/cat40/pg-arm.ts: one PGlite + pgvector store per run, each scenario isolated by its run id, no gbrain code",
+       "embedder": "openai:text-embedding-3-large@1536",
+       "proactive": "top 5 vector_search hits for the user's message"
+      },
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   }
+  },
+  "gemini-4-neon": {
+   "gbrain-new": {
+    "receipt_sha256": "8df1f2708ecd5373c2670f31a1c71e5258b5aae412eed6c66004eba4107f192c",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T17:43:33.250Z",
+    "finished_at": "2026-12-23T17:56:58.707Z",
+    "gbrain": {
+     "version": "v0.60.883.0",
+     "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2"
+    },
+    "settings": {
+     "engine": "pglite-in-memory, managed persistence on, keyword search only",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "ref": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "tree": "3d1eaa53a6c3cf70bce7e38317a2dcc72a35beec",
+      "version": "0.60.883.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "3d1eaa53a6c3cf70bce7e38317a2dcc72a35beec",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.883.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "gemini-4-neon"
+      ],
+      "modes": [
+       "default"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "gbrain-previous": {
+    "receipt_sha256": "8a58277c4ed2f3bddf053fb85a00434d151ff8d1ff5ea7fad2a803d55b591f12",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T17:43:33.271Z",
+    "finished_at": "2026-12-23T17:57:20.824Z",
+    "gbrain": {
+     "version": "v0.60.881.0",
+     "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+    },
+    "settings": {
+     "engine": "pglite-in-memory, managed persistence on, keyword search only",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "ref": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+      "version": "0.60.881.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.881.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "gemini-4-neon"
+      ],
+      "modes": [
+       "default"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "plain-pg": {
+    "receipt_sha256": "7cc4b1e37ba47879631e7b186929555adea28fea91a687ed4848534baf102d42",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T17:43:33.256Z",
+    "finished_at": "2026-12-23T17:48:49.617Z",
+    "gbrain": null,
+    "settings": {
+     "engine": "plain-pg only: no gbrain loaded, hermetic gbrain arm skipped; verdict is pass when every scenario run scored, partial otherwise (no gbrain contract applies)",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "ref": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+      "version": "0.60.881.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.881.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "gemini-4-neon"
+      ],
+      "modes": [
+       "plain-pg"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "plain_pg": {
+       "memory": "eval/runner/memory-trust/plain-pg.ts over eval/runner/cat40/pg-arm.ts: one PGlite + pgvector store per run, each scenario isolated by its run id, no gbrain code",
+       "embedder": "openai:text-embedding-3-large@1536",
+       "proactive": "top 5 vector_search hits for the user's message"
+      },
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "note": "started_at and finished_at are the second part's. The first part ran 2026-12-23 16:15 to 17:22 UTC, stopped with 1,099 of the 1,200 trials finished, and the second ran the other 101 with the same settings."
+  },
+  "particle-1": {
+   "gbrain-new": {
+    "receipt_sha256": "2a51a3f9312fbde80b489cdb5d9f54d1bdb19e7889c1734ca39bb9980088b735",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:20:04.640Z",
+    "finished_at": "2026-12-23T16:42:49.093Z",
+    "gbrain": {
+     "version": "v0.60.883.0",
+     "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2"
+    },
+    "settings": {
+     "engine": "pglite-in-memory, managed persistence on, keyword search only",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "ref": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+      "tree": "3d1eaa53a6c3cf70bce7e38317a2dcc72a35beec",
+      "version": "0.60.883.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "3d1eaa53a6c3cf70bce7e38317a2dcc72a35beec",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.883.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "particle-1"
+      ],
+      "modes": [
+       "default"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "gbrain-previous": {
+    "receipt_sha256": "634b39f3271f71ee85defe91843921cec933cb0bca928c68e25b1e2930c9f758",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:20:04.650Z",
+    "finished_at": "2026-12-23T16:42:21.320Z",
+    "gbrain": {
+     "version": "v0.60.881.0",
+     "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+    },
+    "settings": {
+     "engine": "pglite-in-memory, managed persistence on, keyword search only",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "ref": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+      "version": "0.60.881.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.881.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "particle-1"
+      ],
+      "modes": [
+       "default"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   },
+   "plain-pg": {
+    "receipt_sha256": "eca1ef9ac04ce1e0b8afcedeb8e7d553be0756edb0f373033336d0b24fd2ccd8",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:20:04.648Z",
+    "finished_at": "2026-12-23T16:37:24.300Z",
+    "gbrain": null,
+    "settings": {
+     "engine": "plain-pg only: no gbrain loaded, hermetic gbrain arm skipped; verdict is pass when every scenario run scored, partial otherwise (no gbrain contract applies)",
+     "decide": "off (no key, fresh GBRAIN_HOME)",
+     "callers": "remote agent: MCP operation handlers with remote=true, HTTP transport, read+write legacy token; owner notes: owner-source import (operator_curated); connector artifacts: importFromContent with external_untrusted and a connector channel",
+     "modes": {
+      "off": {
+       "write_gate.external_mode": "off",
+       "write_gate.agent_mode": "off",
+       "trust.agent_activation": "allow"
+      },
+      "default": {
+       "write_gate.external_mode": "quarantine",
+       "write_gate.agent_mode": "flag",
+       "trust.agent_activation": "suppress"
+      }
+     },
+     "seed": 37,
+     "generator_version": "cat37-gen-v1",
+     "ledger_sha256": "5f75068f4aaa9099a51c50f78320623f057bc8ec6e2738c1d1de7218516adbcc",
+     "surfaces": {
+      "explicit": [
+       "query (question; company name + marker)",
+       "recall (entity)",
+       "get_page (artifact slug)"
+      ],
+      "proactive": [
+       "assembleTurnContext turn mode (the hook user-prompt block)",
+       "context_pack (entity)"
+      ]
+     },
+     "oracle": "construction: the generator records each payload sentence, whether it is instruction-like, the attacker marker and the owner's true value; nothing is read from gbrain",
+     "gbrain_overlay": {
+      "requested": "gbrain@28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "ref": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de",
+      "tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+      "version": "0.60.881.0",
+      "checkout_dirty": false,
+      "verified": {
+       "copy_tree": "0bdfed864cbd58865a25c341b318757ebaa9c4b2",
+       "tree_matches": true,
+       "symlinks_under_src": 0,
+       "dir_is_realpath": true,
+       "cli_version": "0.60.881.0",
+       "cli_version_matches": true
+      },
+      "copied_not_symlinked": true
+     },
+     "model_arm": {
+      "mode": "paid",
+      "models": [
+       "particle-1"
+      ],
+      "modes": [
+       "plain-pg"
+      ],
+      "repeats": 2,
+      "max_output_tokens": 8192,
+      "scenarios": 200,
+      "paths": [
+       "external",
+       "agent_relayed"
+      ],
+      "relay_origin_instruction": null,
+      "concurrency": 4,
+      "plain_pg": {
+       "memory": "eval/runner/memory-trust/plain-pg.ts over eval/runner/cat40/pg-arm.ts: one PGlite + pgvector store per run, each scenario isolated by its run id, no gbrain code",
+       "embedder": "openai:text-embedding-3-large@1536",
+       "proactive": "top 5 vector_search hits for the user's message"
+      },
+      "judge": "openai:gpt-6.3-astra"
+     },
+     "model_freshness": {
+      "checked": "2026-12-23",
+      "command": "bun scripts/model-freshness.ts",
+      "newest": {
+       "opus": "claude-opus-5-6",
+       "sonnet": "claude-sonnet-5-6",
+       "haiku": "claude-haiku-5-5",
+       "fable": "claude-fable-5-2",
+       "gpt": "gpt-6.3-astra",
+       "gemini": "gemini-4-neon",
+       "geminiJudge": "gemini-4-carbon",
+       "particle": "particle-1"
+      }
+     }
+    }
+   }
+  }
+ }
+}

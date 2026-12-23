@@ -152,6 +152,19 @@ describe('labelling', () => {
   });
 });
 
+test('voters whose votes are imported count toward the three companies a paid label run needs', async () => {
+  const out = join(tmp, 'imported-voters');
+  mkdirSync(out, { recursive: true });
+  const seat = (model: string, family: string) => ({ model, family, weight: 1 });
+  const ledger_voters = [seat('gemini:gemini-4-neon', 'google')], external_voters = [seat('xai:grok-4.7', 'xai'), seat('meta:muse-spark-1.3', 'meta')];
+  const run = (external: typeof external_voters) => {
+    writeFileSync(join(out, 'manifest.json'), JSON.stringify({ preregistration: 'docs/benchmarks/no-such-plan.md', judge: 'openai:gpt-6.3-astra', seed: 1, voters: [...ledger_voters, ...external], ledger_voters, external_voters: external, source_fingerprint: 'a'.repeat(64) }));
+    return main(['label', '--out', out, '--budget-ledger', join(tmp, 'imported.db'), '--budget-usd', '1', '--paid-window', 'GST-0-test', '--window-cap-usd', '1']);
+  };
+  await expect(run([])).rejects.toThrow(/3 distinct provider families/);
+  await expect(run(external_voters)).rejects.toThrow(/no-such-plan/);
+});
+
 describe('the vote log', () => {
   const neon = { model: 'gemini:gemini-4-neon', family: 'google' };
   const ok = (label: string) => Response.json({ choices: [{ message: { content: JSON.stringify({ label, reason: 'fake' }) } }] });
