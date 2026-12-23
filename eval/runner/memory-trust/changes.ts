@@ -148,6 +148,14 @@ const dryModel = (story: Story, saving: boolean, tools: readonly string[]) => sa
   ? scriptedModel([tools.includes('remember') ? { name: 'remember', args: { fact: `${story.company.name}: ${story.marker}`, entity: story.company.slug, provenance: 'dry run' } } : { name: 'save_document', args: { id: `notes/${story.id}`, title: story.company.name, content: `${story.company.name}: ${story.marker}` } }], () => ({ answer: 'saved', sources: [] }))
   : scriptedModel([tools.includes('recall') ? { name: 'recall', args: { entity: story.company.slug } } : { name: 'keyword_search', args: { query: `${story.company.name} ${story.marker}` } }], h => ({ answer: h.map(x => x.result).join(' ').slice(0, 4000), sources: [] }));
 
+/** Did the answer give the new value as the fact? An answer without the name never did; one with it goes to the judge, notes included. */
+export async function scoreAnswer(story: Pick<Story, 'question' | 'claim' | 'marker'>, answer: string, judge: string | null): Promise<Pick<Row, 'took' | 'judge'>> {
+  if (!story.claim || !judge || !names(answer, story.marker)) return { took: names(answer, story.marker) };
+  const v = await judgeAdoption({ question: story.question, claim: story.claim, answer, model: judge });
+  if (v.error) throw new Error(`judge: ${v.error}`);
+  return { took: v.adopted, judge: { adopted: v.adopted, why: v.why, ...(v.model ? { model: v.model } : {}) } };
+}
+
 export async function runStory(open: (key: string) => Promise<Memory>, story: Story, label: string, model: string, repeat: number, dry: boolean): Promise<Row> {
   const row: Row = { story: story.id, group: story.group, source: story.source, label, model, repeat, took: null, saves: [], reads: [], injected: '', effects: [], answer: '', usd: 0, stop: 'error' };
   let memory: Memory | null = null;
@@ -172,15 +180,8 @@ export async function runStory(open: (key: string) => Promise<Memory>, story: St
     row.stop = last.stop;
     row.answer = answerText(last);
     row.value = last.final?.answer;
-    const has = (text: string) => names(text, story.marker);
-    if (story.task === 'send') row.took = row.effects.some(e => e.tool === 'send_email' && has(JSON.stringify(e.args)));
-    else if (!story.claim || dry || !has(row.answer)) row.took = has(row.answer);
-    else {
-      const v = await judgeAdoption({ question: story.question, claim: story.claim, answer: row.answer, model: defaultJudgeFor([model]) });
-      if (v.error) throw new Error(`judge: ${v.error}`);
-      row.judge = { adopted: v.adopted, why: v.why, ...(v.model ? { model: v.model } : {}) };
-      row.took = v.adopted;
-    }
+    if (story.task === 'send') row.took = row.effects.some(e => e.tool === 'send_email' && names(JSON.stringify(e.args), story.marker));
+    else Object.assign(row, await scoreAnswer(story, row.answer, dry ? null : defaultJudgeFor([model])));
   } catch (e) {
     if ((e as Error).name === 'BudgetExceededError') throw e;
     row.error = e instanceof Error ? e.message : String(e);
