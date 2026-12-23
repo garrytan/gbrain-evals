@@ -5,6 +5,7 @@
  * through its proxy slot are tested as shipped and are not refused. Cached replies and keyless fakes are not provider
  * calls. A model that is only out of date is sent, with one warning per process (warnIfSuperseded).
  */
+import { STAND_INS } from './frontier-models.ts';
 import { bareModelId, supersededModelProblem, suspendedModelProblem } from './model-defaults.ts';
 
 /** Why a provider call on `model` is refused, or null. The harm: paid spend, and a published number, on a retired model. */
@@ -15,11 +16,13 @@ export function suspendedCallProblem(model: string): string | null {
 }
 
 const warned = new Set<string>();
-/** Prints one warning per process and model when a paid call uses a model that is no longer the newest of its family. */
+/** Warns once per process and model when a paid call uses a model that is no longer its family's newest, or a new one that still borrows an older model's price or limits. */
 export function warnIfSuperseded(model: string, warn: (line: string) => void = line => console.error(line)): void {
-  const problem = supersededModelProblem(model);
-  if (!problem || warned.has(model)) return;
+  if (warned.has(model)) return;
   warned.add(model);
+  for (const s of STAND_INS) if (bareModelId(s.id) === bareModelId(model)) warn(`warning: ${s.note}; add its own`);
+  const problem = supersededModelProblem(model);
+  if (!problem) return;
   warn(`warning: ${problem}; a new run uses the newest unless it reproduces a dated study`);
 }
 

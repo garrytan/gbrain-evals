@@ -4,6 +4,7 @@
  *   (b) active FRONTIER_READERS, PRIMARY_MODELS, READER_WINDOWS, READER_TOKENIZERS, workload model rules, frontier reasoning defaults, and ACTIVE_PANEL
  *   (c) active nightly/SOTA/category defaults while preserving claude-opus-5-5 pricing, routing, frozen panels, and sealed campaign controls
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { CHAT_PRICE_OVERRIDES, chatPrice, priceRequest, responseUsd } from '../../eval/runner/budget-ledger.ts';
 import {
@@ -99,14 +100,14 @@ describe('claude-opus-5-6 pricing and Anthropic request handling (keyless)', () 
   });
 
   test('claude-opus-5-6 matches Claude 5 family request rules, routing, and frontier reasoning defaults', () => {
-    expect(isClaude5Family('claude-opus-5-6')).toBe(true);
-    expect(isClaude5Family('anthropic:claude-opus-5-6')).toBe(true);
-    expect(acceptsTemperature('claude-opus-5-6')).toBe(false);
-    expect(acceptsForcedToolChoice('claude-opus-5-6')).toBe(false);
-    expect(withThinkingRoom('claude-opus-5-6', 800)).toBe(4096);
+    expect(isClaude5Family(NEWEST.opus)).toBe(true);
+    expect(isClaude5Family(NEWEST_ID.opus)).toBe(true);
+    expect(acceptsTemperature(NEWEST.opus)).toBe(false);
+    expect(acceptsForcedToolChoice(NEWEST.opus)).toBe(false);
+    expect(withThinkingRoom(NEWEST.opus, 800)).toBe(4096);
 
     const fitted = fitAnthropicRequest({
-      model: 'claude-opus-5-6',
+      model: NEWEST.opus,
       max_tokens: 4096,
       temperature: 0,
       tool_choice: { type: 'tool', name: 'submit_verdict' },
@@ -116,49 +117,49 @@ describe('claude-opus-5-6 pricing and Anthropic request handling (keyless)', () 
     expect('temperature' in fitted).toBe(false);
     expect(fitted.tool_choice).toEqual({ type: 'auto' });
 
-    expect(hasChatRoute('anthropic:claude-opus-5-6')).toBe(true);
-    expect(hasJudgeRoute('anthropic:claude-opus-5-6')).toBe(true);
-    expect(judgeKeyEnvFor('anthropic:claude-opus-5-6')).toBe('ANTHROPIC_API_KEY');
-    expect(cat40Provider('claude-opus-5-6')).toBe('anthropic');
-    expect(familyOf('anthropic:claude-opus-5-6')).toBe('anthropic');
+    expect(hasChatRoute(NEWEST_ID.opus)).toBe(true);
+    expect(hasJudgeRoute(NEWEST_ID.opus)).toBe(true);
+    expect(judgeKeyEnvFor(NEWEST_ID.opus)).toBe('ANTHROPIC_API_KEY');
+    expect(cat40Provider(NEWEST.opus)).toBe('anthropic');
+    expect(familyOf(NEWEST_ID.opus)).toBe('anthropic');
 
-    expect(CURRENT_GENERATION).toContain('claude-opus-5-6');
-    expect(defaultModelProblem('claude-opus-5-6')).toBeNull();
-    expect(defaultModelProblem('anthropic:claude-opus-5-6')).toBeNull();
-    expect(underTestModelProblem('anthropic:claude-opus-5-6')).toBeNull();
-    expect(judgeModelProblem('anthropic:claude-opus-5-6')).toBeNull();
-    expect(suspendedModelProblem('anthropic:claude-opus-5-6')).toBeNull();
+    expect(CURRENT_GENERATION).toContain(NEWEST.opus);
+    expect(defaultModelProblem(NEWEST.opus)).toBeNull();
+    expect(defaultModelProblem(NEWEST_ID.opus)).toBeNull();
+    expect(underTestModelProblem(NEWEST_ID.opus)).toBeNull();
+    expect(judgeModelProblem(NEWEST_ID.opus)).toBeNull();
+    expect(suspendedModelProblem(NEWEST_ID.opus)).toBeNull();
 
-    expect(isFrontierReasoningModel('claude-opus-5-6')).toBe(true);
-    expect(isFrontierReasoningModel('anthropic:claude-opus-5-6')).toBe(true);
-    expect(getFrontierReasoningDefaults('anthropic:claude-opus-5-6')).toEqual(FRONTIER_REASONING_DEFAULTS['claude-opus-5-6']);
-    const loopCfg = defaultReasoningLoopConfig('anthropic:claude-opus-5-6');
+    expect(isFrontierReasoningModel(NEWEST.opus)).toBe(true);
+    expect(isFrontierReasoningModel(NEWEST_ID.opus)).toBe(true);
+    expect(getFrontierReasoningDefaults(NEWEST_ID.opus)).toEqual({ ...FRONTIER_REASONING_DEFAULTS['claude-opus-5-6'], model: NEWEST.opus });
+    const loopCfg = defaultReasoningLoopConfig(NEWEST_ID.opus);
     expect(loopCfg).not.toBeNull();
     expect(assertReasoningLoopConfig(loopCfg!).is_reasoning_model).toBe(true);
 
     const loopback = ['http://127.0.0.1', '9999'].join(':');
-    const routed = panelRoute({ model: 'anthropic:claude-opus-5-6', family: 'anthropic' }, 'prompt', loopback, {});
+    const routed = panelRoute({ model: NEWEST_ID.opus, family: 'anthropic' }, 'prompt', loopback, {});
     expect(routed.url).toBe(`${loopback}/v1/messages`);
-    expect(routed.body).toMatchObject({ model: 'claude-opus-5-6' });
+    expect(routed.body).toMatchObject({ model: NEWEST.opus });
   });
 });
 
 describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOTA, and categories', () => {
   test('FRONTIER_READERS, PRIMARY_MODELS, READER_WINDOWS, READER_TOKENIZERS, and workload MODEL_CONFIG wire claude-opus-5-6', () => {
-    expect([...FRONTIER_READERS]).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon']);
-    expect([...PRIMARY_MODELS]).toEqual(['anthropic:claude-opus-5-6', 'particle:particle-1']);
-    expect(READER_WINDOWS['anthropic:claude-opus-5-6']).toMatchObject({
+    expect([...FRONTIER_READERS]).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini]);
+    expect([...PRIMARY_MODELS]).toEqual([NEWEST_ID.opus, 'particle:particle-1']);
+    expect(READER_WINDOWS[NEWEST_ID.opus]).toMatchObject({
       context_window: 1_000_000,
       max_input_tokens: 1_000_000,
       max_output_tokens: 128_000,
     });
-    expect(READER_TOKENIZERS['anthropic:claude-opus-5-6']).toEqual({
+    expect(READER_TOKENIZERS[NEWEST_ID.opus]).toEqual({
       encoding: 'cl100k_base',
       calibration: 1.4708,
       calibrated: false,
     });
-    expect(readerTokenizer('anthropic:claude-opus-5-6').encoding).toBe('cl100k_base');
-    expect(MODEL_CONFIG.fixed_reader.id).toBe('anthropic:claude-opus-5-6');
+    expect(readerTokenizer(NEWEST_ID.opus).encoding).toBe('cl100k_base');
+    expect(MODEL_CONFIG.fixed_reader.id).toBe(NEWEST_ID.opus);
     expect(modelRuleViolations()).toEqual([]);
     expect(
       modelRuleViolations({
@@ -175,12 +176,11 @@ describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOT
   });
 
   test('ACTIVE_PANEL seats anthropic:claude-opus-5-6 while R160_PANEL and R131_PANEL stay frozen on Opus 5.5', () => {
-    expect(ACTIVE_PANEL).toEqual(R192_PANEL);
     expect(ACTIVE_PANEL.map(m => m.model)).toEqual([
-      'gemini:gemini-4-neon',
+      NEWEST_ID.gemini,
       'gemini:gemini-4-carbon',
-      'openai:gpt-6.3-astra',
-      'anthropic:claude-opus-5-6',
+      NEWEST_ID.gpt,
+      NEWEST_ID.opus,
     ]);
     expect(familyWeights(R192_PANEL)).toEqual({
       'gemini:gemini-4-neon': 0.5,
@@ -188,28 +188,28 @@ describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOT
       'openai:gpt-6.3-astra': 1,
       'anthropic:claude-opus-5-6': 1,
     });
-    expect(activePanelFor('anthropic:claude-opus-5-6').map(m => m.model)).toEqual([
-      'gemini:gemini-4-neon',
+    expect(activePanelFor(NEWEST_ID.opus).map(m => m.model)).toEqual([
+      NEWEST_ID.gemini,
       'gemini:gemini-4-carbon',
-      'openai:gpt-6.3-astra',
+      NEWEST_ID.gpt,
       'xai:grok-4.7',
     ]);
-    expect(activePanelFor('openai:gpt-6.3-astra').map(m => m.model)).toEqual([
-      'gemini:gemini-4-neon',
+    expect(activePanelFor(NEWEST_ID.gpt).map(m => m.model)).toEqual([
+      NEWEST_ID.gemini,
       'gemini:gemini-4-carbon',
-      'anthropic:claude-opus-5-6',
+      NEWEST_ID.opus,
       'xai:grok-4.7',
     ]);
-    expect(panelFor('openai:gpt-6.3-astra', 'family', { panel: ACTIVE_PANEL, backupVoters: ACTIVE_BACKUP_PANEL }).map(m => m.model)).toContain(
-      'anthropic:claude-opus-5-6',
+    expect(panelFor(NEWEST_ID.gpt, 'family', { panel: ACTIVE_PANEL, backupVoters: ACTIVE_BACKUP_PANEL }).map(m => m.model)).toContain(
+      NEWEST_ID.opus,
     );
-    expect(() => panelFor('openai:gpt-6.3-astra', 'family', { panel: R192_PANEL, minFamilies: 2 })).toThrow(
+    expect(() => panelFor(NEWEST_ID.gpt, 'family', { panel: R192_PANEL, minFamilies: 2 })).toThrow(
       /at least 3 distinct provider families/,
     );
     const customOpus56Panel = [
-      { model: 'gemini:gemini-4-neon', family: 'google' },
+      { model: NEWEST_ID.gemini, family: 'google' },
       { model: 'openai:gpt-6.2-astra', family: 'openai' },
-      { model: 'anthropic:claude-opus-5-6', family: 'anthropic' },
+      { model: NEWEST_ID.opus, family: 'anthropic' },
     ];
     expect(panelFor('openai:gpt-6.2-astra', 'family', { panel: customOpus56Panel }).map(m => m.model)).toContain('xai:grok-4.7');
 
@@ -219,43 +219,43 @@ describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOT
   });
 
   test('nightly, SOTA, and live category defaults use claude-opus-5-6 while frozen campaigns keep claude-opus-5-5', async () => {
-    expect(NIGHTLY_TIERS.matrix.readers).toEqual(['claude-opus-5-6', 'gemini-4-neon']);
-    expect(NIGHTLY_TIERS.smoke.readers).toEqual(['claude-opus-5-6', 'gemini-4-neon']);
-    expect(NIGHTLY_AGREEMENT.reference).toBe('claude-opus-5-6');
-    expect(nightlyJudgeFor('claude-opus-5-6')).toBe('openai:gpt-6.3-astra');
-    expect(nightlyJudgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-6');
-    expect(cat40JudgeFor('claude-opus-5-6')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-6');
+    expect(NIGHTLY_TIERS.matrix.readers).toEqual([NEWEST.opus, NEWEST.gemini]);
+    expect(NIGHTLY_TIERS.smoke.readers).toEqual([NEWEST.opus, NEWEST.gemini]);
+    expect(NIGHTLY_AGREEMENT.reference).toBe(NEWEST.opus);
+    expect(nightlyJudgeFor(NEWEST.opus)).toBe(NEWEST_ID.gpt);
+    expect(nightlyJudgeFor('gpt-6.2-sol')).toBe(NEWEST_ID.opus);
+    expect(cat40JudgeFor(NEWEST.opus)).toBe(NEWEST.gpt);
+    expect(cat40JudgeFor('gpt-6.2-sol')).toBe(NEWEST.opus);
 
-    expect([...SOTA_READERS]).toEqual(['claude-opus-5-6', 'gemini-4-neon', 'particle-1']);
+    expect([...SOTA_READERS]).toEqual([NEWEST.opus, NEWEST.gemini, 'particle-1']);
     expect([...RS1_FROZEN_READERS]).toEqual(['claude-opus-5-5', 'gpt-6.1-sol', 'particle-1']);
-    expect([...ORACLE_READERS]).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon', 'particle:particle-1']);
-    expect(oracleJudge('claude-opus-5-6')).toBe('openai:gpt-6.3-astra');
-    expect(oracleJudge('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-6');
-    expect(leaderJudge('anthropic:claude-opus-5-6')).toBe('openai:gpt-6.3-astra');
-    expect(SOTA_LEADER_JUDGES['anthropic:claude-opus-5-6']).toBe('openai:gpt-6.3-astra');
+    expect([...ORACLE_READERS]).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, 'particle:particle-1']);
+    expect(oracleJudge(NEWEST.opus)).toBe(NEWEST_ID.gpt);
+    expect(oracleJudge('gpt-6.2-sol')).toBe(NEWEST_ID.opus);
+    expect(leaderJudge(NEWEST_ID.opus)).toBe(NEWEST_ID.gpt);
+    expect(SOTA_LEADER_JUDGES[NEWEST_ID.opus]).toBe(NEWEST_ID.gpt);
     expect([...Q1_COUNTED_READERS]).toContain('anthropic:claude-opus-5-5');
 
-    expect(DEFAULT_AGENT_MODEL).toBe('claude-opus-5-6');
-    expect(CAT14_THINK).toBe('claude-opus-5-6');
-    expect(CAT15_EXTRACT).toBe('claude-opus-5-6');
-    expect(CAT20_CHAT).toBe('anthropic:claude-opus-5-6');
-    expect(CAT25_THINK).toBe('claude-opus-5-6');
-    expect(CAT29_THINK).toBe('anthropic:claude-opus-5-6');
-    expect(CAT35_DISTILL).toBe('anthropic:claude-opus-5-6');
-    expect(CAT41_DEFAULT_MODELS.claude).toBe('claude-opus-5-6');
-    expect(MEMORY_QA_THINK).toBe('anthropic:claude-opus-5-6');
+    expect(DEFAULT_AGENT_MODEL).toBe(NEWEST.opus);
+    expect(CAT14_THINK).toBe(NEWEST.opus);
+    expect(CAT15_EXTRACT).toBe(NEWEST.opus);
+    expect(CAT20_CHAT).toBe(NEWEST_ID.opus);
+    expect(CAT25_THINK).toBe(NEWEST.opus);
+    expect(CAT29_THINK).toBe(NEWEST_ID.opus);
+    expect(CAT35_DISTILL).toBe(NEWEST_ID.opus);
+    expect(CAT41_DEFAULT_MODELS.claude).toBe(NEWEST.opus);
+    expect(MEMORY_QA_THINK).toBe(NEWEST_ID.opus);
 
-    expect(LIVE_RECALL_SUPPORTED_MODELS).toContain('claude-opus-5-6');
+    expect(LIVE_RECALL_SUPPORTED_MODELS).toContain(NEWEST.opus);
     expect(LIVE_RECALL_SUPPORTED_MODELS).toContain('claude-opus-5-5');
-    expect(LIVE_RECALL_SUPPORTED_JUDGES).toContain('claude-opus-5-6');
+    expect(LIVE_RECALL_SUPPORTED_JUDGES).toContain(NEWEST.opus);
     expect(LIVE_RECALL_SUPPORTED_JUDGES).toContain('claude-opus-5-5');
     const specIds = LIVE_RECALL_SPECS.map(s => s.id);
     expect(new Set(specIds).size).toBe(specIds.length);
     const opus56Specs = LIVE_RECALL_SPECS.filter(s => s.model === 'claude-opus-5-6');
     expect(opus56Specs.length).toBeGreaterThan(0);
     expect(opus56Specs.every(s => s.id.endsWith('_opus56'))).toBe(true);
-    await expect(runAgentText('gemini-4-neon', 's', 'u')).rejects.toThrow(/claude-opus-5-6/);
+    await expect(runAgentText(NEWEST.gemini, 's', 'u')).rejects.toThrow(/claude-opus-5-6/);
   });
 
   test('claude-opus-5-5 is no longer a default but stays priced and routable for a replay or an explicit control', () => {

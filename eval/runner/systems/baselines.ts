@@ -47,7 +47,7 @@ import { COMPAT_PROVIDERS, compatMayHaveBilled, compatRequest, compatSend, type 
 import { answerUsage, normalizeUsage } from '../q1/usage.ts';
 import { normalizeUsage as receiptUsage, usageSourceOf } from '../usage-receipt.ts';
 import { SystemError, type CapabilityRecord, type DeleteResult, type FinishResult, type IngestResult, type Item, type MemorySystem, type PublicQuestion, type RetrievalPolicy, type RetrieveResult, type SessionInput } from './types.ts';
-import { NEWEST_ID } from '../frontier-models.ts';
+import { NEWEST_ID, withNewest } from '../frontier-models.ts';
 
 const sessionText = (s: SessionInput) => s.turns.map(t => `${t.speaker}: ${t.content}`).join('\n');
 const record = (system: string, extra: Partial<CapabilityRecord>): CapabilityRecord => ({
@@ -253,7 +253,7 @@ const PARTICLE_1 = COMPAT_PROVIDERS.particle.models['particle-1'];
 const GEMINI_4_NEON = COMPAT_PROVIDERS.gemini.models['gemini-4-neon'];
 
 /** Every reader's context window, in one place. Checked on the providers' model pages; particle-1 and gemini-4-neon from their rows in COMPAT_PROVIDERS. */
-export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = {
+export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = withNewest<ReaderWindow>('context window', {
   'anthropic:claude-opus-5-6': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-22' },
   'anthropic:claude-opus-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'anthropic:claude-sonnet-5-6': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-23' },
@@ -264,7 +264,7 @@ export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = {
   'openai:gpt-6.1-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.1-sol, 2026-10-06' },
   'gemini:gemini-4-neon': { context_window: GEMINI_4_NEON.context_tokens, max_input_tokens: GEMINI_4_NEON.context_tokens, max_output_tokens: GEMINI_4_NEON.output_ceiling, source: COMPAT_PROVIDERS.gemini.source },
   'particle:particle-1': { context_window: PARTICLE_1.context_tokens, max_input_tokens: PARTICLE_1.context_tokens, max_output_tokens: PARTICLE_1.output_ceiling, source: COMPAT_PROVIDERS.particle.source },
-};
+});
 
 export function readerWindow(reader: string): ReaderWindow {
   const w = READER_WINDOWS[reader];

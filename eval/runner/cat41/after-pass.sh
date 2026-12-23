@@ -69,7 +69,7 @@ if [ "${REBASELINE_SAME_WINDOW:-0}" != "1" ]; then
   fi
 fi
 
-docker image inspect gbrain-evals-cat41:v1 >/dev/null 2>&1 || docker build -t gbrain-evals-cat41:v1 eval/runner/cat41
+docker image inspect gbrain-evals-cat41:v2 >/dev/null 2>&1 || docker build -t gbrain-evals-cat41:v2 eval/runner/cat41
 
 # Share one Cat 41 budget run across same-window baseline + candidate so REBASELINE_SAME_WINDOW=1 never doubles CAT41_USD.
 RID="$(bun eval/runner/budget-ledger.ts open --runner cat41-agent-operator --budget-usd "$CAT41_USD" | tail -1)"

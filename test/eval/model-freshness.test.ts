@@ -1,3 +1,4 @@
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { assess, classify, geminiListing, listGeminiModels, listParticleModels, newestByFamily, particleListing, particleListingIdentity, PARTICLE_LISTINGS, ROUND_MODELS, type ListedModel } from '../../scripts/model-freshness.ts';
 import { chatPrice } from '../../eval/runner/budget-ledger.ts';
@@ -166,7 +167,7 @@ describe('Particle in the freshness check (plan GST-605 Phase 1, item 6)', () =>
 
   test('every default round model has a ledger price', () => {
     expect(ROUND_MODELS.filter(m => chatPrice(m) === undefined)).toEqual([]);
-    expect(ROUND_MODELS).toContain('gemini:gemini-4-neon');
+    expect(ROUND_MODELS).toContain(NEWEST_ID.gemini);
   });
 });
 

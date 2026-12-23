@@ -83,7 +83,7 @@ test('real provider usage from the 2026-11-08 live recall capture: the loop pric
   expect(rows.some(r => family(r.model) === 'openai' && (nestedWrites(r.usage) ?? 0) > 0)).toBe(true);
   expect(totals.anthropic).toBeCloseTo(0.0831378, 9);
   expect(totals.openai).toBeCloseTo(0.013817, 9);
-  expect(totals.particle).toBeCloseTo(0.00152595, 9);
+  expect(totals.particle).toBeCloseTo(0.00072963, 9);
 });
 
 

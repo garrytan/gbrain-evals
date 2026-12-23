@@ -43,7 +43,7 @@ import {
   type ToolResult,
 } from '../tool-bridge.ts';
 import { BRAIN_READ_TOOLS } from './scoring.ts';
-import { NEWEST, NEWEST_ID } from '../frontier-models.ts';
+import { NEWEST, NEWEST_ID, withNewest } from '../frontier-models.ts';
 
 export const CAT8_FRONTIER_ROSTER: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.particle];
 
@@ -64,9 +64,9 @@ export interface Cat8ModelBounds {
 
 const opusBounds = (bareId: string): Cat8ModelBounds => ({ provider: 'anthropic', canonical: `anthropic:${bareId}`, bareId, defaultMaxOutputTokens: 8_192, minOutputTokens: 4_096, maxOutputTokens: 32_768 });
 
-export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBounds>> = {
+export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBounds>> = withNewest<Cat8ModelBounds>('Cat 8 output limits', {
+  'anthropic:claude-opus-5-6': opusBounds('claude-opus-5-6'),
   'anthropic:claude-opus-5-5': opusBounds('claude-opus-5-5'),
-  [NEWEST_ID.opus]: opusBounds(NEWEST.opus),
   'gemini:gemini-4-neon': {
     provider: 'gemini',
     canonical: 'gemini:gemini-4-neon',
@@ -86,7 +86,7 @@ export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBoun
     maxOutputTokens: 32_000,
     defaultEffort: 'high',
   },
-};
+}, (row, id) => ({ ...row, canonical: id, bareId: bareModelId(id) }));
 
 export type Cat8PromptMode = 'gbrain-mcp' | 'legacy';
 

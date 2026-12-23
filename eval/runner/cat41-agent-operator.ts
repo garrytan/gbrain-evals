@@ -61,8 +61,8 @@ import { attestPreregistration } from './prereg.ts';
 import { NEWEST } from './frontier-models.ts';
 
 export const CAT41_VERSION = 'cat41-v1';
-export const IMAGE = 'gbrain-evals-cat41:v1';
-export const PINS = { claude_code: '2.1.285', codex: '0.160.0', bun: '1.4.2', node: '24.18.0' } as const;
+export const IMAGE = 'gbrain-evals-cat41:v2';
+export const PINS = { claude_code: '2.1.357', codex: '0.180.0', bun: '1.4.2', node: '24.18.0' } as const;
 /**
  * Default models: the newest Opus for Claude Code and the newest GPT for Codex CLI.
  */

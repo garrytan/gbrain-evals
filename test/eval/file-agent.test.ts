@@ -5,6 +5,7 @@
  * true full-context baseline (reader windows, fit and refusal, per-conversation
  * prompt caching against a recorded fetch).
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterAll, afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -756,12 +757,12 @@ describe('gemini-4-neon reader and file agent (keyless local mock server)', () =
   const prompt = readerPrompt(q, conv.sessions, '2026-04-01');
 
   test('gemini:gemini-4-neon is in FRONTIER_READERS with window, price, parseReader, and proxiedFetch support while judge-only Gemini is refused and explicit gpt-6.2-sol support stays intact', () => {
-    expect(FRONTIER_READERS).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon']);
+    expect(FRONTIER_READERS).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini]);
     expect(READER_WINDOWS['openai:gpt-6.2-sol']).toBeDefined();
     expect(CHAT_PRICE_OVERRIDES['openai:gpt-6.2-sol']).toBeDefined();
-    expect(READER_WINDOWS['gemini:gemini-4-neon']).toMatchObject({ context_window: 1_048_576, max_input_tokens: 1_048_576, max_output_tokens: 65_536 });
-    expect(CHAT_PRICE_OVERRIDES['gemini:gemini-4-neon']).toMatchObject({ input: 3, output: 15, cache_read: 0.15, max_output: 65_536 });
-    expect(parseReader('gemini:gemini-4-neon')).toEqual({ provider: 'gemini', model: 'gemini-4-neon' });
+    expect(READER_WINDOWS[NEWEST_ID.gemini]).toMatchObject({ context_window: 1_048_576, max_input_tokens: 1_048_576, max_output_tokens: 65_536 });
+    expect(CHAT_PRICE_OVERRIDES[NEWEST_ID.gemini]).toMatchObject({ input: 3, output: 15, cache_read: 0.15, max_output: 65_536 });
+    expect(parseReader(NEWEST_ID.gemini)).toEqual({ provider: 'gemini', model: NEWEST.gemini });
     expect(() => parseReader('gemini:gemini-4-argon')).toThrow(DecideError);
     expect(() => parseReader('gemini:gemini-3.8-flash')).toThrow(DecideError);
     const seen: string[] = [];

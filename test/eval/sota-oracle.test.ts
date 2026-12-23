@@ -4,6 +4,7 @@
  * and the digest of exactly that prompt, an empty answer cut at its limit has no verdict, and a rerun buys nothing.
  * Nothing reaches a provider: fetch is replaced for the whole test and the keys stay blank.
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -68,7 +69,7 @@ describe('the oracle reader', () => {
         const hit = cache.lookup(spec, q.id, sha256(expected));
         expect(hit.status).toBe('hit');
         const row = (hit as { row: { finish_reason: string; pass: boolean | null; score: number | null; judge: string; max_tokens: number } }).row;
-        expect(row).toMatchObject({ judge: 'anthropic:claude-opus-5-6', max_tokens: 1024 });
+        expect(row).toMatchObject({ judge: NEWEST_ID.opus, max_tokens: 1024 });
         expect(row).toMatchObject(q.id === cutQ.id ? { finish_reason: 'max_tokens', pass: null, score: null } : { finish_reason: 'stop', pass: true, score: 1 });
       }
       const calls = stub.prompts.length;
@@ -100,8 +101,8 @@ describe('the oracle work directory', () => {
 
 describe('oracle specs', () => {
   test('judges with the nightly\'s QA judge for the reader\'s family: GPT-6.3 Astra grades Claude and particle-1 answers, Opus grades GPT answers', () => {
-    const readers = ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', 'gemini:gemini-4-neon', 'particle:particle-1'];
-    expect(readers.map(oracleJudge)).toEqual(['openai:gpt-6.3-astra', 'anthropic:claude-opus-5-6', 'openai:gpt-6.3-astra', 'openai:gpt-6.3-astra']);
+    const readers = ['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol', NEWEST_ID.gemini, 'particle:particle-1'];
+    expect(readers.map(oracleJudge)).toEqual([NEWEST_ID.gpt, NEWEST_ID.opus, NEWEST_ID.gpt, NEWEST_ID.gpt]);
     expect(readers.map(oracleJudge)).toEqual(readers.map(judgeFor));
   });
 
@@ -113,17 +114,17 @@ describe('oracle specs', () => {
       usage: { reader_input: 5317, reader_output: 40, judge_input: 600, judge_output: 5 }, at: '2026-11-23T00:00:00.000Z', source: 'GBEV-119 refresh' }]);
     const f = freshness(cache, spec, [item]);
     expect([f.hits.size, f.stale.map(s => s.changed)]).toEqual([0, [['judge']]]);
-    expect(staleMessage(f, 'items.txt', 'cache')).toContain('changed judge: openai:gpt-6-astra -> openai:gpt-6.3-astra (1 rows)');
+    expect(staleMessage(f, 'items.txt', 'cache')).toContain(`changed judge: openai:gpt-6-astra -> openai:${NEWEST.gpt} (1 rows)`);
   });
 
   test('Opus and OpenAI take their suite\'s 8,192-token output limit, particle-1 its 16,000-token floor, gemini-4-neon its 32,768-token floor, and the pool is the nightly suites\' items', () => {
-    expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: 'openai:gpt-6.3-astra', system: 'oracle' });
-    expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-6', system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
-    expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: 'anthropic:claude-opus-5-6' });
-    expect(oracleSpec('beam-1m', 'gemini:gemini-4-neon')).toMatchObject({ max_tokens: 32_768, judge: 'openai:gpt-6.3-astra' });
-    expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: 'openai:gpt-6.3-astra' });
+    expect(oracleSpec('beam-1m', 'anthropic:claude-opus-5-5')).toMatchObject({ max_tokens: 8192, judge: NEWEST_ID.gpt, system: 'oracle' });
+    expect(oracleSpec('beam-1m', 'openai:gpt-6.2-sol')).toMatchObject({ max_tokens: 8192, judge: NEWEST_ID.opus, system_version: oracleSpec('lme-s', 'openai:gpt-6.2-sol').system_version });
+    expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: NEWEST_ID.opus });
+    expect(oracleSpec('beam-1m', NEWEST_ID.gemini)).toMatchObject({ max_tokens: 32_768, judge: NEWEST_ID.gpt });
+    expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: NEWEST_ID.gpt });
     expect(ORACLE_READERS).toEqual([...FRONTIER_READERS, 'particle:particle-1']);
-    expect(ORACLE_READERS).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon', 'particle:particle-1']);
+    expect(ORACLE_READERS).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, 'particle:particle-1']);
     expect(EXPORT_READER).toBe('openai:gpt-6.1-sol');
     expect([poolItems('beam-1m').length, poolItems('lme-s').length]).toEqual([126, 50]);
   });
@@ -143,8 +144,8 @@ describe('oracle specs', () => {
     const cache = scratch(), lines: string[] = [];
     expect(await main(['plan', '--cache', cache], s => lines.push(s))).toBe(0);
     expect(lines.map(l => l.split(':').slice(0, 2).join(':'))).toEqual(['beam-1m', 'lme-s'].flatMap(b => [...ORACLE_READERS, EXPORT_READER].map(r => `${b} ${r}`)));
-    expect(lines).toContain(`beam-1m gemini:gemini-4-neon: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: ${join(cache, 'plan', 'oracle-beam-1m-gemini_gemini-4-neon.txt')}`);
-    expect(lines).toContain(`lme-s gemini:gemini-4-neon: 50 items, 0 fresh, 50 unknown, 0 stale; to buy: ${join(cache, 'plan', 'oracle-lme-s-gemini_gemini-4-neon.txt')}`);
+    expect(lines).toContain(`beam-1m gemini:${NEWEST.gemini}: 126 items, 0 fresh, 126 unknown, 0 stale; to buy: ${join(cache, 'plan', `oracle-beam-1m-gemini_${NEWEST.gemini}.txt`)}`);
+    expect(lines).toContain(`lme-s gemini:${NEWEST.gemini}: 50 items, 0 fresh, 50 unknown, 0 stale; to buy: ${join(cache, 'plan', `oracle-lme-s-gemini_${NEWEST.gemini}.txt`)}`);
     expect(lines.some(l => l.includes('openai:gpt-6.2-sol'))).toBe(false);
     expect(existsSync(join(cache, 'plan', 'oracle-lme-s-openai_gpt-6.2-sol.txt'))).toBe(false);
     expect(lines).toContain('lme-s openai:gpt-6.1-sol: 50 items, 0 fresh, 50 unknown, 0 stale');

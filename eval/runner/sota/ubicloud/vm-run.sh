@@ -13,7 +13,8 @@ window=${1:?window}; cap=${2:?cap in dollars}
 S=$HOME/work/$window
 L=$S/ledger.sqlite C=$S/cache O=$S/out
 mkdir -p "$C" "$O"
-OPUS=anthropic:claude-opus-5-6 NEON=gemini:gemini-4-neon PARTICLE=particle:particle-1
+newest() { bun -e 'import { NEWEST_ID } from "./eval/runner/frontier-models.ts"; console.log(NEWEST_ID[process.argv[1]])' "$1"; }
+OPUS=$(newest opus) NEON=$(newest gemini) PARTICLE=$(newest particle)
 GREP=sota-dev.baseline-file-agent.baseline GBRAIN=sota-dev.gbrain-defaults.agent-tools
 rc=0
 step() { echo "vm-run: $*"; "$@" || { echo "vm-run: FAILED ($?): $*"; rc=1; }; }

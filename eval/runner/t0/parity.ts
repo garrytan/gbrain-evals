@@ -36,7 +36,7 @@ import { scoreAnswer } from './score.ts';
 import { NEWEST } from '../frontier-models.ts';
 
 export const PARITY_VERSION = 't0-parity-v1';
-export const CLAUDE_CODE_VERSION = '2.1.285';
+export const CLAUDE_CODE_VERSION = '2.1.357';
 
 function flag(argv: string[], name: string) { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; }
 

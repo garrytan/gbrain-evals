@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
-import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { SMOKE_ONLY_READERS } from '../../eval/runner/systems/baselines.ts';
 import { answerOne, selectQueries, sweep } from '../../eval/workload-suites/bench.ts';
 import type { Bench } from '../../eval/workload-suites/bench-infra.ts';
@@ -200,9 +200,9 @@ describe('schema, model rule and frontier subset', () => {
     const old = { ...MODEL_CONFIG, fixed_reader: { id: 'anthropic:claude-sonnet-4-6', family: 'sonnet' as const } };
     expect(modelRuleViolations(old).join(' ')).toContain('claude-sonnet-4-6');
     expect(modelRuleViolations(old)).toContain('the fixed reader must be the newest frontier Opus');
-    expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).toEqual(['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon', 'particle:particle-1']);
-    const withoutNeon = MODEL_CONFIG.frontier_sweep.filter(m => m.id !== 'gemini:gemini-4-neon');
-    expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: withoutNeon })).toEqual(['frontier sweep has no gemini:gemini-4-neon, one of the newest frontier readers (FRONTIER_READERS)']);
+    expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, 'particle:particle-1']);
+    const withoutNeon = MODEL_CONFIG.frontier_sweep.filter(m => m.id !== NEWEST_ID.gemini);
+    expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: withoutNeon })).toEqual([`frontier sweep has no gemini:${NEWEST.gemini}, one of the newest frontier readers (FRONTIER_READERS)`]);
   });
 
   test('the counted sweep reads with the newest Opus, Gemini and particle-1; the newest GPT only re-reads, and a sweep without Gemini is flagged', () => {
@@ -297,7 +297,7 @@ describe('recorded fixed reader', () => {
       const refused = Bun.spawnSync(['bun', 'eval/workload-suites/bench.ts', 'beliefs', '--phase', 'score', '--out', dir], { cwd: resolve(import.meta.dir, '../..') });
       expect([refused.exitCode, refused.stderr.toString().includes(problem)]).toEqual([2, true]);
       expect(readFileSync(join(dir, 'run.json'), 'utf8')).toBe(before);
-      const threeReader = JSON.stringify({ models: { ...MODEL_CONFIG, frontier_sweep: MODEL_CONFIG.frontier_sweep.filter(m => m.id !== 'gemini:gemini-4-neon') } });
+      const threeReader = JSON.stringify({ models: { ...MODEL_CONFIG, frontier_sweep: MODEL_CONFIG.frontier_sweep.filter(m => m.id !== NEWEST_ID.gemini) } });
       writeFileSync(join(dir, 'run.json'), threeReader);
       expect(recordedReaderProblem(dir)).toContain('was configured with frontier_sweep');
       const refusedSweep = Bun.spawnSync(['bun', 'eval/workload-suites/bench.ts', 'beliefs', '--phase', 'score', '--out', dir], { cwd: resolve(import.meta.dir, '../..') });

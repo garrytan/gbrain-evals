@@ -3,6 +3,7 @@
  * receipt fields it feeds (eval/runner/usage-receipt.ts). Keyless: responses come from a mocked fetch or from the
  * fake provider (eval/systems/_shim/fake_provider.py) on loopback.
  */
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo, type Socket } from 'node:net';
@@ -545,7 +546,7 @@ describe('the budget ledger prices every table host', () => {
 
 describe('PRIMARY_MODELS and models_not_run', () => {
   test('the primary models are claude-opus-5-5 and particle-1', () => {
-    expect([...PRIMARY_MODELS]).toEqual(['anthropic:claude-opus-5-6', 'particle:particle-1']);
+    expect([...PRIMARY_MODELS]).toEqual([NEWEST_ID.opus, 'particle:particle-1']);
   });
 
   test('a lane lists each primary model it cannot route, with the reason, and nothing when it routes both', () => {

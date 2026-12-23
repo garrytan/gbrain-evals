@@ -1259,6 +1259,8 @@ function withFrontierSample(cells: CellDefinition[], set: SetId): CellDefinition
   });
 }
 
+const sotaCells = () => [...generateSotaDevCells(), ...generateSotaLeaderCells()];
+
 export function buildManifest(): Manifest {
   const cells = generateCells();
   const blocks = (Object.keys(PLAN_BLOCKS) as Q1BlockId[]).map(id => {
@@ -1269,7 +1271,7 @@ export function buildManifest(): Manifest {
   return {
     schema: MANIFEST_SCHEMA, generated_by: 'bun eval/runner/q1/cells/definitions.ts', preregistration: PREREGISTRATION, readers: READERS, effort: 'medium',
     prices: Object.fromEntries(models.sort(([a], [b]) => (a < b ? -1 : 1))), assumptions: ASSUMPTIONS,
-    sets: Object.values(SETS), blocks, cells, smoke_cells: generateSmokeCells(), addon_cells: [...generateSotaDevCells(), ...generateSotaLeaderCells()], sota_assumptions: SOTA_ASSUMPTIONS,
+    sets: Object.values(SETS), blocks, cells, smoke_cells: generateSmokeCells(), addon_cells: sotaCells(), sota_assumptions: SOTA_ASSUMPTIONS,
     total_usd: Math.round(blocks.reduce((s, b) => s + b.estimate_usd, 0) * 100) / 100,
     plan_total_usd: Object.values(PLAN_BLOCKS).reduce((s, b) => s + b.plan_usd, 0) + PLAN_SHARED_USD, cap_usd: CAP_USD,
   };
@@ -1277,8 +1279,10 @@ export function buildManifest(): Manifest {
 
 export const manifestText = (m: Manifest = buildManifest()) => JSON.stringify(m, null, 2) + '\n';
 
+/** Q1's counted cells come from the committed file; the SOTA loop's live cells come from the code, so they always use the newest models. */
 export function loadManifest(path = MANIFEST_PATH): Manifest {
-  return JSON.parse(readFileSync(path, 'utf8')) as Manifest;
+  const m = JSON.parse(readFileSync(path, 'utf8')) as Manifest;
+  return path === MANIFEST_PATH ? { ...m, addon_cells: sotaCells() } : m;
 }
 
 export const manifestSha256 = (path = MANIFEST_PATH) => createHash('sha256').update(readFileSync(path)).digest('hex');

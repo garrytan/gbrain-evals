@@ -4,3 +4,5 @@
 - **A comparison says when two runs had different judges.** `eval/runner/compare.ts` names both, because a new judge starts a new series.
 - **particle-1 costs less.** The price table has Particle's current rates; costs of runs started before 2026-12-23 are still counted at the old ones.
 - **The guides state one model rule.** [CLAUDE.md](CLAUDE.md#choose-models) and [AGENTS.md](AGENTS.md) replace the per-model history with it, and say that private experiments on saved cases need no registry entry.
+- **A new model runs before its own price is written.** Until it has rows of its own, a model added to the list borrows its family's latest price, window, tokenizer and output limits, and says so in a warning.
+- **Cat 41 and the T0 parity run use Claude Code 2.1.357 and Codex 0.180.0.** The versions they pinned before don't know Opus 5.6 or gpt-6.3-astra: Claude Code 2.1.285 cut Opus 5.6 to 32,000 output tokens instead of 128,000 and ran it at high effort instead of its default medium, so a comparison with an older Opus would have been unfair.

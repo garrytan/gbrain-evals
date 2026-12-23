@@ -60,6 +60,7 @@ import { createRequire } from 'node:module';
 import type { MemoryQuestion, Session } from '../memory-qa/corpus.ts';
 import { READER_TEMPLATE } from '../memory-qa/qa.ts';
 import { eventTimeOf } from './sanitize.ts';
+import { withNewest } from '../frontier-models.ts';
 import { type Item } from './types.ts';
 import { TOKENIZER, NATIVE_READER_TEMPLATE, packRecipe as packRecipeV1, type ContextMode, type RecipeContext, type RecipeRender } from './render.ts';
 
@@ -142,15 +143,17 @@ const PARTICLE_CALIBRATION = 'docs/benchmarks/2026-11-01-particle-1-calibration/
  * identity, so it stays as long as they are checked; an arm that read with
  * gpt-6.2-sol before this entry existed recorded the fallback (factor 1.0).
  */
-export const READER_TOKENIZERS: Record<string, ReaderTokenizer> = {
+export const READER_TOKENIZERS: Record<string, ReaderTokenizer> = withNewest<ReaderTokenizer>('tokenizer', {
   'anthropic:claude-opus-5-6': { encoding: 'cl100k_base', calibration: 1.4708, calibrated: false },
   'anthropic:claude-opus-5-5': { encoding: 'cl100k_base', calibration: 1.4708, calibrated: true, measured: { on: '2026-10-07', samples: 199, max_error: 0.101, source: SMOKES } },
+  'anthropic:claude-sonnet-5-6': { encoding: 'cl100k_base', calibration: 1.4524, calibrated: false },
   'anthropic:claude-sonnet-5-5': { encoding: 'cl100k_base', calibration: 1.4524, calibrated: true, measured: { on: '2026-10-07', samples: 317, max_error: 0.0983, source: SMOKES } },
+  'anthropic:claude-fable-5-2': { encoding: 'cl100k_base', calibration: 1.0, calibrated: false },
   'anthropic:claude-fable-5-1': { encoding: 'cl100k_base', calibration: 1.0, calibrated: false },
   'openai:gpt-6.1-sol': { encoding: 'o200k_base', calibration: 1.0009, calibrated: true, measured: { on: '2026-10-07', samples: 199, max_error: 0.0468, source: SMOKES } },
   'openai:gpt-6.2-sol': { encoding: 'o200k_base', calibration: 1.0009, calibrated: false },
   'particle:particle-1': { encoding: 'o200k_base', calibration: 1.0488, calibrated: true, measured: { on: '2026-11-01', samples: 20, max_error: 0.005, source: PARTICLE_CALIBRATION } },
-};
+}, ({ encoding, calibration }) => ({ encoding, calibration, calibrated: false }));
 
 const canonicalReader = (reader: string) => reader.includes(':') ? reader : `openai:${reader}`;
 

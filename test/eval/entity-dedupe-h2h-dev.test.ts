@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { lookupEmbeddingPrice } from '../../node_modules/gbrain/src/core/embedding-pricing.ts';
 import { generateCompanyLedger } from '../../eval/generators/company-dedupe-gen.ts';
 import { deriveGold, generateLedger, ledgerFingerprint, writtenPages } from '../../eval/generators/person-dedupe-gen.ts';
-import { CHAT_PRICE_OVERRIDES } from '../../eval/runner/budget-ledger.ts';
+import { CHAT_PRICE_OVERRIDES, PARTICLE_PRICE_BEFORE_2026_12_23 } from '../../eval/runner/budget-ledger.ts';
 import { SELECTIONS, checkFinderCoverage, parseFinderOutput, runPersonDedupe, scoreGroups, type Rate } from '../../eval/runner/person-dedupe.ts';
 import { blockPairs, pairId } from '../../eval/runner/entity-h2h/blocker.ts';
 import { matcherPrompt } from '../../eval/runner/entity-h2h/matcher.ts';
@@ -214,7 +214,7 @@ describe('entity-dedupe h2h development evidence: smoke', () => {
     'openai:text-embedding-3-small': embedding('openai:text-embedding-3-small'),
     'openai:text-embedding-3-large': embedding('openai:text-embedding-3-large'),
     'anthropic:claude-opus-5-5': CHAT_PRICE_OVERRIDES['anthropic:claude-opus-5-5'],
-    'particle:particle-1': CHAT_PRICE_OVERRIDES['particle:particle-1'],
+    'particle:particle-1': PARTICLE_PRICE_BEFORE_2026_12_23,
   };
   type Tokens = { input: number; cached: number; output: number };
   const priced = (model: string, t: Tokens, cacheWrite = 0) => {

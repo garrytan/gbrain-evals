@@ -78,6 +78,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { canonicalLookup } from 'gbrain/core/model-pricing';
 import { lookupEmbeddingPrice } from '../../node_modules/gbrain/src/core/embedding-pricing.ts';
+import { withNewest } from './frontier-models.ts';
 import { suspendedCallProblem, warnIfSuperseded } from './suspended-models.ts';
 
 export const DEFAULT_PROGRAM_CAP_USD = 500;
@@ -1194,7 +1195,7 @@ export const PARTICLE_PRICE_BEFORE_2026_12_23: ChatPrice = { input: 0.25, output
  * Cache prices apply when the response reports cached tokens. Every OpenAI row states its cache-write rate and its
  * long-prompt tier (`long: null` where there is none); chatPrice refuses an OpenAI model that states neither.
  */
-export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
+export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = withNewest('price', {
   'anthropic:claude-haiku-4-5': { input: 1, output: 5, cache_read: 0.1, cache_write: 1.25 },
   // platform.claude.com/docs/en/models/haiku-5-5/overview (checked 2026-10-08): 5-minute cache writes; prompts over
   // 100,000 tokens pay the long-prompt rates.
@@ -1257,7 +1258,7 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   'gemini:gemini-4-carbon': { input: 4, output: 20, cache_read: 0.2, max_output: 65_536 },
   'gemini:gemini-4-neon': { input: 3, output: 15, cache_read: 0.15, max_output: 65_536 },
   'gemini:gemini-4-hydrogen': { input: 1.5, output: 7.5, cache_read: 0.075, max_output: 65_536 },
-};
+});
 
 /**
  * Chat list prices for the providers the harness lane adds (Gemini, Groq) and

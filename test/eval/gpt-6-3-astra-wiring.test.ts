@@ -4,6 +4,7 @@
  *   (b) active default judges, nightly/SOTA adapters, frontier reasoning defaults, and R160_PANEL (preserving Carbon)
  *   (c) historical gpt-6.2-astra & gpt-6-astra pricing, R131_PANEL, and frozen campaign profiles remain untouched
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
@@ -120,33 +121,33 @@ describe('gpt-6.3-astra pricing and routing (keyless)', () => {
   });
 
   test('openai:gpt-6.3-astra is accepted and routable across judge shims, qa-v2, cat40, panel-run, and model-defaults', () => {
-    expect(isOpenAIModel('gpt-6.3-astra')).toBe(true);
-    expect(isOpenAIModel('openai:gpt-6.3-astra')).toBe(true);
-    expect(acceptsTemperature('gpt-6.3-astra')).toBe(false);
+    expect(isOpenAIModel(NEWEST.gpt)).toBe(true);
+    expect(isOpenAIModel(NEWEST_ID.gpt)).toBe(true);
+    expect(acceptsTemperature(NEWEST.gpt)).toBe(false);
 
-    expect(normalizeChatModel('gpt-6.3-astra')).toBe('openai:gpt-6.3-astra');
-    expect(hasChatRoute('openai:gpt-6.3-astra')).toBe(true);
-    expect(hasJudgeRoute('openai:gpt-6.3-astra')).toBe(true);
-    expect(judgeKeyEnvFor('gpt-6.3-astra')).toBe('OPENAI_API_KEY');
-    expect(sendsTemperature('openai:gpt-6.3-astra')).toBe(false);
-    expect(() => checkEffort('openai:gpt-6.3-astra', 'low')).not.toThrow();
-    expect(() => checkEffort('openai:gpt-6.3-astra', 'high')).not.toThrow();
+    expect(normalizeChatModel(NEWEST.gpt)).toBe(NEWEST_ID.gpt);
+    expect(hasChatRoute(NEWEST_ID.gpt)).toBe(true);
+    expect(hasJudgeRoute(NEWEST_ID.gpt)).toBe(true);
+    expect(judgeKeyEnvFor(NEWEST.gpt)).toBe('OPENAI_API_KEY');
+    expect(sendsTemperature(NEWEST_ID.gpt)).toBe(false);
+    expect(() => checkEffort(NEWEST_ID.gpt, 'low')).not.toThrow();
+    expect(() => checkEffort(NEWEST_ID.gpt, 'high')).not.toThrow();
 
-    expect(cat40Provider('gpt-6.3-astra')).toBe('openai');
-    expect(familyOf('openai:gpt-6.3-astra')).toBe('openai');
-    expect(familyOf('openrouter:openai/gpt-6.3-astra')).toBe('openai');
+    expect(cat40Provider(NEWEST.gpt)).toBe('openai');
+    expect(familyOf(NEWEST_ID.gpt)).toBe('openai');
+    expect(familyOf(`openrouter:openai/${NEWEST.gpt}`)).toBe('openai');
 
     const loopback = ['http://127.0.0.1', '9999'].join(':');
-    const routed = panelRoute({ model: 'openai:gpt-6.3-astra', family: 'openai' }, 'prompt', loopback, {});
+    const routed = panelRoute({ model: NEWEST_ID.gpt, family: 'openai' }, 'prompt', loopback, {});
     expect(routed.url).toBe(`${loopback}/v1/chat/completions`);
-    expect(routed.body).toMatchObject({ model: 'gpt-6.3-astra', reasoning_effort: 'low', store: false });
+    expect(routed.body).toMatchObject({ model: NEWEST.gpt, reasoning_effort: 'low', store: false });
 
-    expect(CURRENT_GENERATION).toContain('gpt-6.3-astra');
-    expect(defaultModelProblem('gpt-6.3-astra')).toBeNull();
-    expect(defaultModelProblem('openai:gpt-6.3-astra')).toBeNull();
-    expect(judgeModelProblem('openai:gpt-6.3-astra')).toBeNull();
-    expect(suspendedModelProblem('openai:gpt-6.3-astra')).toBeNull();
-    expect(suspendedCallProblem('openai:gpt-6.3-astra')).toBeNull();
+    expect(CURRENT_GENERATION).toContain(NEWEST.gpt);
+    expect(defaultModelProblem(NEWEST.gpt)).toBeNull();
+    expect(defaultModelProblem(NEWEST_ID.gpt)).toBeNull();
+    expect(judgeModelProblem(NEWEST_ID.gpt)).toBeNull();
+    expect(suspendedModelProblem(NEWEST_ID.gpt)).toBeNull();
+    expect(suspendedCallProblem(NEWEST_ID.gpt)).toBeNull();
   });
 
   test('frontier-eval and model-defaults enforce reasoning-loop floors for gpt-6.3-astra and gpt-6.2-astra', () => {
@@ -172,30 +173,30 @@ describe('gpt-6.3-astra pricing and routing (keyless)', () => {
 
 describe('active default judges and R160 panel resolve to gpt-6.3-astra', () => {
   test('shared judge and category default judges default to gpt-6.3-astra', () => {
-    expect(SHARED_JUDGE).toBe('gpt-6.3-astra');
-    expect(CAT5_JUDGE).toBe('gpt-6.3-astra');
-    expect(CAT9_JUDGE).toBe('gpt-6.3-astra');
-    expect(CAT14_JUDGE).toBe('gpt-6.3-astra');
-    expect(CAT15_JUDGE).toBe('gpt-6.3-astra');
+    expect(SHARED_JUDGE).toBe(NEWEST.gpt);
+    expect(CAT5_JUDGE).toBe(NEWEST.gpt);
+    expect(CAT9_JUDGE).toBe(NEWEST.gpt);
+    expect(CAT14_JUDGE).toBe(NEWEST.gpt);
+    expect(CAT15_JUDGE).toBe(NEWEST.gpt);
   });
 
   test('nightly and SOTA adapters route non-OpenAI readers to gpt-6.3-astra and OpenAI readers to Opus 5.5', () => {
-    expect(nightlyJudgeFor('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
-    expect(nightlyJudgeFor('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
-    expect(nightlyJudgeFor('particle-1')).toBe('openai:gpt-6.3-astra');
-    expect(nightlyJudgeFor('gpt-6.2-sol')).toBe('anthropic:claude-opus-5-6');
+    expect(nightlyJudgeFor('claude-opus-5-5')).toBe(NEWEST_ID.gpt);
+    expect(nightlyJudgeFor(NEWEST.gemini)).toBe(NEWEST_ID.gpt);
+    expect(nightlyJudgeFor('particle-1')).toBe(NEWEST_ID.gpt);
+    expect(nightlyJudgeFor('gpt-6.2-sol')).toBe(NEWEST_ID.opus);
 
-    expect(cat40JudgeFor('claude-opus-5-5')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('gemini-4-neon')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('particle-1')).toBe('gpt-6.3-astra');
-    expect(cat40JudgeFor('gpt-6.2-sol')).toBe('claude-opus-5-6');
+    expect(cat40JudgeFor('claude-opus-5-5')).toBe(NEWEST.gpt);
+    expect(cat40JudgeFor(NEWEST.gemini)).toBe(NEWEST.gpt);
+    expect(cat40JudgeFor('particle-1')).toBe(NEWEST.gpt);
+    expect(cat40JudgeFor('gpt-6.2-sol')).toBe(NEWEST.opus);
 
-    expect(oracleJudge('claude-opus-5-5')).toBe('openai:gpt-6.3-astra');
-    expect(leaderJudge('gemini-4-neon')).toBe('openai:gpt-6.3-astra');
+    expect(oracleJudge('claude-opus-5-5')).toBe(NEWEST_ID.gpt);
+    expect(leaderJudge(NEWEST.gemini)).toBe(NEWEST_ID.gpt);
   });
 
   test('R160_PANEL / ACTIVE_PANEL seats openai:gpt-6.3-astra, enforces 3 distinct families, and uses Grok/Muse backups only', () => {
-    expect(ACTIVE_PANEL.map(m => m.model)).toContain('openai:gpt-6.3-astra');
+    expect(ACTIVE_PANEL.map(m => m.model)).toContain(NEWEST_ID.gpt);
     expect(ACTIVE_BACKUP_PANEL).toEqual(R160_BACKUP_PANEL);
     expect(R160_BACKUP_PANEL.map(m => m.model)).toEqual(['xai:grok-4.7', 'meta:muse-spark-1.3']);
     expect(R160_PANEL.map(m => m.model)).toEqual([
@@ -213,9 +214,9 @@ describe('active default judges and R160 panel resolve to gpt-6.3-astra', () => 
     // Opus check: Neon+Carbon share Google (1.0), Astra is OpenAI (1.0), so Grok (xai 1.0) auto-seats for 3 distinct families
     const opusPanel = activePanelFor('anthropic:claude-opus-5-5');
     expect(opusPanel.map(m => m.model)).toEqual([
-      'gemini:gemini-4-neon',
+      NEWEST_ID.gemini,
       'gemini:gemini-4-carbon',
-      'openai:gpt-6.3-astra',
+      NEWEST_ID.gpt,
       'xai:grok-4.7',
     ]);
     expect(new Set(opusPanel.map(m => m.family)).size).toBe(3);
@@ -226,28 +227,28 @@ describe('active default judges and R160 panel resolve to gpt-6.3-astra', () => 
     expect(() => activePanelFor('anthropic:claude-opus-5-5', 'family', { minFamilies: 2 })).toThrow(/at least 3 distinct provider families/);
 
     // Astra check: Neon+Carbon (google) + Opus (anthropic) + Grok (xai) = 3 distinct families
-    expect(activePanelFor('openai:gpt-6.3-astra').map(m => m.model)).toEqual([
-      'gemini:gemini-4-neon',
+    expect(activePanelFor(NEWEST_ID.gpt).map(m => m.model)).toEqual([
+      NEWEST_ID.gemini,
       'gemini:gemini-4-carbon',
-      'anthropic:claude-opus-5-6',
+      NEWEST_ID.opus,
       'xai:grok-4.7',
     ]);
     // Neon check: Google excluded -> Astra + Opus + Grok = 3 distinct families without throwing
-    expect(activePanelFor('gemini:gemini-4-neon').map(m => m.model)).toEqual([
-      'openai:gpt-6.3-astra',
-      'anthropic:claude-opus-5-6',
+    expect(activePanelFor(NEWEST_ID.gemini).map(m => m.model)).toEqual([
+      NEWEST_ID.gpt,
+      NEWEST_ID.opus,
       'xai:grok-4.7',
     ]);
     // Excluding Google on an Opus check seats Grok + Muse (never deepseek-v4-pro)
     expect(
       activePanelFor('anthropic:claude-opus-5-5', 'family', { excludeFamilies: ['google'] }).map(m => m.model),
-    ).toEqual(['openai:gpt-6.3-astra', 'xai:grok-4.7', 'meta:muse-spark-1.3']);
+    ).toEqual([NEWEST_ID.gpt, 'xai:grok-4.7', 'meta:muse-spark-1.3']);
 
     // panelJudgeCheck with { panel: ACTIVE_PANEL } refuses 2-family rosters (Neon + Carbon + Astra without Grok)
     const twoFamilyVoters = [
-      { model: 'gemini:gemini-4-neon', family: 'google' },
+      { model: NEWEST_ID.gemini, family: 'google' },
       { model: 'gemini:gemini-4-carbon', family: 'google' },
-      { model: 'openai:gpt-6.3-astra', family: 'openai' },
+      { model: NEWEST_ID.gpt, family: 'openai' },
     ];
     const items = Array.from({ length: 100 }, (_, i) => ({
       id: `q${i}`,

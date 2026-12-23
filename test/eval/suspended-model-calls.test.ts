@@ -32,7 +32,7 @@ describe('suspended models at call time', () => {
 
   test('a model that is only out of date gets one warning per process; the newest and unlisted families get none', () => {
     const lines: string[] = [];
-    for (const m of ['anthropic:claude-opus-4-1', 'anthropic:claude-opus-4-1', ...Object.values(NEWEST_ID), 'xai:grok-4.7', 'openai:text-embedding-3-small']) warnIfSuperseded(m, l => lines.push(l));
+    for (const m of ['anthropic:claude-opus-4-1', 'anthropic:claude-opus-4-1', NEWEST_ID.opus, NEWEST_ID.gpt, NEWEST_ID.gemini, 'xai:grok-4.7', 'openai:text-embedding-3-small']) warnIfSuperseded(m, l => { if (l.includes('is not one of the newest models')) lines.push(l); });
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('claude-opus-4-1 is not one of the newest models');
   });

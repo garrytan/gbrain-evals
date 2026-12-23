@@ -16,6 +16,7 @@
  *   - Verdict flips to pass/fail when enableThreshold=true
  */
 
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { describe, test, expect } from 'bun:test';
 import { mkdtempSync } from 'fs';
 import { join } from 'path';
@@ -341,7 +342,7 @@ describe('runCat5', () => {
     expect(receipt.verdict).toBe('partial'); // baseline_only → partial (no real gate yet)
     expect(receipt.n_total).toBe(2);
     expect(receipt.n_scored).toBe(2);
-    expect(receipt.judge).toEqual({ model: 'gpt-6.3-astra', temperature: null });
+    expect(receipt.judge).toEqual({ model: NEWEST.gpt, temperature: null });
   });
 
   // Regression: unresolvable gold slugs previously produced an EMPTY source

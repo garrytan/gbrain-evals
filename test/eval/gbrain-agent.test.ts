@@ -5,6 +5,7 @@
  * reaches a provider: globalThis.fetch throws and counts while these run, provider calls go to in-process stubs or
  * scripted models, and gbrain runs on hash vectors with its reranker off.
  */
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -202,12 +203,12 @@ describe('SOTA dev cells', () => {
       expect(definitionProblems(c, kinds)).toEqual([]);
       expect(c).toMatchObject({ runner: 'in-process', set: 'SOTA-dev', block: 'SOTA-dev', benchmark: 'beam-1m', split: 'dev', only_conversations: SOTA_DEV_CONVERSATIONS, selection: { kind: 'ids', ids: SOTA_DEV_IDS } });
       expect(c.arms.map(a => [a.id, a.mode, a.readers, a.frontier?.judges])).toEqual([
-        ['whole-agent', 'agent', ['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon'], ['openai:gpt-6.3-astra']],
-        ['whole-agent-particle', 'agent', ['particle:particle-1'], ['anthropic:claude-opus-5-6']],
+        ['whole-agent', 'agent', [NEWEST_ID.opus, NEWEST_ID.gemini], [NEWEST_ID.gpt]],
+        ['whole-agent-particle', 'agent', ['particle:particle-1'], [NEWEST_ID.opus]],
       ]);
-      expect(frontierJudgesFor(c.arms[1]!, 'particle:particle-1')).toEqual(['anthropic:claude-opus-5-6']);
+      expect(frontierJudgesFor(c.arms[1]!, 'particle:particle-1')).toEqual([NEWEST_ID.opus]);
       for (const reader of c.arms[0]!.readers) expect(frontierJudgesFor(c.arms[0]!, reader)).toEqual([judgeFor(reader)]);
-      const agent = c.arms[0]!, cheaper = { ...agent, frontier: { ...agent.frontier!, judge_by_reader: { ...agent.frontier!.judge_by_reader, 'anthropic:claude-opus-5-6': 'openai:gpt-6.1-sol' } } };
+      const agent = c.arms[0]!, cheaper = { ...agent, frontier: { ...agent.frontier!, judge_by_reader: { ...agent.frontier!.judge_by_reader, [NEWEST_ID.opus]: 'openai:gpt-6.1-sol' } } };
       expect(estimateCell({ ...c, arms: [agent] }).lines.frontier_judges).toBeGreaterThan(estimateCell({ ...c, arms: [cheaper] }).lines.frontier_judges!);
       expect(m.cells.some(x => x.id === c.id)).toBe(false);
     }

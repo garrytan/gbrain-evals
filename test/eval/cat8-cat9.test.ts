@@ -20,6 +20,7 @@
  *   - Cat 9 per-workflow rollup
  */
 
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { describe, test, expect } from 'bun:test';
 import { mkdtempSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
@@ -518,7 +519,7 @@ describe('Cat 9 runCat9 integration', () => {
     expect(receipt.verdict).toBe('partial'); // baseline_only → partial (no real gate yet)
     expect(receipt.n_total).toBe(2);
     expect(receipt.n_scored).toBe(2);
-    expect(receipt.judge).toEqual({ model: 'gpt-6.3-astra', temperature: null });
+    expect(receipt.judge).toEqual({ model: NEWEST.gpt, temperature: null });
     expect(receipt.resolved_config!.agent_temperature).toBe(0);
     expect(receipt.resolved_config!.judge_temperature).toBe(0);
     expect(receipt.resolved_config!.judge_prompt_version).toBe(JUDGE_PROMPT_VERSION);

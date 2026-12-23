@@ -3,6 +3,7 @@
  * descriptive and sealed rows, the quarterly call against monthly trend, three takeaways, and the refusal to write the
  * scorecard into the repository. Keyless.
  */
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { afterAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -56,8 +57,8 @@ describe('rows', () => {
     expect(scoreRow({ ...ROW, benchmark: 'lme-s', readers: ['particle-1', 'gpt-6.1-sol', 'claude-opus-5-5'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'descriptive', called: null });
     expect(scoreRow({ ...ROW, readers: ['claude-opus-5-5', 'gpt-6.2-sol', 'particle-1'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'descriptive', called: null, reason: 'readers claude-opus-5-5, gpt-6.2-sol, particle-1, not RS1\'s frozen readers' });
     expect(scoreRow({ ...ROW, benchmark: 'lme-s', readers: ['claude-opus-5-5', 'gpt-6.2-sol', 'particle-1'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'descriptive', called: null });
-    expect(scoreRow({ ...ROW, benchmark: 'lme-s', readers: ['claude-opus-5-5', 'gpt-6.2-sol', 'gemini-4-neon', 'particle-1'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'descriptive', called: null });
-    expect(scoreRow({ ...ROW, benchmark: 'lme-s', readers: ['claude-opus-5-6', 'gemini-4-neon', 'particle-1'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'not_enough_data', called: '2027-Q1' });
+    expect(scoreRow({ ...ROW, benchmark: 'lme-s', readers: ['claude-opus-5-5', 'gpt-6.2-sol', NEWEST.gemini, 'particle-1'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'descriptive', called: null });
+    expect(scoreRow({ ...ROW, benchmark: 'lme-s', readers: [NEWEST.opus, NEWEST.gemini, 'particle-1'] }, { quarterCall: '2027-Q1', previous: [] })).toMatchObject({ status: 'not_enough_data', called: '2027-Q1' });
     const md = renderScorecard(scorecard([{ ...ROW, readers: ['claude-opus-5-5', 'gpt-6.1-sol', 'particle-1'] }], { month: '2027-02', takeaways: TAKEAWAYS }));
     expect(md).toContain('the mean over the readers in its Readers column (claude-opus-5-5, gpt-6.1-sol, particle-1), with');
   });

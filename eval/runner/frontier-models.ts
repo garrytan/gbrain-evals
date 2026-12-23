@@ -40,3 +40,25 @@ const isOpenAI = (model: string) => /(?:^|[:/])(?:openai[:/]|gpt-|o\d)/i.test(mo
 export const newestJudgeFor = (model: string): string => (isOpenAI(model) ? NEWEST.opus : NEWEST.gpt);
 /** newestJudgeFor with its provider prefix. */
 export const newestJudgeIdFor = (model: string): string => (isOpenAI(model) ? NEWEST_ID.opus : NEWEST_ID.gpt);
+
+/** The newest models that borrow an older model's row somewhere, in words. Empty when every table has its own rows. */
+export const STAND_INS: Array<{ id: string; note: string }> = [];
+
+const shape = (id: string) => id.replace(/\d+(?:[.-]\d+)*/, '#');
+
+/**
+ * `table` (keyed by model id) with a row for every newest model that has none yet, copied from its family's latest row
+ * (`gpt-6.4-astra` from `gpt-6.3-astra`), so a new entry in frontier-models.json runs before its own price, window or
+ * tokenizer is written. Each copy is noted in STAND_INS, which a paid call to that model prints.
+ */
+export function withNewest<T>(what: string, table: Record<string, T>, copy: (row: T, id: string, from: string) => T = row => row): Record<string, T> {
+  const ids = Object.keys(table);
+  for (const id of Object.values<string>(ids.some(k => k.includes(':')) ? NEWEST_ID : NEWEST)) {
+    if (Object.hasOwn(table, id)) continue;
+    const from = ids.filter(k => shape(k) === shape(id)).sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
+    if (!from) continue;
+    table[id] = copy(table[from]!, id, from);
+    STAND_INS.push({ id, note: `${id} has no ${what} of its own yet and uses ${from}'s` });
+  }
+  return table;
+}

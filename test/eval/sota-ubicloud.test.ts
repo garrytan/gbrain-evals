@@ -3,6 +3,7 @@
  * records its arguments, and vm-run.sh on this machine with no keys and no dataset, so every paid step stops before a
  * provider is reached. Key values here are dummies; no test reads a real key.
  */
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -370,7 +371,7 @@ describe('vm-run.sh, on this machine with no keys and no dataset', () => {
     const home = join(dir, 'vm-rehearse');
     const r = vmRun(home, 'rehearse');
     expect(r.status).toBe(0);
-    expect(r.stdout).toContain('lme-s whole-history gemini:gemini-4-neon: 50 items, 0 fresh, 50 unknown, 0 stale');
+    expect(r.stdout).toContain(`lme-s whole-history gemini:${NEWEST.gemini}: 50 items, 0 fresh, 50 unknown, 0 stale`);
     expect(r.stdout).not.toContain('openai:gpt-6.2-sol');
     expect(r.stdout).toContain('sota-leader-lme.baseline-full-context.baseline: baseline-full-context (baseline) on SOTA-leader-lme');
     expect(existsSync(join(home, 'work/rehearse/ledger.sqlite'))).toBe(false);
@@ -378,12 +379,12 @@ describe('vm-run.sh, on this machine with no keys and no dataset', () => {
 
   test('the oracle and leader windows buy Gemini 4 Neon rows on both benchmarks beside Opus, from the plan files plan writes', () => {
     const oracle = vmRun(join(dir, 'vm-oracle'), 'oracle-dev').stdout;
-    for (const [b, r] of [['beam-1m', 'anthropic:claude-opus-5-6'], ['beam-1m', 'gemini:gemini-4-neon'], ['lme-s', 'anthropic:claude-opus-5-6'], ['lme-s', 'gemini:gemini-4-neon']])
+    for (const [b, r] of [['beam-1m', NEWEST_ID.opus], ['beam-1m', NEWEST_ID.gemini], ['lme-s', NEWEST_ID.opus], ['lme-s', NEWEST_ID.gemini]])
       expect(oracle).toContain(`vm-run: bun eval/runner/sota/oracle.ts run --benchmark ${b} --reader ${r} --items `);
     expect(oracle).not.toContain('--reader openai:gpt-6.2-sol');
     expect(oracle).not.toContain('--reader openai:gpt-6.1-sol');
     const leader = vmRun(join(dir, 'vm-leader'), 'leader-cache').stdout;
-    for (const [b, s] of [['lme-s', 'whole-history'], ['beam-1m', 'grep-agent']]) for (const r of ['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon'])
+    for (const [b, s] of [['lme-s', 'whole-history'], ['beam-1m', 'grep-agent']]) for (const r of [NEWEST_ID.opus, NEWEST_ID.gemini])
       expect(leader).toContain(`vm-run: bun eval/runner/sota/leader.ts run --benchmark ${b} --system ${s} --reader ${r} --items `);
     expect(leader).not.toContain('--reader openai:gpt-6.2-sol');
   }, 300_000);
