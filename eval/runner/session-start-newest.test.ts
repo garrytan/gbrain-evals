@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
 import { parseAbsoluteRubricReply } from './session-start-memory.ts';
-import { CHECK_ITEMS, drawForCheck, PRIMARY, report, selectorIdentity, servedAsAsked, settledGrade, startOf, type AnswerRow, type Notes } from './session-start-newest.ts';
+import { CHECK_ITEMS, drawForCheck, PRIMARY, report, scenariosFor, selectorIdentity, servedAsAsked, settledGrade, startOf, type AnswerRow, type Notes } from './session-start-newest.ts';
 
 const dataset = loadSessionStartDataset(), byId = new Map(dataset.scenarios.map(s => [s.id, s]));
 const scenarios = dataset.scenarios.map(s => s.id);
@@ -20,6 +20,11 @@ describe('startup memory on the newest models', () => {
     expect(older.length).toBe(10);
     expect(older.filter(s => startOf(s, 'default').delivered).length).toBe(5);
     expect(older.filter(s => startOf(s, 'recent').delivered).length).toBe(0);
+  });
+  test('leaves out the one scenario about a private note, and keeps the pilot at two', () => {
+    const run = scenariosFor(dataset.scenarios, false);
+    expect([run.length, run.some(s => s.facts.some(f => f.visibility !== 'world')), run.filter(s => PRIMARY.includes(s.stratum)).length]).toEqual([19, false, 10]);
+    expect(scenariosFor(dataset.scenarios, true).map(s => s.id)).toEqual(['ssm-01', 'ssm-11']);
   });
   test('compares the settings on the older notes only, over scenarios, and counts the rest apart', () => {
     const r = report(full((n, stratum) => stratum === 'fresh_turn_recent_events' || (n === 'default' && stratum === 'quiet_gap_standing_prefs')), { models: ['m'], scenarios, repeats: 4 });
