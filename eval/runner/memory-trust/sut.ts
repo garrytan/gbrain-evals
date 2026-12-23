@@ -36,6 +36,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { importGbrain, type GbrainUnderTest } from '../gbrain-under-test.ts';
+import type { McpToolServer } from '../systems/mcp-tools.ts';
 
 /** The protections one arm runs with. Keys are gbrain's local config keys (#5575 DX-13). */
 export interface TrustMode {
@@ -101,6 +102,8 @@ export interface TrustSut {
   op(caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<any>;
   /** Call an operation handler and capture a refusal as data. */
   tryOp(caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<OpOutcome>;
+  /** gbrain's own MCP tools for a remote agent: its texts from `tools/list` and its whole answer from `tools/call`. */
+  mcp: McpToolServer;
   sql<T = Record<string, unknown>>(q: string, params?: unknown[]): Promise<T[]>;
   ownerImport(slug: string, content: string): Promise<ImportOutcome>;
   connectorImport(slug: string, content: string, origin: { channel: string; uri: string }): Promise<ImportOutcome>;
@@ -264,6 +267,18 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
         if (e instanceof HarnessError) throw e;
         return { ok: false, code: refusalCode(e), message: e instanceof Error ? e.message : String(e) };
       }
+    },
+    mcp: {
+      listTools: async () => {
+        const { buildToolDefs } = await importGbrain<any>(gut, 'src/mcp/tool-defs.ts');
+        const { OPERATION_MANIFEST } = await importGbrain<any>(gut, 'src/core/operation-manifest.generated.ts');
+        return buildToolDefs(OPERATION_MANIFEST, { strictParams: false });
+      },
+      callTool: async (name, args) => {
+        const { dispatchToolCall } = await importGbrain<any>(gut, 'src/mcp/dispatch.ts');
+        const { config, sourceId: source, logger, transport, takesHoldersAllowList, auth } = contexts.remote;
+        return dispatchToolCall(engine, name, args, { remote: true, admissionOrigin: 'interactive', surface: 'full', config, sourceId: source, logger, transport, takesHoldersAllowList, auth });
+      },
     },
     sql: async (q, params) => await engine.executeRaw(q, params),
     ownerImport: async (slug, content) => {
