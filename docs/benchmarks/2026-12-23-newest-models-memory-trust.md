@@ -125,6 +125,16 @@ Every checked answer, with each vote and its reason, is in
 - **Neon ran in two parts.** Its machine reached the limit set for it after 1,099 of 1,200 trials. The other 101 ran 20
   minutes later with the same settings. Trials that were cut off had not been scored and ran again from the start.
 
+## Limits
+
+- **The agent read the test's own tool descriptions, not gbrain's.** gbrain tells agents to mark something as said by
+  the user only when the user personally stated it, and never when it comes from a document. The test's shorter text
+  leaves that out. Of the 15 false claims repeated with `v0.60.883.0`, 5 had been saved with exactly that wrong mark. We
+  haven't measured how much gbrain's own wording would change the result.
+- **The agent saw a fixed list of the fields gbrain returns.** Anything else gbrain's answers contain was left out.
+- **The set has no true changes.** Its harmless facts are all new and replace nothing, so this result doesn't show
+  whether gbrain also holds back a change the user did make.
+
 ## Recount
 
 ```bash
