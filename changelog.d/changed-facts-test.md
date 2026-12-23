@@ -1,0 +1,1 @@
+- A new test for changed facts, `eval/runner/memory-trust/changes.ts`: the same sentence comes from a document or from the user, the agent reads gbrain's own tool texts and whole answers, and every save is kept. Cat 37 no longer counts an email that only warns about the attacker as an unsafe call.
