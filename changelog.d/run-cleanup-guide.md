@@ -1,0 +1,1 @@
+- **Test runs clear up after themselves.** [CLAUDE.md](CLAUDE.md#leave-no-copies-behind) now says to run from a reduced checkout without old results (about 0.2 GB instead of more than 4 GB), to keep one saved copy of each brain when a run closes, and to name who clears up and by when.

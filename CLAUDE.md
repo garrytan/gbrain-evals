@@ -82,6 +82,22 @@ Use the task's authorized budget and scope. Preserve failed and partial measurem
 For a published number, write the question and the decision rule before the run, and report every arm, the unsuccessful
 ones included. Save the raw output, resolved settings and code identities.
 
+### Leave no copies behind
+
+A run that needs its own checkout uses a reduced one, without the old results. It takes about 0.2 GB instead of more than 4 GB:
+
+```sh
+git clone --filter=blob:none --sparse https://github.com/garrytan/gbrain-evals <folder>
+cd <folder>
+git sparse-checkout set --no-cone '/*' '!/docs/benchmarks/*/' '*.md' '/docs/benchmarks/preregistrations.d/'
+```
+
+If a command needs an old result file, add its path with `git sparse-checkout add`.
+
+When a run closes, keep one saved copy of each brain, with its checksums, and the answers, judgments and ledgers. Delete the working copies of the brains, and delete the checkout once its commits are on GitHub and it holds no files of its own.
+
+The run's plan names who clears up and by which date.
+
 ### Test lanes and CI
 
 CI is the one full test run. Run the tests your change touches, then push. A change we can undo needs passing tests and
@@ -228,6 +244,11 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-23: Runs clear up after themselves
+
+New section "Leave no copies behind": runs use a reduced checkout, keep one saved copy of each brain, and name who
+clears up and by when. Finished runs had left dozens of full checkouts and up to five copies of the same brain.
 
 ### 2026-12-23: Judges that gbrain calls use the newest models too
 
