@@ -1,0 +1,1 @@
+- **`bun scripts/model-freshness.ts --new` names new models.** It reads OpenAI's, Anthropic's and Google's model lists and prints one line for each model that is newer than what we use and not in our list, even under a name we don't know. It always exits 0, so the nightly check can run it without affecting the night.

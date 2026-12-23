@@ -1,6 +1,6 @@
 import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
-import { assess, classify, geminiListing, listGeminiModels, listParticleModels, newestByFamily, particleListing, particleListingIdentity, PARTICLE_LISTINGS, ROUND_MODELS, type ListedModel } from '../../scripts/model-freshness.ts';
+import { assess, classify, geminiListing, listGeminiModels, listParticleModels, newestByFamily, newModelLines, newModels, particleListing, particleListingIdentity, PARTICLE_LISTINGS, ROUND_MODELS, type ListedModel } from '../../scripts/model-freshness.ts';
 import { chatPrice } from '../../eval/runner/budget-ledger.ts';
 
 const m = (provider: ListedModel['provider'], id: string, created = 0): ListedModel => ({ provider, id, created });
@@ -25,6 +25,33 @@ describe('model freshness', () => {
     const r = assess(['anthropic:claude-opus-5-5', 'openai:gpt-6.1-sol'], listed, id => id !== 'openai:gpt-6.1-sol');
     expect(r.warnings.some(w => w.includes('claude-opus-6'))).toBe(true);
     expect(r.blocking).toHaveLength(1);
+  });
+});
+
+// Value: protects=a new top model is named by the nightly check whatever it is called, and nothing else is; fails_when=a new name slips through, a small or special model gets a line, or one unreadable list hides the others; why_new=the COO asked the nightly check to notice new models (2026-12-23); seam=fetch; no_claim=the providers' real lists
+describe('new models (--new)', () => {
+  const ours = ['claude-opus-5-6', 'claude-haiku-5-5', 'gpt-6.3-astra', 'gemini-4-neon'];
+  const today = [m('anthropic', 'claude-opus-5-6', 50), m('anthropic', 'claude-opus-5-5', 30), m('anthropic', 'claude-haiku-4-5-20251001', 5), m('openai', 'gpt-6.3-astra', 40), m('openai', 'gpt-6.3-astra-healthcare', 39), m('openai', 'gpt-live-1.2', 60), m('openai', 'gpt-6.2-sol', 35), m('openai', 'davinci-002', 1), m('gemini', 'gemini-4-neon'), m('gemini', 'gemini-4-argon'), m('gemini', 'gemini-3.1-pro-preview'), m('gemini', 'gemini-4-live'), m('particle', 'particle-2', 99)];
+
+  test('models we use, older ones, small ones and special ones get no line', () => {
+    expect(newModels(today, ours)).toEqual([]);
+  });
+
+  test('a newer version, a new name at our version, a new family and an unversioned newcomer are all new', () => {
+    const added = [m('anthropic', 'claude-opus-5-7', 1), m('anthropic', 'claude-haiku-5-6', 1), m('anthropic', 'claude-saga-1-20270105', 1), m('openai', 'gpt-6.3-vega', 1), m('openai', 'gpt-7', 1), m('openai', 'gpt-7-2027-01-05', 1), m('openai', 'orion-1', 70), m('gemini', 'gemini-4-xenon'), m('gemini', 'titan-1')];
+    expect(newModels([...today, ...added], ours)).toEqual(['anthropic:claude-opus-5-7', 'anthropic:claude-haiku-5-6', 'anthropic:claude-saga-1', 'openai:gpt-6.3-vega', 'openai:gpt-7', 'openai:orion-1', 'gemini:gemini-4-xenon', 'gemini:titan-1']);
+  });
+
+  test('a list that cannot be read gets a note, and the others are still checked', async () => {
+    const env = { OPENAI_API_KEY: 'k', ANTHROPIC_API_KEY: 'k', GEMINI_API_KEY: 'k' };
+    const answer = (gemini: string[]) => (async (url: string | URL | Request) => {
+      if (String(url).includes('openai.com')) return new Response('no', { status: 503 });
+      if (String(url).includes('anthropic.com')) return Response.json({ data: [{ id: NEWEST_ID.opus.split(':')[1], created_at: '2026-12-21T00:00:00Z' }] });
+      return Response.json({ data: gemini.map(id => ({ id: `models/${id}` })) });
+    }) as unknown as typeof fetch;
+    const note = "- Note: OpenAI's model list could not be read (OpenAI model list: HTTP 503).";
+    expect(await newModelLines(env, answer(['gemini-9-xenon']))).toEqual([note, '- **gemini:gemini-9-xenon** is newer than what we use and not in our list.']);
+    expect(await newModelLines(env, answer(['gemini-4-argon']))).toEqual(['- No new models from Anthropic, Google.', note]);
   });
 });
 
