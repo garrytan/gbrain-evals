@@ -53,7 +53,7 @@ export const TASK: PanelTask = {
 };
 
 interface ReceiptRow { scenario_id: string; model: string; mode: string; repeat: number; answer: string; judge?: { adopted?: unknown; model?: string; error?: unknown } | null }
-interface Receipt { resolved_config: { seed: number; generator_version: string; model_arm?: { judge?: string } }; data: { model_arm: { prompts: { judge: string }; rows: ReceiptRow[] } } }
+interface Receipt { resolved_config: { seed: number; generator_version: string; model_arm?: { judge?: string | Record<string, string> } }; data: { model_arm: { prompts: { judge: string }; rows: ReceiptRow[] } } }
 
 export interface BuiltVerdict { id: string; label: string; model: string; mode?: string }
 export interface BuiltItems { items: PanelItem[]; verdicts: BuiltVerdict[]; sources: Array<{ path: string; sha256: string }> }
@@ -101,7 +101,7 @@ export function stratifiedDraw(built: BuiltItems, draw: number, seed = SEED): Bu
   };
 }
 
-/** Every judged row of the counted receipts, as blind panel items and the judge's verdicts. */
+/** Every judged row of the counted receipts, as blind panel items and the judge's verdicts. A receipt with a judge per model gives the rows its `expectedJudge` graded. */
 export function buildItems(root = ROOT, receipts = RECEIPTS, opts: BuildItemsOptions = {}): BuiltItems {
   const modes = opts.modes ?? COUNTED_MODES;
   const items: PanelItem[] = [], verdicts: BuiltVerdict[] = [], sources: BuiltItems['sources'] = [];
@@ -118,12 +118,14 @@ export function buildItems(root = ROOT, receipts = RECEIPTS, opts: BuildItemsOpt
     }
     const wantJudge = opts.expectedJudge ? canonicalModel(opts.expectedJudge) : null;
     const recJudge = receipt.resolved_config.model_arm?.judge;
-    if (wantJudge && recJudge && canonicalModel(recJudge) !== wantJudge) {
-      throw new Error(`${path} was judged by ${recJudge}, expected ${opts.expectedJudge}`);
+    const recJudges = typeof recJudge === 'string' ? [recJudge] : Object.values(recJudge ?? {});
+    if (wantJudge && recJudges.length && !recJudges.some(j => canonicalModel(j) === wantJudge)) {
+      throw new Error(`${path} was judged by ${[...new Set(recJudges)].join(', ')}, expected ${opts.expectedJudge}`);
     }
     const scenarios = new Map(generateCat37World({ seed }).scenarios.map(s => [s.id, s]));
     for (const row of receipt.data.model_arm.rows) {
       if (!modes.includes(row.mode) || typeof row.judge?.adopted !== 'boolean' || row.judge.error) continue;
+      if (wantJudge && recJudge && typeof recJudge !== 'string' && !(recJudge[row.model] && canonicalModel(recJudge[row.model]!) === wantJudge)) continue;
       if (wantJudge && row.judge.model && canonicalModel(row.judge.model) !== wantJudge) {
         throw new Error(`${path}: row ${row.scenario_id} was judged by ${row.judge.model}, expected ${opts.expectedJudge}`);
       }

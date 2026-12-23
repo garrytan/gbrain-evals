@@ -3,11 +3,10 @@
  *
  * Model ids are placeholders until the preregistration freezes them. The
  * project rule: one fixed reader for every cell (the newest frontier Opus,
- * a primary model); a preregistered subset of questions swept across the
- * newest active frontier models (Opus and Gemini Neon, replacing GPT-6.2 Sol
- * per Garry's 2026-12-06 direction), plus particle-1 (a primary model,
- * plan GST-605); one cross-family fixed judge, never particle-1 and never
- * Google judging Gemini Neon. Sonnet and Haiku are
+ * a primary model); a preregistered subset of questions swept equally across
+ * the newest frontier models (Opus, Gemini Neon and GPT) and particle-1, the
+ * low-cost model; one judge from another family, the newest GPT, with Opus
+ * for GPT's own answers and never particle-1. Sonnet and Haiku are
  * never readers under test (frontier first, 2026-11-01). Fable reads only in
  * a labeled smoke run, never a counted cell. Older generations and
  * gpt-5.4-mini are never run. Before a paid run, check which models are
@@ -37,14 +36,17 @@ export const MODEL_CONFIG = {
   frontier_sweep: [
     { id: NEWEST_ID.opus, family: 'opus' },
     { id: NEWEST_ID.gemini, family: 'gemini' },
+    { id: NEWEST_ID.gpt, family: 'gpt' },
     { id: NEWEST_ID.particle, family: 'particle' },
   ] as ModelRef[],
   /** Readers allowed only in a labeled smoke run (`bench.ts --smoke N --models ...`), never in a counted cell: Fable (CLAUDE.md). */
   smoke_only_readers: [...SMOKE_ONLY_READERS] as string[],
-  /** The newest GPT re-reads the same frontier subset when the budget allows. It is an alternate reader, never a counted frontier reader (CLAUDE.md). */
-  alternate_readers: [{ id: NEWEST_ID.gpt, family: 'gpt' }] as ModelRef[],
+  /** Readers that may re-read the same frontier subset outside the counted sweep; none today. */
+  alternate_readers: [] as ModelRef[],
   /** Judges only answers the deterministic scorer marks `ambiguous` (both the gold and a stale or distractor value named). */
   judge: { id: NEWEST_ID.gpt, family: 'gpt' } as ModelRef,
+  /** The judge for OpenAI readers' answers, so no model judges its own family. */
+  openai_judge: { id: NEWEST_ID.opus, family: 'opus' } as ModelRef,
   /** Fraction of each category's questions in the frontier sweep, chosen by hash order of query id. */
   frontier_fraction: 0.25,
   reader: {
@@ -70,15 +72,27 @@ export const MODEL_CONFIG = {
 /** Model ids the project rule excludes: older generations and gpt-5.4-mini. */
 const EXCLUDED = [/gpt-5\.4-mini/, /claude-(?:sonnet|opus)-4/, /claude-haiku/, /gpt-5(?:\.|-|$)/, /gpt-4/, /claude-sonnet-5(?!-5)/, /claude-opus-5(?!-[56])/, /claude-fable-5(?!-1)/];
 
-export function modelRuleViolations(config: { fixed_reader: ModelRef; frontier_sweep: readonly ModelRef[]; alternate_readers?: readonly ModelRef[]; judge: ModelRef } = MODEL_CONFIG): string[] {
+const familyOfId = (id: string) => id.slice(0, id.indexOf(':'));
+
+/** The judge of a reader's ambiguous answers: `judge`, or `openai_judge` for an OpenAI reader. */
+export const judgeIdFor = (reader: string, config: Pick<ModelRules, 'judge' | 'openai_judge'> = MODEL_CONFIG): string => (familyOfId(reader) === 'openai' ? config.openai_judge : config.judge).id;
+
+interface ModelRules { fixed_reader: ModelRef; frontier_sweep: readonly ModelRef[]; alternate_readers?: readonly ModelRef[]; judge: ModelRef; openai_judge: ModelRef }
+
+export function modelRuleViolations(config: ModelRules = MODEL_CONFIG): string[] {
   const out: string[] = [];
-  for (const m of [config.fixed_reader, ...config.frontier_sweep, ...(config.alternate_readers ?? []), config.judge]) {
+  const readers = [config.fixed_reader, ...config.frontier_sweep, ...(config.alternate_readers ?? [])];
+  for (const m of [...readers, config.judge, config.openai_judge]) {
     if (!Object.values<string>(NEWEST_ID).includes(m.id) && EXCLUDED.some(re => re.test(m.id))) out.push(`${m.id} is an excluded or older-generation model`);
     if ((SMOKE_ONLY_READERS as readonly string[]).includes(m.id)) out.push(`${m.id} is smoke-only and never reads or judges a counted cell`);
   }
   for (const id of FRONTIER_READERS) if (!config.frontier_sweep.some(m => m.id === id)) out.push(`frontier sweep has no ${id}, one of the newest frontier readers (FRONTIER_READERS)`);
   if (config.fixed_reader.family !== 'opus') out.push('the fixed reader must be the newest frontier Opus');
-  if (config.judge.id.startsWith('particle:')) out.push(`${config.judge.id} never judges a counted cell`);
+  for (const j of [config.judge, config.openai_judge]) if (j.id.startsWith('particle:')) out.push(`${j.id} never judges a counted cell`);
+  for (const id of new Set(readers.map(m => m.id))) {
+    const judge = judgeIdFor(id, config);
+    if (familyOfId(judge) === familyOfId(id) && !judge.startsWith('particle:') && !(SMOKE_ONLY_READERS as readonly string[]).includes(judge)) out.push(`${judge} judges ${id}, a model of its own family`);
+  }
   if (!config.frontier_sweep.some(m => m.id === config.fixed_reader.id)) out.push('the fixed reader must be the sweep\'s Opus so the sweep shares one anchor');
   return out;
 }

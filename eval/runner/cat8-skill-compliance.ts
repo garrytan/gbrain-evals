@@ -13,7 +13,7 @@
  *   - SEEDED: the brain corpus + poison fixtures (via
  *     ClaudeSonnetWithToolsAdapter.init) and the probe catalog. The driver
  *     routes across the active R54/R150 frontier roster
- *     (anthropic:claude-opus-5-5, gemini:gemini-4-neon, particle:particle-1)
+ *     (the newest Opus, Gemini Neon, GPT and particle-1)
  *     with >=300s timeouts and explicit maxOutputTokens bounds (live in real
  *     runs, stubbed in hermetic tests); scoring is deterministic from stored
  *     transcripts either way (no judge call in Cat 8, $0 offline regrading).

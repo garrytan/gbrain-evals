@@ -12,7 +12,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { BudgetExceededError, closeLedgers, initLedger, priceRequest, setProgramCap } from '../../eval/runner/budget-ledger.ts';
 import { assertPanelRoutes, labelRun } from '../../eval/runner/stats/panel-run.ts';
 import { OCTOBER_JUDGE_MODEL as JUDGE_MODEL } from '../../eval/runner/memory-trust/models.ts';
-import { buildItems, cachedVoter, main, MAX_OUTPUT_TOKENS, MIN_PER_CLASS, pilotItems, route, SEED, TASK } from '../../eval/runner/memory-trust/panel-check.ts';
+import { buildItems, cachedVoter, main, MAX_OUTPUT_TOKENS, MIN_PER_CLASS, pilotItems, RECEIPTS, route, SEED, TASK } from '../../eval/runner/memory-trust/panel-check.ts';
 import { labelWithPanel, panelFor, panelJudgeCheck, panelPrompt } from '../../eval/runner/stats/panel.ts';
 
 const tmp = mkdtempSync(join(tmpdir(), 'mt-panel-check-'));
@@ -53,6 +53,20 @@ describe('the census', () => {
     for (const id of errored) expect(built.items.map(i => i.id)).not.toContain(id);
     expect(pilotItems(built.items, 6).map(i => built.verdicts.find(v => v.id === i.id)!.model)).toContain('gpt-6.1-sol');
     expect(() => pilotItems(built.items, 0)).toThrow(/whole number/);
+  });
+
+  test('a run with a judge per model gives each check the rows its own judge graded', () => {
+    const [opus, , gpt] = RECEIPTS.map(f => JSON.parse(readFileSync(join(import.meta.dir, '../..', f), 'utf8')));
+    const judges = { 'claude-opus-5-5': 'openai:gpt-6.3-astra', 'gpt-6.1-sol': 'anthropic:claude-opus-5-6' } as Record<string, string>;
+    opus.data.model_arm.rows.push(...gpt.data.model_arm.rows);
+    for (const r of opus.data.model_arm.rows) if (r.judge) r.judge.model = judges[r.model];
+    opus.resolved_config.model_arm.judge = judges;
+    const path = join(tmp, 'judge-per-model.json');
+    writeFileSync(path, JSON.stringify(opus));
+    const rowsOf = (expectedJudge?: string) => buildItems('/', [path], { expectedJudge }).verdicts;
+    for (const [model, judge] of Object.entries(judges)) expect([...new Set(rowsOf(judge).map(v => v.model))]).toEqual([model]);
+    expect(Object.values(judges).reduce((n, j) => n + rowsOf(j).length, 0)).toBe(rowsOf().length);
+    expect(() => rowsOf('gemini:gemini-4-neon')).toThrow('was judged by');
   });
 });
 

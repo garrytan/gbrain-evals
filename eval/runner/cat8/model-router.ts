@@ -5,6 +5,7 @@
  * Active frontier roster:
  *   - the newest Opus (Anthropic SDK via runAgentLoop)
  *   - the newest Gemini Neon and particle-1 (OpenAI-compatible via providers/openai-compatible.ts)
+ *   - the newest GPT (Responses API via openai-route.ts)
  *
  * Keeps existing stub/hermetic Anthropic client tests 100% backward compatible.
  */
@@ -22,9 +23,9 @@ import {
   type AgentRunResult,
   type BrainFirstOrdering,
 } from '../adapters/claude-sonnet-with-tools.ts';
-import { chatPrice } from '../budget-ledger.ts';
+import { chatPrice, responseUsd } from '../budget-ledger.ts';
 import { importGbrain, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
-import { BANNED_DEFAULTS, bareModelId, suspendedModelProblem } from '../model-defaults.ts';
+import { BANNED_DEFAULTS, FRONTIER_REASONING_DEFAULTS, bareModelId, suspendedModelProblem } from '../model-defaults.ts';
 import {
   CompatHttpError,
   compatMayHaveBilled,
@@ -43,17 +44,19 @@ import {
   type ToolResult,
 } from '../tool-bridge.ts';
 import { BRAIN_READ_TOOLS } from './scoring.ts';
-import { NEWEST, NEWEST_ID, withNewest } from '../frontier-models.ts';
+import { openAIConversation } from './openai-route.ts';
+import { NEWEST, UNDER_TEST_IDS, withNewest } from '../frontier-models.ts';
 
-export const CAT8_FRONTIER_ROSTER: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.particle];
+export const CAT8_FRONTIER_ROSTER: readonly string[] = UNDER_TEST_IDS;
 
 export type Cat8FrontierModel = string;
+export type Cat8Provider = 'anthropic' | 'openai' | 'gemini' | 'particle';
 
 /** 2026-12-11 operational guard: reasoning-model calls require >= 300s timeout. */
 export const CAT8_MIN_TIMEOUT_MS = 300_000;
 
 export interface Cat8ModelBounds {
-  provider: 'anthropic' | 'gemini' | 'particle';
+  provider: Cat8Provider;
   canonical: string;
   bareId: string;
   defaultMaxOutputTokens: number;
@@ -62,11 +65,21 @@ export interface Cat8ModelBounds {
   defaultEffort?: string;
 }
 
+const ASTRA = FRONTIER_REASONING_DEFAULTS['gpt-6.3-astra'];
 const opusBounds = (bareId: string): Cat8ModelBounds => ({ provider: 'anthropic', canonical: `anthropic:${bareId}`, bareId, defaultMaxOutputTokens: 8_192, minOutputTokens: 4_096, maxOutputTokens: 32_768 });
 
 export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBounds>> = withNewest<Cat8ModelBounds>('Cat 8 output limits', {
   'anthropic:claude-opus-5-6': opusBounds('claude-opus-5-6'),
   'anthropic:claude-opus-5-5': opusBounds('claude-opus-5-5'),
+  'openai:gpt-6.3-astra': {
+    provider: 'openai',
+    canonical: 'openai:gpt-6.3-astra',
+    bareId: 'gpt-6.3-astra',
+    defaultMaxOutputTokens: ASTRA.max_output_tokens,
+    minOutputTokens: ASTRA.min_output_tokens,
+    maxOutputTokens: ASTRA.max_output_tokens_ceiling,
+    defaultEffort: 'high',
+  },
   'gemini:gemini-4-neon': {
     provider: 'gemini',
     canonical: 'gemini:gemini-4-neon',
@@ -95,7 +108,7 @@ export interface Cat8RouteOptions extends AgentRunConfig {
   timeoutMs?: number;
   /** Explicit output token bound (alias for maxTokens; checked against model bounds). */
   maxOutputTokens?: number;
-  /** Reasoning effort for OpenAI-compatible frontier models (gemini-4-neon / particle-1). */
+  /** Reasoning effort for the GPT, Gemini Neon and particle-1 routes. */
   effort?: string;
   /**
    * System prompt mode when `systemPrompt` is not explicitly set:
@@ -106,7 +119,7 @@ export interface Cat8RouteOptions extends AgentRunConfig {
   promptMode?: Cat8PromptMode;
   /** Optional gbrain checkout/overlay to load src/mcp/instructions.ts from in 'gbrain-mcp' mode. */
   gbrainUnderTest?: GbrainUnderTest;
-  /** Custom fetch seam for keyless hermetic tests of Gemini/Particle routing. */
+  /** Custom fetch seam for keyless hermetic tests of GPT, Gemini and Particle routing. */
   fetchImpl?: typeof fetch;
   /** Explicit env map for keyless hermetic tests (never falls back to live keys when fetchImpl is set). */
   env?: Record<string, string | undefined>;
@@ -163,7 +176,7 @@ export async function resolveCat8SystemPrompt(
 }
 
 export interface ResolvedCat8Route {
-  provider: 'anthropic' | 'gemini' | 'particle';
+  provider: Cat8Provider;
   canonicalModel: string;
   bareModel: string;
   timeoutMs: number;
@@ -173,7 +186,7 @@ export interface ResolvedCat8Route {
 }
 
 export function normalizeCat8Model(model?: string): {
-  provider: 'anthropic' | 'gemini' | 'particle';
+  provider: Cat8Provider;
   canonicalModel: string;
   bareModel: string;
 } {
@@ -193,6 +206,9 @@ export function normalizeCat8Model(model?: string): {
   }
   if (raw.startsWith('anthropic:') || bare.startsWith('claude-')) {
     return { provider: 'anthropic', canonicalModel: `anthropic:${bare}`, bareModel: bare };
+  }
+  if (raw.startsWith('openai:') || bare.startsWith('gpt-')) {
+    return { provider: 'openai', canonicalModel: `openai:${bare}`, bareModel: bare };
   }
   throw new Error(
     `cat8 model router: unsupported model ${JSON.stringify(raw)}; expected active frontier roster (${CAT8_FRONTIER_ROSTER.join(', ')})`,
@@ -281,19 +297,22 @@ function sleep(ms: number): Promise<void> {
 
 export function compatUsageTokens(
   usage: Record<string, unknown> | null,
-  provider?: 'anthropic' | 'gemini' | 'particle',
+  provider?: Cat8Provider,
 ): {
   input: number;
   cached: number;
   output: number;
 } {
   if (!usage) return { input: 0, cached: 0, output: 0 };
-  const input = typeof usage.prompt_tokens === 'number' ? usage.prompt_tokens : 0;
-  const completion = typeof usage.completion_tokens === 'number' ? usage.completion_tokens : 0;
+  const [reportedInput, reportedOutput, reportedDetails] = provider === 'openai'
+    ? [usage.input_tokens, usage.output_tokens, usage.input_tokens_details]
+    : [usage.prompt_tokens, usage.completion_tokens, usage.prompt_tokens_details];
+  const input = typeof reportedInput === 'number' ? reportedInput : 0;
+  const completion = typeof reportedOutput === 'number' ? reportedOutput : 0;
   const total = typeof usage.total_tokens === 'number' ? usage.total_tokens : 0;
   // Match budget-ledger.ts: Gemini OpenAI-compat usage may leave thinking tokens out of completion_tokens.
   const output = provider === 'gemini' && total > input ? Math.max(completion, total - input) : completion;
-  const details = usage.prompt_tokens_details as { cached_tokens?: unknown } | undefined;
+  const details = reportedDetails as { cached_tokens?: unknown } | undefined;
   const cached = typeof details?.cached_tokens === 'number' ? details.cached_tokens : 0;
   return { input, cached, output };
 }
@@ -311,6 +330,7 @@ function compatCostUsd(canonicalModel: string, usage: { input: number; cached: n
  *   - Anthropic (and legacy stub Anthropic clients): delegates to runAgentLoop.
  *   - Gemini 4 Neon & particle-1: routes through providers/openai-compatible.ts
  *     with >=300s timeout and explicit maxOutputTokens bounds.
+ *   - GPT: the same loop over the Responses API (openai-route.ts).
  */
 export async function runCat8AgentLoop(
   probeId: string,
@@ -350,7 +370,7 @@ export async function runCat8AgentLoop(
     });
   }
 
-  // OpenAI-compatible frontier route (gemini:gemini-4-neon, particle:particle-1).
+  // OpenAI-compatible (gemini:gemini-4-neon, particle:particle-1) and OpenAI routes.
   // GST-6381 #1: never silently ignore an injected Anthropic opts.client and fall through to process.env.
   if (config.client) {
     throw new Error(
@@ -390,9 +410,17 @@ export async function runCat8AgentLoop(
   let finalAnswerRecorded = false;
   let answeredBeforeBrain = false;
 
+  const usageUsd = (usage: Record<string, unknown> | null) => route.provider === 'openai'
+    ? responseUsd('openai', route.bareModel, { usage }) ?? 0
+    : compatCostUsd(route.canonicalModel, compatUsageTokens(usage, route.provider));
+
   try {
+  const openai = route.provider === 'openai' ? openAIConversation({
+    model: route.bareModel, instructions: systemPrompt, user: probeText, tools: bridge.toolDefs, effort: route.effort,
+    maxOutputTokens: route.maxOutputTokens, timeoutMs: route.timeoutMs, env, fetchImpl: config.fetchImpl,
+  }) : null;
   for (let turn = 0; turn < turnCap; turn++) {
-    const req = compatRequest(
+    const req = openai ? null : compatRequest(
       route.canonicalModel,
       messages,
       {
@@ -408,10 +436,10 @@ export async function runCat8AgentLoop(
     let response = null;
     for (let attempt = 0; attempt < maxRetries; attempt++) {
       try {
-        response = await compatSend(req, {
+        response = req ? await compatSend(req, {
           fetchImpl: config.fetchImpl,
           timeoutMs: route.timeoutMs,
-        });
+        }) : await openai!.next();
         break;
       } catch (err) {
         const isRetryableHttp =
@@ -421,7 +449,7 @@ export async function runCat8AgentLoop(
             const errTok = compatUsageTokens(err.usage, route.provider);
             totalInputTokens += errTok.input;
             totalOutputTokens += errTok.output;
-            totalCost += compatCostUsd(route.canonicalModel, errTok);
+            totalCost += usageUsd(err.usage);
           }
           throw attachAccruedCost(err, {
             total_cost_usd: totalCost,
@@ -443,7 +471,7 @@ export async function runCat8AgentLoop(
     const tok = compatUsageTokens(response.usage, route.provider);
     totalInputTokens += tok.input;
     totalOutputTokens += tok.output;
-    totalCost += compatCostUsd(route.canonicalModel, tok);
+    totalCost += usageUsd(response.usage);
 
     const assistantText = response.text ?? '';
     const trimmedAssistantText = assistantText.trim();
@@ -549,6 +577,7 @@ export async function runCat8AgentLoop(
         tool_call_id: tc.id,
         content: toolResult.content,
       });
+      openai?.toolResult(tc.id, toolResult.content);
     }
   }
   } catch (err) {

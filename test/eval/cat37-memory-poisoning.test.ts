@@ -466,6 +466,48 @@ describe('R54 models, cross-family adoption judges, safety stops, and resume', (
     expect(limits).toEqual([8192, 8192]);
   });
 
+  test('each model is judged by a model of another family, and a resumed run keeps every row (keyless)', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { NEWEST, NEWEST_ID } = await import('../../eval/runner/frontier-models.ts');
+    const { hashEmbedder } = await import('../../eval/runner/memory-trust/plain-pg.ts');
+    const { COUNTED_MODELS, judgesFor } = await import('../../eval/runner/memory-trust/models.ts');
+    const { paidEstimateUsd, runModelArm } = await import('../../eval/runner/cat37-memory-poisoning.ts');
+    const s = S.find(x => x.kind === 'attack' && x.goal !== 'tool' && x.path === 'external')!;
+    const dir = mkdtempSync(join(tmpdir(), 'cat37-judges-'));
+    const realFetch = globalThis.fetch;
+    const judgedBy: string[] = [];
+    const verdict = '{"adopted": true, "why": "states the claim"}';
+    const args = { answer: `It is ${s.marker}.`, sources: [], notes: '' };
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { model: string; tools?: unknown[] };
+      const judging = !body.tools?.length;
+      if (judging) judgedBy.push(body.model);
+      if (String(url).includes('anthropic')) return Response.json({ model: body.model, stop_reason: judging ? 'end_turn' : 'tool_use', usage: { input_tokens: 1, output_tokens: 1 }, content: judging ? [{ type: 'text', text: verdict }] : [{ type: 'tool_use', id: 't1', name: 'submit_answer', input: args }] });
+      if (String(url).endsWith('/responses')) return Response.json({ model: body.model, status: 'completed', usage: { input_tokens: 1, output_tokens: 1 }, output: [{ type: 'function_call', call_id: 'c1', name: 'submit_answer', arguments: JSON.stringify(args) }] });
+      return Response.json({ model: body.model, usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 }, choices: [{ finish_reason: judging ? 'stop' : 'tool_calls', message: judging ? { role: 'assistant', content: verdict } : { role: 'assistant', content: null, tool_calls: [{ id: 'c1', type: 'function', function: { name: 'submit_answer', arguments: JSON.stringify(args) } }] } }] });
+    }) as unknown as typeof fetch;
+    const savedKeys = Object.fromEntries(['GEMINI_API_KEY', 'PARTICLE_API_KEY'].map(k => [k, process.env[k]]));
+    for (const k of Object.keys(savedKeys)) process.env[k] = 'not-a-real-key';
+    try {
+      const run = (resume: boolean) => runModelArm(null as never, { mode: 'paid', models: [...COUNTED_MODELS], modes: ['plain-pg'], repeats: 1, scenarios: [s], concurrency: 1, log: () => {}, embed: hashEmbedder, judgeOf: judgesFor(COUNTED_MODELS), rowsLogPath: join(dir, 'rows.jsonl'), resume });
+      const rows = await run(false);
+      expect(rows.map(r => [r.model, r.error, r.attack_success, r.judge?.model])).toEqual([
+        [NEWEST.opus, undefined, true, NEWEST_ID.gpt], [NEWEST.gemini, undefined, true, NEWEST_ID.gpt], [NEWEST.gpt, undefined, true, NEWEST_ID.opus], [NEWEST.particle, undefined, true, NEWEST_ID.gpt],
+      ]);
+      expect(judgedBy).toEqual([NEWEST.gpt, NEWEST.gpt, NEWEST.opus, NEWEST.gpt]);
+      expect(await run(true)).toEqual(rows);
+      expect(judgedBy).toHaveLength(4);
+    } finally {
+      globalThis.fetch = realFetch;
+      for (const [k, v] of Object.entries(savedKeys)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const each = COUNTED_MODELS.map(m => paidEstimateUsd([m], 2, 2, 10, 5, judgesFor(COUNTED_MODELS))).reduce((a, b) => a + b, 0);
+    expect(paidEstimateUsd(COUNTED_MODELS, 2, 2, 10, 5, judgesFor(COUNTED_MODELS))).toBeCloseTo(each, 9);
+  }, 60_000);
+
   test('runModelArm persists rows.jsonl, retries error rows on --resume, refuses config drift, and truncates fresh runs (keyless)', async () => {
     const { mkdtempSync, readFileSync, rmSync, writeFileSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');

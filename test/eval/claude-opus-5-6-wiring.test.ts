@@ -146,8 +146,8 @@ describe('claude-opus-5-6 pricing and Anthropic request handling (keyless)', () 
 
 describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOTA, and categories', () => {
   test('FRONTIER_READERS, PRIMARY_MODELS, READER_WINDOWS, READER_TOKENIZERS, and workload MODEL_CONFIG wire claude-opus-5-6', () => {
-    expect([...FRONTIER_READERS]).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini]);
-    expect([...PRIMARY_MODELS]).toEqual([NEWEST_ID.opus, 'particle:particle-1']);
+    expect([...FRONTIER_READERS]).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.gpt]);
+    expect([...PRIMARY_MODELS]).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.gpt, 'particle:particle-1']);
     expect(READER_WINDOWS[NEWEST_ID.opus]).toMatchObject({
       context_window: 1_000_000,
       max_input_tokens: 1_000_000,

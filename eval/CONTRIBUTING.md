@@ -5,8 +5,8 @@ Useful contributions make it easier to tell when gbrain helps. You can contribut
 Work from the repository root.
 Install with `bun install --frozen-lockfile`, and run `bun run test` for the tests under `test/eval/` and `eval/`, the Python tests and the validators.
 The gbrain under test is the one `package.json` declares, gbrain's newest release ([the pin](../docs/gbrain-under-test.md#the-pin) names its version and commit); a category scores what gbrain implements at that commit.
-Model-comparison runs follow the model rules in [CLAUDE.md](../CLAUDE.md#choose-models): every new run takes its models from the newest-models list ([runner/frontier-models.json](runner/frontier-models.json)), tests gbrain and gstack on the newest frontier Opus and Gemini plus `particle-1` as the low-cost model, never uses Sonnet or Haiku as a model under test, and never lets a model judge its own family.
-The primary models are the list's Opus and `particle-1`, and a runner that calls models supports both (particle-1 through `eval/runner/providers/openai-compatible.ts`) or lists the one it cannot run under `models_not_run`.
+Model-comparison runs follow the model rules in [CLAUDE.md](../CLAUDE.md#choose-models): every new run takes its models from the newest-models list ([runner/frontier-models.json](runner/frontier-models.json)), tests gbrain and gstack equally on the newest Claude Opus, Gemini Neon and GPT Astra (same questions, same repeats) plus `particle-1` as the low-cost model, never uses Sonnet or Haiku as a model under test, and never lets a model judge its own family.
+Astra judges the others, and Opus judges Astra's answers. A runner that compares models reads its default list from `eval/runner/frontier-models.ts` (`COMPARED` or `UNDER_TEST`) and lists any of these four it cannot run under `models_not_run`.
 Everything above [Changelog](#changelog) is current.
 
 ## Write questions in your own words
@@ -224,6 +224,11 @@ See [CREDITS.md](CREDITS.md) for attribution. Contributions to external question
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
+
+### 2026-12-23: Opus, Gemini Neon and Astra are tested equally
+
+The opening now names three frontier models for a comparison, GPT Astra among them, and says who judges whom. Before, a
+new run tested Opus and Gemini plus `particle-1`, and only Opus and `particle-1` were called primary.
 
 ### 2026-12-23: Models come from the newest-models list
 

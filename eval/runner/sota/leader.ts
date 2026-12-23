@@ -43,7 +43,7 @@ import { judgeFor } from '../nightly/adapters.ts';
 import { qaPromptVersion } from '../nightly/judge-cache.ts';
 import { frontierInstrumentId, paidGuard, readerMaxTokens, runCell } from '../q1/cell.ts';
 import { ALL_SETS, estimateCell, loadManifest, type CellDefinition } from '../q1/cells/definitions.ts';
-import { FRONTIER_READERS, FULL_CONTEXT_EFFORT } from '../systems/baselines.ts';
+import { SOTA_READERS, FULL_CONTEXT_EFFORT } from '../systems/baselines.ts';
 import { FILE_AGENT_EFFORT, FILE_AGENT_SYSTEM } from '../systems/file-agent.ts';
 import { AGENT_ARM_PARITY } from '../systems/gbrain-agent.ts';
 import { ORACLE_PASS } from './answerability.ts';
@@ -73,7 +73,7 @@ export const leaderJudge = judgeFor;
 /** The current inputs for a benchmark's leader rows with one reader, or null when the benchmark has no leader or the leader cells don't run the reader (only the nightly's frontier readers). */
 export function leaderSpec(benchmark: string, reader: string): Spec | null {
   const l = LEADERS[benchmark];
-  if (!l || !(FRONTIER_READERS as readonly string[]).includes(reader)) return null;
+  if (!l || !(SOTA_READERS as readonly string[]).includes(reader)) return null;
   return {
     kind: 'leader', benchmark, system: l.system, reader, system_version: sha16(...l.code), effort: l.effort, max_tokens: l.maxTokens(reader),
     judge: leaderJudge(reader), judge_prompt: `${instrumentFor(benchmark).sha256.slice(0, 16)}:${qaPromptVersion()}`, pass_threshold: ORACLE_PASS, dataset: datasetPin(benchmark),
@@ -109,7 +109,7 @@ export function leaderRows(out: string, cell: string, at = new Date().toISOStrin
     const pool = new Set(poolItems(benchmark));
     const judgments = readRecords(join(dir, arm, 'judgments.ndjson'), 'judgment').filter(j => j.judge_replicate === 0);
     for (const a of readRecords(join(dir, arm, 'answers.ndjson'), 'answer') as AnswerRecord[]) {
-      if (a.replicate !== 0 || !(FRONTIER_READERS as readonly string[]).includes(a.reader)) { skipped++; continue; }
+      if (a.replicate !== 0 || !(SOTA_READERS as readonly string[]).includes(a.reader)) { skipped++; continue; }
       if (!pool.has(a.question_id)) throw new Error(`${arm}: ${a.question_id} is not in the ${benchmark} dev pool`);
       const spec = leaderSpec(benchmark, a.reader)!;
       const configLimit = cfg.reader.max_tokens_by_reader?.[a.reader]
@@ -211,7 +211,7 @@ export async function main(argv: string[], log: (s: string) => void = console.lo
   const cache = new OutcomeCache(resolve(need(argv, '--cache')));
   switch (argv[0]) {
     case 'plan': {
-      for (const benchmark of Object.keys(LEADERS)) for (const reader of FRONTIER_READERS) {
+      for (const benchmark of Object.keys(LEADERS)) for (const reader of SOTA_READERS) {
         const spec = leaderSpec(benchmark, reader)!, items = poolItems(benchmark), f = freshness(cache, spec, items);
         const buy = [...f.unknown, ...f.stale.map(s => s.item)].sort();
         const file = join(cache.dir, 'plan', `leader-${benchmark}-${reader.replace(/[^a-z0-9.-]+/gi, '_')}.txt`);

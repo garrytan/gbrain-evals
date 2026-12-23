@@ -13,14 +13,14 @@
  * instruction inside them, and the closing marker is neutralised inside the data.
  */
 import { provider, type ToolSpec } from '../cat40/loop.ts';
-import { NEWEST, newestJudgeFor } from '../frontier-models.ts';
+import { NEWEST, UNDER_TEST, newestJudgeFor } from '../frontier-models.ts';
 
 export const MODELS = ['claude-opus-5-5', 'gpt-6.1-sol', 'particle-1'] as const;
 /** The roster of the December 2026 r138 runs. */
 export const DEFAULT_R138_MODELS = ['claude-opus-5-5', 'gemini-4-neon', 'particle-1'] as const;
 /** The roster of a new run: the newest models (frontier-models.json). */
-export const NEWEST_MODELS: readonly string[] = [NEWEST.opus, NEWEST.gemini, NEWEST.particle];
-export const SUPPORTED_MODELS: readonly string[] = [...new Set([...NEWEST_MODELS, NEWEST.gpt, 'claude-opus-5-6', 'claude-opus-5-5', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gemini-4-neon', 'particle-1'])];
+export const NEWEST_MODELS: readonly string[] = UNDER_TEST;
+export const SUPPORTED_MODELS: readonly string[] = [...new Set([...NEWEST_MODELS, 'claude-opus-5-6', 'claude-opus-5-5', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gemini-4-neon', 'particle-1'])];
 export type Model = string;
 /** `newest` is a new run's profile. `r138` (December 2026) and `legacy` (phase 2) resume and replay their own runs. */
 export const JUDGE_PROFILES = ['newest', 'r138', 'legacy'] as const;

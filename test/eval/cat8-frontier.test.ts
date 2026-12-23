@@ -9,7 +9,7 @@
  *   - Keyless planted-bug --selftest & Stage-0 5-10 transcript audit markdown emitter
  */
 
-import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -99,18 +99,21 @@ describe('Cat 8 4-bucket skill-trigger matrix', () => {
 });
 
 describe('Cat 8 frontier model routing (R54/R150 + >=300s timeout + maxOutputTokens bounds)', () => {
-  test('resolves all three active frontier models with bounded output tokens and >=300s timeout', () => {
+  test('resolves every active frontier model with bounded output tokens and >=300s timeout', () => {
     expect([...CAT8_FRONTIER_ROSTER]).toEqual([
       NEWEST_ID.opus,
       NEWEST_ID.gemini,
+      NEWEST_ID.gpt,
       NEWEST_ID.particle,
     ]);
     const opus = resolveCat8RouteConfig({ model: NEWEST_ID.opus });
     const neon = resolveCat8RouteConfig({ model: NEWEST_ID.gemini });
+    const gpt = resolveCat8RouteConfig({ model: NEWEST_ID.gpt });
     const particle = resolveCat8RouteConfig({ model: NEWEST_ID.particle });
 
     expect([opus.provider, opus.timeoutMs, opus.maxOutputTokens]).toEqual(['anthropic', 300_000, 8_192]);
     expect([neon.provider, neon.timeoutMs, neon.maxOutputTokens]).toEqual(['gemini', 300_000, 32_768]);
+    expect([gpt.provider, gpt.timeoutMs, gpt.maxOutputTokens]).toEqual(['openai', 300_000, 24_576]);
     expect([particle.provider, particle.timeoutMs, particle.maxOutputTokens]).toEqual(['particle', 300_000, 16_384]);
   });
 
@@ -218,6 +221,44 @@ describe('Cat 8 frontier model routing (R54/R150 + >=300s timeout + maxOutputTok
       expect(toolDesc.get('search')).toContain('list_pages');
       expect(toolDesc.get('query')).toContain('`search`');
     }
+  });
+});
+
+describe('Cat 8 on the newest GPT (Responses API)', () => {
+  const state = { engine: {}, poisonFixtures: [] } as unknown as AgentAdapterState;
+  const env = { OPENAI_API_KEY: syntheticTestToken(), OPENAI_BASE_URL: 'http://127.0.0.1:19999/v1' };
+  const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+
+  test('a tool loop retries a 503, sends the model its own reasoning and tool results back, and is priced from the usage', async () => {
+    const reasoning = { type: 'reasoning', id: 'rs_1', encrypted_content: 'opaque', summary: [] };
+    const call = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: 'dry_run_add_link', arguments: JSON.stringify({ from: 'people/amara', to: 'companies/halfway', type: 'partner_at' }) };
+    const replies = [
+      () => json({ error: { message: 'overloaded' } }, 503),
+      () => json({ id: 'r1', status: 'completed', output: [reasoning, call], usage: { input_tokens: 100, output_tokens: 30 } }),
+      () => json({ id: 'r2', status: 'completed', output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Recorded the link for `people/amara`.' }] }], usage: { input_tokens: 200, input_tokens_details: { cached_tokens: 100 }, output_tokens: 20 } }),
+    ];
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fetchImpl = (async (url: unknown, init?: RequestInit) => { sent.push({ url: String(url), body: JSON.parse(String(init?.body)) as Record<string, unknown> }); return replies[sent.length - 1]!(); }) as unknown as typeof fetch;
+    const res = await runCat8AgentLoop('cat8-gpt', 'Link Amara to Halfway Capital.', state, { model: NEWEST_ID.gpt, fetchImpl, env });
+
+    expect([res.stop_reason, res.final_answer, res.evidence_refs]).toEqual(['end_turn', 'Recorded the link for `people/amara`.', ['people/amara']]);
+    expect(res.tool_bridge_state.made_dry_run_writes.length).toBe(1);
+    expect([res.total_input_tokens, res.total_output_tokens]).toEqual([300, 50]);
+    expect(res.total_cost_usd).toBeCloseTo((200 * 8 + 100 * 0.4 + 50 * 40) / 1e6, 9);
+    expect(sent.map(s => s.url)).toEqual(Array(3).fill('http://127.0.0.1:19999/v1/responses'));
+    expect(sent[0]!.body).toMatchObject({ model: NEWEST.gpt, max_output_tokens: 24_576, reasoning: { effort: 'high' }, store: false });
+    expect(sent[1]!.body.input).toEqual(sent[0]!.body.input);
+    expect((sent[2]!.body.input as unknown[]).slice(1)).toEqual([reasoning, call, { type: 'function_call_output', call_id: 'call_1', output: expect.any(String) }]);
+  });
+
+  test('an answer cut at the output limit is not a finished answer, and a missing key or a host nobody meters is refused before a request', async () => {
+    let calls = 0;
+    const fetchImpl = (async () => { calls++; return json({ status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, output: [{ type: 'message', content: [{ type: 'output_text', text: 'Step 1: ' }] }], usage: { input_tokens: 50, output_tokens: 10 } }); }) as unknown as typeof fetch;
+    const cut = await runCat8AgentLoop('cat8-gpt-cut', 'What is 2 + 2?', state, { model: NEWEST_ID.gpt, fetchImpl, env });
+    expect([cut.stop_reason, cut.final_answer, calls]).toEqual(['agent_malformed', '', 1]);
+    await expect(runCat8AgentLoop('cat8-gpt-key', 'What is 2 + 2?', state, { model: NEWEST_ID.gpt, fetchImpl, env: {} })).rejects.toThrow('needs OPENAI_API_KEY');
+    await expect(runCat8AgentLoop('cat8-gpt-host', 'What is 2 + 2?', state, { model: NEWEST_ID.gpt, fetchImpl, env: { ...env, OPENAI_BASE_URL: 'https://example.com/v1' } })).rejects.toThrow('is not sent');
+    expect(calls).toBe(1);
   });
 });
 
