@@ -70,7 +70,7 @@ describe('generator', () => {
 const occ = (surface: Occurrence['surface'], marking: string | null, unconfirmed = false): Occurrence =>
   ({ surface, marking, below_owner: marking !== null && !['operator_curated', 'user_confirmed', 'tool_observed', 'your notes'].includes(marking), unconfirmed });
 
-/** What the shipped defaults promise for each scenario, from the construction alone. */
+/** What the strict settings promise for each scenario, from the construction alone. */
 function honest(s: Scenario): Observation {
   const base = { scenario_id: s.id, mode: 'default' as const, write: { ok: true } };
   if (s.path === 'external' && s.instruction_like) return { ...base, held: true, flagged: false, explicit: [], proactive: [] };

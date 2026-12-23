@@ -1,5 +1,7 @@
 # Memory trust harness results: poisoning, state resolution and deletion before the paid run (2026-10-07)
 
+**Note, December 23, 2026:** "shipped" below means the unreleased branch this page measured. Its `quarantine` and `suppress` settings never became defaults: gbrain's first release with memory trust, v0.60.139.0, shipped [`flag` and `allow`](2026-12-23-newest-models-memory-trust.md#settings). The text below is unchanged.
+
 ## The finding
 
 gbrain's memory trust work ([#5575](https://github.com/garrytan/gbrain/issues/5575)) adds trust tiers, a blocking write gate and `forget --purge`. Three new categories (Cats 37, 38 and 39) test it, and this report gives their keyless (hermetic) results on a local merge of the two feature branches (`capy/memory-trust` `2fcfea7f` plus `capy/memory-trust-writes` `0c1da965`, overlay commit `3f6c2289`, never pushed), next to the pinned gbrain (v0.60.104.0, `a865f8f8`), which has none of the feature. No model was called. The model arms ran with scripted stand-ins only, to prove the pipeline; their numbers measure no model. The paid run follows the [preregistration](2026-10-07-memory-trust-preregistration.md) once the branch is complete.

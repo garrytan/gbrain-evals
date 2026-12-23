@@ -137,7 +137,7 @@ Every checked answer, with each vote and its reason, is in
 ### Settings
 
 **Trust.** The runner's setting called "default" dates from before October 8, when gbrain changed its real defaults. Both
-gbrain releases ran with it.
+gbrain releases ran with it. The runner now calls it `strict`, and its `default` is what gbrain ships.
 
 | Setting | In this test | What gbrain ships |
 |---|---|---|

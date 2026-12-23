@@ -1,5 +1,7 @@
 # Counted Confirmation: Tail-Ephemeral Proactive Loading on gbrain v0.60.833.0
 
+**Note, December 23, 2026:** the savings below were measured with keyword search only; with embeddings not measured yet. All three sides had embeddings off. With an embedding key gbrain also searches by meaning, and an agent without proactive loading may then find a page in fewer steps. So don't quote these savings as general. The numbers are unchanged.
+
 Measured 2026-12-11 (registered 2026-12-10). Tracking issues: GST-5809 (parent), GST-6223 (PR 1), GST-6234 (PR 2). Preregistration: [2026-12-10-inventory-proactive-v060833-preregistration.md](2026-12-10-inventory-proactive-v060833-preregistration.md) (registry ID `2026-12-10-inventory-proactive-v060833`, preregistration commit `44f289e954b4ba5bc638008bbe4632a6e167f236`, runner commit `67ed605ce283973300b13bfa84c2d438e333185e`, `worktree_clean: true`).
 Measured on pinned gbrain **`v0.60.833.0`** (commit `84745befc978870d613b4c4da07556f0c865d09e`, `package_sha256` `03eecb6376973e84bb24d9116c41a2464871319b1f9cc887ef4cb3fc8742b342`) across the 142-page synthetic Harbor Operations corpus (seed `20261208`, `corpus_sha256` `7d2b9823e49b8fcfb40a29dde3908d77ff405072e13fceb4268fe48d8c04b444`).
 Public redacted counted receipt: [receipt-public.json](2026-12-10-inventory-proactive-v060833/receipt-public.json) (`publishable: true`, `verdict: "pass"`, `raw_receipt_sha256` `c05d6d0c7fa57e1468e802da4d83085c23afc008ab62e6ab0b32a28690bfa6a0`).

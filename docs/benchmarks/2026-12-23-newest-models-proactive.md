@@ -2,7 +2,7 @@
 
 - **We learned that pointing an agent to the right page before it searches still saves money on the newest models.** A
   session of three questions cost $0.163 with gbrain's proactive loading and $0.423 without it, 26 cents less (95%
-  interval 19 to 33). It was cheaper on all three models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should**
+  interval 19 to 33; measured with keyword search only; with embeddings not measured yet). It was cheaper on all three models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should**
   leave proactive loading on.
 - **We learned that it saves searching, not mistakes.** Agents made 1.7 tool calls per question instead of 10.3. They
   answered 83 of 90 questions exactly, against 77 of 90 without it, which is no difference we could measure (6.7 points,

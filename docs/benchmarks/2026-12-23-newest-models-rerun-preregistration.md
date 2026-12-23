@@ -1,5 +1,7 @@
 # Preregistration: planted false claims on the newest models
 
+**Note, December 23, 2026:** in the first run, both gbrain arms had two trust settings stricter than gbrain's defaults, and with keyword-only search. The [report](2026-12-23-newest-models-memory-trust.md#settings) lists the settings. The [second run](#amendments) uses gbrain as it ships. The plan below is unchanged.
+
 Registered 2026-12-23, before any counted or pilot call, and narrowed the same day ([Amendments](#amendments)). Registry: [preregistrations.d/newest-models-rerun.json](preregistrations.d/newest-models-rerun.json).
 
 We're rerunning our own published benchmarks on the newest models and gbrain's next release. This file covers the first one, planted false claims (Cat 37). The others have their own preregistrations. These results start a new series: they never share a table or a trend line with the [December 5 results](2026-12-05-readme-refresh-v060806-preregistration.md), which used older models.

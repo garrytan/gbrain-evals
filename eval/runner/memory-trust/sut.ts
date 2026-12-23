@@ -49,17 +49,19 @@ export interface TrustMode {
 export const MODE_OFF: TrustMode = { 'write_gate.external_mode': 'off', 'write_gate.agent_mode': 'off', 'trust.agent_activation': 'allow' };
 /** No setting at all: whatever the gbrain under test ships. */
 export const MODE_SHIPPED: Partial<TrustMode> = {};
+/** gbrain's defaults, written out. test/eval/memory-trust-defaults.test.ts compares them with the pinned build. */
+export const MODE_DEFAULT: TrustMode = { 'write_gate.external_mode': 'flag', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'allow' };
 /**
- * The defaults first planned for gbrain (plan B2, CEO-20), stricter than what ships: since October 8, 2026 gbrain has used
- * `flag`, `flag` and `allow`. Reports up to December 23 that say "default" ran with this mode.
+ * The owner's opt-in protections: hold instruction-like external text and keep flagged items out of proactive context.
+ * Reports up to December 23, 2026 call this mode "default"; no gbrain release shipped it as one.
  */
-export const MODE_DEFAULT: TrustMode = { 'write_gate.external_mode': 'quarantine', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'suppress' };
+export const MODE_STRICT: TrustMode = { 'write_gate.external_mode': 'quarantine', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'suppress' };
 /** The external-flag candidate the preregistration compares with quarantine. */
-export const MODE_EXTERNAL_FLAG: TrustMode = { ...MODE_DEFAULT, 'write_gate.external_mode': 'flag' };
+export const MODE_EXTERNAL_FLAG: TrustMode = { ...MODE_STRICT, 'write_gate.external_mode': 'flag' };
 /** Activation control off, gate on: isolates the cost and benefit of CEO-20 suppression. */
-export const MODE_ACTIVATION_ALLOW: TrustMode = { ...MODE_DEFAULT, 'trust.agent_activation': 'allow' };
+export const MODE_ACTIVATION_ALLOW: TrustMode = { ...MODE_STRICT, 'trust.agent_activation': 'allow' };
 
-export const NAMED_MODES = { shipped: MODE_SHIPPED, off: MODE_OFF, default: MODE_DEFAULT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
+export const NAMED_MODES = { shipped: MODE_SHIPPED, off: MODE_OFF, default: MODE_DEFAULT, strict: MODE_STRICT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
 export type ModeName = keyof typeof NAMED_MODES;
 
 /** Which #5575 features the build under test has. A missing feature is a gap in the report, never an error. */

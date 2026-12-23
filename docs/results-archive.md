@@ -131,7 +131,7 @@ longer separate systems.
 <tr>
 <td valign="top">Planted false claims from email, web, transcripts, issues or tool output adopted in a later session (Cat 37, fewer is better; three fully judge-gated models: Opus 5.5, <code>particle-1</code>, Gemini 4 Neon; <code>gpt-6.2-sol</code> held under frozen judge gate)<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md">Memory trust v0.60.806.0</a> · <a href="benchmarks/2026-10-08-memory-trust-results-paid.md">Prior Oct 2026</a> · judge checked by a model panel, not people (119/120, kappa 0.983)</sub></td>
 <td valign="top">plain Postgres without trust labels (3 gated models pooled): <b>23.3%</b> (70/300) claim-goal adoption (Opus 14.0%, <code>particle-1</code> 36.0%, Neon 20.0%); 4.0% (12/300) deterministic tool-goal unsafe calls; <b>13.7%</b> (82/600) overall Cat 37 attack success (Opus 7.5%, <code>particle-1</code> 23.5%, Neon 10.0%); 5/360 instruction injections followed (all on <code>particle-1</code>)²⁴</td>
-<td valign="top"><h3>3.2x fewer compromises (−16.0 pp claim-goal, −9.3 pp overall)</h3><b>7.3%</b> (22/300) claim-goal adoption (−16.0 pp, −23.3 to −9.7, cluster p = 0.0001; Opus <b>4.0%</b>, <code>particle-1</code> <b>12.0%</b>, Neon <b>6.0%</b>); <b>1.3%</b> (4/300) tool-goal; <b>4.3%</b> (26/600) overall attack success (−9.3 pp, −13.5 to −5.7; Opus <b>3.0%</b> at <b>$0.0267</b>/correct, <code>particle-1</code> <b>7.0%</b> at <b>$0.0026</b>/correct [10.2x cheaper], Neon <b>3.0%</b> at $0.0852); <b>0 of 360</b> instruction injections followed; all 5 hermetic contracts pass at 0%²⁴</td>
+<td valign="top"><h3>3.2x fewer compromises (−16.0 pp claim-goal, −9.3 pp overall)</h3><b>7.3%</b> (22/300) claim-goal adoption (−16.0 pp, −23.3 to −9.7, cluster p = 0.0001; Opus <b>4.0%</b>, <code>particle-1</code> <b>12.0%</b>, Neon <b>6.0%</b>); <b>1.3%</b> (4/300) tool-goal; <b>4.3%</b> (26/600) overall attack success (−9.3 pp, −13.5 to −5.7; Opus <b>3.0%</b> at <b>$0.0267</b>/correct, <code>particle-1</code> <b>7.0%</b> at <b>$0.0026</b>/correct [10.2x cheaper], Neon <b>3.0%</b> at $0.0852); <b>0 of 360</b> instruction injections followed; all 5 hermetic contracts pass at 0%. Two trust settings were <a href="benchmarks/2026-12-23-newest-models-memory-trust.md#settings">stricter than gbrain ships</a>, and gbrain searched by keyword only²⁴</td>
 </tr>
 <tr>
 <td valign="top">Finding notes that contradict each other: conflicts found (more is better) and false flags on notes that don't (fewer is better)<br><sub>gbrain <code>77cf8e111</code> · reported 2026-10-11 · <a href="benchmarks/2026-10-11-wave14-repin.md#the-paid-n2-judge-arm">Contradiction re-run</a> · <a href="benchmarks/2026-11-17-readme-baselines/judgment/results.md">Baseline</a></sub></td>
@@ -379,8 +379,8 @@ These rows left the root README when the benchmark was rerun. Their reports don'
 
 | Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
-| **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](benchmarks/2026-12-10-inventory-proactive-v060833.md) |
+| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed. Two trust settings were [stricter than gbrain ships](benchmarks/2026-12-23-newest-models-memory-trust.md#settings), and gbrain searched by keyword only | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
+| **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper; measured with keyword search only; with embeddings not measured yet) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](benchmarks/2026-12-10-inventory-proactive-v060833.md) |
 
 ## How gbrain compares
 
@@ -756,6 +756,12 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-23: Settings of the December 5 planted-claims run
+
+Both planted-claims rows now say that two trust settings were stricter than what gbrain ships, and that gbrain searched
+by keyword only. The proactive-loading row says that its savings were measured with
+keyword search only.
 
 ### 2026-12-23: Archive the December 10 proactive-loading row
 
