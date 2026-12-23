@@ -1,0 +1,2 @@
+- Add `eval/runner/session-start-newest.ts`, which reruns the startup-memory scenarios on the newest models with gbrain's default notes against its 24-hour setting, resumes after a stop, and checks the judge with a blind panel.
+- Register that rerun ([preregistration](docs/benchmarks/2026-12-23-newest-models-session-start-preregistration.md)). The previous gbrain release isn't an arm, because it picks the same notes.
