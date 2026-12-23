@@ -1,0 +1,2 @@
+- Add `eval/runner/inventory-proactive/versions.ts`, which compares proactive loading between gbrain releases and with it off, one build per process, with resumable sessions and a check that each response came from the model asked for.
+- Register a rerun of proactive loading on the newest models, comparing the next gbrain release with it on and off and the release before it ([preregistration](docs/benchmarks/2026-12-23-newest-models-proactive-preregistration.md)).

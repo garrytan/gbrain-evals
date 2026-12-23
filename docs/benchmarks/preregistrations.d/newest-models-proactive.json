@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "newest-models-proactive",
+      "preregistration": "docs/benchmarks/2026-12-23-newest-models-proactive-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-23-newest-models-proactive/**",
+        "docs/benchmarks/2026-12-23-newest-models-proactive.md"
+      ],
+      "results_page": "docs/benchmarks/2026-12-23-newest-models-proactive.md",
+      "registered": "2026-12-23",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "proactive loading lowers cost per session on the new release (whole 95% interval below zero) with exact answers at most 5 points lower",
+          "then": "replace the proactive loading figures in garrytan/gbrain's README with these numbers"
+        },
+        {
+          "if": "it doesn't lower cost, or exact answers drop by more than 5 points",
+          "then": "take the saving out of the README and open a gbrain issue on whether it should stay on by default"
+        }
+      ],
+      "arms": [
+        "new-on",
+        "new-off",
+        "previous-on"
+      ],
+      "models": [
+        {
+          "model": "claude-opus-5-6",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "new-on",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the manifest names the new release and the first call carries the pointer",
+          "judge_passes": "no model judge; the exact-match scorer runs on every pilot question",
+          "units_supplied_at_rate": "one session per model finishes with no provider or harness error"
+        },
+        {
+          "arm": "new-off",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the manifest names the new release and no call carries a pointer",
+          "judge_passes": "no model judge; the exact-match scorer runs on every pilot question",
+          "units_supplied_at_rate": "one session per model finishes with no provider or harness error"
+        },
+        {
+          "arm": "previous-on",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the manifest names the previous release and the first call carries the pointer",
+          "judge_passes": "no model judge; the exact-match scorer runs on every pilot question",
+          "units_supplied_at_rate": "one session per model finishes with no provider or harness error"
+        }
+      ],
+      "judge_check": {
+        "model_judge": false,
+        "reason": "Answers are scored by exact match in eval/runner/inventory-proactive/scorer.ts."
+      },
+      "interim_look": {
+        "not_required": "under-500 tier; 10 sessions per model and arm is fixed, with no early stopping rule"
+      }
+    }
+  ]
+}

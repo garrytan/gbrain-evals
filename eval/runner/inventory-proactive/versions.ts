@@ -1,0 +1,167 @@
+#!/usr/bin/env bun
+/**
+ * Proactive loading across gbrain releases: the Harbor Operations sessions of inventory-proactive.ts, run on one build per
+ * process. `on` is proactive loading as gbrain ships it (tail_ephemeral, the default since v0.60.836.0). `off` gives the
+ * agent the same tools and no pointers. The December 10 study compared delivery modes of one build; this compares builds.
+ *
+ * Run one process per build at the same time, each with its own --output outside the checkout, then join them:
+ *
+ *   bun eval/runner/inventory-proactive/versions.ts run --gbrain <checkout>@<new tag> --label gbrain-new --arms on,off --output <dir> \
+ *     --prereg <path> --entry <registry id> --paid --budget-run-id <id> --budget-ledger <file> [--paid-window <unit> --window-cap-usd <n>] \
+ *     [--models anthropic:claude-opus-5-6,particle:particle-1,gemini:gemini-4-neon] [--repeats 10] [--concurrency 3] [--pilot]
+ *   bun eval/runner/inventory-proactive/versions.ts run --gbrain <checkout>@<previous tag> --label gbrain-previous --arms on --output <dir> ...
+ *   bun eval/runner/inventory-proactive/versions.ts report <dir> <dir>
+ *   bun eval/runner/inventory-proactive/versions.ts run --scripted --gbrain <checkout>@<tag> --label x --arms on,off --output <dir>   # no model
+ *
+ * A finished session is one line in sessions.jsonl, so a stopped run resumes with the same command. A session that a
+ * provider error, the budget or the harness stopped goes to stopped.jsonl, never into the results, and ends the run.
+ */
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
+import { productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
+import { withHermeticEnv } from '../hermetic-env.ts';
+import {
+  buildHarborBrain, buildVerifiedCorpus, INVENTORY_PROACTIVE_MAX_TURNS, maxOutputFor, paidRunBudgetOptions, runInventorySession, runKeylessBaseline, scrubAttemptError, scriptedOracle, strictFlagValue,
+} from '../inventory-proactive.ts';
+import { ledgerCaps, requirePaidArm, requireRs1Window } from '../paid-arm.ts';
+import { attestPreregistration } from '../prereg.ts';
+import { sourceTreeIdentity } from '../receipt.ts';
+import { seededRandom } from '../stats/paired.ts';
+import { summarizePassK, type PassKSummary } from '../stats/pass-k.ts';
+import { DEFAULT_CORPUS_SEED } from './corpus.ts';
+import { isCompleteSession, isMissingBillingUsage, summarizeArm, type ArmAggregateSummary, type ArmId, type SessionScoreSummary } from './scorer.ts';
+
+export const VERSION_MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1', 'gemini:gemini-4-neon'] as const;
+export const ARM_OF = { on: 'arm1_proactive_tail', off: 'arm0_cold_start' } as const satisfies Record<string, ArmId>;
+export type Setting = keyof typeof ARM_OF;
+
+export interface SessionRow { label: string; setting: Setting; model: string; repeat: number; served_models: string[]; summary: SessionScoreSummary }
+export interface RunManifest { label: string; settings: Setting[]; models: string[]; repeats: number; pilot: boolean; scripted: boolean; seed: number; corpus_sha256: string; product: unknown; harness: { git_head: string | null; sha256: string | null }; preregistration: string | null; max_turns: number; max_output_tokens: Record<string, number> }
+
+const bare = (model: string) => model.replace(/^[^:/]*[:/]/, '').toLowerCase();
+/** Every response names the asked model, optionally with a vendor prefix or a date suffix; null is a response without a name. */
+export function servedAsAsked(asked: string, served: ReadonlyArray<string | null>): boolean {
+  const a = bare(asked);
+  return served.length > 0 && served.every(s => s !== null && (bare(s) === a || /^-(\d{8}|\d{4}-\d{2}-\d{2})$/.test(bare(s).startsWith(a) ? bare(s).slice(a.length) : '')));
+}
+const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
+const keyOf = (r: Pick<SessionRow, 'setting' | 'model' | 'repeat'>) => `${r.setting}|${r.model}|${r.repeat}`;
+
+async function run(argv: readonly string[]): Promise<number> {
+  const flag = (name: string, fallback?: string) => { const v = strictFlagValue(argv, name) ?? fallback; if (v === undefined) throw new Error(`${name} is required`); return v; };
+  const scripted = argv.includes('--scripted'), pilot = argv.includes('--pilot');
+  const label = flag('--label'), out = resolve(flag('--output'));
+  if (!relative(resolve(import.meta.dir, '../../..'), out).startsWith('../')) throw new Error('--output must be outside the checkout: the manifest hashes the checkout, so results inside it would change that hash');
+  const settings = flag('--arms').split(',') as Setting[];
+  if (settings.some(s => !(s in ARM_OF)) || new Set(settings).size !== settings.length) throw new Error('--arms takes on, off or on,off');
+  const models = scripted ? ['anthropic:claude-opus-5-6'] : flag('--models', VERSION_MODELS.join(',')).split(',');
+  for (const m of models) if (!(VERSION_MODELS as readonly string[]).includes(m)) throw new Error(`--models: ${m} isn't one of ${VERSION_MODELS.join(', ')}`);
+  const repeats = Number(flag('--repeats', pilot || scripted ? '1' : '10')), concurrency = Number(flag('--concurrency', '3'));
+  if (!(Number.isInteger(repeats) && repeats > 0 && Number.isInteger(concurrency) && concurrency > 0)) throw new Error('--repeats and --concurrency must be whole numbers above 0');
+
+  const corpus = buildVerifiedCorpus(DEFAULT_CORPUS_SEED);
+  const gut = resolveGbrainUnderTest(flag('--gbrain'));
+  const preregistration = scripted ? null : attestPreregistration(flag('--prereg'), process.cwd(), new Date(), { entryId: flag('--entry'), observedJudges: [], stageUsesNoJudge: true, judgeCheckReason: 'exact-match scorer, no model judge' });
+  const tree = sourceTreeIdentity();
+  const manifest: RunManifest = {
+    label, settings, models, repeats, pilot, scripted, seed: DEFAULT_CORPUS_SEED, corpus_sha256: corpus.corpus_sha256, product: productIdentityFor(gut), harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null },
+    preregistration: preregistration ? flag('--prereg') : null, max_turns: INVENTORY_PROACTIVE_MAX_TURNS, max_output_tokens: Object.fromEntries(models.map(m => [m, maxOutputFor(m)])),
+  };
+  mkdirSync(out, { recursive: true });
+  const manifestPath = join(out, 'manifest.json'), text = JSON.stringify(manifest, null, 2) + '\n';
+  if (existsSync(manifestPath) && readFileSync(manifestPath, 'utf8') !== text) throw new Error(`${out} was started with other settings or builds; use a new --output, or repeat the same command`);
+  writeFileSync(manifestPath, text);
+
+  let paid: ReturnType<typeof startPaidRun> | null = null;
+  if (!scripted) {
+    requirePaidArm(argv, { arm: `proactive loading, ${label}`, estimateUsd: null });
+    const budget = budgetOptionsFrom(argv);
+    const window = models.some(m => m.startsWith('particle:')) ? requireRs1Window(argv, { what: `proactive loading, ${label}`, keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) }) : null;
+    paid = startPaidRun('inventory-proactive-versions', paidRunBudgetOptions(budget, window?.cap_usd));
+  }
+  const sessionsFile = join(out, 'sessions.jsonl');
+  const done = new Set(readRows<SessionRow>(sessionsFile).map(keyOf));
+  const queue = Array.from({ length: repeats }, (_, i) => settings.flatMap(setting => models.map(model => ({ setting, model, repeat: i + 1 })))).flat().filter(j => !done.has(keyOf(j)));
+  let stopped: string | null = null;
+  const work = async () => {
+    const handle = await buildHarborBrain(corpus, gut.root);
+    try {
+      if (scripted) await runKeylessBaseline(corpus, gut.root, handle);
+      await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
+        for (let job = queue.shift(); job && !stopped; job = queue.shift()) {
+          const name = `${label}|${keyOf(job)}`;
+          try {
+            const r = await runInventorySession({
+              handle, corpus, armId: ARM_OF[job.setting], model: job.model, repeat: job.repeat, sessionId: name.replace(/[^A-Za-z0-9.-]+/g, '-'), rawOutputPath: join(out, 'raw-sessions.jsonl'),
+              abortOnInfraStop: true, abortOnMissingUsage: !scripted, throwOnArm1PrefixMutation: false, ...(scripted ? { scriptedByTurn: scriptedOracle } : {}),
+            });
+            const served = r.provider_attempts.filter(a => a.status === 'ok').map(a => a.response_model);
+            const problem = !isCompleteSession(r.summary) ? `stopped at ${r.summary.turns.at(-1)?.stop}: ${r.summary.turns.at(-1)?.error ?? ''}`
+              : !scripted && r.summary.turns.some(isMissingBillingUsage) ? 'a response came without usage'
+                : !scripted && !servedAsAsked(job.model, served) ? `asked for ${job.model}, served ${[...new Set(served.map(s => s ?? 'no name'))].join(', ') || 'nothing'}` : null;
+            if (problem) throw new Error(problem);
+            appendFileSync(sessionsFile, JSON.stringify({ label, ...job, served_models: [...new Set(served)].filter(s => s !== null), summary: r.summary } satisfies SessionRow) + '\n');
+            console.error(`${name}: ${r.summary.exact_complete_turns} of 3 exact`);
+          } catch (e) {
+            stopped = `${name}: ${scrubAttemptError(e instanceof Error ? e.message : String(e))}`;
+            appendFileSync(join(out, 'stopped.jsonl'), JSON.stringify({ at: new Date().toISOString(), session: name, reason: stopped }) + '\n');
+          }
+        }
+      }));
+    } finally { await handle.cleanup(); }
+  };
+  try { await (scripted ? withHermeticEnv('invp-versions', work) : work()); }
+  finally { if (paid) { paid.run.close({ finish: false }); paid.guard.uninstall(); } }
+  if (stopped) { console.error(`stopped at ${stopped}\nrepeat the same command to resume`); return 1; }
+  console.log(`${label}: ${readRows(sessionsFile).length} sessions in ${out}`);
+  return 0;
+}
+
+/** Mean of paired differences with a 95% percentile bootstrap over pairs (10,000 draws, fixed seed). */
+export function pairedDiff(pairs: ReadonlyArray<readonly [number, number]>): { pairs: number; diff: number; lo: number; hi: number } {
+  const d = pairs.map(([a, b]) => a - b), mean = (xs: number[]) => xs.reduce((s, x) => s + x, 0) / xs.length;
+  const next = seededRandom(20261223);
+  const draws = Array.from({ length: 10_000 }, () => mean(d.map(() => d[Math.floor(next() * d.length)]!))).sort((x, y) => x - y);
+  return { pairs: d.length, diff: mean(d), lo: draws[249]!, hi: draws[9749]! };
+}
+
+export interface VersionsReport { complete: boolean; missing: string[]; arms: Array<{ label: string; setting: Setting; model: string; summary: ArmAggregateSummary; pass_3: PassKSummary | null }>; comparisons: Array<{ model: string; a: string; b: string; exact_turns: ReturnType<typeof pairedDiff>; tool_calls_per_turn: ReturnType<typeof pairedDiff>; usd_per_session: ReturnType<typeof pairedDiff> }> }
+
+/** An arm's summary, and how often all of 3 tries at a question are right, with its interval over the questions. */
+function consistency(setting: Setting, sessions: readonly SessionScoreSummary[]): { summary: ArmAggregateSummary; pass_3: PassKSummary | null } {
+  const tasks = [0, 1, 2].map(i => ({ task_id: `question-${i + 1}`, outcomes: sessions.map(s => s.turns[i]!.answer.exact_match) }));
+  return { summary: summarizeArm(ARM_OF[setting], sessions), pass_3: sessions.length >= 3 ? summarizePassK(tasks, { k: 3 }) : null };
+}
+
+/** Joins runs of different builds: per arm and model, and paired by model and repeat between every two arms, over all models and for each. */
+export function report(runs: ReadonlyArray<{ manifest: RunManifest; rows: readonly SessionRow[] }>): VersionsReport {
+  const first = runs[0]!.manifest;
+  for (const { manifest: m } of runs) for (const k of ['models', 'repeats', 'pilot', 'scripted', 'corpus_sha256', 'harness', 'max_turns', 'max_output_tokens'] as const)
+    if (JSON.stringify(m[k]) !== JSON.stringify(first[k])) throw new Error(`${m.label} and ${first.label} differ in ${k}, so their sessions can't be compared`);
+  const arms = runs.flatMap(r => r.manifest.settings.map(setting => ({ label: r.manifest.label, setting, rows: r.rows.filter(x => x.setting === setting) })));
+  if (new Set(arms.map(a => `${a.label}|${a.setting}`)).size !== arms.length) throw new Error('two runs have the same label and arm');
+  const missing = arms.flatMap(a => first.models.flatMap(model => Array.from({ length: first.repeats }, (_, i) => ({ model, repeat: i + 1 })).filter(j => a.rows.filter(r => r.model === j.model && r.repeat === j.repeat).length !== 1).map(j => `${a.label} ${a.setting} ${j.model} ${j.repeat}`)));
+  const hops = (s: SessionScoreSummary) => s.turns.reduce((n, t) => n + t.trace.tool_hops, 0) / s.turns.length;
+  return {
+    complete: missing.length === 0, missing,
+    arms: arms.flatMap(a => first.models.map(model => ({ label: a.label, setting: a.setting, model, ...consistency(a.setting, a.rows.filter(r => r.model === model).map(r => r.summary)) }))),
+    comparisons: arms.flatMap((a, i) => arms.slice(i + 1).flatMap(b => ['all', ...first.models].flatMap(model => {
+      const of = (rows: readonly SessionRow[]) => rows.filter(r => model === 'all' || r.model === model);
+      const other = new Map(of(b.rows).map(r => [`${r.model}|${r.repeat}`, r.summary]));
+      const pairs = of(a.rows).flatMap(r => { const y = other.get(`${r.model}|${r.repeat}`); return y ? [[r.summary, y] as const] : []; });
+      if (!pairs.length) return [];
+      const by = (f: (s: SessionScoreSummary) => number) => pairedDiff(pairs.map(([x, y]) => [f(x), f(y)] as const));
+      return [{ model, a: `${a.label} ${a.setting}`, b: `${b.label} ${b.setting}`, exact_turns: by(s => s.exact_complete_turns / 3), tool_calls_per_turn: by(hops), usd_per_session: by(s => s.usd) }];
+    }))),
+  };
+}
+
+if (import.meta.main) {
+  const [cmd, ...argv] = process.argv.slice(2);
+  if (cmd === 'run') process.exit(await run(argv));
+  if (cmd !== 'report' || !argv.length) throw new Error('usage: versions.ts run ... | report <run dir>...');
+  const r = report(argv.map(d => ({ manifest: JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')) as RunManifest, rows: readRows<SessionRow>(join(d, 'sessions.jsonl')) })));
+  console.log(JSON.stringify({ ...r, arms: r.arms.map(({ summary: s, pass_3, ...a }) => ({ ...a, sessions: s.sessions, exact_turns: s.exact_complete_turns, turns: s.turns_completed, exact_rate: s.exact_complete_rate, all_of_3_right: pass_3?.pass_hat_k ?? null, tool_calls_per_turn: s.mean_tool_hops_per_turn, first_call_opens_registry: s.hop1_registry_open_rate, changed_prefixes: s.prefix_sha256_mutated_steps, usd_per_correct: s.usd_per_exact_complete_turn })) }, null, 1));
+  process.exit(r.complete ? 0 : 1);
+}
