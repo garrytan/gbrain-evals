@@ -28,6 +28,7 @@ import { keylessEnv, paidEnv, type Provider } from './keyless.ts';
 import { harnessOf, OUTCOME_SCHEMA, providerCause, qualifiedModel, type HarnessCause, type Outcome, type ToolError } from './outcome.ts';
 import type { DevSetRun } from './report.ts';
 import type { WriteScore } from './write-score.ts';
+import { NEWEST, newestJudgeFor, newestJudgeIdFor } from '../frontier-models.ts';
 
 const HERE = import.meta.dir;
 const REPO = resolve(HERE, '../../..');
@@ -61,13 +62,13 @@ export type Adapter = (run: SuiteRun, ctx: NightContext) => Promise<AdapterResul
 export const callsModels = (s: Pick<Suite, 'kind'>) => s.kind === 'agent' || s.kind === 'qa';
 
 /**
- * The QA judge for a reader's rows: GPT-6.3 Astra judges every family's but OpenAI's, which Claude Opus 5.6 judges, so no
- * judge grades its own family, and claude-opus-5-6 and particle-1 share a judge, so their agreement compares readers.
+ * The QA judge for a reader's rows: the newest GPT judges every family's but OpenAI's, which the newest Opus judges, so no
+ * judge grades its own family, and Opus and particle-1 share a judge, so their agreement compares readers.
  */
-export const judgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'anthropic:claude-opus-5-6' : 'openai:gpt-6.3-astra');
+export const judgeFor = (reader: string) => newestJudgeIdFor(reader);
 
-/** The Cat 40 claims judge for a reader's cells: GPT-6.3 Astra for every family's (Anthropic, Google, Particle) except OpenAI's, which Claude Opus 5.6 judges. */
-export const cat40JudgeFor = (reader: string) => (qualifiedModel(reader).startsWith('openai:') ? 'claude-opus-5-6' : 'gpt-6.3-astra');
+/** The Cat 40 claims judge for a reader's cells: the newest GPT for every family's (Anthropic, Google, Particle) except OpenAI's, which the newest Opus judges. */
+export const cat40JudgeFor = (reader: string) => newestJudgeFor(reader);
 
 /** Per-reader judge map recorded in night.json so compareNights starts a new baseline whenever a suite's judge changes. */
 export function suiteJudges(suite: Pick<Suite, 'id' | 'kind'>, readers: ReadonlyArray<string | null>): Record<string, string> | undefined {
@@ -175,7 +176,7 @@ export const CAT40 = {
   runner: join(REPO, 'eval/runner/cat40-model-ladder.ts'), generator: join(REPO, 'eval/generators/model-ladder-gen.ts'),
   knobs: join(REPO, 'docs/benchmarks/cat40-hard/knobs.frozen.json'), seed: 20261021, label: 'gbrain-hard', slots: 5, concurrency: 10,
   /** The multi-evidence dev loop's claims judge for every reader; the nightly judges each reader's cells with cat40JudgeFor. */
-  judge: 'gpt-6.1-sol',
+  judge: NEWEST.gpt,
 };
 
 /** The Cat 40 runner's commands for one night: the world (free), one slot build per slot (run side by side), and the cells, scripted on a fake night. */

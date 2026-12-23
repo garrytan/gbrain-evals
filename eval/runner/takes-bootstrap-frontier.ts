@@ -23,11 +23,13 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { attestPreregistration } from './prereg.ts';
 import { BudgetRun, CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost, startPaidRun } from './budget-ledger.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 const REPO = resolve(import.meta.dir, '../..');
 export const OVERLAY = join(REPO, 'eval/runner/takes-bootstrap/harness-overlay.mjs');
 export const DEFAULT_GBRAIN_DIR = join(REPO, 'node_modules/gbrain');
 export const PIN = 'c5fb0201d1960a0a5a81c35d77718311b03154b7';
+/** The four models of the October 2026 run, which `rescore` re-reads. */
 export const FRONTIER_MODELS = ['anthropic:claude-sonnet-5-5', 'openai:gpt-6.1-sol', 'anthropic:claude-opus-5-5', 'anthropic:claude-fable-5-1'] as const;
 
 export interface CapPlan { model: string; maxUsd: number | 'rest' }
@@ -112,7 +114,7 @@ function flag(argv: string[], name: string): string | undefined {
 }
 
 async function routeCheck(argv: string[]): Promise<void> {
-  const models = (flag(argv, '--models') ?? 'openai:gpt-6.1-sol,openai:gpt-6-luna').split(',');
+  const models = (flag(argv, '--models') ?? NEWEST_ID.gpt).split(',');
   const out = flag(argv, '--out');
   const gbrainDir = resolve(flag(argv, '--gbrain-dir') ?? DEFAULT_GBRAIN_DIR);
   const options = budgetOptionsFrom(argv);

@@ -2,11 +2,11 @@
  * P4 streaming compaction harness: LongMemEval as a live conversation with a
  * small context window, run through gbrain's real Claude Code lanes.
  *
- *   bun eval/runner/p4-stream/run.ts --arms Aprime,B,C --models claude-sonnet-5-5
+ *   bun eval/runner/p4-stream/run.ts --arms Aprime,B,C --models <newest Opus>
  *     --build A=<gbrain>@<sha> --build Aprime=<gbrain>@<sha> --build cand=<gbrain>@<sha>
  *     [--benchmark lme-s|beam-100k|beam-500k|beam-1m] [--split dev] [--categories a,b] [--limit N] [--offset K] [--seed 42] [--window 32000]
  *     [--tag <label for arm ids, e.g. a dev variant>] [--concurrency 4] [--reply-tokens 700] [--judge-runs 10] [--judge-model gemini:gemini-4-neon]
- *     [--profile-model openai:gpt-4.1-mini] [--effort low] [--work <dir outside any git repo>]
+ *     [--profile-model <newest particle>] [--effort low] [--work <dir outside any git repo>]
  *     --paid --budget-usd <cap> --output <dir>
  *
  * One cell = one question x one arm x one model, each with a fresh PGLite brain
@@ -46,10 +46,11 @@ import { loadBeamSplit, type BeamSize } from './beam.ts';
 import { ClaudeTranscript } from './transcript.ts';
 import { additionalContext, runHook, type HookEnv } from './hooks.ts';
 import { callModel, textOf, type Block, type CallUsage, type Msg, type ToolDef } from './model.ts';
+import { NEWEST, NEWEST_ID } from '../frontier-models.ts';
 
 export const INSTRUCTIONS_CAP = 2048;
 /** The model the 2026-10-05 held-out P4 gates ran on (docs/benchmarks/2026-10-05-heldout-program/p4.md). */
-export const DEFAULT_MODEL = 'claude-sonnet-5-5';
+export const DEFAULT_MODEL = NEWEST.opus;
 export const ARM_IDS = ['A', 'Aprime', 'B', 'C', 'D'] as const;
 export type ArmId = typeof ARM_IDS[number];
 
@@ -554,7 +555,7 @@ async function main(argv: string[]) {
   proxy.start();
   const ctx: Ctx = {
     benchmark, tag: flag(argv, '--tag'), window, replyTokens: Number(flag(argv, '--reply-tokens') ?? 700), judgeRuns: Number(flag(argv, '--judge-runs') ?? 10), judgeModel: explicitJudge ? normalizeChatModel(explicitJudge) : undefined,
-    profileModel: flag(argv, '--profile-model') ?? 'openai:gpt-4.1-mini', effort: flag(argv, '--effort'),
+    profileModel: flag(argv, '--profile-model') ?? NEWEST_ID.particle, effort: flag(argv, '--effort'),
     builds: resolvedBuilds, buildDirs, work: resolve(flag(argv, '--work') ?? join(homedir(), 'p4-stream-work', createHash('sha256').update(out).digest('hex').slice(0, 10))), proxy, chat: new ChatClient(join(out, 'chat-cache')),
   };
   writeFileSync(join(out, 'run.json'), JSON.stringify({ started_at: new Date().toISOString(), argv, builds: resolvedBuilds, window, seed, offset, limit, split, categories: categories ?? null, questions: questions.map(q => q.id), arms: arms.map(a => a.id), models, judge_models: judgeModels, instructions_cap: INSTRUCTIONS_CAP, budget_run_id: paid.run.runId }, null, 2));

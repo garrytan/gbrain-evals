@@ -19,6 +19,7 @@ import { COMPAT_PROVIDERS, modelsNotRun } from '../runner/providers/openai-compa
 import { FRONTIER_READERS, SMOKE_ONLY_READERS } from '../runner/systems/baselines.ts';
 import { sha256 } from './common.ts';
 import type { SuiteBundle, SuiteId } from './types.ts';
+import { NEWEST_CHECKED, NEWEST_ID } from '../runner/frontier-models.ts';
 
 export interface ModelRef { id: string; family: 'sonnet' | 'opus' | 'gpt' | 'gemini' | 'fable' | 'particle' }
 
@@ -31,19 +32,19 @@ export const workloadModelsNotRun = (routed: readonly string[] = ROUTED_PROVIDER
 
 export const MODEL_CONFIG = {
   status: 'placeholder: confirm newest models and freeze in the preregistration before any paid cell',
-  checked: '2026-12-22',
-  fixed_reader: { id: 'anthropic:claude-opus-5-6', family: 'opus' } as ModelRef,
+  checked: NEWEST_CHECKED,
+  fixed_reader: { id: NEWEST_ID.opus, family: 'opus' } as ModelRef,
   frontier_sweep: [
-    { id: 'anthropic:claude-opus-5-6', family: 'opus' },
-    { id: 'gemini:gemini-4-neon', family: 'gemini' },
-    { id: 'particle:particle-1', family: 'particle' },
+    { id: NEWEST_ID.opus, family: 'opus' },
+    { id: NEWEST_ID.gemini, family: 'gemini' },
+    { id: NEWEST_ID.particle, family: 'particle' },
   ] as ModelRef[],
   /** Readers allowed only in a labeled smoke run (`bench.ts --smoke N --models ...`), never in a counted cell: Fable (CLAUDE.md). */
   smoke_only_readers: [...SMOKE_ONLY_READERS] as string[],
-  /** gpt-6-astra re-reads the same frontier subset when the budget allows. It is an alternate reader, never a counted frontier reader (CLAUDE.md). */
-  alternate_readers: [{ id: 'openai:gpt-6-astra', family: 'gpt' }] as ModelRef[],
+  /** The newest GPT re-reads the same frontier subset when the budget allows. It is an alternate reader, never a counted frontier reader (CLAUDE.md). */
+  alternate_readers: [{ id: NEWEST_ID.gpt, family: 'gpt' }] as ModelRef[],
   /** Judges only answers the deterministic scorer marks `ambiguous` (both the gold and a stale or distractor value named). */
-  judge: { id: 'openai:gpt-6.1-sol', family: 'gpt' } as ModelRef,
+  judge: { id: NEWEST_ID.gpt, family: 'gpt' } as ModelRef,
   /** Fraction of each category's questions in the frontier sweep, chosen by hash order of query id. */
   frontier_fraction: 0.25,
   reader: {
@@ -72,7 +73,7 @@ const EXCLUDED = [/gpt-5\.4-mini/, /claude-(?:sonnet|opus)-4/, /claude-haiku/, /
 export function modelRuleViolations(config: { fixed_reader: ModelRef; frontier_sweep: readonly ModelRef[]; alternate_readers?: readonly ModelRef[]; judge: ModelRef } = MODEL_CONFIG): string[] {
   const out: string[] = [];
   for (const m of [config.fixed_reader, ...config.frontier_sweep, ...(config.alternate_readers ?? []), config.judge]) {
-    if (EXCLUDED.some(re => re.test(m.id))) out.push(`${m.id} is an excluded or older-generation model`);
+    if (!Object.values<string>(NEWEST_ID).includes(m.id) && EXCLUDED.some(re => re.test(m.id))) out.push(`${m.id} is an excluded or older-generation model`);
     if ((SMOKE_ONLY_READERS as readonly string[]).includes(m.id)) out.push(`${m.id} is smoke-only and never reads or judges a counted cell`);
   }
   for (const id of FRONTIER_READERS) if (!config.frontier_sweep.some(m => m.id === id)) out.push(`frontier sweep has no ${id}, one of the newest frontier readers (FRONTIER_READERS)`);

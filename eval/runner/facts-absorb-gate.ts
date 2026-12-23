@@ -44,6 +44,7 @@ import { Rng } from '../generators/seeded.ts';
 import { scrubMachinePaths } from './receipt.ts';
 import { scoreSalienceCoverage } from './cat35-judges.ts';
 import { pairedNatural, type NaturalPage } from './facts-absorb/natural.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 export const SHIPPED_DEFAULT_MODEL = 'anthropic:claude-sonnet-4-6';
 /** The preregistered arms (docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md). */
@@ -316,7 +317,7 @@ async function main() {
     world.claims = world.claims.filter(c => keep.has(c.page)); world.rejections = world.rejections.filter(r => keep.has(r.page)); world.asides = world.asides.filter(a => keep.has(a.page));
   }
   const natural = argv.includes('--no-natural') ? [] : loadNaturalTranscripts().slice(0, flag('--natural') ? Number(flag('--natural')) : undefined);
-  const judgeModel = flag('--judge-model') ?? 'openai:gpt-6.1-sol';
+  const judgeModel = flag('--judge-model') ?? NEWEST_ID.gpt;
   const [repo, ref] = spec.split('@') as [string, string];
   const root = resolve(flag('--root') ?? join(process.env.HOME ?? '.', '.capy/work/facts-absorb-gate', basename(resolve(out))));
   mkdirSync(root, { recursive: true });

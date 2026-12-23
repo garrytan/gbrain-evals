@@ -50,7 +50,7 @@ const ALLOWED_SET = new Set<string>(ALLOWED_STAGE0_MODELS);
 /** Strictly allow only anthropic:claude-opus-5-5, gemini:gemini-4-neon, and particle:particle-1 (R54/R150). */
 export function validateAllowedModel(model: string): AllowedStage0Model {
   const trimmed = model.trim();
-  const suspended = suspendedCallProblem(trimmed, {});
+  const suspended = suspendedCallProblem(trimmed);
   if (suspended) {
     throw new HandoffGuardError('DISALLOWED_MODEL', 'refusing suspended model "' + trimmed + '": ' + suspended);
   }

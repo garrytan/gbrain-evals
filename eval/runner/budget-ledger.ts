@@ -78,7 +78,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
 import { canonicalLookup } from 'gbrain/core/model-pricing';
 import { lookupEmbeddingPrice } from '../../node_modules/gbrain/src/core/embedding-pricing.ts';
-import { suspendedCallProblem } from './suspended-models.ts';
+import { suspendedCallProblem, warnIfSuperseded } from './suspended-models.ts';
 
 export const DEFAULT_PROGRAM_CAP_USD = 500;
 export const DEFAULT_LEDGER_PATH = resolve(import.meta.dir, '../../.budget/ledger.sqlite');
@@ -1200,6 +1200,8 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   'anthropic:claude-sonnet-4-6': { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
   'anthropic:claude-sonnet-5': { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
   'anthropic:claude-sonnet-5-5': { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5 },
+  // claude-sonnet-5-6: platform.claude.com/docs/en/about-claude/pricing, checked 2026-12-23.
+  'anthropic:claude-sonnet-5-6': { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 },
   'anthropic:claude-opus-4-6': { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
   'anthropic:claude-opus-5': { input: 5, output: 25, cache_read: 0.5, cache_write: 6.25 },
   'anthropic:claude-opus-5-5': { input: 4, output: 20, cache_read: 0.2, cache_write: 5 },
@@ -1839,6 +1841,7 @@ export function installPaidRequestGuard(run: BudgetRun, options: { fetchImpl?: t
       markOuter('preSendRefusal');
       throw new BudgetExceededError(`paid request to ${url} refused: ${suspended}`);
     }
+    if (priced?.kind === 'chat') warnIfSuperseded(priced.model);
     let transportStarted = false;
     try {
       price = priceRequest(url, body, pricing);

@@ -68,15 +68,16 @@ import { closeOwnedNightRun, NIGHTLY_RUNNER_PREFIX, NightlyCapStop, openNightRun
 import { appendOutcome, outcomeKey, qualifiedModel, readOutcomes, resumable, type Outcome } from './outcome.ts';
 import { findPreviousMatrixNight, findPreviousNight, writeReport, type NightManifest, type StableLeg, type StableResolution, type SuiteStatus } from './report.ts';
 import { OLD_RELEASE } from './smokes/upgrade-from-old.ts';
+import { NEWEST } from '../frontier-models.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 export const EXIT = { NIGHTLY_CAP_STOP: 3, NIGHTLY_VM_LOST: 4, NIGHTLY_HARNESS: 5 } as const;
 /** Retries of one night (resumes after the first invocation). */
 export const MAX_RETRIES = 2;
-const FRONTIER = ['claude-opus-5-6', 'gemini-4-neon'];
+const FRONTIER: string[] = [NEWEST.opus, NEWEST.gemini];
 
 export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | null; k: number | null }> = {
-  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'directness-correctness'], readers: ['gemini-4-neon'], k: null },
+  nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'directness-correctness'], readers: [NEWEST.gemini], k: null },
   matrix: { suites: null, readers: FRONTIER, k: null },
   smoke: { suites: null, readers: FRONTIER, k: 1 },
   bisect: { suites: null, readers: null, k: null },

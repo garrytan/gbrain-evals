@@ -33,7 +33,7 @@ import { humanDate, type PPDoc } from '../generators/program-primary-gen.ts';
 import { GbrainSlot, MeteringProxy, rerankProbe } from './cat40/gbrain-arm.ts';
 import type { ScriptedModel } from './cat40/loop.ts';
 import { prepareBuild } from './lifecycle/builds.ts';
-import { ARMS, cellKey, COUNTED_READERS, FROZEN_RELEASE, MAX_TURNS, revisionOf, runSessionWith, WRITE_TOOLS, type Ctx, type SessionRecord, type T0Arm } from './t0-program-primary.ts';
+import { ARMS, cellKey, DEFAULT_READERS, FROZEN_RELEASE, MAX_TURNS, revisionOf, runSessionWith, WRITE_TOOLS, type Ctx, type SessionRecord, type T0Arm } from './t0-program-primary.ts';
 import { DELIVERY_CONTRACT } from './t0/delivery.ts';
 import { matches, scoreItems, T0B_SCORER_V2, T0B_SCORER_VERSION, type ItemsScore } from './t0/score.ts';
 import { readCells, summarize } from './t0/analyze.ts';
@@ -163,7 +163,7 @@ export async function main(argv: string[]) {
   const seeds = custodian ? [] : flag(argv, '--seeds')?.split(',').map(Number) ?? (scripted ? [PPH_DEV_SEEDS[0]] : [...PPH_BASELINE_SEEDS]);
   const bad = seeds.filter(s => !PPH_RUNNABLE_SEEDS.includes(s));
   if (bad.length) throw new Error(`only development seeds run here (a sealed set runs with --world); got ${bad.join(', ')}`);
-  const readers = scripted ? ['scripted'] : (flag(argv, '--readers')?.split(',') ?? [...COUNTED_READERS]);
+  const readers = scripted ? ['scripted'] : (flag(argv, '--readers')?.split(',') ?? [...DEFAULT_READERS]);
   if (readers.includes('gpt-5.4-mini')) throw new Error('gpt-5.4-mini never runs (model rules)');
   const arms = (flag(argv, '--arms')?.split(',') ?? (scripted ? [...ARMS] : ['baseline'])) as T0Arm[];
   for (const a of arms) if (!ARMS.includes(a)) throw new Error(`unknown arm ${a}`);

@@ -15,7 +15,7 @@
  *   # one pass (paid: real harness sessions)
  *   bun eval/runner/cat41-agent-operator.ts run --gbrain <checkout>@<ref> --label baseline \
  *     [--harnesses claude,codex] [--scenarios all|id,id] [--repeat 3] [--concurrency 3] \
- *     [--claude-model claude-opus-5-5] [--codex-model gpt-6.2-sol] [--gemini-model gemini-4-neon] [--out eval/reports/cat41/<label>] \
+ *     [--claude-model <newest Opus>] [--codex-model <newest GPT>] [--gemini-model <newest Gemini>] [--out eval/reports/cat41/<label>] \
  *     --paid (--budget-usd <n> | --budget-run-id <id>) [--preregistration <committed, pushed .md>]
  *   (`all` skips the opt-in wave 2 TTHW scenarios; name them in --scenarios. A scenario limited to some harnesses
  *   runs only on those.)
@@ -58,17 +58,17 @@ import { requirePaidArm } from './paid-arm.ts';
 import { McpClient } from './cat40/gbrain-arm.ts';
 import { runCli } from './lifecycle/drivers.ts';
 import { attestPreregistration } from './prereg.ts';
+import { NEWEST } from './frontier-models.ts';
 
 export const CAT41_VERSION = 'cat41-v1';
 export const IMAGE = 'gbrain-evals-cat41:v1';
 export const PINS = { claude_code: '2.1.285', codex: '0.160.0', bun: '1.4.2', node: '24.18.0' } as const;
 /**
- * Default pinned harness models: Opus 5.5 for Claude Code, and gpt-6.2-sol for Codex CLI
- * (explicit Codex harness exception under R54, replacing legacy gpt-6.1-sol).
+ * Default models: the newest Opus for Claude Code and the newest GPT for Codex CLI.
  */
-export const DEFAULT_MODELS: Record<Harness, string> = { claude: 'claude-opus-5-6', codex: 'gpt-6.2-sol' };
-/** Optional CLI model config for Gemini CLI sessions (R54/R150 active frontier roster). */
-export const OPTIONAL_CLI_MODELS = { gemini: 'gemini-4-neon' } as const;
+export const DEFAULT_MODELS: Record<Harness, string> = { claude: NEWEST.opus, codex: NEWEST.gpt };
+/** Optional CLI model config for Gemini CLI sessions. */
+export const OPTIONAL_CLI_MODELS = { gemini: NEWEST.gemini } as const;
 /**
  * Container resource envelope separating guaranteed floor from 3x burst ceiling
  * (Anthropic Feb 2026 infrastructure noise study: strict 1x caps inflate infra errors).

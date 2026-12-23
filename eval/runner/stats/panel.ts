@@ -20,6 +20,7 @@
  */
 import { cohenKappa, passesKappa, type KappaResult } from './agreement.ts';
 import { seededRandom } from './paired.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 
 export interface PanelMember { model: string; family: string }
 
@@ -37,14 +38,20 @@ export const R160_PANEL: readonly PanelMember[] = [
   { model: 'openai:gpt-6.3-astra', family: 'openai' },
   { model: 'anthropic:claude-opus-5-5', family: 'anthropic' },
 ];
-/** Active frontier panel for new runs (Claude Opus 5.6 + GPT-6.3 Astra + Gemini 4 Neon + Gemini 4 Carbon). */
+/** The panel of 2026-12-22 to 23 (Claude Opus 5.6 + GPT-6.3 Astra + Gemini 4 Neon + Gemini 4 Carbon), kept for replays. */
 export const R192_PANEL: readonly PanelMember[] = [
   { model: 'gemini:gemini-4-neon', family: 'google' },
   { model: 'gemini:gemini-4-carbon', family: 'google' },
   { model: 'openai:gpt-6.3-astra', family: 'openai' },
   { model: 'anthropic:claude-opus-5-6', family: 'anthropic' },
 ];
-export const ACTIVE_PANEL: readonly PanelMember[] = R192_PANEL;
+/** The panel for new runs: the newest model of each family, from frontier-models.json. */
+export const ACTIVE_PANEL: readonly PanelMember[] = [
+  { model: NEWEST_ID.gemini, family: 'google' },
+  { model: NEWEST_ID.geminiJudge, family: 'google' },
+  { model: NEWEST_ID.gpt, family: 'openai' },
+  { model: NEWEST_ID.opus, family: 'anthropic' },
+];
 /** Independent 4th-family backup voters seated at weight 1.0 when exclusions leave fewer than 3 distinct provider families (R138, 2026-12-01, frozen for historical R131 replays). */
 export const R138_BACKUP_PANEL: readonly PanelMember[] = [
   { model: 'xai:grok-4.7', family: 'xai' },
@@ -57,6 +64,12 @@ export const R160_BACKUP_PANEL: readonly PanelMember[] = [
   { model: 'meta:muse-spark-1.3', family: 'meta' },
 ];
 export const ACTIVE_BACKUP_PANEL: readonly PanelMember[] = R160_BACKUP_PANEL;
+/** `--panel`: `active` seats the newest models with at least three families; `r131` replays the panel checks of 2026-11-30 to 2026-12-05. */
+export function panelPreset(name: string): PanelForOptions {
+  if (name === 'active') return { panel: ACTIVE_PANEL, backupVoters: ACTIVE_BACKUP_PANEL, minFamilies: 3 };
+  if (name === 'r131') return { panel: R131_PANEL };
+  throw new Error(`--panel takes active or r131, got ${JSON.stringify(name)}`);
+}
 export const CANT_TELL = 'cant_tell';
 export const PANEL_MIN_LABELS = 100;
 export const PANEL_KAPPA_MIN = 0.6;
@@ -102,9 +115,10 @@ export function familyOf(model: string): string {
  * Refuses fewer than three voters, unmet `minFamilies`, a particle-1 judge, a suspended gpt-4o judge, or an unknown family.
  */
 const isActiveRoster = (panel: readonly PanelMember[] | undefined): boolean =>
-  panel === R192_PANEL
+  panel === ACTIVE_PANEL
+  || panel === R192_PANEL
   || panel === R160_PANEL
-  || (panel !== undefined && panel.some(m => m.model === 'openai:gpt-6.3-astra' || m.model === 'anthropic:claude-opus-5-6'));
+  || (panel !== undefined && panel.some(m => m.model === 'openai:gpt-6.3-astra' || m.model === 'anthropic:claude-opus-5-6' || m.model === NEWEST_ID.gpt || m.model === NEWEST_ID.opus));
 
 export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', options: PanelForOptions = {}): PanelMember[] {
   const family = familyOf(judge);
@@ -141,7 +155,7 @@ export function panelFor(judge: string, exclude: 'family' | 'model' = 'family', 
   return voters;
 }
 
-/** Convenience wrapper seating the active frontier panel (`openai:gpt-6.3-astra` + `gemini:gemini-4-neon` + `gemini:gemini-4-carbon` + `anthropic:claude-opus-5-6`) with at least 3 distinct families and `ACTIVE_BACKUP_PANEL` (Grok, Muse). */
+/** Convenience wrapper seating ACTIVE_PANEL with at least 3 distinct families and `ACTIVE_BACKUP_PANEL` (Grok, Muse). */
 export function activePanelFor(judge: string, exclude: 'family' | 'model' = 'family', options: Omit<PanelForOptions, 'panel'> = {}): PanelMember[] {
   return panelFor(judge, exclude, { minFamilies: 3, backupVoters: R160_BACKUP_PANEL, ...options, panel: ACTIVE_PANEL });
 }

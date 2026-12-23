@@ -13,18 +13,23 @@
  * instruction inside them, and the closing marker is neutralised inside the data.
  */
 import { provider, type ToolSpec } from '../cat40/loop.ts';
+import { NEWEST, newestJudgeFor } from '../frontier-models.ts';
 
 export const MODELS = ['claude-opus-5-5', 'gpt-6.1-sol', 'particle-1'] as const;
-/** Default active roster for new R138 live-recall runs (Garry 2026-12-06: gemini-4-neon replaces gpt-6.2-sol). */
+/** The roster of the December 2026 r138 runs. */
 export const DEFAULT_R138_MODELS = ['claude-opus-5-5', 'gemini-4-neon', 'particle-1'] as const;
-export const SUPPORTED_MODELS = ['claude-opus-5-6', 'claude-opus-5-5', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gemini-4-neon', 'particle-1'] as const;
-export type Model = (typeof SUPPORTED_MODELS)[number];
-export const JUDGE_PROFILES = ['legacy', 'r138'] as const;
+/** The roster of a new run: the newest models (frontier-models.json). */
+export const NEWEST_MODELS: readonly string[] = [NEWEST.opus, NEWEST.gemini, NEWEST.particle];
+export const SUPPORTED_MODELS: readonly string[] = [...new Set([...NEWEST_MODELS, NEWEST.gpt, 'claude-opus-5-6', 'claude-opus-5-5', 'gpt-6.1-sol', 'gpt-6.2-sol', 'gemini-4-neon', 'particle-1'])];
+export type Model = string;
+/** `newest` is a new run's profile. `r138` (December 2026) and `legacy` (phase 2) resume and replay their own runs. */
+export const JUDGE_PROFILES = ['newest', 'r138', 'legacy'] as const;
 export type JudgeProfile = (typeof JUDGE_PROFILES)[number];
-export const SUPPORTED_JUDGES = ['gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra', 'claude-opus-5-6', 'claude-opus-5-5', 'gemini-4-neon'] as const;
+export const SUPPORTED_JUDGES: readonly string[] = [...new Set([NEWEST.gpt, NEWEST.opus, 'gpt-6-astra', 'gpt-6.2-astra', 'gpt-6.3-astra', 'claude-opus-5-6', 'claude-opus-5-5', 'gemini-4-neon'])];
 
-/** Default reader roster for a judge profile: active R138 roster (Opus, Gemini 4 Neon, particle-1) vs frozen Phase 2 legacy. */
+/** Default reader roster for a judge profile. */
 export function defaultModelsFor(profile: JudgeProfile = 'legacy'): readonly string[] {
+  if (profile === 'newest') return NEWEST_MODELS;
   return profile === 'r138' ? DEFAULT_R138_MODELS : MODELS;
 }
 
@@ -34,26 +39,27 @@ export function normalizeModelId(raw: string): string {
   if (at <= 0) return raw;
   const prefix = raw.slice(0, at).toLowerCase();
   const bare = raw.slice(at + 1);
-  if ((SUPPORTED_MODELS as readonly string[]).includes(bare) && provider(bare) === prefix) return bare;
+  if (SUPPORTED_MODELS.includes(bare) && provider(bare) === prefix) return bare;
   return raw;
 }
 
 /**
  * The counted judge for a model's rows; throws for a same-family judge or a particle judge.
  * - legacy (default, Nov 9 / Dec 1 Phase 2): gpt-6-astra for non-OpenAI rows, claude-opus-5-5 for OpenAI rows.
- * - r138 (Dec 5+ R54/R138 refresh): gpt-6.2-astra for Anthropic/Particle/Gemini rows, gemini-4-neon for OpenAI rows.
+ * - newest (new runs): the newest GPT for every family but OpenAI's, the newest Opus for OpenAI rows.
+ * - r138 (December 2026): gpt-6.2-astra for Anthropic/Particle/Gemini rows, gemini-4-neon for OpenAI rows.
  */
 export function judgeFor(model: string, profile: JudgeProfile = 'legacy'): string {
-  const judge = profile === 'r138'
+  const judge = profile === 'newest' ? newestJudgeFor(model) : profile === 'r138'
     ? (provider(model) === 'openai' ? 'gemini-4-neon' : 'gpt-6.2-astra')
     : (provider(model) === 'openai' ? 'claude-opus-5-5' : 'gpt-6-astra');
   assertJudge(judge, model);
   return judge;
 }
 
-/** The descriptive second judge, on particle-1 rows only under the legacy profile; omitted under r138 (R138 panel gates). */
+/** The descriptive second judge, on particle-1 rows only under the legacy profile; a blind panel checks the judge under the others. */
 export function secondJudgeFor(model: string, profile: JudgeProfile = 'legacy'): string | null {
-  if (profile === 'r138' || model !== 'particle-1') return null;
+  if (profile !== 'legacy' || model !== 'particle-1') return null;
   assertJudge('claude-opus-5-5', model);
   return 'claude-opus-5-5';
 }

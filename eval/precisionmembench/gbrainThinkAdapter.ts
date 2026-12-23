@@ -22,8 +22,9 @@ import type { BrainEngine } from 'gbrain/engine';
 import type { Belief } from './scorer/belief.ts';
 import { BaseAdapter } from './scorer/baseAdapter.ts';
 import { runThink } from '../../node_modules/gbrain/src/core/think/index.ts';
+import { NEWEST_ID } from '../runner/frontier-models.ts';
 
-export const DEFAULT_THINK_MODEL = 'anthropic:claude-opus-5-5';
+export const DEFAULT_THINK_MODEL = NEWEST_ID.opus;
 
 export class GbrainThinkAdapter extends BaseAdapter {
   constructor(

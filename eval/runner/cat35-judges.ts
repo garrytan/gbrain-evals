@@ -42,6 +42,7 @@ import { fitAnthropicRequest, withThinkingRoom } from './anthropic-request.ts';
 import { acceptsTemperature, anthropicModelId, judgeClientFor } from './openai-judge-shim.ts';
 import { getDefaultLlmBudget } from './llm-budget.ts';
 import { JUDGE_TEMPERATURE, UNTRUSTED_DATA_INSTRUCTION, escapeUntrusted, fenceUntrusted, judgePrice, newJudgeNonce, priceOf, unescapeUntrusted } from './judge.ts';
+import { NEWEST } from './frontier-models.ts';
 
 // ─── Version ──────────────────────────────────────────────────────────────
 
@@ -53,8 +54,8 @@ import { JUDGE_TEMPERATURE, UNTRUSTED_DATA_INSTRUCTION, escapeUntrusted, fenceUn
  */
 export const CAT35_JUDGE_PROMPT_VERSION = '2026-09-28-v2';
 
-/** Outside the distill model's family: no model judges its own family's rows (DISTILL_MODEL is Opus 5.5). */
-export const CAT35_DEFAULT_JUDGE_MODEL = 'gpt-6.1-sol';
+/** Outside the distill model's family: no model judges its own family's rows (DISTILL_MODEL is the newest Opus). */
+export const CAT35_DEFAULT_JUDGE_MODEL = NEWEST.gpt;
 const DEFAULT_MAX_TOKENS = 2000;
 
 // ─── Config + client ──────────────────────────────────────────────────────

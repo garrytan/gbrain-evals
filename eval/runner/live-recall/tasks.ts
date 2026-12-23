@@ -447,7 +447,7 @@ function limiter() {
 }
 
 const judgedAfter = (a: AnswerRecord, j: JudgeRecord | undefined) => j !== undefined && j.at >= a.at;
-const profileOf = (run: RunFile): JudgeProfile => (run.identity.judge_profile === 'r138' ? 'r138' : 'legacy');
+const profileOf = (run: RunFile): JudgeProfile => (JUDGE_PROFILES.find(p => p === run.identity.judge_profile) ?? 'legacy');
 const judgeForRun = (run: RunFile, model: string): string => {
   const map = run.identity.judges as Record<string, string> | undefined;
   if (map && typeof map[model] === 'string') return map[model]!;
@@ -557,7 +557,7 @@ export interface RunOptions {
   judgeCheck?: boolean;
   /** The judge check's own label-floor extension, inside the session that started it, so it needs no new window note. */
   continuing?: boolean;
-  /** Judge routing profile: 'legacy' (default, Nov 9 / Dec 1) or 'r138' (gpt-6.2-astra + gemini-4-neon). */
+  /** Judge routing profile (task-judge.ts JUDGE_PROFILES). */
   judgeProfile?: JudgeProfile;
   /** A counted run's judge-check.json, and GBEV-3's waiver note when that check did not pass. */
   judgeCheckPath?: string | null; judgeCheckWaiver?: string | null;
@@ -938,15 +938,15 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void, sha
     const previous = o.resume && existsSync(p.run) ? readRun(o.out) : null;
     if (previous && previous.tasks_sha256 !== sha256(source)) throw new LiveRecallAbort('LR_FREEZE_MISMATCH', 'the resumed run was made on another task file');
     if (o.r138PanelCheck && o.judgeCheckPath) throw new LiveRecallAbort('LR_JUDGE_CHECK', 'pass either --judge-check or --r138-panel-check, not both');
-    if (o.r138PanelCheck && profile !== 'r138') throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check requires --judge-profile r138');
-    if (profile === 'r138' && (o.judgeCheck || (!o.fixture && !previous && !o.r138PanelCheck))) {
-      throw new LiveRecallAbort('LR_JUDGE_CHECK', '--judge-profile r138 cannot use legacy 2-family judge-check; pass --r138-panel-check <note> and run eval/runner/live-recall/panel-check.ts post-run');
+    if (o.r138PanelCheck && profile === 'legacy') throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check requires --judge-profile r138 or newest');
+    if (profile !== 'legacy' && (o.judgeCheck || (!o.fixture && !previous && !o.r138PanelCheck))) {
+      throw new LiveRecallAbort('LR_JUDGE_CHECK', '--judge-profile ' + profile + ' cannot use legacy 2-family judge-check; pass --r138-panel-check <note> and run eval/runner/live-recall/panel-check.ts post-run');
     }
     if (o.r138PanelCheck && !NOTE.test(o.r138PanelCheck)) throw new LiveRecallAbort('LR_JUDGE_CHECK', '--r138-panel-check takes a preregistration or window note id');
     const judgeCheckRef = o.fixture || o.judgeCheck
       ? null
       : previous?.judge_check ?? (o.r138PanelCheck
-        ? { mode: 'r138-panel', passed: false, waiver: o.r138PanelCheck }
+        ? { mode: profile + '-panel', passed: false, waiver: o.r138PanelCheck }
         : readJudgeCheck(o.judgeCheckPath, source, o.judgeCheckWaiver, { models: o.models, arms: o.arms, judgeProfile: profile }));
     if (!Number.isInteger(o.concurrency) || o.concurrency < 1 || o.concurrency > MAX_CONCURRENCY) throw new Error('concurrency must be an integer between 1 and ' + MAX_CONCURRENCY);
     const usesGrep = o.arms.includes('grep');
@@ -1004,7 +1004,7 @@ export async function runTaskSet(o: RunOptions, say: (line: string) => void, sha
         search_mode: String(brain.knobs.resolved_mode), reranker_enabled: Boolean(brain.knobs.reranker_enabled), reranker_model: String(brain.knobs.reranker_model), embedding_model: brain.embeddingModel,
         source_scope_default: brain.reader.sourceId === 'default', privacy_posture: 'remote', remote_private_pages: false,
         crag_escalation: brain.crag.escalation, crag_think: brain.crag.think, result_cache: brain.resultCache, tool_defs_digest: sha256(JSON.stringify(usesGrep ? [...brain.reader.tools, ...GREP_TOOLS] : brain.reader.tools)),
-        models: o.models, arms: o.arms, forms: o.forms, judges: Object.fromEntries(o.models.map(m => [m, judgeFor(m, profile)])), second_judge_model: o.judgeCheck || profile === 'r138' ? null : 'claude-opus-5-5',
+        models: o.models, arms: o.arms, forms: o.forms, judges: Object.fromEntries(o.models.map(m => [m, judgeFor(m, profile)])), second_judge_model: o.judgeCheck || profile !== 'legacy' ? null : 'claude-opus-5-5',
         ...(profile !== 'legacy' ? { judge_profile: profile } : {}),
         ...(o.countKeywordTimeouts ? { count_keyword_timeouts: true } : {}),
         labellers: o.judgeCheck ? [...LABELLERS] : null, label_effort: o.judgeCheck ? LABEL_EFFORT : null,
@@ -1472,8 +1472,9 @@ function list<T extends string>(raw: string | undefined, all: readonly T[], name
   return all.filter(a => xs.includes(a));
 }
 
+/** A new run uses the newest models; a resumed one keeps its own profile (its caller passes it). */
 function parseJudgeProfile(raw: string | undefined): JudgeProfile {
-  if (raw === undefined) return 'legacy';
+  if (raw === undefined) return 'newest';
   if ((JUDGE_PROFILES as readonly string[]).includes(raw)) return raw as JudgeProfile;
   throw new Error('--judge-profile takes one of ' + JUDGE_PROFILES.join(', '));
 }
@@ -1544,7 +1545,7 @@ export async function main(argv: string[]): Promise<number> {
     }
     const needsSmokeCheck = estJudgeProfilePre === 'legacy';
     if (!tasksPath || (command === 'freeze' && !out) || (command === 'estimate' && (!flag(argv, '--freeze') || !flag(argv, '--smoke') || (needsSmokeCheck && !flag(argv, '--smoke-check'))))) {
-      console.error('usage: tasks.ts freeze (--fixture | --tasks <file> --gbrain <checkout>@<commit>) --out <freeze.json>\n       tasks.ts estimate --tasks <file> --freeze <freeze.json> --smoke <smoke run dir> [--smoke-check <smoke judge-check dir>] [--judge-profile legacy|r138] --gbrain <checkout>@<commit> [--out <estimate.json>]');
+      console.error('usage: tasks.ts freeze (--fixture | --tasks <file> --gbrain <checkout>@<commit>) --out <freeze.json>\n       tasks.ts estimate --tasks <file> --freeze <freeze.json> --smoke <smoke run dir> [--smoke-check <smoke judge-check dir>] [--judge-profile newest|r138|legacy] --gbrain <checkout>@<commit> [--out <estimate.json>]');
       return 2;
     }
     return withLog(join(dirname(resolve(out ?? flag(argv, '--freeze')!)), command + '-log'), async say => {
@@ -1656,7 +1657,7 @@ export async function main(argv: string[]): Promise<number> {
   const out = resolve(flag(argv, '--out') ?? join(REPO_ROOT, 'eval/reports/live-recall-tasks', new Date().toISOString().replace(/[:.]/g, '-') + (checking ? '-judge-check' : '') + (fixture ? '-fixture' : '')));
   let models: string[], forms: TaskForm[], arms: TaskArm[], judgeProfile: JudgeProfile;
   try {
-    judgeProfile = parseJudgeProfile(flag(argv, '--judge-profile'));
+    judgeProfile = parseJudgeProfile(flag(argv, '--judge-profile') ?? (checking ? 'legacy' : argv.includes('--resume') && existsSync(paths(out).run) ? profileOf(readRun(out)) : undefined));
     models = list(flag(argv, '--models'), SUPPORTED_MODELS, '--models', defaultModelsFor(judgeProfile), normalizeModelId);
     forms = checking ? ['paraphrase'] : list(flag(argv, '--forms'), FORMS, '--forms');
     arms = list(flag(argv, '--arms'), ALL_ARMS, '--arms', ARMS);

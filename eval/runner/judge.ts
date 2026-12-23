@@ -41,6 +41,7 @@ import { fitAnthropicRequest, temperatureSent, toolChoiceSent, withThinkingRoom 
 import { getDefaultLlmBudget, type LlmBudget } from './llm-budget.ts';
 import { isOpenAIModel, judgeClientFor } from './openai-judge-shim.ts';
 import { matchesPreregisteredJudges } from './prereg.ts';
+import { NEWEST } from './frontier-models.ts';
 
 // ─── Public types ────────────────────────────────────────────────────
 
@@ -130,7 +131,7 @@ export interface JudgeResult {
 export interface JudgeConfig {
   /** Haiku client. Default: lazy singleton reading ANTHROPIC_API_KEY. */
   client?: Anthropic;
-  /** Model ID. Default: DEFAULT_JUDGE_MODEL (gpt-6.3-astra, so no Claude judge grades the default Claude answers). */
+  /** Model ID. Default: DEFAULT_JUDGE_MODEL (the newest GPT, so no Claude judge grades the default Claude answers). */
   model?: string;
   /**
    * Optional fail-closed preregistered judge model ID: refuses BEFORE calling the API if requested `model` does not
@@ -165,7 +166,7 @@ export interface JudgeConfig {
 
 // ─── Defaults ────────────────────────────────────────────────────────
 
-export const DEFAULT_JUDGE_MODEL = 'gpt-6.3-astra';
+export const DEFAULT_JUDGE_MODEL = NEWEST.gpt;
 const DEFAULT_MAX_TOKENS = 800;
 // Judges run at temperature 0: verdicts must be reproducible (WS0 policy).
 // Claude 5-family judges reject it and sample at the provider default.

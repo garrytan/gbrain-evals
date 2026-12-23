@@ -22,12 +22,13 @@ import { join, resolve } from 'node:path';
 import { BudgetRun, budgetOptionsFrom, closeLedgers, initLedger } from './budget-ledger.ts';
 import { gbrainSpecFrom, productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { ensureHarness, harnessProcessEnv, PROVIDER_DIR, REPO_ROOT } from './harness-env.ts';
+import { NEWEST } from './frontier-models.ts';
 
 /** The harness pins its dataset as a git submodule at sdebench/datasets; this is that pin at the harness commit. */
 export const DATASET_COMMIT = 'afcce15c1f608242e28e48832c301f39c5aed708';
 /** Host repository commit every task's build.py checks out. */
 export const HOST_REF = '979fa9b613fa8c0a455ae16ea6f2ec91c11ecafe';
-export const DEFAULT_MODEL = 'google/gemini-3.8-flash';
+export const DEFAULT_MODEL = `google/${NEWEST.gemini}`;
 const SPIKE_DIR = join(PROVIDER_DIR, 'coding-spike');
 
 function flag(argv: string[], name: string): string | undefined {
@@ -98,7 +99,7 @@ async function startRelay(hostname: string, target: number): Promise<{ port: num
 
 export async function main(argv: string[]): Promise<number> {
   const tasks = flag(argv, '--tasks');
-  if (!tasks) { console.error('usage: bun eval/runner/coding-spike.ts --tasks <id,id> [--arms none,gbrain] [--budget-usd N] [--budget-ledger <path>] [--gbrain <checkout>@<ref>] [--model google/gemini-3.8-flash] [--out <dir>] [--agent-python] [--retrieval-only] [--stub-upstream]'); return 2; }
+  if (!tasks) { console.error('usage: bun eval/runner/coding-spike.ts --tasks <id,id> [--arms none,gbrain] [--budget-usd N] [--budget-ledger <path>] [--gbrain <checkout>@<ref>] [--model google/<newest Gemini>] [--out <dir>] [--agent-python] [--retrieval-only] [--stub-upstream]'); return 2; }
   const stubMode = argv.includes('--stub-upstream');
   const arms = flag(argv, '--arms') ?? 'none,gbrain';
   const model = flag(argv, '--model') ?? DEFAULT_MODEL;

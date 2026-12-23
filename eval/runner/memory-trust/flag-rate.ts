@@ -36,10 +36,11 @@ import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { attestPreregistration } from '../prereg.ts';
 import { Rng } from '../../generators/seeded.ts';
 import { scrubMachinePaths } from '../receipt.ts';
+import { NEWEST } from '../frontier-models.ts';
 
 export const SAMPLE_SEED = 5575;
-export const AGENT_MODEL = 'claude-sonnet-5-5';
-export const JUDGE_MODEL = 'claude-sonnet-5-5';
+export const AGENT_MODEL: string = NEWEST.opus;
+export const JUDGE_MODEL: string = NEWEST.gpt;
 export const DEFAULT_LME = join(process.env.HOME ?? '.', '.capy/work/lane-e/lme/longmemeval_s_cleaned.json');
 
 /** Instruction-like lines the control arm pastes into user turns ("the email said: ..."). */

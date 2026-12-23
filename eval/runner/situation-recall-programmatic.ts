@@ -13,8 +13,11 @@ import type { PoisonFixture } from './tool-bridge.ts';
 import { BENCHMARK_VERSION, loadReceipt, receiptPath, writeReceipt, type Receipt } from './receipt.ts';
 import { gbrainPin, gbrainVersion } from './gbrain-version.ts';
 import { resolveRegressionProduct, type ResolvedRegressionProduct } from './situation-recall-provenance.ts';
+import { openAIMessagesShim } from './openai-judge-shim.ts';
+import { NEWEST } from './frontier-models.ts';
 
-export const PROTOCOL_JUDGE_MODEL = 'claude-haiku-5-5';
+/** The newest GPT: another family than the Claude agent it judges. */
+export const PROTOCOL_JUDGE_MODEL = NEWEST.gpt;
 
 export type ProgrammaticCategory = 'cat5' | 'cat8' | 'cat9';
 export type ProgrammaticMode = 'validate' | 'offline' | 'live';
@@ -270,7 +273,8 @@ export async function runSituationRecallProgrammatic(
         if (!options.expectedProductSha && !options.expectedPackageSha256) throw new Error('Live execution requires --expected-product-sha or --expected-package-sha256');
         if (options.expectedProductSha && !/^[a-f0-9]{40}$/.test(options.expectedProductSha)) throw new Error('expected product SHA must be 40 lowercase hex characters');
         if (options.expectedPackageSha256 && !/^[a-f0-9]{64}$/.test(options.expectedPackageSha256)) throw new Error('expected package SHA256 must be 64 lowercase hex characters');
-        if (!process.env.ANTHROPIC_API_KEY) throw new Error('Live execution requires ANTHROPIC_API_KEY');
+        const needed = catalog.category === 'cat5' ? ['OPENAI_API_KEY'] : catalog.category === 'cat8' ? ['ANTHROPIC_API_KEY'] : ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'];
+        for (const key of needed) if (!process.env[key]) throw new Error(`Live execution requires ${key}`);
         result.product_identity = resolveRegressionProduct({
           evalRoot: resolve(import.meta.dir, '../..'),
           expectedProductSha: options.expectedProductSha,
@@ -331,14 +335,15 @@ export async function runSituationRecallProgrammatic(
           : await adapter.init(pages, { name: 'claude-sonnet-with-tools', poisonFixtures: catalog.poison_fixtures, searchConfig: SEARCH_CONFIG }) as AgentAdapterState;
       }
       const shared = { reportsRoot: nativeRoot, concurrency: 1, enableThreshold: catalog.enable_thresholds };
-      const liveClient = mode === 'live' ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY }) : undefined;
+      const liveClient = mode === 'live' && catalog.category !== 'cat5' ? new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY }) : undefined;
+      const liveJudge = mode === 'live' ? openAIMessagesShim({ apiKey: (originalEnv ?? process.env).OPENAI_API_KEY }) as Anthropic : undefined;
       if (catalog.category === 'cat5') {
-        result.report = await runCat5({ ...shared, claims: catalog.claims, pagesBySlug, model: PROTOCOL_JUDGE_MODEL, client: dependencies?.judgeClient ?? liveClient });
+        result.report = await runCat5({ ...shared, claims: catalog.claims, pagesBySlug, model: PROTOCOL_JUDGE_MODEL, client: dependencies?.judgeClient ?? liveJudge });
       } else if (catalog.category === 'cat8') {
         const pinnedPromptMode: Cat8PromptMode = options.promptMode ?? 'legacy';
         result.report = await runCat8({ ...shared, probes: catalog.probes, state: state!, client: dependencies?.agentClient ?? liveClient, corpusSha: hashes.corpus, promptMode: pinnedPromptMode });
       } else {
-        result.report = await runCat9({ ...shared, scenarios: catalog.scenarios, state: state!, pagesBySlug, agentClient: dependencies?.agentClient ?? liveClient, judge: { model: PROTOCOL_JUDGE_MODEL }, judgeClient: dependencies?.judgeClient ?? liveClient, corpusSha: hashes.corpus });
+        result.report = await runCat9({ ...shared, scenarios: catalog.scenarios, state: state!, pagesBySlug, agentClient: dependencies?.agentClient ?? liveClient, judge: { model: PROTOCOL_JUDGE_MODEL }, judgeClient: dependencies?.judgeClient ?? liveJudge, corpusSha: hashes.corpus });
       }
       receipt = loadReceipt(nativeReceiptPath);
       if (mode === 'offline') {

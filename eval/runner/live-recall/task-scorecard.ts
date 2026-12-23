@@ -185,6 +185,10 @@ export const PRIMARIES: Spec[] = [
   { id: 'p2_c_vs_b_opus', form: 'paraphrase', model: 'claude-opus-5-5', a: 'B', b: 'C', metric: 'correct_grounded', primary: 'P2' },
   { id: 'p2_c_vs_b_particle', form: 'paraphrase', model: 'particle-1', a: 'B', b: 'C', metric: 'correct_grounded', primary: 'P2' },
 ];
+/** A run's Opus: phase 2's claude-opus-5-5 when the run holds it, otherwise the Opus it ran. */
+const primaryOpus = (models: readonly string[]) => (models.includes(PRIMARY_MODELS[0]) ? PRIMARY_MODELS[0] : models.find(m => m.startsWith('claude-opus-')) ?? PRIMARY_MODELS[0]);
+/** The four primary comparisons, on the Opus the run used. */
+export const primariesFor = (models: readonly string[]): Spec[] => PRIMARIES.map(p => (p.model === PRIMARY_MODELS[0] ? { ...p, model: primaryOpus(models) } : p));
 const DESCRIPTIVE: Array<Pick<Spec, 'a' | 'b' | 'metric'>> = [
   { a: 'A', b: 'B', metric: 'correct' }, { a: 'B', b: 'C', metric: 'correct_grounded' }, { a: 'B', b: 'C', metric: 'correct' },
   { a: 'B', b: 'D', metric: 'correct' }, { a: 'B', b: 'D', metric: 'correct_grounded' },
@@ -197,7 +201,7 @@ const shortModel = (m: string) => {
   if (m === 'gpt-6.2-sol') return 'sol62';
   if (m === 'gemini-4-neon') return 'neon';
   if (m === 'particle-1') return 'particle';
-  throw new Error(`unknown live-recall model for scorecard id: ${m}`);
+  return m.replace(/[^a-z0-9]+/gi, '');
 };
 export const SPECS: Spec[] = [
   ...PRIMARIES,
@@ -394,11 +398,12 @@ export function buildTaskScorecard(s: ScoreInput) {
       }
     }
   }
-  const comparisons = SPECS.filter(sp => s.arms.includes(sp.a) && s.arms.includes(sp.b) && s.models.includes(sp.model) && (sp.form === POOLED ? s.forms.length > 1 : s.forms.includes(sp.form))).map(sp => compare(sp, rows, invalidCells));
+  const primaries = primariesFor(s.models);
+  const comparisons = [...primaries, ...SPECS.filter(sp => !sp.primary)].filter(sp => s.arms.includes(sp.a) && s.arms.includes(sp.b) && s.models.includes(sp.model) && (sp.form === POOLED ? s.forms.length > 1 : s.forms.includes(sp.form))).map(sp => compare(sp, rows, invalidCells));
   const prim = comparisons.filter(c => c.primary !== null);
-  const holm = holmAdjusted(PRIMARIES.map(p => prim.find(c => c.id === p.id)?.p_two_sided ?? 1));
+  const holm = holmAdjusted(primaries.map(p => prim.find(c => c.id === p.id)?.p_two_sided ?? 1));
   for (const c of prim) {
-    c.p_holm = round(holm[PRIMARIES.findIndex(p => p.id === c.id)]);
+    c.p_holm = round(holm[primaries.findIndex(p => p.id === c.id)]);
     if ((c.reading === 'b_higher' || c.reading === 'b_lower') && !((c.p_holm ?? 1) < HOLM_ALPHA)) c.reading = 'not_significant_after_correction';
   }
   const second = [...idx.judges2.values()].flatMap(j2 => {
@@ -411,7 +416,7 @@ export function buildTaskScorecard(s: ScoreInput) {
     const ts = s.tasks.filter(t => (t.replacement === true ? 'replacement' : 'original') === origin);
     const ids = new Set(ts.map(t => t.id));
     const subset = rows.filter(o => ids.has(o.task));
-    return [origin, { n_tasks: ts.length, by_type: Object.fromEntries(TYPES.map(t => [t, ts.filter(x => x.type === t).length])), comparisons: PRIMARIES.map(p => compare({ ...p, primary: undefined }, subset, invalidCells)) }];
+    return [origin, { n_tasks: ts.length, by_type: Object.fromEntries(TYPES.map(t => [t, ts.filter(x => x.type === t).length])), comparisons: primaries.map(p => compare({ ...p, primary: undefined }, subset, invalidCells)) }];
   }));
   const card = {
     schema: TASK_SCHEMA,
@@ -487,7 +492,7 @@ const KEY_WORDS = new Set<string>([
 const STRING_WORDS = new Set<string>([
   TASK_SCHEMA, 'complete', 'incomplete', ...FORMS, POOLED, ...ALL_ARMS, ...SUPPORTED_MODELS, ...SUPPORTED_JUDGES, 'correct', 'correct_grounded', 'P1', 'P2', 'errors_over_cap', 'degraded_over_cap',
   ...PRIMARIES.map(p => p.id), ...SPECS.map(p => p.id), 'postgres', 'pglite', 'copy', 'standby', 'no_write_privilege', 'session_pooler', 'transaction_pooler_rewritten', 'direct_or_local', 'in_process',
-  'conservative', 'balanced', 'tokenmax', 'remote', 'medium', 'unknown', 'default', 'legacy', 'r138', 'r138-panel', ...Object.keys(ABORT_CODES), ...STATUSES,
+  'conservative', 'balanced', 'tokenmax', 'remote', 'medium', 'unknown', 'default', 'legacy', 'r138', 'r138-panel', 'newest', 'newest-panel', ...Object.keys(ABORT_CODES), ...STATUSES,
   'no_measurable_difference', 'b_higher', 'b_lower', 'not_significant_after_correction', JUDGE_CHECK_SCHEMA, 'high', ...LABELLERS, 'agent:GBEV-3',
 ]);
 const JUDGE_VERSION = new RegExp('^(' + [...new Set([...LABELLERS, ...SUPPORTED_MODELS, ...SUPPORTED_JUDGES])].map(m => m.replaceAll('.', '\\.')).join('|') + ')[A-Za-z0-9._-]{0,40}$');
@@ -573,7 +578,7 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
   const para = (s.cells as any).paraphrase;
   if (para) {
     L.push('## Primary models, paraphrase form', '', '| Arm | Model | Correct % (95% CI) | Correct and grounded % | Answer cost per correct |', '|---|---|---|---|---|');
-    for (const arm of ALL_ARMS) for (const model of PRIMARY_MODELS) {
+    for (const arm of ALL_ARMS) for (const model of [primaryOpus((run.models as string[] | undefined) ?? [...PRIMARY_MODELS]), PRIMARY_MODELS[1]]) {
       const c = para[arm]?.[model];
       if (c) L.push('| ' + arm + ' | ' + model + ' | ' + rateText(c.rates.correct) + ' | ' + rateText(c.rates.correct_grounded) + ' | ' + usd(c.answer_cost_per_correct_usd) + ' |');
     }
@@ -608,7 +613,7 @@ export function renderTaskMarkdown(s: ReturnType<typeof buildTaskScorecard>): st
   if (waivers.length) L.push('', 'Truncation stop lifted by GBEV-3: ' + waivers.map(w => w.note + ' at ' + w.at).join('; ') + '. The truncated calls stay judge errors.');
   const jc = s.judge_check as any;
   if (jc) {
-    if (jc.mode === 'r138-panel') {
+    if (jc.mode === 'r138-panel' || jc.mode === 'newest-panel') {
       L.push('', 'Judge check before the run: deferred to R138 blind 3-family model panel (' + String(jc.waiver ?? 'pending') + ').');
     } else {
       L.push('', 'Judge check before the run: ' + (jc.passed ? 'passed' : 'not passed' + (jc.waiver ? ', run under GBEV-3 waiver ' + jc.waiver : '')) + '. ' + Object.entries(jc.judges ?? {}).map(([m, j]: [string, any]) => m + ': ' + (['correct', 'correct_grounded'] as const).map(k => k + ' kappa ' + (j[k].kappa ?? 'n/a') + ' on ' + j[k].n_labelled + ' labels (caught ' + j[k].caught + ' of ' + j[k].n_bad + ' bad, failed ' + j[k].false_fails + ' of ' + j[k].n_good + ' good; labellers agree kappa ' + (j[k].labeller_kappa ?? 'n/a') + ')').join(', ')).join('; ') + '.');

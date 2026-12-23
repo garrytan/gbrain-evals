@@ -3,7 +3,7 @@
  * items, the shape behind "partial evidence", the nightly check's top failure cause.
  *
  *   bun eval/runner/multi-evidence/dev-loop.ts --out <dir> [--gbrain <tag|sha|branch>] [--gbrain-clone <path>]
- *     [--arms base[,cap2x,batch]] [--readers claude-opus-5-5,gpt-6.1-sol] [--suites a,b] [--items x,y] [--k N]
+ *     [--arms base[,cap2x,batch]] [--readers <newest Opus>,<newest Gemini>] [--suites a,b] [--items x,y] [--k N]
  *     [--fake | --paid --budget-ledger <path> (--budget-run-id <id> | --budget-usd <n>)] [--cat40-slot-allowance-usd 4]
  *     [--slots-from <tag|sha|branch>] [--cat40-slots N]
  *     [--agent-noise 0.167]
@@ -53,11 +53,12 @@ import { qualifiedModel, type Outcome } from '../nightly/outcome.ts';
 import { PaidArmRefusal, requirePaidArm } from '../paid-arm.ts';
 import { agentItem, agentWhy, minDetectable, missed, qaItem, qaWhy, slices, trialDiscordance, type ArmName, type Call, type ItemRow, type Slice, type WhyRow } from './score.ts';
 import { loadMeDevSet, type MeDevSet } from './select.ts';
+import { NEWEST } from '../frontier-models.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 export const BASE_TURN_CAP = (JSON.parse(readFileSync(join(REPO, 'docs/benchmarks/cat40-hard/knobs.frozen.json'), 'utf8')) as { max_turns: number }).max_turns;
 export const BASE_QA_SESSIONS = 5;
-export const READERS = ['claude-opus-5-5', 'gpt-6.1-sol'];
+export const READERS: string[] = [NEWEST.opus, NEWEST.gemini];
 /** "All gold delivered" disagreement between trials of one build: Cat 40 world M, nightly 2026-11-16 master, k = 3, 144 trial pairs. */
 export const AGENT_NOISE = 0.167;
 /** A progress line this often, so a VM watchdog that kills silent commands (ubi-runner's 30 minutes) never fires on a long arm. */

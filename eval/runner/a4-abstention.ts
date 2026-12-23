@@ -55,9 +55,10 @@ import {
   A4_DEFAULT_SEED, A4_GENERATOR_VERSION, generateA4World, isAnswerable, renderA4Page,
   type A4Class, type A4Ledger, type A4Question,
 } from '../generators/a4-abstention-gen.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 export const CATEGORY = 'a4-abstention';
-export const READER_MODEL = 'anthropic:claude-opus-5-5';
+export const READER_MODEL = NEWEST_ID.opus;
 const DEFAULT_READER_MODEL = READER_MODEL;
 export const READER_MAX_TOKENS = 1024;
 export const PAID_ESTIMATE_USD = 4;

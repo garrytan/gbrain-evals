@@ -47,9 +47,10 @@ import { MeteringProxy, McpClient, newMeter, type Meter } from './cat40/gbrain-a
 import { runAgent, type Arm, type SubmitPayload, type ToolSpec } from './cat40/loop.ts';
 import { gbrainSpecFrom, overlaySummary, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { CHRONICLE_PLAIN_INSTRUCTION, chroniclePlainPrompt, parseEventLines, plainCall } from './plain-baseline.ts';
+import { NEWEST } from './frontier-models.ts';
 
 export const LIFT_VERSION = 'chronicle-lift-v1';
-export const DEFAULT_AGENT_MODEL = 'claude-opus-5-5';
+export const DEFAULT_AGENT_MODEL = NEWEST.opus;
 const REPO = resolve(import.meta.dir, '../..');
 const CORPUS = join(REPO, 'eval/data/amara-life-v1');
 const LABELS = join(REPO, 'eval/data/chronicle-lift-v1');

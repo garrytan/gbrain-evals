@@ -109,6 +109,7 @@ import { temperatureSent, toolChoiceSent, withThinkingRoom } from './anthropic-r
 import {
   assertCat35CoverageInput, assertCat35LeakInput, assertCat35SutSource, assertCat35UsabilityInput, CAT35_BOUNDARIES,
 } from './evaluator/judge-inputs.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 // ─── Types over the committed fixtures ────────────────────────────────────
 
@@ -483,7 +484,7 @@ const HARD_STOP_USD = (() => {
 })();
 const DREAM_CONCURRENCY = 2;
 /** Dream synthesis, dream triage and facts extraction in both modes: gbrain's distill pipeline on the newest frontier Opus. */
-export const DISTILL_MODEL = 'anthropic:claude-opus-5-6';
+export const DISTILL_MODEL = NEWEST_ID.opus;
 // Worst-case pre-flight cost model (per-call bounds; deliberately pessimistic).
 const EST = {
   dreamPerTranscriptFull: 1.2, // Opus 5.5 subagent, ≤16 turns, 600s cap

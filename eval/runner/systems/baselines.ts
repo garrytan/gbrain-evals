@@ -47,6 +47,7 @@ import { COMPAT_PROVIDERS, compatMayHaveBilled, compatRequest, compatSend, type 
 import { answerUsage, normalizeUsage } from '../q1/usage.ts';
 import { normalizeUsage as receiptUsage, usageSourceOf } from '../usage-receipt.ts';
 import { SystemError, type CapabilityRecord, type DeleteResult, type FinishResult, type IngestResult, type Item, type MemorySystem, type PublicQuestion, type RetrievalPolicy, type RetrieveResult, type SessionInput } from './types.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 
 const sessionText = (s: SessionInput) => s.turns.map(t => `${t.speaker}: ${t.content}`).join('\n');
 const record = (system: string, extra: Partial<CapabilityRecord>): CapabilityRecord => ({
@@ -235,9 +236,9 @@ export class PlainHybridSystem implements MemorySystem {
  * only (Garry, 2026-10-07): it never reads a counted cell, practice round or held-out run, so it is not in this list.
  * Its window stays in READER_WINDOWS for labeled smoke cells.
  */
-export const FRONTIER_READERS = ['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon'] as const;
+export const FRONTIER_READERS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini];
 /** Readers allowed only in a labeled smoke cell, never in a counted one. */
-export const SMOKE_ONLY_READERS = ['anthropic:claude-fable-5-1'] as const;
+export const SMOKE_ONLY_READERS: readonly string[] = [NEWEST_ID.fable];
 
 export interface ReaderWindow {
   /** Input plus output tokens per request. */
@@ -255,7 +256,9 @@ const GEMINI_4_NEON = COMPAT_PROVIDERS.gemini.models['gemini-4-neon'];
 export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = {
   'anthropic:claude-opus-5-6': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-22' },
   'anthropic:claude-opus-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
+  'anthropic:claude-sonnet-5-6': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-23' },
   'anthropic:claude-sonnet-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
+  'anthropic:claude-fable-5-2': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-23' },
   'anthropic:claude-fable-5-1': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'openai:gpt-6.2-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.2-sol, 2026-11-21' },
   'openai:gpt-6.1-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.1-sol, 2026-10-06' },

@@ -3,9 +3,8 @@
  * explicit maxOutputTokens bounds.
  *
  * Active frontier roster:
- *   - anthropic:claude-opus-5-5  (Anthropic SDK via runAgentLoop)
- *   - gemini:gemini-4-neon       (OpenAI-compatible via providers/openai-compatible.ts)
- *   - particle:particle-1        (OpenAI-compatible via providers/openai-compatible.ts)
+ *   - the newest Opus (Anthropic SDK via runAgentLoop)
+ *   - the newest Gemini Neon and particle-1 (OpenAI-compatible via providers/openai-compatible.ts)
  *
  * Keeps existing stub/hermetic Anthropic client tests 100% backward compatible.
  */
@@ -44,14 +43,11 @@ import {
   type ToolResult,
 } from '../tool-bridge.ts';
 import { BRAIN_READ_TOOLS } from './scoring.ts';
+import { NEWEST, NEWEST_ID } from '../frontier-models.ts';
 
-export const CAT8_FRONTIER_ROSTER = [
-  'anthropic:claude-opus-5-5',
-  'gemini:gemini-4-neon',
-  'particle:particle-1',
-] as const;
+export const CAT8_FRONTIER_ROSTER: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.particle];
 
-export type Cat8FrontierModel = (typeof CAT8_FRONTIER_ROSTER)[number];
+export type Cat8FrontierModel = string;
 
 /** 2026-12-11 operational guard: reasoning-model calls require >= 300s timeout. */
 export const CAT8_MIN_TIMEOUT_MS = 300_000;
@@ -66,15 +62,11 @@ export interface Cat8ModelBounds {
   defaultEffort?: string;
 }
 
+const opusBounds = (bareId: string): Cat8ModelBounds => ({ provider: 'anthropic', canonical: `anthropic:${bareId}`, bareId, defaultMaxOutputTokens: 8_192, minOutputTokens: 4_096, maxOutputTokens: 32_768 });
+
 export const CAT8_MODEL_BOUNDS: Readonly<Record<Cat8FrontierModel, Cat8ModelBounds>> = {
-  'anthropic:claude-opus-5-5': {
-    provider: 'anthropic',
-    canonical: 'anthropic:claude-opus-5-5',
-    bareId: 'claude-opus-5-5',
-    defaultMaxOutputTokens: 8_192,
-    minOutputTokens: 4_096,
-    maxOutputTokens: 32_768,
-  },
+  'anthropic:claude-opus-5-5': opusBounds('claude-opus-5-5'),
+  [NEWEST_ID.opus]: opusBounds(NEWEST.opus),
   'gemini:gemini-4-neon': {
     provider: 'gemini',
     canonical: 'gemini:gemini-4-neon',
@@ -193,10 +185,10 @@ export function normalizeCat8Model(model?: string): {
     throw new Error(`cat8 model router refused banned model ${raw}: ${BANNED_DEFAULTS[bare]}`);
   }
 
-  if (raw.startsWith('gemini:') || bare === 'gemini-4-neon') {
+  if (raw.startsWith('gemini:') || bare === 'gemini-4-neon' || bare === NEWEST.gemini) {
     return { provider: 'gemini', canonicalModel: `gemini:${bare}`, bareModel: bare };
   }
-  if (raw.startsWith('particle:') || bare === 'particle-1') {
+  if (raw.startsWith('particle:') || bare === 'particle-1' || bare === NEWEST.particle) {
     return { provider: 'particle', canonicalModel: `particle:${bare}`, bareModel: bare };
   }
   if (raw.startsWith('anthropic:') || bare.startsWith('claude-')) {

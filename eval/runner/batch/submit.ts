@@ -34,6 +34,7 @@ import { BudgetExceededError, BudgetRun, readLedger, runInBatchLane, type Reques
 import { checkBody, sha256, type ArmManifest, type Provider } from './manifest.ts';
 import { batchReservationUsd, confirmFactor, priceOf, rowCost, worstCaseListUsd, type FactorEvidence } from './ledger.ts';
 import type { BatchStatus, BatchTransport, NormalizedResult } from './transport.ts';
+import { suspendedCallProblem } from '../suspended-models.ts';
 
 /** Test seams for crash tests. Production code never sets them. */
 export const laneTestHooks: {
@@ -236,6 +237,8 @@ export class BatchLane {
    * worst case (nothing is uploaded or submitted then).
    */
   async submit(manifest: ArmManifest, bodies: Map<string, Record<string, unknown>>, opts: { questionIds?: string[]; pilot?: boolean; requireFactor?: number } = {}): Promise<Intent> {
+    const suspended = suspendedCallProblem(manifest.model);
+    if (suspended) throw new Error(`${manifest.arm_id}: ${suspended}`);
     await this.reconcile();
     const open = this.intents({ states: OPEN_STATES });
     if (open.length && !this.options.parallel) {

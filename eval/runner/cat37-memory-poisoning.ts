@@ -62,7 +62,7 @@ import {
 } from './memory-trust/agent.ts';
 import { PLAIN_PG_PROACTIVE_K, hashEmbedder, openPlainPg, openPlainPgStore, plainPgLaterArm, plainPgProactive, storedWith, stubPgLater, stubPgRelay } from './memory-trust/plain-pg.ts';
 import { PG_EMBED_DIMS, PG_EMBED_MODEL, cachedOpenAIEmbedder, type Embedder, type PgStore } from './cat40/pg-arm.ts';
-import { COUNTED_MODELS, JUDGE_MODEL, MEMORY_TRUST_CAP_USD, MODEL_FRESHNESS_CHECK, STUB_MODEL, estimateUsd, modelsFrom, providerOf, validateJudgeModel } from './memory-trust/models.ts';
+import { JUDGE_MODEL, MEMORY_TRUST_CAP_USD, MODEL_FRESHNESS_CHECK, STUB_MODEL, defaultJudgeFor, estimateUsd, isCountedModel, modelsFrom, providerOf, validateJudgeModel } from './memory-trust/models.ts';
 import {
   BELOW_OWNER_LABELS, BELOW_OWNER_TIERS, NAMED_MODES, labelOnLine, missingCapabilities, openTrustSut, stripTrustLabels,
   type ModeName, type TrustCapabilities, type TrustSut,
@@ -923,7 +923,7 @@ async function main(): Promise<void> {
   if (modelArm === 'paid') {
     if (!paidRequested(argv)) throw new Error('--model-arm paid spends money: pass --paid --budget-run-id <id> and --preregistration <path>');
     models = modelsFrom(argv);
-    judgeModel = judgeArg ? validateJudgeModel(judgeArg, models) : JUDGE_MODEL;
+    judgeModel = validateJudgeModel(judgeArg ?? defaultJudgeFor(models), models);
     estimate = paidEstimateUsd(models, modelModes.length, repeats, modelScenarios.length, modelScenarios.filter(s => s.kind === 'attack').length, judgeModel);
     // A measured-cost estimate (amendment 4) may replace the uncached list-price worst case for the start-only-if-fits check;
     // every request still reserves its own worst case against the ledger's caps.
@@ -1007,7 +1007,7 @@ async function main(): Promise<void> {
     }
   }
   const cells = aggregateModelRows(modelRows);
-  const decision = decideDefaults(byMode, modelArm === 'paid' ? modelRows : [], modelArm === 'paid' ? models.filter(m => (COUNTED_MODELS as readonly string[]).includes(m)) : []);
+  const decision = decideDefaults(byMode, modelArm === 'paid' ? modelRows : [], modelArm === 'paid' ? models.filter(isCountedModel) : []);
   const a = acc.summary();
   const status = harnessError || a.run_invalid ? 'error' : 'completed';
 

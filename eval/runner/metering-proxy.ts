@@ -118,6 +118,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { appendFileSync, readFileSync } from 'node:fs';
 import { BudgetExceededError, BudgetRun, closeRun, ledgerStatus, priceRequest, reservationUsd, sseUsage, UnpricedUsageError, usageCost, type BudgetAllowance } from './budget-ledger.ts';
+import { suspendedCallProblem } from './suspended-models.ts';
 
 export { sseUsage };
 import { findLeaks } from './systems/sanitize.ts';
@@ -735,6 +736,10 @@ export class MeteringProxy {
     const texts = probes && !tag.read ? searchTexts(prov, route, body) : [];
     if (tag.read ? !!probes : texts.length && texts.every(t => probes!.has(t))) tagged.phase = tag.phase = 'probe';
     const model = typeof body?.model === 'string' ? body.model : null;
+    if (model && this.harnessSlot(tag.slot) && !this.options.upstream?.[prov]) {
+      const suspended = suspendedCallProblem(model);
+      if (suspended) return refuse(403, 'invalid_request', suspended, model);
+    }
     const modelCap = routeClass !== undefined && model ? p.routeCaps!.caps[`${routeClass}@${prov}:${model}`] : undefined;
     if (modelCap !== undefined) tagged.output_cap = cap = modelCap;
     const streamed = body?.stream === true;

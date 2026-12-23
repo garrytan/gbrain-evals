@@ -35,6 +35,7 @@
  */
 import { BudgetExceededError, priceRequest } from '../budget-ledger.ts';
 import { responseMeta, type ReceiptRequest, type ResponseMeta } from '../usage-receipt.ts';
+import { NEWEST_ID } from '../frontier-models.ts';
 
 export interface CompatModel {
   /** The id a request sends. */
@@ -175,7 +176,7 @@ export function compatModelRow(providerName: string, modelName: string): { provi
 }
 
 /** The models every model-comparison run includes (plan GST-605, decision B). A runner lists any it cannot route under `models_not_run`. */
-export const PRIMARY_MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1'] as const;
+export const PRIMARY_MODELS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.particle];
 
 export interface ModelNotRun { model: string; reason: string }
 

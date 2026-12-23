@@ -31,10 +31,11 @@ import { packContext, RENDERER_VERSION, validateSources } from '../systems/rende
 import { Sanitizer, SanitizerLeakError } from '../systems/sanitize.ts';
 import { policyKnobs, SystemError, type CapabilityRecord, type Item, type MemorySystem, type RetrievalPolicy } from '../systems/types.ts';
 import { liteChecks, liteMetrics, scoreProbe, type Checkpoint, type DeleteRecord, type DeleteStatus, type LiteRow } from './score.ts';
+import { NEWEST_ID, newestJudgeIdFor } from '../frontier-models.ts';
 
 export const LIFECYCLE_LITE_RUNNER_VERSION = 'lifecycle-lite-run@1';
-/** Defaults of the optional reading lane (off unless asked for); open in the draft preregistration. */
-export const DEFAULT_QA = { reader: 'openai:gpt-4o-mini', judge: 'openai:gpt-4o-2024-08-06', budgetTokens: 8000 } as const;
+/** Defaults of the optional reading lane (off unless asked for). */
+export const DEFAULT_QA = { reader: NEWEST_ID.opus, judge: newestJudgeIdFor(NEWEST_ID.opus), budgetTokens: 8000 } as const;
 
 export type Chat = (model: string, prompt: string, maxTokens: number) => Promise<{ text: string; input_tokens?: number; output_tokens?: number; cached?: boolean }>;
 

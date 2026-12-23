@@ -243,7 +243,7 @@ describe('labelling', () => {
     await expect(main([
       'items', '--run', stage2a.dir, '--run', stage2b.dir, '--out', badPreregOut,
       '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle:particle-1,gemini-4-neon', '--total', '120',
-      '--exclude-family', 'google,deepseek', '--min-families', '3',
+      '--panel', 'r131', '--exclude-family', 'google,deepseek', '--min-families', '3',
       '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
     ])).rejects.toThrow(/not listed in preregistration registry readme-refresh-v060806-live-recall: meta:muse-spark-1\.3/);
     expect(existsSync(join(badPreregOut, 'prompts.local.jsonl'))).toBe(false);
@@ -266,7 +266,7 @@ describe('labelling', () => {
     await main([
       'items', '--run', stage2a.dir, '--run', stage2b.dir, '--scorecard', stage2a.scPath, '--scorecard', stage2b.scPath, '--out', astraOut,
       '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle:particle-1,gemini-4-neon', '--total', '120',
-      '--exclude-family', 'google', '--min-families', '3',
+      '--panel', 'r131', '--exclude-family', 'google', '--min-families', '3',
       '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
     ]);
     const promptLines = readFileSync(join(astraOut, 'prompts.local.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l) as { id: string; source_fingerprint: string; prompt_sha256: string; prompt: string });
@@ -281,7 +281,7 @@ describe('labelling', () => {
     await expect(main([
       'label', '--run', stage2a.dir, '--run', stage2b.dir, '--out', join(tmp, 'r138-missing-out'),
       '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle-1,gemini-4-neon', '--total', '120',
-      '--exclude-family', 'google', '--min-families', '3',
+      '--panel', 'r131', '--exclude-family', 'google', '--min-families', '3',
       '--budget-ledger', missingLedger, '--budget-usd', '5', '--keyless-upstream', 'http://127.0.0.1:9',
     ])).rejects.toThrow(/--external-votes/);
     expect(existsSync(missingLedger)).toBe(false);
@@ -306,7 +306,7 @@ describe('labelling', () => {
       await main([
         'label', '--run', stage2a.dir, '--run', stage2b.dir, '--scorecard', stage2a.scPath, '--scorecard', stage2b.scPath,
         '--out', astraOut, '--judge', 'openai:gpt-6.2-astra', '--models', 'claude-opus-5-5,particle:particle-1,gemini-4-neon',
-        '--total', '120', '--exclude-family', 'google', '--min-families', '3', '--external-votes', extPath,
+        '--total', '120', '--panel', 'r131', '--exclude-family', 'google', '--min-families', '3', '--external-votes', extPath,
         '--budget-ledger', join(tmp, 'r138-astra.db'), '--budget-usd', '5', '--keyless-upstream', up.url,
       ]);
       const summaryText = readFileSync(join(astraOut, 'summary.keyless.json'), 'utf8');
@@ -329,13 +329,13 @@ describe('labelling', () => {
     // 4. Gemini 4 Neon judge grading gpt-6.2-sol seats Astra + Opus + Grok (zero Google) and refuses same-family gemini-4-neon
     await expect(main([
       'items', '--run', stage2a.dir, '--out', join(tmp, 'r138-same-fam'),
-      '--judge', 'gemini:gemini-4-neon', '--models', 'gemini-4-neon', '--total', '10', '--min-families', '3',
+      '--panel', 'r131', '--judge', 'gemini:gemini-4-neon', '--models', 'gemini-4-neon', '--total', '10', '--min-families', '3',
     ])).rejects.toThrow(/same family/);
 
     const solOut = join(tmp, 'r138-sol-out');
     await main([
       'items', '--run', stage2a.dir, '--scorecard', stage2a.scPath, '--out', solOut,
-      '--judge', 'gemini:gemini-4-neon', '--models', 'gpt-6.2-sol', '--total', '60', '--min-families', '3',
+      '--panel', 'r131', '--judge', 'gemini:gemini-4-neon', '--models', 'gpt-6.2-sol', '--total', '60', '--min-families', '3',
       '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
     ]);
     const solPrompts = new Map(readFileSync(join(solOut, 'prompts.local.jsonl'), 'utf8').trim().split('\n').map(l => {
@@ -352,7 +352,7 @@ describe('labelling', () => {
     try {
       await main([
         'label', '--run', stage2a.dir, '--scorecard', stage2a.scPath, '--out', solOut,
-        '--judge', 'gemini:gemini-4-neon', '--models', 'gpt-6.2-sol', '--total', '60', '--min-families', '3',
+        '--panel', 'r131', '--judge', 'gemini:gemini-4-neon', '--models', 'gpt-6.2-sol', '--total', '60', '--min-families', '3',
         '--preregistration', 'docs/benchmarks/2026-12-05-readme-refresh-v060806-preregistration.md',
         '--external-votes', solExt, '--budget-ledger', join(tmp, 'r138-sol.db'), '--budget-usd', '5', '--keyless-upstream', upSol.url, '--pilot', '6',
       ]);

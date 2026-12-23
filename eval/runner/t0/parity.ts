@@ -19,7 +19,7 @@
  * `usage-receipt/v1` record per session from Claude Code's result usage
  * (per-request usage stays inside Claude Code).
  *
- *   bun eval/runner/t0/parity.ts --gbrain <checkout>@<ref> --output <dir> --tasks <id,...> [--model claude-sonnet-5-5]
+ *   bun eval/runner/t0/parity.ts --gbrain <checkout>@<ref> --output <dir> --tasks <id,...> [--model <newest Opus>]
  *     --paid --budget-run-id <id>
  */
 import { spawn } from 'node:child_process';
@@ -33,6 +33,7 @@ import { budgetOptionsFrom, receiptCost, startPaidRun } from '../budget-ledger.t
 import { normalizeUsage, receipt } from '../usage-receipt.ts';
 import { DELIVERY_CONTRACT } from './delivery.ts';
 import { scoreAnswer } from './score.ts';
+import { NEWEST } from '../frontier-models.ts';
 
 export const PARITY_VERSION = 't0-parity-v1';
 export const CLAUDE_CODE_VERSION = '2.1.285';
@@ -97,7 +98,7 @@ export async function main(argv: string[]) {
   if (!spec?.includes('@')) throw new Error('--gbrain <checkout>@<ref> is required');
   const [checkout, ref] = [spec.slice(0, spec.lastIndexOf('@')), spec.slice(spec.lastIndexOf('@') + 1)];
   const out = resolve(flag(argv, '--output') ?? 'eval/reports/t0-program-primary/parity');
-  const model = flag(argv, '--model') ?? 'claude-sonnet-5-5';
+  const model = flag(argv, '--model') ?? NEWEST.opus;
   const taskIds = (flag(argv, '--tasks') ?? '').split(',').filter(Boolean);
   const world = generateWorld(PP_DEV_SEEDS);
   const tasks = world.personas.flatMap(p => p.tasks.filter(t => taskIds.includes(t.id)).map(t => ({ p, t })));
