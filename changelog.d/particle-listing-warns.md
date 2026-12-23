@@ -1,0 +1,1 @@
+- **A paid particle-1 run starts even when Particle's model list doesn't show it.** `scripts/model-freshness.ts` now warns instead of stopping the run, because Particle still answers calls to the model. The price comes from our budget ledger, and a model with no ledger price still stops the run.
