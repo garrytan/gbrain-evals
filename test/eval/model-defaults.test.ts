@@ -1,13 +1,16 @@
 /**
- * Live categories' default models follow CLAUDE.md "Choose models" (R4, GST-611; frontier first, 2026-11-01): every
- * registered default is a current-generation model, and no model under test is a Sonnet or Haiku model, unless
- * eval/runner/model-defaults.ts names it as an exception with a reason. A new category registers its defaults in
- * DEFAULTS below, models under test apart from judges.
+ * Live categories' default models follow CLAUDE.md "Choose models": every registered default is on the newest list
+ * (eval/runner/frontier-models.json) unless eval/runner/model-defaults.ts gives a reason. A default that fell behind
+ * warns (docs/warn-only-checks.json, `newest-models`). A new category registers its defaults in DEFAULTS below, models
+ * under test apart from judges.
  */
 import { afterAll, describe, expect, test } from 'bun:test';
 import { configureGateway, getChatModel, resetGateway } from 'gbrain/ai/gateway';
 import { TIER_DEFAULTS } from '../../node_modules/gbrain/src/core/model-config.ts';
+import { warnOrThrow } from '../../scripts/warn-only.ts';
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { CURRENT_GENERATION, DEFAULT_MODEL_EXCEPTIONS, bareModelId, defaultModelProblem, judgeModelProblem, underTestModelProblem } from '../../eval/runner/model-defaults.ts';
+import { suspendedCallProblem } from '../../eval/runner/suspended-models.ts';
 import { DEFAULT_JUDGE_MODEL as SHARED_JUDGE } from '../../eval/runner/judge.ts';
 import { DEFAULT_JUDGE_MODEL as CAT5_JUDGE } from '../../eval/runner/cat5-provenance.ts';
 import { DEFAULT_AGENT_MODEL } from '../../eval/runner/adapters/claude-sonnet-with-tools.ts';
@@ -32,9 +35,8 @@ import { HARNESS_LOADING_DEFAULT_SUBJECT } from '../../eval/runner/harness-loadi
 import { INVENTORY_PROACTIVE_DEFAULT_SUBJECT, INVENTORY_PROACTIVE_FRONTIER_ROSTER } from '../../eval/runner/inventory-proactive.ts';
 import { B1_PINNED_QUESTIONS_MODELS_UNDER_TEST, PINNED_QUESTIONS_JUDGES, PINNED_QUESTIONS_MODELS_UNDER_TEST } from '../../eval/runner/pinned-questions-paid.ts';
 import { DEFAULT_THINK_MODEL as PRECISIONMEMBENCH_THINK } from '../../eval/precisionmembench/gbrainThinkAdapter.ts';
-import { DEFAULT_JUDGE as QA_JUDGE, DEFAULT_READER as QA_READER } from '../../eval/runner/memory-qa/qa.ts';
 import { CALIBRATED_JUDGE_FOR_GOOGLE, CALIBRATED_JUDGE_PRIMARY } from '../../eval/runner/memory-qa/instruments.ts';
-import { DEFAULT_JUDGE as QA_V2_JUDGE, defaultJudgeFor as qaV2DefaultJudgeFor } from '../../eval/runner/memory-qa/qa-v2.ts';
+import { DEFAULT_JUDGE as QA_JUDGE, DEFAULT_READER as QA_READER, defaultJudgeFor as qaV2DefaultJudgeFor } from '../../eval/runner/memory-qa/qa-v2.ts';
 import { DEFAULT_QA as LIFECYCLE_QA } from '../../eval/runner/lifecycle-lite/run.ts';
 import { JUDGE_MODEL as N2_JUDGE } from '../../eval/runner/n2-contradiction-surfacing.ts';
 import { EXTRACTOR_MODEL as N7_EXTRACTOR } from '../../eval/runner/n7-open-loops-email.ts';
@@ -47,8 +49,8 @@ import { DEFAULT_THINK_MODEL as MEMORY_QA_THINK } from '../../eval/runner/memory
 import { AGENT_MODEL as FLAG_RATE_AGENT, JUDGE_MODEL as FLAG_RATE_JUDGE } from '../../eval/runner/memory-trust/flag-rate.ts';
 import { DECISION_MODEL as WAVE_A_DECISION } from '../../eval/runner/external-ideas-wave-a/lib.ts';
 import { DEFAULT_PROPOSER_MODEL as N15_PROPOSER, DEFAULT_TARGET_MODELS as N15_TARGETS } from '../../eval/runner/n15-skillopt-method.ts';
-import { COUNTED_READERS as T0_READERS } from '../../eval/runner/t0-program-primary.ts';
-import { COUNTED_MODELS as MEMORY_TRUST_MODELS, JUDGE_MODEL as CAT37_JUDGE } from '../../eval/runner/memory-trust/models.ts';
+import { COUNTED_READERS as T0_READERS, DEFAULT_READERS as T0_DEFAULT_READERS } from '../../eval/runner/t0-program-primary.ts';
+import { COUNTED_MODELS as MEMORY_TRUST_MODELS, JUDGE_MODEL as CAT37_JUDGE, OCTOBER_JUDGE_MODEL } from '../../eval/runner/memory-trust/models.ts';
 import { READERS as UTILITY_GUARD_READERS } from '../../eval/runner/memory-trust/utility-guard.ts';
 import { COUNTED_READERS as Q1_READERS, SONNET as Q1_ANCHOR } from '../../eval/runner/q1/cells/definitions.ts';
 import { CALIBRATION_MODELS as CAT40_CALIBRATION, HARD_MODELS as CAT40_HARD, MEMORY_MODELS as CAT40_MEMORY } from '../../eval/runner/cat40/hard-ops.ts';
@@ -68,6 +70,11 @@ import { DEFAULT_PLAIN_MODEL } from '../../eval/runner/plain-baseline.ts';
 import { TIERS as NIGHTLY_TIERS } from '../../eval/runner/nightly/run.ts';
 import { cat40JudgeFor, judgeFor as nightlyQaJudgeFor } from '../../eval/runner/nightly/adapters.ts';
 import { BEAM_CO_JUDGE_FOR as OSQL_CO_JUDGES, BEAM_PROTOCOL_JUDGE as OSQL_PROTOCOL_JUDGE, MODELS_UNDER_TEST as OSQL_MODELS, ONTOLOGY_BUILDER_MODEL as OSQL_BUILDER } from '../../eval/runner/ontology-sql/models.ts';
+import { DEFAULT_R138_MODELS as LR_R138, MODELS as LR_PHASE2, NEWEST_MODELS as LR_NEWEST, judgeFor as liveRecallJudgeFor } from '../../eval/runner/live-recall/task-judge.ts';
+import { CAT8_FRONTIER_ROSTER } from '../../eval/runner/cat8/model-router.ts';
+import { DEFAULT_MODELS as CAT41_MODELS } from '../../eval/runner/cat41-agent-operator.ts';
+import { ACTIVE_PANEL } from '../../eval/runner/stats/panel.ts';
+import { PROTOCOL_JUDGE_MODEL } from '../../eval/runner/situation-recall-programmatic.ts';
 import { BLM_PRIMARY_JUDGES, BLM_PRIMARY_READERS } from '../../eval/runner/blm/manifest.ts';
 
 /** `test` holds the models under test: agents, readers, answer, think and extraction models, optimizers and optimization targets. */
@@ -104,7 +111,7 @@ const DEFAULTS: Record<string, Registered> = {
   'PrecisionMemBench think model': { test: [PRECISIONMEMBENCH_THINK] },
   ...Object.fromEntries(Object.keys(QA_READER).map(b => [`memory-qa ${b} reader and judge`, { test: [QA_READER[b]!], judge: [QA_JUDGE[b]!] }])),
   'memory-qa live judges (qa-v2 and instruments)': {
-    judge: [...new Set([...Object.values(QA_V2_JUDGE), qaV2DefaultJudgeFor('lme-s', 'gemini:gemini-4-neon')!, CALIBRATED_JUDGE_PRIMARY, CALIBRATED_JUDGE_FOR_GOOGLE])],
+    judge: [...new Set([qaV2DefaultJudgeFor('lme-s', NEWEST_ID.gemini)!, qaV2DefaultJudgeFor('lme-s', NEWEST_ID.gpt)!, CALIBRATED_JUDGE_PRIMARY, CALIBRATED_JUDGE_FOR_GOOGLE])],
   },
   'memory-qa and feedback-replay think model': { test: [MEMORY_QA_THINK] },
   'lifecycle-lite reader and judge': { test: [LIFECYCLE_QA.reader], judge: [LIFECYCLE_QA.judge] },
@@ -122,7 +129,15 @@ const DEFAULTS: Record<string, Registered> = {
   'frontier readers (FRONTIER_READERS)': { test: [...FRONTIER_READERS] },
   'workload suites readers and judge': { test: [WORKLOAD.fixed_reader.id, ...WORKLOAD.frontier_sweep.map(m => m.id), ...WORKLOAD.alternate_readers.map(m => m.id)], judge: [WORKLOAD.judge.id] },
   'T0 counted readers': { test: [...T0_READERS] },
-  'memory-trust counted models, utility-guard readers and Cat 37 judge': { test: [...MEMORY_TRUST_MODELS, ...UTILITY_GUARD_READERS], judge: [CAT37_JUDGE] },
+  'T0 and T0b default readers': { test: [...T0_DEFAULT_READERS] },
+  'memory-trust counted models and Cat 37 judge': { test: [...MEMORY_TRUST_MODELS], judge: [CAT37_JUDGE] },
+  'memory-trust October judge and utility-guard readers': { test: [...UTILITY_GUARD_READERS], judge: [OCTOBER_JUDGE_MODEL] },
+  'live-recall newest profile': { test: [...LR_NEWEST], judge: LR_NEWEST.map(m => liveRecallJudgeFor(m, 'newest')) },
+  'live-recall phase 2 and r138 rosters': { test: [...LR_PHASE2, ...LR_R138], judge: [...LR_PHASE2.map(m => liveRecallJudgeFor(m, 'legacy')), ...LR_R138.map(m => liveRecallJudgeFor(m, 'r138'))] },
+  'Cat 8 roster': { test: [...CAT8_FRONTIER_ROSTER] },
+  'Cat 41 agents': { test: Object.values(CAT41_MODELS) },
+  'panel voters (ACTIVE_PANEL)': { judge: ACTIVE_PANEL.map(m => m.model) },
+  'situation-recall protocol judge': { judge: [PROTOCOL_JUDGE_MODEL] },
   'Q1 scoreboard readers and anchor': { test: [...Q1_READERS, Q1_ANCHOR] },
   'Cat 40 Hard models': { test: [...CAT40_HARD, ...CAT40_CALIBRATION, ...CAT40_MEMORY] },
   'Cat 40 next-confirm models': { test: [...NEXT_MODELS] },
@@ -147,17 +162,18 @@ const models = (r: Registered): string[] => [...(r.test ?? []), ...(r.judge ?? [
 afterAll(() => resetGateway());
 
 describe('default models (CLAUDE.md "Choose models")', () => {
-  test('every registered default outside the named exceptions is a current-generation model', () => {
-    const problems = Object.entries(DEFAULTS)
-      .filter(([name]) => !DEFAULT_MODEL_EXCEPTIONS[name])
-      .flatMap(([name, r]) => models(r).map(defaultModelProblem).filter(p => p !== null).map(p => `${name}: ${p}`));
-    expect(problems).toEqual([]);
+  test('a registered default outside the named exceptions that is not on the newest list warns', () => {
+    for (const [name, r] of Object.entries(DEFAULTS)) {
+      if (DEFAULT_MODEL_EXCEPTIONS[name]) continue;
+      for (const m of models(r)) warnOrThrow('newest-models', 'eval/runner/frontier-models.json', defaultModelProblem(m) && `${name}: ${defaultModelProblem(m)}`);
+      for (const m of r.test ?? []) warnOrThrow('newest-models', 'eval/runner/frontier-models.json', underTestModelProblem(m) && `${name}: ${underTestModelProblem(m)}`);
+    }
   });
 
-  test('no model under test outside the named exceptions is a Sonnet or Haiku model', () => {
+  test('no registered default outside the dated studies is a suspended or never-run model', () => {
     const problems = Object.entries(DEFAULTS)
-      .filter(([name]) => !DEFAULT_MODEL_EXCEPTIONS[name])
-      .flatMap(([name, r]) => (r.test ?? []).map(underTestModelProblem).filter(p => p !== null).map(p => `${name}: ${p}`));
+      .filter(([name]) => DEFAULT_MODEL_EXCEPTIONS[name]?.kind !== 'dated-study')
+      .flatMap(([name, r]) => models(r).map(suspendedCallProblem).filter(p => p !== null).map(p => `${name}: ${p}`));
     expect(problems).toEqual([]);
   });
 
@@ -168,10 +184,9 @@ describe('default models (CLAUDE.md "Choose models")', () => {
     for (const m of ['openai:gpt-6.1-sol', 'anthropic:claude-haiku-5-5']) expect([m, judgeModelProblem(m)]).toEqual([m, null]);
   });
 
-  test('each exception names the models the code uses, and at least one of them breaks a rule', () => {
+  test('each exception names a registered default that breaks a rule, and gives a reason', () => {
     for (const [name, exception] of Object.entries(DEFAULT_MODEL_EXCEPTIONS)) {
       const registered = DEFAULTS[name] ?? {};
-      expect([name, models(registered)]).toEqual([name, [...exception.models]]);
       const breaks = models(registered).some(m => defaultModelProblem(m) !== null) || (registered.test ?? []).some(m => underTestModelProblem(m) !== null);
       expect([name, breaks]).toEqual([name, true]);
       expect(exception.reason.length).toBeGreaterThan(20);
@@ -186,17 +201,18 @@ describe('default models (CLAUDE.md "Choose models")', () => {
     };
     const mirrors = Object.entries(DEFAULT_MODEL_EXCEPTIONS).filter(([, e]) => e.kind === 'product-default-mirror');
     expect(mirrors.map(([name]) => name).sort()).toEqual(Object.keys(gbrainDefault).sort());
-    for (const [name, exception] of mirrors) expect([name, exception.models]).toEqual([name, [gbrainDefault[name]]]);
+    for (const [name] of mirrors) expect([name, models(DEFAULTS[name]!)]).toEqual([name, [gbrainDefault[name]!]]);
   });
 
   test('the rule: current ids pass with or without provider prefix and snapshot date; older, Fable and gpt-5.4-mini fail', () => {
     for (const id of CURRENT_GENERATION) expect([id, defaultModelProblem(id), defaultModelProblem(`anthropic:${id}`)]).toEqual([id, null, null]);
     expect(bareModelId('anthropic:claude-haiku-4-5-20251001')).toBe('claude-haiku-4-5');
-    for (const older of ['claude-haiku-4-5-20251001', 'anthropic:claude-sonnet-4-6', 'claude-opus-4-7', 'claude-sonnet-5', 'claude-opus-5', 'openai:gpt-4o-mini', 'gpt-4o-2024-08-06', 'openai:gpt-4.1-mini', 'gpt-5.4', 'gpt-6-sol']) {
-      expect([older, defaultModelProblem(older)]).toEqual([older, `${older} is not a current-generation model`]);
+    for (const older of ['claude-haiku-4-5-20251001', 'anthropic:claude-sonnet-4-6', 'claude-opus-4-7', 'claude-sonnet-5', 'claude-opus-5', 'openai:gpt-4o-mini', 'gpt-4o-2024-08-06', 'openai:gpt-4.1-mini', 'gpt-5.4', 'gpt-6-sol', 'gpt-6.2-sol', 'gpt-6.2-astra', 'claude-opus-5-5', 'gemini-3.8-flash']) {
+      expect([older, defaultModelProblem(older)]).toEqual([older, `${older} is not the newest model of its family (eval/runner/frontier-models.json)`]);
     }
     expect(defaultModelProblem('openai:gpt-5.4-mini')).toBe('openai:gpt-5.4-mini: gpt-5.4-mini is never run');
-    expect(defaultModelProblem('anthropic:claude-fable-5-1')).toContain('smoke tests');
+    for (const fable of ['anthropic:claude-fable-5-1', NEWEST_ID.fable]) expect(defaultModelProblem(fable)).toContain('smoke tests');
+    expect(CURRENT_GENERATION).toContain(NEWEST.opus);
   });
 
   test('the frontier rule: a Sonnet or Haiku model of any generation fails as a model under test; Opus and GPT pass', () => {

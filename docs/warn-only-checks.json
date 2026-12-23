@@ -63,6 +63,15 @@
       "where": ["test/eval/citation-cff.test.ts"],
       "decided": "2026-12-22, Garry Tan: checks stop a change only for harm that can't be undone (GST-7173).",
       "to_switch_back": "Change on_failure to \"block\"."
+    },
+    "newest-models": {
+      "on_failure": "warn",
+      "what_it_finds": "A default model, or a model in an experiment registered on or after 2026-12-23, that isn't on the newest-models list in eval/runner/frontier-models.json.",
+      "why_it_warns": "The default can be moved at any time, every result records the exact model that made it, and a model list that just changed shouldn't stop unrelated work.",
+      "what_still_blocks": "gpt-4o, gpt-4o-mini and gpt-5.4-mini, a model that grades its own family, and particle-1 as a judge.",
+      "where": ["test/eval/model-defaults.test.ts", "eval/runner/prereg.ts"],
+      "decided": "2026-12-23, Garry Tan: every eval uses the newest frontier models.",
+      "to_switch_back": "Change on_failure to \"block\"."
     }
   }
 }

@@ -17,9 +17,6 @@ import { judgeFor } from '../../eval/runner/nightly/adapters.ts';
 import { CACHE_SCHEMA, freshness, OutcomeCache, staleMessage } from '../../eval/runner/sota/cache.ts';
 import { a4Rows, a4Spec, EXPORT_READER, main, ORACLE_READERS, oracleJudge, oraclePrompt, oracleSpec, poolItems, runOracle } from '../../eval/runner/sota/oracle.ts';
 import { FRONTIER_READERS } from '../../eval/runner/systems/baselines.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('memory-qa fixture reader and judge');
 
 const roots: string[] = [];
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'sota-oracle-')); roots.push(d); return d; };
@@ -54,12 +51,12 @@ describe('the oracle reader', () => {
     const dir = scratch(), ledger = join(dir, 'ledger.sqlite');
     initLedger({ ledgerPath: ledger });
     const budgetRunId = BudgetRun.open({ runner: 'test', budgetUsd: 1, estimateUsd: 0.1, ledgerPath: ledger }).runId;
-    const opts = { benchmark: 'fixture', reader: 'openai:gpt-4o-mini', items, cache: join(dir, 'cache'), work: join(dir, 'work'), budgetLedger: ledger, budgetRunId };
+    const opts = { benchmark: 'fixture', reader: 'openai:gpt-4.1-mini', items, cache: join(dir, 'cache'), work: join(dir, 'work'), budgetLedger: ledger, budgetRunId };
     const stub = stubFetch(cutQ.question);
     try {
       const first = await runOracle(opts);
       expect(first).toEqual({ bought: items.length, fresh: 0, errored: [] });
-      const spec = oracleSpec('fixture', 'openai:gpt-4o-mini', 1024);
+      const spec = oracleSpec('fixture', 'openai:gpt-4.1-mini', 1024);
       const cache = new OutcomeCache(opts.cache);
       for (const q of fx.questions) {
         const conv = fx.conversations.find(c => c.id === q.conversation)!;
@@ -90,7 +87,7 @@ describe('the oracle work directory', () => {
     const dir = scratch(), ledger = join(dir, 'ledger.sqlite');
     initLedger({ ledgerPath: ledger });
     const budgetRunId = BudgetRun.open({ runner: 'test', budgetUsd: 1, estimateUsd: 0.1, ledgerPath: ledger }).runId;
-    const opts = { benchmark: 'fixture', reader: 'openai:gpt-4o-mini', items, cache: join(dir, 'cache'), work: join(dir, 'work'), budgetLedger: ledger, budgetRunId };
+    const opts = { benchmark: 'fixture', reader: 'openai:gpt-4.1-mini', items, cache: join(dir, 'cache'), work: join(dir, 'work'), budgetLedger: ledger, budgetRunId };
     const stub = stubFetch('no question is cut off');
     try {
       expect(await runOracle(opts)).toEqual({ bought: items.length, fresh: 0, errored: [] });

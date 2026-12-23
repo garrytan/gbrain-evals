@@ -18,9 +18,6 @@ import { chatUpstream, directUpstreamIdentity, resolveRunnerUpstream } from '../
 import * as memoryQa from '../../eval/runner/memory-qa/run.ts';
 import * as systems from '../../eval/runner/memory-qa/run-systems.ts';
 import { keylessKeys, keylessUpstream, MeteringProxy } from '../../eval/runner/metering-proxy.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('memory-qa fixture reader and judge');
 
 const dirs: string[] = [];
 const tmp = () => {

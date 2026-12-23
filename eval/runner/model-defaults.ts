@@ -308,9 +308,10 @@ export function defaultModelProblem(model: string): string | null {
   return CURRENT_GENERATION.includes(id) ? null : `${model} is not the newest model of its family (eval/runner/frontier-models.json)`;
 }
 
-/** Why `model` is out of date for a new run, or null: every model but the newest list's, Fable included. */
+/** Why `model` is out of date for a new run, or null: a chat model of a family on the newest list that isn't the listed one. */
 export function supersededModelProblem(model: string): string | null {
   const id = normalizeReasoningModelId(model).replace(/^.*\//, '');
+  if (!/^(?:claude-|(?:chat)?gpt-|o\d|gemini-|particle-)/.test(id) || /embed/.test(id)) return null;
   return Object.values<string>(NEWEST).includes(id) ? null : `${model} is not one of the newest models (eval/runner/frontier-models.json)`;
 }
 
@@ -325,7 +326,7 @@ export function underTestModelProblem(model: string): string | null {
 
 /** Why `model` cannot be a live category's default judge, or null when it can: particle-1 never judges a counted cell. */
 export function judgeModelProblem(model: string): string | null {
-  return bareModelId(model) === 'particle-1' ? `${model}: particle-1 never judges a counted cell` : null;
+  return /^particle-\d/.test(bareModelId(model)) ? `${model}: ${bareModelId(model)} never judges a counted cell` : null;
 }
 
 export interface DefaultModelException {
@@ -370,7 +371,6 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
   'conditions-recall paraphrase writer (G2)': dated('its paraphrases are committed data'),
   'session-start-memory Stage-0 subjects and cross-family judges': dated('the session-start preregistration; its panel check takes the newest panel'),
   'fixed-card-synthesize frontier models under test': dated('the fixed-card preregistration'),
-  'max-rrf-ab frozen query expansion generator': dated('its query expansions are committed data'),
   'harness-loading-registry Stage-0 subject': dated('the harness-loading preregistration'),
   'inventory-proactive Stage-0 subject and frontier roster': dated('the inventory-proactive preregistration'),
 };

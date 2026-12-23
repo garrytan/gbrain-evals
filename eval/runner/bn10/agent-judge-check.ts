@@ -17,6 +17,7 @@
  *     (--keyless-upstream <url> | --paid-window <unit> --window-cap-usd <n>)
  *   items  --arm <arm>=<cellOutDir>... [--extra <arm>=<crossGradeDir>...] --out <dir>
  *     [--per-judge 130] [--eo-per-judge 130] [--allow-keyless]
+ *     [--panel active|r131] (default active, the newest models; the other steps read it from items.json)
  *   label  --out <dir> --budget-ledger <file> --budget-usd <n>
  *     (--paid-window <unit> --window-cap-usd <n> | --keyless-upstream <url>)
  *   reask  --out <dir> --budget-ledger <file> --budget-usd <n>
@@ -45,7 +46,7 @@ import { atPinned, leaseArgs, readCalls, tallyCalls } from '../q1/bn10-judges.ts
 import { openRereadLease } from '../q1/reread-cell.ts';
 import { checkIdentity, checkInstruments, checkPair, checkWindowRoom, exitFor, frontierId, judgeTasks, preflightKeys, stopCode, tieLedger, type Task } from '../q1/rejudge-systems.ts';
 import { seededRandom } from '../stats/paired.ts';
-import { CANT_TELL, familyOf, majority, PANEL_DISCLOSURE, panelFor, panelJudgeCheck, panelPrompt, parsePanelReply, R131_PANEL, type PanelItem, type PanelLabel, type PanelMember, type PanelTask, type Vote } from '../stats/panel.ts';
+import { CANT_TELL, familyOf, majority, PANEL_DISCLOSURE, panelFor, panelJudgeCheck, panelPreset, panelPrompt, parsePanelReply, type PanelItem, type PanelLabel, type PanelMember, type PanelTask, type Vote } from '../stats/panel.ts';
 import { flag, labelRun } from '../stats/panel-run.ts';
 import { checkEventOrderingEquivalence, EVENT_ORDERING_EQUIVALENCE_LABELS, EVENT_ORDERING_EQUIVALENCE_TASK, type EquivalenceLabel } from './agent-gates.ts';
 
@@ -56,7 +57,7 @@ export const JUDGES = [ASTRA, OPUS] as const;
 export type AgentJudge = (typeof JUDGES)[number];
 
 export const FOURTH: PanelMember = { model: 'xai:grok-4.7', family: 'xai' };
-export const LEDGER_PANEL: readonly PanelMember[] = [...R131_PANEL];
+const ledgerPanel = (panel = 'r131'): readonly PanelMember[] => panelPreset(panel).panel!;
 export const SEED = 20261201;
 export const DEFAULT_PER_JUDGE = 130;
 export const CLASS_FLOOR = 15;
@@ -127,6 +128,7 @@ export interface ItemsManifest {
   schema: 'gbrain-evals/bn10-agent-r138-items/v1';
   preregistration: string;
   allow_keyless?: boolean;
+  panel?: string;
   seed: number;
   per_judge: number;
   eo_per_judge: number;
@@ -167,10 +169,12 @@ export function loadBeam1mDevQuestionMap(dataRoot = process.env.GBRAIN_EVALS_DAT
   return byId;
 }
 
-export function votersFor(judge: AgentJudge): { all: PanelMember[]; ledger: PanelMember[]; external: PanelMember[] } {
-  const all = panelFor(judge, 'family', { minFamilies: 3 });
-  const ledger = all.filter(m => LEDGER_PANEL.some(l => l.model === m.model));
-  const external = all.filter(m => !LEDGER_PANEL.some(l => l.model === m.model));
+/** `panel`: `active` (the newest models) or `r131` (the December panel, which items.json files without the field used). */
+export function votersFor(judge: AgentJudge, panel = 'r131'): { all: PanelMember[]; ledger: PanelMember[]; external: PanelMember[] } {
+  const all = panelFor(judge, 'family', { ...panelPreset(panel), minFamilies: 3 });
+  const inLedger = (m: PanelMember) => ledgerPanel(panel).some(l => l.model === m.model);
+  const ledger = all.filter(inLedger);
+  const external = all.filter(m => !inLedger(m));
   return { all, ledger, external };
 }
 
@@ -623,6 +627,8 @@ export async function main(argv: string[]) {
     const perJudge = Number(flag(argv, '--per-judge') ?? DEFAULT_PER_JUDGE);
     const eoPerJudge = Number(flag(argv, '--eo-per-judge') ?? DEFAULT_PER_JUDGE);
     const allowKeyless = argv.includes('--allow-keyless');
+    const panel = flag(argv, '--panel') ?? 'active';
+    panelPreset(panel);
     const qMap = loadBeam1mDevQuestionMap();
     const { rubric, eo, judge_call_health } = await buildCensus(armSpecs, extraSpecs, qMap, allowKeyless);
     const rubricDrawn = Object.fromEntries(JUDGES.map(j => [j, drawStratified(rubric, j, RUBRIC_LABELS, perJudge, SEED, CLASS_FLOOR)])) as Record<AgentJudge, RubricUnit[]>;
@@ -631,6 +637,7 @@ export async function main(argv: string[]) {
       schema: 'gbrain-evals/bn10-agent-r138-items/v1',
       preregistration: AGENT_PREREGISTRATION,
       allow_keyless: allowKeyless,
+      panel,
       seed: SEED,
       per_judge: perJudge,
       eo_per_judge: eoPerJudge,
@@ -675,6 +682,7 @@ export async function main(argv: string[]) {
   const manifest = JSON.parse(readFileSync(join(out, 'items.json'), 'utf8')) as ItemsManifest;
   const allUnitsMap = new Map<string, PanelUnit>();
   for (const j of JUDGES) for (const u of [...manifest.rubric_drawn[j], ...manifest.eo_drawn[j]]) allUnitsMap.set(u.id, u);
+  const LEDGER_PANEL = ledgerPanel(manifest.panel);
   const sourceFingerprint = sha(readFileSync(join(out, 'items.json')));
   const suffix = argv.includes('--keyless') ? '.keyless' : '';
 
@@ -714,7 +722,7 @@ export async function main(argv: string[]) {
       await Promise.all(LEDGER_PANEL.map(async (member, v) => {
         const mineMap = new Map<string, PanelUnit>();
         for (const j of JUDGES) {
-          if (!votersFor(j).ledger.some(m => m.model === member.model)) continue;
+          if (!votersFor(j, manifest.panel).ledger.some(m => m.model === member.model)) continue;
           for (const u of [...manifest.rubric_drawn[j], ...manifest.eo_drawn[j]]) mineMap.set(u.id, u);
         }
         const mine = [...mineMap.values()];
@@ -803,7 +811,7 @@ export async function main(argv: string[]) {
   const requiredArmsArg = flag(argv, '--require-arms');
   const explicitRequiredArms = requiredArmsArg ? requiredArmsArg.split(',').map(s => s.trim()).filter(Boolean) : null;
   const judgeReports = JUDGES.map(judge => {
-    const seated = votersFor(judge).all;
+    const seated = votersFor(judge, manifest.panel).all;
     const rubricUnits = manifest.rubric_drawn[judge];
     const rubricLabels: PanelLabel[] = rubricUnits.map(u => {
       const vs = seated.map(m => merged.get(u.id)?.find(v => v.model === m.model) ?? { model: m.model, label: null, error: 'missing vote' });
@@ -813,7 +821,7 @@ export async function main(argv: string[]) {
     const rubricCheck = panelJudgeCheck({
       judge,
       exclude: 'family',
-      panelOptions: { minFamilies: 3 },
+      panelOptions: { ...panelPreset(manifest.panel ?? 'r131'), minFamilies: 3 },
       voters: seated,
       labels: rubricLabels,
       verdicts: rubricVerdicts,
@@ -834,6 +842,7 @@ export async function main(argv: string[]) {
     const eoCheck = checkEventOrderingEquivalence({
       judge,
       voters: seated,
+      panelOptions: { ...panelPreset(manifest.panel ?? 'r131'), minFamilies: 3 },
       labels: eoLabels,
       verdicts: eoVerdicts,
     });

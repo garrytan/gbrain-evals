@@ -1190,6 +1190,8 @@ describe('Fleet boot integration: mocked 402 aborts before any VM create', () =>
           'eval/runner/prereg.ts',
           'eval/runner/prereg-practices.ts',
           'eval/runner/model-defaults.ts',
+          'eval/runner/frontier-models.ts',
+          'eval/runner/frontier-models.json',
         ]) {
           copyFileSync(join(ROOT, rel), join(nightlyDest, rel));
         }
@@ -1902,6 +1904,8 @@ describe('GST-5847 fleet-preflight hardening (keyless)', () => {
       'eval/runner/prereg.ts',
       'eval/runner/prereg-practices.ts',
       'eval/runner/model-defaults.ts',
+      'eval/runner/frontier-models.ts',
+      'eval/runner/frontier-models.json',
     ];
     for (const rel of standaloneFiles) {
       const src = readFileSync(join(ROOT, rel), 'utf8');

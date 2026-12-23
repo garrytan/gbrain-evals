@@ -9,9 +9,6 @@ import { ChatClient, chatCacheKey, latestDate, renderHistory, sendsTemperature, 
 import { ledgerRerankRequests, loadFrozenRetrieval, parseRunArgs, resolveReranker, runArm, scoreRetrieval } from '../../eval/runner/memory-qa/run.ts';
 import { DecideError } from '../../eval/runner/decisions/errors.ts';
 import { loadFixture } from '../../eval/runner/memory-qa/corpus.ts';
-import { allowSuspendedExceptions } from '../support/suspended-exception.ts';
-
-allowSuspendedExceptions('memory-qa fixture reader and judge');
 
 const tmp = mkdtempSync(join(tmpdir(), 'memory-qa-arms-'));
 afterAll(() => rmSync(tmp, { recursive: true, force: true }));
@@ -140,7 +137,7 @@ describe('reading arms without retrieval', () => {
     }) as never;
     try {
       const out = join(tmp, `${label}-out`);
-      const res = await runArm(parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', context, '--reader', 'openai:gpt-4o-mini', '--judge', 'gemini:gemini-4-neon',
+      const res = await runArm(parseRunArgs(['--benchmark', 'fixture', '--qa', 'reader', '--qa-context', context, '--reader', 'openai:gpt-4.1-mini', '--judge', 'gemini:gemini-4-neon',
         '--paid', '--budget-run-id', BudgetRun.open({ runner: 'test', budgetUsd: 1, estimateUsd: 0.1, ledgerPath: ledger }).runId, '--budget-ledger', ledger, '--output', out]));
       return { ...res, readerPrompts: prompts.filter(p => p.startsWith('I will give you several history chats')) };
     } finally {

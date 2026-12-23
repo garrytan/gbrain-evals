@@ -30,7 +30,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { SUSPENDED_SINCE } from './model-defaults.ts';
-import { checkGrandfatheredFrozen, checkModels, checkPractices, loadGrandfathered, type PracticeEntry } from './prereg-practices.ts';
+import { checkGrandfatheredFrozen, checkModels, checkPractices, loadGrandfathered, outdatedModels, type PracticeEntry } from './prereg-practices.ts';
 
 export type JudgeModelMatchKind = 'exact' | 'snapshot' | 'none';
 
@@ -586,6 +586,7 @@ export function attestPreregistration(
     for (const { entry } of matched) {
       const problems = checkModels(entry);
       if (problems.length > 0) throw new Error(`registry entry ${entry.id} refuses this run: ${problems.join('; ')}`);
+      for (const p of outdatedModels(entry)) console.error(`warning: registry entry ${entry.id}: ${p}`);
     }
   }
   const judge_model_check = options?.observedJudges !== undefined
@@ -715,6 +716,8 @@ if (import.meta.main) {
   const problems = checkOrder(entries);
   for (const p of problems) console.error(`prereg-order: ${p.id}: ${p.file}: ${p.problem}`);
   console.log(`prereg-order: ${entries.length} experiments checked, ${problems.length} problems`);
+  const { warnOrThrow } = await import('../../scripts/warn-only.ts');
+  for (const e of entries as PracticeEntry[]) for (const p of outdatedModels(e)) warnOrThrow('newest-models', String(e.preregistration), `${e.id}: ${p}`);
   const grandfathered = loadGrandfathered();
   const practices = [...checkPractices(entries as PracticeEntry[], grandfathered), ...checkGrandfatheredFrozen(grandfathered)];
   for (const p of practices) console.error(`prereg-practices: ${p.id}: ${p.file}: ${p.problem}`);
