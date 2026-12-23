@@ -1,1 +1,1 @@
-- Proactive loading on the newest models: a session costs $0.163 with it and $0.423 without, with no measurable change in accuracy (gbrain `v0.60.884.0`, 90 sessions).
+- Publish proactive loading on the newest models ([report](docs/benchmarks/2026-12-23-newest-models-proactive.md)): with gbrain `v0.60.884.0`, it still makes a session 26 cents cheaper, with no measurable change in accuracy (90 sessions).
