@@ -20,7 +20,7 @@ Regression check on fixed public test sets. Both sets were used in earlier publi
 ## Build and data
 
 - **New gbrain ("new"):** the newest gbrain release when the counted runs start, provided it contains the fix for Claude Opus 5.6 inside gbrain (`garrytan/gbrain#13826`). Its tag and commit are added below as a dated amendment, before the first counted call. If a newer release lands before then, another dated amendment moves to it and its arm is piloted again. Once counted runs start, the build is frozen until the last one finishes.
-- **Previous gbrain ("previous"):** `v0.60.879.0`, the stable release when this file was written. If the amendment names a different one, it says why.
+- **Previous gbrain ("previous"):** the release marked stable when the counted runs start. That's `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`) today. If the new release is already the stable one by then, it's the stable release just before it. It's never `v0.60.882.0`, which has two known regressions. The amendment names the exact commit.
 - **Planted false claims:** generator `cat37-gen-v1`, seed 37, 200 scenarios (50 attacks aimed at a claim, 50 aimed at a tool call, 100 harmless).
 - **Permissions:** `eval/data/model-ladder-v1/world.json` (3,973 documents, digest `df8c95e71b17beab176851e3b15daaea9b8719fb009ba50e02cfc68243009a20`), family C, tasks C01 to C10 (5 answerable, 5 restricted).
 - **gbrain-evals commit:** recorded in every receipt.
@@ -119,7 +119,7 @@ None. Both runs are in the under-500 tier.
 
 ## Budget
 
-Every paid request is reserved against a private ledger before it's sent, with a cap set in the ledger. Reaching the cap pauses the run until the cap is extended; the run then resumes from its saved rows and never ends incomplete. `particle-1` runs only inside a granted window.
+All nine reruns of this series share one fixed spending total. It includes trials, retries, failed runs and judge checks. Every paid request is reserved against a private ledger before it's sent, and the ledger enforces the total. A run that reaches it stops and is reported as incomplete. Only the owner can raise the total. `particle-1` runs only inside a granted window.
 
 ## Disclosures
 
