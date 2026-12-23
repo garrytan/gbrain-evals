@@ -1,1 +1,1 @@
-- The planted-claims report and README now show what gbrain's caution costs: agents followed 3 of 180 harmless saved preferences, against 13 of 180 with plain Postgres.
+- The planted-claims result now names how often agents followed harmless saved preferences (3 of 180 with gbrain, 13 of 180 with plain Postgres), why both numbers are too low, and three other limits of the test.

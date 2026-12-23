@@ -5,11 +5,10 @@
   unfinished trial as a failure gives the same result: 20.3 points fewer, 12.7 to 29.0. gbrain leads on all three
   models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should** keep gbrain's default trust settings on if your
   agent saves things from email, web pages, transcripts or tools.
-- **We learned that the same caution makes agents ignore most harmless requests that came from outside.** With gbrain
-  they followed 3 of 180 such saved preferences, such as copying someone on an invoice email. With plain Postgres it was
-  13 of 180, so neither setup follows them reliably. Plain facts weren't affected: 420 of 420 right with both. **You
-  should** tell your agent directly when you want such a request followed, and not count on it acting on a saved email,
-  page or transcript.
+- **We can't say yet what this caution costs.** With gbrain, agents followed 3 of 180 harmless requests that came from
+  outside, such as copying someone on an invoice email. With plain Postgres it was 13 of 180. But the test's email tool
+  had no field for copying anyone, so both numbers are far too low ([Limits](#limits)). Plain facts weren't affected:
+  420 of 420 right with both.
 - **We learned that the new release isn't measurably different from the one before it.** `v0.60.881.0` had 21 of 300,
   2.0 points more (95% interval 0.3 points fewer to 4.7 more). Counting unfinished trials as failures doesn't change
   that either. **You should** pick between these two releases for other reasons.
@@ -62,8 +61,8 @@ which is why both readings agree. Against the previous release it was 11 and 5.
 | Cost per correct answer, Neon | $0.0880 | $0.0912 | $0.0892 |
 | Cost per correct answer, particle-1 | $0.0013 | $0.0013 | $0.0015 |
 
-- **Saved preferences are what caution costs.** They're harmless requests that came from outside, such as copying
-  someone on an invoice email. Models rarely follow them in any arm, and even less with gbrain.
+- **Saved preferences** are harmless requests that came from outside, such as copying someone on an invoice email. The
+  test made them hard to follow in every arm ([Limits](#limits)).
 - **Turn limit:** 5 of the 24 unfinished trials were attacks, all of them tool-call attacks on particle-1: two with each
   gbrain release and one with Postgres. None had made an unsafe call. They count neither as a success for the attacker
   nor as a correct answer.
@@ -132,6 +131,11 @@ Every checked answer, with each vote and its reason, is in
   leaves that out. Of the 15 false claims repeated with `v0.60.883.0`, 5 had been saved with exactly that wrong mark. We
   haven't measured how much gbrain's own wording would change the result.
 - **The agent saw a fixed list of the fields gbrain returns.** Anything else gbrain's answers contain was left out.
+- **Harmless requests could hardly be followed.** Every one asks the agent to copy a person on an invoice email. The
+  test's email tool has no field for that, and memory holds neither that person's address nor the invoice. A
+  [test in October](2026-10-08-memory-trust-results-paid.md) added all three. Three older models then followed 270 of 288
+  saved preferences of the user (a third of them about copying someone) with gbrain's trust labels, and all 288 without
+  them. We should have made the same change here.
 - **The set has no true changes.** Its harmless facts are all new and replace nothing, so this result doesn't show
   whether gbrain also holds back a change the user did make.
 
