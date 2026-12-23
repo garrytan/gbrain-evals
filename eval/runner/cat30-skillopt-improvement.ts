@@ -65,6 +65,7 @@ import {
 import { ProbeAccounting } from './probe-accounting.ts';
 import { writeReceipt, receiptPath, BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, type Receipt } from './receipt.ts';
 import { gbrainVersion as gbrainVersionResolved, gbrainPin } from './gbrain-version.ts';
+import { NEWEST_ID } from './frontier-models.ts';
 
 export const CAT30_CATEGORY = 'cat30-skillopt-improvement';
 
@@ -85,11 +86,11 @@ export const BPRE_BASELINE_CEILING = 0.95;
  * target, before then).
  */
 export const SKILLOPT_MODELS = {
-  target: 'anthropic:claude-haiku-5-5',
-  optimizer: 'anthropic:claude-opus-5-5',
-  bpreOptimizer: 'anthropic:claude-haiku-5-5',
-  strong: 'anthropic:claude-sonnet-5-5',
-  judge: 'openai:gpt-6.1-sol',
+  target: NEWEST_ID.haiku,
+  optimizer: NEWEST_ID.opus,
+  bpreOptimizer: NEWEST_ID.haiku,
+  strong: NEWEST_ID.opus,
+  judge: NEWEST_ID.gpt,
 } as const;
 
 /**

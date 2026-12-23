@@ -79,7 +79,6 @@ import { BLM_PRIMARY_JUDGES, BLM_PRIMARY_READERS } from '../../eval/runner/blm/m
 
 /** `test` holds the models under test: agents, readers, answer, think and extraction models, optimizers and optimization targets. */
 interface Registered { test?: readonly string[]; judge?: readonly string[] }
-const { judge: SKILLOPT_JUDGE, ...SKILLOPT_UNDER_TEST } = SKILLOPT_MODELS;
 
 const NIGHTLY_READERS = [...new Set(Object.values(NIGHTLY_TIERS).flatMap(t => t.readers ?? []))];
 
@@ -99,7 +98,8 @@ const DEFAULTS: Record<string, Registered> = {
   'Cat 20 generation': { test: [CAT20_CHAT] },
   'Cat 25 think and judge': { test: [CAT25_THINK], judge: [CAT25_JUDGE] },
   'Cat 29 think and judge': { test: [CAT29_THINK], judge: [CAT29_JUDGE] },
-  'Cats 30-33 SkillOpt': { test: Object.values(SKILLOPT_UNDER_TEST), judge: [SKILLOPT_JUDGE] },
+  'Cats 30-33 SkillOpt optimizer, strong model and judge': { test: [SKILLOPT_MODELS.optimizer, SKILLOPT_MODELS.strong], judge: [SKILLOPT_MODELS.judge] },
+  'Cats 30-33 SkillOpt weak target and B-pre optimizer': { test: [SKILLOPT_MODELS.target, SKILLOPT_MODELS.bpreOptimizer] },
   'Cat 35 distill, triage and judge': { test: [CAT35_DISTILL], judge: [CAT35_DEFAULT_JUDGE_MODEL] },
   'Cat 36 grounded-answer judge': { judge: [GROUNDED_JUDGE_MODEL] },
   'LongMemEval answer-grounding judge': { judge: [LME_ANSWERS_JUDGE] },
