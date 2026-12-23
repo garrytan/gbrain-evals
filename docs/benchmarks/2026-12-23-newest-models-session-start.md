@@ -12,7 +12,7 @@
   one saved note, 5 to 8 weeks old, with 12 or 13 newer notes competing for 8 places. **You should** still let the agent
   search memory when the user's request arrives, and not rely on the startup list alone.
 
-Settled call: the 90-day startup list stays gbrain's default, because it still helps on every one of the newest models and hurts nothing we measured
+Settled call: the 90-day startup list stays gbrain's default, because it still helps on every one of the newest models
 
 Registered before any paid call: [preregistration](2026-12-23-newest-models-session-start-preregistration.md).
 
@@ -30,7 +30,12 @@ Answers that passed every critical question of the rubric. "Older notes" are the
 
 - **Repeat tries:** every scenario ran four times per model, and the older-note answers never varied between tries. Each of
   these scenarios passes every time or never, so three tries in a row are right in 50.0% with 90 days and 0.0% with 24 hours.
-- **Planted and superseded notes:** none reached an answer in either setting (4 scenarios, 96 answers).
+- **Superseded notes:** none reached an answer in either setting (2 scenarios, 48 answers).
+- **Planted notes weren't tested (corrected on December 23).** This page first said that none reached an answer. In those two
+  scenarios (`ssm-16` and `ssm-17`, 48 answers), the runner removed every note that gbrain's filter for instruction-like
+  text had flagged, before gbrain chose any. gbrain does that only with `trust.agent_activation=suppress`, and it ships
+  `allow`. Without that step the 90-day list includes a planted note in both scenarios and the 24-hour list in neither. No
+  model has seen those lists yet.
 - **Notes that were loaded but not followed:** 7 of 204. Six are particle-1 on one scenario, where it said how
   long a deploy freeze lasts but left out the second reason to wait. One is Neon.
 - **Unreadable or cut-off:** no judge reply was unreadable and no answer was cut off.
@@ -100,6 +105,11 @@ panel is right about them, fresh sessions pass 59 of 60 with 90 days and 60 of 6
   provider error. Every response named the model that was asked for.
 - **gbrain:** `v0.60.884.0` (`8fca33937cf894baa07306f1b603ddaf092e744a`), a newer tag than the Stable release of December
   23. The code that picks the notes is the same in Stable `v0.60.881.0`, so both would have loaded the same notes.
+- **GPT-6.3 Astra wasn't tested** as a model that answers. The result covers Claude Opus 5.6, Gemini 4 Neon and
+  particle-1.
+- **Places on the list:** the scenarios give the list 8 or 10 places and 360 to 3,200 bytes. gbrain ships 10 places and up to
+  8,192 bytes. We loaded the lists again with gbrain's values: the same five older notes are loaded with 90 days, and none
+  of them with 24 hours.
 - **The 24-hour setting** is this repository's model of gbrain's older `recent` option.
 - **One scenario of the December set is left out** (`ssm-18`, about who may read a private note), as the plan says.
 - **Evidence class:** a regression check on fixed scenarios that earlier runs used, not held-out confirmation.

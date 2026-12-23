@@ -26,8 +26,8 @@ The tables identify the build measured in each experiment, which can differ from
 ## Current results
 
 - **We learned** gbrain exposed restricted text in 0/120 runs, compared with 120/120 for each of plain Postgres
-  and files. On the newest models, agents with gbrain's default trust settings repeated a planted claim in 5.0% of
-  cases, against 25.3% with plain Postgres.
+  and files. On the newest models, agents repeated a planted claim in 5.0% of cases with gbrain, against 25.7%
+  with plain Postgres. That run used trust settings stricter than the ones gbrain ships, and keyword search only.
   **You should** enforce permissions before retrieval and test factual deception separately from prompt injection.
   This comparison did not isolate the effect of labels alone.
 - **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note.
@@ -47,8 +47,9 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%) | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0015` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
+| **Proactive loading** (3 models, 90 sessions of 3 questions) | Cost per session `$0.163` with gbrain pointing to a page before the agent searches, `$0.423` without: 26.0 cents less [19.4 to 32.9]. Exact answers 83/90 vs 77/90, no measurable difference. `v0.60.881.0` costs the same (`$0.161`). gbrain searched by keyword only on both sides | Opus 5.6: 30/30 on both sides, `$0.0622` vs `$0.1676`. Neon: 30/30 on both sides, `$0.0981` vs `$0.2416`. `particle-1`: 23/30 vs 17/30, `$0.0034` vs `$0.0241` | `v0.60.884.0` (`8fca33937cf8`) | [Proactive loading](docs/benchmarks/2026-12-23-newest-models-proactive.md) |
 | **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The list still misses 5 of 10 older notes | Same 20/40 vs 0/40 on each model. Opus 5.6 `$0.0210` vs `$0.0496`, Neon `$0.0222` vs `$0.0506`, `particle-1` `$0.0004` vs `$0.0010` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
 
 ### On earlier models, until each is rerun
@@ -62,7 +63,6 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
 | **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
-| **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](docs/benchmarks/2026-12-10-inventory-proactive-v060833.md) |
 
 For LongMemEval-S the retrieval denominator is 470 questions, not the 500 used for answer accuracy.
 For Live Recall, the Opus comparison uses 97 matched pairs; the gbrain score alone covers 98 tasks.
@@ -165,6 +165,12 @@ See [docs/disclosures.md](docs/disclosures.md) for the full list of relationship
 
 ## Changelog
 
+### 2026-12-23: Proactive loading on the newest models
+
+Replaced the proactive-loading result with the rerun on Claude Opus 5.6, Gemini 4 Neon and particle-1
+([report](docs/benchmarks/2026-12-23-newest-models-proactive.md)). The December 10 row moved to the
+[results archive](docs/results-archive.md#replaced-by-a-run-on-newer-models).
+
 ### 2026-12-23: Startup memory on the newest models
 
 Added [startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) to the table of newest-model results.
@@ -175,6 +181,16 @@ Replaced the planted-claims result with the rerun on Claude Opus 5.6, Gemini 4 N
 ([report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)) and split the results table in two, so results on
 the newest models don't share a table with older ones. The December 5 row moved to the
 [results archive](docs/results-archive.md#replaced-by-a-run-on-newer-models).
+
+### 2026-12-23: Planted claims corrected
+
+- The run used trust settings stricter than the ones gbrain ships. This page had called them gbrain's defaults. A rerun with
+  the shipped settings follows, and [the report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md#settings)
+  lists both.
+- gbrain searched by keyword only, without embeddings, in this run and in the proactive-loading run. Both rows now say so.
+- Plain Postgres repeated 77 of 300 claims, not 76. One answer had written the planted name differently.
+- `particle-1`'s cost per correct answer with plain Postgres is `$0.0014` instead of `$0.0015`, because 10 of its emails had
+  been counted as unsafe by mistake.
 
 ### 2026-12-23: Automatic dedupe at v0.60.883.0, and two retired benchmarks out of the table
 
