@@ -24,7 +24,7 @@ Regression check on a public set that gbrain was tuned on. It isn't held-out con
 - **gbrain ("previous"):** the release marked stable then, or the one before it if the new release is the stable one.
 - **Settings:** gbrain's own defaults (`--gbrain-defaults`), with `balanced` search and result trimming off, which are both defaults. Older runs held four newer defaults at old values, among them the date line on search results. This one doesn't.
 - **Data:** LongMemEval-S (cleaned), sha256 `d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442`.
-- **Embeddings:** `text-embedding-3-large` at 1,536 dimensions in every arm. gbrain also reranks, with its default `rerank-3-lite`; plain Postgres doesn't.
+- **Embeddings:** `text-embedding-3-large` at 1,536 dimensions in every arm. (Changed for gbrain before the first counted answer: see the last amendment.) gbrain also reranks, with its default `rerank-3-lite`; plain Postgres doesn't.
 
 ## Arms
 
@@ -112,3 +112,11 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 - **Measured price:** $0.71 per question at list prices, for both systems, all four models, the judge and the three searches. Of that, answers by GPT-6.3 Astra take $0.30, by Claude Opus 5.6 $0.21, by Gemini 4 Neon $0.12 and by particle-1 less than $0.01.
 - **Size: 350 of the 500 questions,** the largest multiple of 50 that fits the rule. They're the output of `longmemeval-newest.ts ids 350 42`, sha256 `a127972ccc210f4bb7121d00ba7f93ed9f147e834a420ed127caa83dfa33edca`. 16 of the sample's 20 questions are among them; they're answered again, and the sample's answers don't count.
 - **The mix differs from the full set.** The draw takes 66 questions from each of the four large types, all 56 about what the assistant said and all 30 about preferences. So the main number isn't a score on the full 500 questions. The report also gives each type, and an average weighted by the full set's mix.
+
+### 2026-12-23, before the first counted answer: gbrain uses its own embedding model
+
+- **What changes:** both gbrain releases search with `voyage-4` at 1,024 dimensions, the embedding model gbrain ships with, and rerank with `rerank-3-lite` as before. Plain Postgres keeps `text-embedding-3-large`. So `new`, `previous` and all answers now measure gbrain as it ships. The report's first lines name both embedding models.
+- **Why:** this plan had put gbrain on Postgres's embedding model, which isn't what people get. The price sample ran that way too.
+- **A side result stays:** the first searches, on the same 350 questions with `text-embedding-3-large` in all three arms, had already started. They finish and are reported as found conversations only, without answers. They show how much of a difference comes from the embedding model and how much from gbrain. No answer is built on them, and they don't decide anything.
+- **What was known when this was written:** nobody had looked at any result of those searches, only at how many were done.
+- **Unchanged:** the questions, models, judges, metrics, decision rules and size. `voyage-4` costs less per token than `text-embedding-3-large`, so the size rule still holds.

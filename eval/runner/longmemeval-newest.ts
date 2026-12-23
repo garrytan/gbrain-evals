@@ -8,7 +8,8 @@
  *   bun eval/runner/longmemeval-newest.ts report <run dir>
  *   bun eval/runner/longmemeval-newest.ts check <run dir> --paid --budget-run-id <id> --budget-ledger <file>
  *
- * A run directory holds ids.txt, search/{new,previous,plain}/ and answers/{new,plain}/<model>/, each with rows.ndjson in it or in
+ * A run directory holds ids.txt, search/{new,previous,plain}/, optionally search/{new,previous}-openai/ (the side result: gbrain on
+ * Postgres's embedding model), and answers/{new,plain}/<model>/, each with rows.ndjson in it or in
  * shard-* folders. Both arms' models read whole sessions through the same prompt, with the same session and question dates, so
  * only the choice of sessions differs.
  */
@@ -29,6 +30,7 @@ import { familyOf, labelWithPanel, panelJudgeCheck, panelPreset, type PanelItem,
 export const MODELS = ['claude-opus-5-6', 'gemini-4-neon', 'gpt-6.3-astra', 'particle-1'] as const;
 export const ARMS = ['new', 'plain'] as const;
 export const SEARCHES = ['new', 'previous', 'plain'] as const;
+const SIDE = ['new-openai', 'previous-openai'] as const;
 const JUDGES = { main: 'openai:gpt-6.3-astra', second: 'anthropic:claude-opus-5-6' } as const;
 const STATS = { seed: 42, draws: 10_000 };
 /** The shared sample both judges and the panel read: answers of the two models neither judge comes from. */
@@ -62,7 +64,9 @@ function readerUsd(r: MemoryQaRow): number {
 export function report(dir: string) {
   const ids = readFileSync(join(dir, 'ids.txt'), 'utf8').split('\n').filter(Boolean);
   const search = Object.fromEntries(SEARCHES.map(s => [s, new Map(rowsUnder(join(dir, 'search', s)).map(r => [r.id, r] as const))]));
-  const failedSearches = SEARCHES.flatMap(s => ids.filter(id => !search[s]!.get(id) || search[s]!.get(id)!.error).map(id => `${s}|${id}`));
+  for (const s of SIDE) search[s] = new Map(rowsUnder(join(dir, 'search', s)).map(r => [r.id, r] as const));
+  const side = SIDE.some(s => search[s]!.size > 0);
+  const failedSearches = [...SEARCHES, ...(side ? SIDE : [])].flatMap(s => ids.filter(id => !search[s]!.get(id) || search[s]!.get(id)!.error).map(id => `${s}|${id}`));
   const withGold = ids.filter(id => (search.new!.get(id)?.gold_count ?? 0) > 0 && !search.new!.get(id)!.abstention);
   const found = (s: string) => new Map(withGold.map(id => [id, search[s]!.get(id)?.recall_all_at_5 === 1] as const));
   const types = [...new Set(withGold.map(id => search.new!.get(id)!.category))].sort();
@@ -82,6 +86,7 @@ export function report(dir: string) {
   return {
     questions: ids.length, failed_searches: failedSearches,
     search: { new_against_plain: compare(withGold, found('new'), found('plain')), new_against_previous: compare(withGold, found('new'), found('previous')),
+      same_embeddings: side ? { new_against_plain: compare(withGold, found('new-openai'), found('plain')), new_against_previous: compare(withGold, found('new-openai'), found('previous-openai')), own_against_same: compare(withGold, found('new'), found('new-openai')) } : null,
       by_type: Object.fromEntries(types.map(t => { const of = withGold.filter(id => search.new!.get(id)!.category === t); return [t, { questions: of.length, ...Object.fromEntries(SEARCHES.map(s => [s, of.filter(id => found(s).get(id)).length])) }]; })) },
     answers: cells.map((c, i) => ({ ...c, holm_p: p[i]! })),
   };
