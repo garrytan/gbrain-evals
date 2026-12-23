@@ -10,11 +10,14 @@
  *     --prereg <path> --entry <registry id> --paid --budget-run-id <id> --budget-ledger <file> [--paid-window <unit> --window-cap-usd <n>] \
  *     [--models anthropic:claude-opus-5-6,particle:particle-1,gemini:gemini-4-neon] [--repeats 10] [--concurrency 3] [--pilot]
  *   bun eval/runner/inventory-proactive/versions.ts run --gbrain <checkout>@<previous tag> --label gbrain-previous --arms on --output <dir> ...
- *   bun eval/runner/inventory-proactive/versions.ts report <dir> <dir>
+ *   bun eval/runner/inventory-proactive/versions.ts report [--by-content] <dir> <dir>
  *   bun eval/runner/inventory-proactive/versions.ts run --scripted --gbrain <checkout>@<tag> --label x --arms on,off --output <dir>   # no model
  *
  * A finished session is one line in sessions.jsonl, so a stopped run resumes with the same command. A session that a
  * provider error, the budget or the harness stopped goes to stopped.jsonl, never into the results, and ends the run.
+ *
+ * particle-1 sometimes hands in the right list under a field name that isn't in the tool ("ids_applicable" for "ids").
+ * `--by-content` scores what was handed in, whatever the field was called; without it only the tool's own names count.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -30,7 +33,7 @@ import { sourceTreeIdentity } from '../receipt.ts';
 import { seededRandom } from '../stats/paired.ts';
 import { summarizePassK, type PassKSummary } from '../stats/pass-k.ts';
 import { DEFAULT_CORPUS_SEED } from './corpus.ts';
-import { isCompleteSession, isMissingBillingUsage, summarizeArm, type ArmAggregateSummary, type ArmId, type SessionScoreSummary } from './scorer.ts';
+import { INVENTORY_SUBMIT_TOOL, isCompleteSession, isMissingBillingUsage, scoreTurnAnswer, summarizeArm, type ArmAggregateSummary, type ArmId, type SessionScoreSummary } from './scorer.ts';
 
 export const VERSION_MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1', 'gemini:gemini-4-neon'] as const;
 export const ARM_OF = { on: 'arm1_proactive_tail', off: 'arm0_cold_start' } as const satisfies Record<string, ArmId>;
@@ -134,6 +137,40 @@ function consistency(setting: Setting, sessions: readonly SessionScoreSummary[])
   return { summary: summarizeArm(ARM_OF[setting], sessions), pass_3: sessions.length >= 3 ? summarizePassK(tasks, { k: 3 }) : null };
 }
 
+/** What a value has to look like to be the list a field asks for. */
+const SHAPE: Record<string, (v: unknown) => boolean> = {
+  ids: v => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'string'),
+  count: v => typeof v === 'number',
+  replacements: v => typeof v === 'object' && v !== null && !Array.isArray(v) && Object.keys(v).length > 0 && Object.values(v).every(x => typeof x === 'string'),
+  bulletins: v => Array.isArray(v) && v.length > 0 && v.every(x => typeof x === 'object' && x !== null && 'id' in x && 'priority' in x),
+};
+/** A submission whose absent or misshapen fields are filled from the only wrongly named field with the right shape. A list sent as JSON text is read as a list. */
+export function byContent(submitted: Record<string, unknown> | null): Record<string, unknown> | null {
+  if (!submitted) return null;
+  const read = (v: unknown) => { if (typeof v !== 'string' || !/^\s*[[{]/.test(v)) return v; try { return JSON.parse(v) as unknown; } catch { return v; } };
+  const all = Object.entries(submitted).map(([k, v]) => [k, read(v)] as const), out: Record<string, unknown> = Object.fromEntries(all);
+  const known = Object.keys(INVENTORY_SUBMIT_TOOL.input_schema.properties as object);
+  for (const [name, fits] of Object.entries(SHAPE)) {
+    const others = all.filter(([k, v]) => !known.includes(k) && fits(v));
+    if (!fits(out[name]) && others.length === 1) out[name] = others[0]![1];
+  }
+  return out;
+}
+
+interface RawTurn { session_id: string; turn_index: number; final: Record<string, unknown> | null }
+/** The same sessions with every answer scored by its content. Raw turns of a stopped and repeated session: the last one counts. */
+export function rescoreByContent(rows: readonly SessionRow[], raw: readonly RawTurn[]): SessionRow[] {
+  const corpus = buildVerifiedCorpus(DEFAULT_CORPUS_SEED), finals = new Map(raw.map(r => [`${r.session_id}|${r.turn_index}`, r.final]));
+  return rows.map(row => {
+    const turns = row.summary.turns.map(t => {
+      const key = `${row.summary.session_id}|${t.turn_index}`;
+      if (!finals.has(key)) throw new Error(`no raw answer for ${key}`);
+      return { ...t, answer: scoreTurnAnswer(corpus.turns[t.turn_index - 1]!, corpus.gold, byContent(finals.get(key)!)) };
+    });
+    return { ...row, summary: { ...row.summary, turns, exact_complete_turns: turns.filter(t => t.answer.exact_match).length } };
+  });
+}
+
 /** Joins runs of different builds: per arm and model, and paired by model and repeat between every two arms, over all models and for each. */
 export function report(runs: ReadonlyArray<{ manifest: RunManifest; rows: readonly SessionRow[] }>): VersionsReport {
   const first = runs[0]!.manifest;
@@ -160,8 +197,12 @@ export function report(runs: ReadonlyArray<{ manifest: RunManifest; rows: readon
 if (import.meta.main) {
   const [cmd, ...argv] = process.argv.slice(2);
   if (cmd === 'run') process.exit(await run(argv));
-  if (cmd !== 'report' || !argv.length) throw new Error('usage: versions.ts run ... | report <run dir>...');
-  const r = report(argv.map(d => ({ manifest: JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')) as RunManifest, rows: readRows<SessionRow>(join(d, 'sessions.jsonl')) })));
+  const content = argv.includes('--by-content'), dirs = argv.filter(a => a !== '--by-content');
+  if (cmd !== 'report' || !dirs.length) throw new Error('usage: versions.ts run ... | report [--by-content] <run dir>...');
+  const r = report(dirs.map(d => {
+    const rows = readRows<SessionRow>(join(d, 'sessions.jsonl'));
+    return { manifest: JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')) as RunManifest, rows: content ? rescoreByContent(rows, readRows<RawTurn>(join(d, 'raw-sessions.jsonl'))) : rows };
+  }));
   console.log(JSON.stringify({ ...r, arms: r.arms.map(({ summary: s, pass_3, ...a }) => ({ ...a, sessions: s.sessions, exact_turns: s.exact_complete_turns, turns: s.turns_completed, exact_rate: s.exact_complete_rate, all_of_3_right: pass_3?.pass_hat_k ?? null, tool_calls_per_turn: s.mean_tool_hops_per_turn, first_call_opens_registry: s.hop1_registry_open_rate, changed_prefixes: s.prefix_sha256_mutated_steps, usd_per_correct: s.usd_per_exact_complete_turn })) }, null, 1));
   process.exit(r.complete ? 0 : 1);
 }

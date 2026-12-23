@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
 import { runAgent } from '../cat40/loop.ts';
+import { buildVerifiedCorpus } from '../inventory-proactive.ts';
+import { DEFAULT_CORPUS_SEED } from './corpus.ts';
 import type { SessionScoreSummary } from './scorer.ts';
-import { pairedDiff, report, servedAsAsked, type RunManifest, type SessionRow, type Setting } from './versions.ts';
+import { byContent, pairedDiff, report, rescoreByContent, servedAsAsked, type RunManifest, type SessionRow, type Setting } from './versions.ts';
 
 const usage = { uncached_input: 10, cache_read: 0, cache_write: 0, output: 1, total_input: 10 };
 function row(label: string, setting: Setting, repeat: number, exact: number, hops: number, usd: number): SessionRow {
@@ -64,4 +66,18 @@ describe('proactive loading across releases', () => {
     expect(servedAsAsked('gemini:gemini-4-neon', ['gemini-4-neon', null])).toBe(false);
   });
   test('the interval is deterministic', () => { expect(pairedDiff([[1, 0], [0, 0], [1, 1]])).toEqual(pairedDiff([[1, 0], [0, 0], [1, 1]])); });
+  test('by content, a list under a wrong field name counts, and a list that was never handed in still does not', () => {
+    const { gold } = buildVerifiedCorpus(DEFAULT_CORPUS_SEED), ids = gold.turn1.active_ids, count = gold.turn1.active_count;
+    expect(byContent({ sources: ['s'], ids_placeholder: '[]', ids_applicable: '["a"]', replacements_placeholder: '{"x":"y"}' })).toMatchObject({ sources: ['s'], ids: ['a'], replacements: { x: 'y' } });
+    expect(byContent({ bulletins_correct: [{ id: 'b', priority: 'routine' }], bulletins_note: 'from the manifest' })).toMatchObject({ bulletins: [{ id: 'b', priority: 'routine' }] });
+    expect(byContent({ ids: ['a'], ids_other: ['b'] })!.ids).toEqual(['a']);
+    expect(byContent({ one: ['a'], two: ['b'], sources: ['s'] })!.ids).toBeUndefined();
+    expect(byContent(null)).toBeNull();
+    const base = row('new', 'on', 1, 0, 2, 3);
+    const score = (final: Record<string, unknown>) => rescoreByContent([base], [1, 2, 3].map(turn_index => ({ session_id: base.summary.session_id, turn_index, final: turn_index === 1 ? final : {} })))[0]!.summary.exact_complete_turns;
+    expect(score({ count, idss: ids, ids_probe: [] })).toBe(1);
+    expect(score({ count, idss: ids.slice(1) })).toBe(0);
+    expect(score({ count, ids_applicable: null })).toBe(0);
+    expect(() => rescoreByContent([base], [])).toThrow('no raw answer');
+  });
 });
