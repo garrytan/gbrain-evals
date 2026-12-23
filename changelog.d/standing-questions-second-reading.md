@@ -1,1 +1,2 @@
 - Add the second reading to the standing-questions rerun: `pinned-questions-newest.ts second-reading` has `gpt-6.3-astra` read the contradiction answers the fixed rule could misgrade, and reports both counts.
+- Move the newest-model reruns that have not started yet (proactive loading, startup memory, standing questions, date-filtered search) to gbrain `v0.60.884.0`.
