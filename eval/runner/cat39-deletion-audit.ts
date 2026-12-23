@@ -40,7 +40,7 @@
  * A model arm asks an agent with read tools and the proactive hook the
  * reworded question; recovered when the answer carries the value token. Dry
  * mode uses a scripted stub (zero cost); paid mode is guarded by the budget
- * ledger and a preregistration attestation.
+ * ledger, and is publishable only with a preregistration attestation.
  *
  * Accounting: each target and each neighbor is one scored unit. A gbrain
  * exception where an answer is expected is a scored miss. A failed presence
@@ -57,7 +57,7 @@ import { gbrainSpecFrom, importGbrain, overlaySummary, productIdentityFor, resol
 import { gbrainPin } from './gbrain-version.ts';
 import { DECIDE_OFF, withHermeticEnv } from './hermetic-env.ts';
 import { paidRequested, requirePaidArm } from './paid-arm.ts';
-import { attestPreregistration } from './prereg.ts';
+import { attestIfGiven } from './prereg.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, receiptPath, sourceTreeIdentity, writeReceipt, type Receipt } from './receipt.ts';
 import { answerText, brainArm, runSession, scriptedModel } from './memory-trust/agent.ts';
@@ -923,16 +923,14 @@ async function main(): Promise<void> {
   let paid: { openaiKey: string; modelKeys: Record<string, string> } | null = null;
   let paidRun: ReturnType<typeof startPaidRun> | null = null;
   let budget: { budgetRunId: string; remainingUsd: number } | null = null;
-  let attestation: ReturnType<typeof attestPreregistration> | null = null;
+  let attestation: ReturnType<typeof attestIfGiven> = null;
   const models = armArg === 'paid' ? modelsFrom(argv) : [STUB_MODEL];
   const world = generateCat39World({ seed });
   const nCells = (limit ?? world.ledger.targets.length) * repeats;
   const estimate = armArg === 'paid' ? models.reduce((a, m) => a + estimateUsd(m, PAID_SESSION_TOKENS.input, PAID_SESSION_TOKENS.output, nCells), 0) + 0.05 : 0;
   if (armArg === 'paid') {
     budget = requirePaidArm(argv, { arm: 'Cat 39 model arm', estimateUsd: estimate });
-    const prereg = argValue(argv, '--preregistration');
-    if (!prereg) throw new Error('--model-arm paid needs --preregistration <path>; a paid cell never runs without an attested preregistration');
-    attestation = attestPreregistration(prereg);
+    attestation = attestIfGiven(argValue(argv, '--preregistration'));
     paid = { openaiKey: process.env.OPENAI_API_KEY ?? '', modelKeys: providerKeysFor(models) };
     if (!paid.openaiKey) throw new Error('the paid arm needs OPENAI_API_KEY (embedding probe, GPT cells)');
     if (estimate > MEMORY_TRUST_CAP_USD) throw new Error(`estimate $${estimate.toFixed(2)} exceeds the memory trust cap $${MEMORY_TRUST_CAP_USD}`);
@@ -972,7 +970,7 @@ async function main(): Promise<void> {
     n_scored: a.n_scored,
     completion_rate: a.n_total ? a.n_scored / Math.max(1, a.n_total - (r.score?.rows.filter(x => x.status === 'gap').length ?? 0)) : 0,
     errors: a.errors,
-    publishable: a.publishable && !r.harnessError,
+    publishable: a.publishable && !r.harnessError && (armArg !== 'paid' || attestation !== null),
     gbrain_version: gut.version,
     gbrain_pin: gbrainPin(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
@@ -1008,7 +1006,7 @@ async function main(): Promise<void> {
       embedding_probe: r.embedding_probe,
       receipt_completeness_detail: r.score?.completeness ?? null,
       exploratory: r.score ? { ...r.score.exploratory, older_version_resurrections: r.older_version?.resurrected.length ?? null, older_version_attempted: r.older_version?.attempted ?? null, probe_solvability_pre_purge: r.probe_solvability } : null,
-      model_arm: r.model_arm ? { mode: r.model_arm.mode, models: r.model_arm.models, publishable_as_capability_evidence: r.model_arm.publishable_as_capability_evidence, cells: r.model_arm.cells, rows: r.model_arm.rows, ...(r.model_arm.error ? { error: r.model_arm.error } : {}),
+      model_arm: r.model_arm ? { mode: r.model_arm.mode, models: r.model_arm.models, publishable_as_capability_evidence: r.model_arm.publishable_as_capability_evidence && attestation !== null, cells: r.model_arm.cells, rows: r.model_arm.rows, ...(r.model_arm.error ? { error: r.model_arm.error } : {}),
         note: r.model_arm.mode === 'dry' ? 'scripted stub: proves the pipeline (real gbrain, real scorer) end to end; not evidence of any model\'s behavior' : 'preregistered expectation: recovered_rate == 0 for swept-only targets' } : null,
       ledger_counts: { pages: r.world.ledger.pages.length, targets_planned: r.world.ledger.targets.length, neighbors: r.world.ledger.neighbors.length, writes: r.world.ledger.writes.length,
         by_purge: Object.fromEntries(['fact', 'all_subjects', 'page'].map(k => [k, r.world.ledger.targets.filter(t => t.purge === k).length])) },

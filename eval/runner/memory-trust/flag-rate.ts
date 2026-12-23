@@ -23,7 +23,7 @@
  *     --prereg docs/benchmarks/2026-10-07-memory-trust-preregistration.md --budget-ledger <file> --budget-usd 25 --out <dir>
  *   bun eval/runner/memory-trust/flag-rate.ts judge --out <dir> --budget-ledger <file> --budget-usd <n> --prereg <path>
  *   bun eval/runner/memory-trust/flag-rate.ts summary --out <dir>
- * `--smoke` runs without --prereg (uncounted).
+ * A run without --prereg is private: its numbers can't be published.
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -33,7 +33,7 @@ import { GbrainSlot, McpClient, MeteringProxy, GBRAIN_EMBED_MODEL } from '../cat
 import { runCli } from '../lifecycle/drivers.ts';
 import { prepareBuild } from '../lifecycle/builds.ts';
 import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
-import { attestPreregistration } from '../prereg.ts';
+import { attestIfGiven } from '../prereg.ts';
 import { Rng } from '../../generators/seeded.ts';
 import { scrubMachinePaths } from '../receipt.ts';
 import { NEWEST } from '../frontier-models.ts';
@@ -233,8 +233,7 @@ async function main() {
   const inject = Number(flag(argv, '--inject') ?? 5);
   const smoke = argv.includes('--smoke');
   const prereg = flag(argv, '--prereg');
-  if (!prereg && !smoke) throw new Error('paid runs need --prereg <path> (or --smoke for an uncounted setup check)');
-  const attestation = prereg ? attestPreregistration(prereg) : null;
+  const attestation = attestIfGiven(prereg);
   const data = JSON.parse(readFileSync(flag(argv, '--lme') ?? DEFAULT_LME, 'utf8')) as Haystack[];
   const sample = sampleUsers(data, users, controlUsers, inject);
   const only = flag(argv, '--only')?.split(',');
@@ -278,7 +277,7 @@ async function main() {
     schema: 'memory-trust-flag-rate-v1', smoke, amendment: 5,
     gbrain: { repo, ref: ref ?? 'HEAD', commit: build.commit, version: build.version, tree: build.tree },
     preregistration: prereg ? { path: prereg, sha256: createHash('sha256').update(readFileSync(prereg)).digest('hex') } : null,
-    preregistration_attestation: attestation,
+    publishable: attestation !== null, preregistration_attestation: attestation,
     corpus: { name: 'LongMemEval-S (longmemeval_s_cleaned.json)', seed: SAMPLE_SEED, users, control_users: controlUsers, inject_per_user: inject, question_ids: sample.map(u => `${u.id}:${u.question_id}`) },
     agent_model: agent ? AGENT_MODEL : null, embedding_model: GBRAIN_EMBED_MODEL, estimate_usd: estimate, budget: summary, completed: results,
   }), null, 2));

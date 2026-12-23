@@ -378,19 +378,19 @@ describe('preregistration', () => {
     return { ledgerPath, runId: run.runId };
   }
 
-  test('a counted run refuses without an attested preregistration, before any client exists', async () => {
+  test('a preregistration that does not attest stops the run; without one the run is private and gets as far as the keys', async () => {
     const { ledgerPath, runId } = openRun('predictive-prereg-refusal-test');
     const c = capture();
     try {
       for (const unit of ['g1', 'g3', 'g4', 'g6']) {
         const argv = [unit, '--paid', '--budget-run-id', runId, '--budget-ledger', ledgerPath, '--out', join(dir, `prereg-${unit}`)];
         expect(await main(argv)).toBe(2);
+        expect(c.errors.at(-1)).toMatch(/not set; nothing was sent/);
         expect(await main([...argv, '--preregistration', 'docs/benchmarks/no-such-preregistration.md'])).toBe(2);
       }
     } finally { c.restore(); }
-    expect(c.errors.filter(e => /a counted run needs --preregistration <path>.*nothing was sent/.test(e))).toHaveLength(4);
+    expect(c.errors.filter(e => /^private run/.test(e))).toHaveLength(4);
     expect(c.errors.filter(e => /preregistration attestation failed: .*does not exist.*nothing was sent/.test(e))).toHaveLength(4);
-    expect(c.errors.some(e => /not set/.test(e))).toBe(false);
     expect(c.calls).toEqual([]);
     expect(ledgerStatus({ ledgerPath, runId }).run!.remaining_usd).toBe(5000);
   });

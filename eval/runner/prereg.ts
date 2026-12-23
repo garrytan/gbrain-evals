@@ -17,6 +17,8 @@
  * runtime attestation against `origin` is what does. CI needs full history
  * (`fetch-depth: 0`).
  *
+ * A run started with no preregistration is private (`attestIfGiven`): it runs, and nothing it measures is published.
+ *
  * `attestPreregistration` also refuses a run whose registry entry, registered on or after the gpt-4o suspension,
  * names a suspended model (`checkModels` in `prereg-practices.ts`), and a run whose preregistration was first committed
  * on or after that date with no registry entry at all.
@@ -610,6 +612,13 @@ export function attestPreregistration(
     attested_at: now.toISOString(),
     ...(judge_model_check ? { judge_model_check } : {}),
   };
+}
+
+/** The attestation of a run started with a preregistration. Without one the run is private: it starts, and its receipt says its numbers can't be published. */
+export function attestIfGiven(path: string | null | undefined, cwd = process.cwd()): Attestation | null {
+  if (path) return attestPreregistration(path, cwd);
+  console.error("private run: its numbers can't be published");
+  return null;
 }
 
 /** Attest a pushed preregistration together with fail-closed preregistered judge-model-ID checking. */

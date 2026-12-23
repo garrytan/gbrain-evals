@@ -28,7 +28,7 @@
  *   bun eval/runner/facts-absorb-gate.ts --gbrain <checkout>@<ref> \
  *     --arms sonnet46=default,luna=openai:gpt-6-luna,haiku55=anthropic:claude-haiku-5-5,disabled=disabled,drop=drop:openai:gpt-6-luna \
  *     [--seeds 60,61] [--prereg <path>] [--sample-reads 30] --budget-usd <n> [--budget-ledger <path>] --out <dir>
- * Paid arms refuse to start without --prereg (its sha256 goes in the receipt).
+ * With --prereg its sha256 goes in the receipt; without it the receipt says `smoke: true`, and the numbers are private.
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -307,7 +307,6 @@ async function main() {
   const spec = flag('--gbrain');
   if (!spec) throw new Error('usage: --gbrain <checkout>@<ref> --arms <label=spec,...> --out <dir> --budget-usd <n>');
   const prereg = flag('--prereg');
-  if (!prereg && !argv.includes('--smoke')) throw new Error('paid arms need --prereg <path> (the preregistration, hashed into the receipt), or --smoke for an uncounted setup check');
   const seeds = (flag('--seeds') ?? '60,61').split(',').map(Number);
   const world = combineWorlds(seeds);
   const limit = flag('--pages') ? Number(flag('--pages')) : undefined;

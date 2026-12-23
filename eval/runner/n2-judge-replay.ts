@@ -38,7 +38,7 @@ import { budgetOptionsFrom, receiptCost, startPaidRun } from './budget-ledger.ts
 import { gbrainSpecFrom, importGbrain, overlaySummary, resolveGbrainUnderTest } from './gbrain-under-test.ts';
 import { withHermeticEnv } from './hermetic-env.ts';
 import { JUDGE_MODEL, oracleVerdict } from './n2-contradiction-surfacing.ts';
-import { attestPreregistration } from './prereg.ts';
+import { attestIfGiven } from './prereg.ts';
 import { clopperPearson } from './stats/exact.ts';
 import { clusteredPairedDelta, exactMcNemar, holmAdjusted, seededRandom, type PairedItem } from './stats/paired.ts';
 import { n2PlainPrompt, N2_PLAIN_QUESTION, parseYesNo, plainCall } from './plain-baseline.ts';
@@ -182,11 +182,10 @@ export async function judgePlain(model: string, p: Pick<SelectedPair, 'a' | 'b'>
 async function judge(argv: readonly string[]) {
   const model = arg(argv, '--model');
   const selected = readJson(arg(argv, '--selection')!) as { pairs: SelectedPair[] };
-  const prereg = arg(argv, '--preregistration');
-  if (!model || !prereg) throw new Error('judge needs --model <provider:model> --selection <file> --preregistration <file> --output <file>');
+  if (!model) throw new Error('judge needs --model <provider:model> --selection <file> --output <file>');
   const promptKind = arg(argv, '--prompt') ?? 'gbrain';
   if (promptKind !== 'gbrain' && promptKind !== 'plain') throw new Error(`--prompt must be gbrain or plain, got ${promptKind}`);
-  const attestation = attestPreregistration(prereg);
+  const attestation = attestIfGiven(arg(argv, '--preregistration'));
   const concurrency = Number(arg(argv, '--concurrency') ?? 6);
   const { run, guard } = startPaidRun(`n2-judge-replay-${promptKind === 'plain' ? 'plain-' : ''}${model.replace(/[^a-z0-9.-]+/gi, '-')}`, { ...budgetOptionsFrom(argv), estimateUsd: Number(arg(argv, '--estimate-usd') ?? 5) });
   let promptVersion = 'plain';
@@ -229,7 +228,7 @@ async function judge(argv: readonly string[]) {
   results.sort((x, y) => x.id.localeCompare(y.id));
   return { kind: 'n2-judge-replay', model, prompt_version: promptVersion,
     ...(promptKind === 'plain' ? { prompt: N2_PLAIN_QUESTION, max_tokens: PLAIN_MAX_TOKENS, sampling: 'provider default', gbrain: 'no gbrain judge or gateway; the budget ledger reads gbrain\'s model price table' } : { gbrain: 'node_modules/gbrain (the round pin)' }),
-    preregistration_attestation: attestation, concurrency,
+    publishable: attestation !== null, preregistration_attestation: attestation, concurrency,
     wall_ms: Date.now() - started, judged: results.length, errors: results.filter(r => r.error).length, cost, results };
 }
 

@@ -11,9 +11,9 @@
  *                                                                           one task per surface and model at k=1; prints
  *                                                                           measured cost per episode and the counted
  *                                                                           plan's cost projected from it
- *   bun eval/runner/predictive/run.ts <unit> --paid --budget-run-id ID --preregistration <path>
- *                                                                           the counted run; refuses without an attested
- *                                                                           preregistration (prereg.ts)
+ *   bun eval/runner/predictive/run.ts <unit> --paid --budget-run-id ID [--preregistration <path>]
+ *                                                                           the full plan; counted with an attested
+ *                                                                           preregistration (prereg.ts), private without
  *   bun eval/runner/predictive/run.ts grammar                               dispatch every schema shape through MCP and
  *                                                                           gbrain call; keyless
  *
@@ -23,8 +23,8 @@
  * --out (a file for --fake and grammar; a directory for paid runs, default eval/reports/predictive/<unit>-<smoke|paid>),
  * --concurrency N (paid episodes in flight, default 2), --retry-errored (resend errored and in-flight episodes on resume).
  *
- * A paid run refuses before any provider client exists unless a counted run's --preregistration attests (a smoke may
- * pass one; its attestation is recorded either way in summary.json), requirePaidArm accepts --paid --budget-run-id for an open
+ * A paid run refuses before any provider client exists unless any --preregistration it passes attests (the attestation,
+ * or null, is recorded in summary.json; only a run with one is counted), requirePaidArm accepts --paid --budget-run-id for an open
  * ledger run with money left, every model's key is set, and the model-freshness check passes. It then joins that run as
  * the process's one ledger writer (paid.ts has the money rules) and logs every episode to <out>/episodes.jsonl, so the
  * same command resumes it.
@@ -36,7 +36,7 @@ import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { priceUsage, provider } from '../cat40/loop.ts';
 import { gbrainSpecFrom, overlaySummary, productIdentityFor, resolveGbrainUnderTest, type GbrainUnderTest } from '../gbrain-under-test.ts';
 import { PaidArmRefusal, paidRequested, requirePaidArm } from '../paid-arm.ts';
-import { attestPreregistration, type Attestation } from '../prereg.ts';
+import { attestIfGiven, type Attestation } from '../prereg.ts';
 import { execGbrain, GbrainMcpArm, SyntheticBrain, type ArmCall } from './cli-arm.ts';
 import { runEntityEpisode, runFreshnessEpisode, runWriteEpisode, scriptedEntityPolicy, scriptedFreshnessPolicy, scriptedWritePolicy } from './episodes.ts';
 import { summarizeEntity, type EntityEpisode } from './entity-agent.ts';
@@ -70,7 +70,6 @@ export const UNIT_SIZES: Record<Unit, { tasks: number; surfaces: number }> = {
  */
 export const EPISODE_TOKENS: Record<Unit, { input: number; output: number }> = { g1: { input: 70_000, output: 4_000 }, g3: { input: 30_000, output: 2_500 }, g4: { input: 40_000, output: 2_500 }, g6: { input: 60_000, output: 3_000 } };
 export const FAKE_MODEL = 'scripted-fake';
-export const PREREGISTRATION = 'docs/benchmarks/2026-11-09-predictive-measures-preregistration.md';
 
 const REPO_ROOT = resolve(import.meta.dir, '../../..');
 
@@ -299,20 +298,17 @@ export async function main(argv: readonly string[]): Promise<number> {
   console.log(JSON.stringify({ mode: argv.includes('--dry-run') ? 'dry-run' : smoke ? 'paid-smoke' : 'paid', ...plan, estimate_usd: Number(plan.estimate_usd.toFixed(2)), per_model: plan.per_model.map(m => ({ ...m, estimate_usd: Number(m.estimate_usd.toFixed(2)) })) }, null, 2));
   if (argv.includes('--dry-run')) return 0;
 
+  let attestation: Attestation | null;
+  try { attestation = attestIfGiven(flag(argv, '--preregistration')); }
+  catch (e) { console.error(`predictive ${u}: preregistration attestation failed: ${(e as Error).message}; nothing was sent`); return 2; }
+  const counted = !smoke && attestation !== null;
   const dir = resolve(out ?? join(REPO_ROOT, 'eval/reports/predictive', `${u}-${smoke ? 'smoke' : 'paid'}`));
   const retryErrored = argv.includes('--retry-errored');
   const pressured = argv.includes('--pressured');
   const perEpisode = new Map(plan.per_model.map(m => [m.model, m.estimate_usd / m.episodes]));
-  const pending = pendingJobs(paidJobs(u, { tasks, k, models, seed, pressured, budgetRunId: '' }), readEpisodeLog(join(dir, 'episodes.jsonl'), !smoke), retryErrored);
+  const pending = pendingJobs(paidJobs(u, { tasks, k, models, seed, pressured, budgetRunId: '' }), readEpisodeLog(join(dir, 'episodes.jsonl'), counted), retryErrored);
   const estimateUsd = pending.todo.reduce((s, j) => s + perEpisode.get(j.model)!, 0);
   if (pending.todo.length < plan.episodes) console.log(JSON.stringify({ resume: { pending: pending.todo.length, skipped: pending.skipped, estimate_usd: Number(estimateUsd.toFixed(2)) } }));
-  const prereg = flag(argv, '--preregistration');
-  if (!smoke && !prereg) { console.error(`predictive ${u}: a counted run needs --preregistration <path> (${PREREGISTRATION}); nothing was sent`); return 2; }
-  let attestation: Attestation | null = null;
-  if (prereg) {
-    try { attestation = attestPreregistration(prereg); }
-    catch (e) { console.error(`predictive ${u}: preregistration attestation failed: ${(e as Error).message}; nothing was sent`); return 2; }
-  }
   let budgetRunId: string;
   try { budgetRunId = requirePaidArm(argv, { arm: `predictive ${u}${smoke ? ' smoke' : ''}`, estimateUsd }).budgetRunId; }
   catch (e) {
@@ -335,7 +331,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   try {
     result = await runPaid(paidJobs(u, { tasks, k, models, seed, pressured, gut, budgetRunId }), {
       log: join(dir, 'episodes.jsonl'), concurrency: intFlag(argv, '--concurrency', DEFAULT_CONCURRENCY), retryErrored,
-      counted: !smoke, gbrain: { version: gut.version, commit: identity.loaded_git_head ?? identity.declared_sha }, guard, resumeCommand,
+      counted, gbrain: { version: gut.version, commit: identity.loaded_git_head ?? identity.declared_sha }, guard, resumeCommand,
     });
   } catch (e) {
     if (!(e instanceof ResumeRefusal)) throw e;
@@ -347,7 +343,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   }
   const records = result.done.map(r => r.record!);
   const summary = {
-    mode: smoke ? 'paid-smoke' : 'paid', counted: !smoke, unit: u, plan, preregistration_attestation: attestation, gbrain_version: gut.version, overlay: overlaySummary(gut),
+    mode: smoke ? 'paid-smoke' : 'paid', counted, unit: u, plan, preregistration_attestation: attestation, gbrain_version: gut.version, overlay: overlaySummary(gut),
     status: result.status, ran: result.ran, skipped: result.skipped, pause_reason: result.pause_reason,
     done: result.done.length, errored: result.errored.map(r => ({ key: r.key, error: r.error ?? r.record?.stop })),
     errored_by_model: Object.fromEntries(models.map(m => [m, result.errored.filter(r => r.model === m).length])),

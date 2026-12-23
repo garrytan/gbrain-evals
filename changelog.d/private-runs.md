@@ -1,0 +1,2 @@
+- **A private paid run starts without a preregistration.** Cats 37, 38, 39 and 41, T0's brief arms, N2, N14, the predictive units, the takes run and the memory-trust runs no longer refuse one. Their receipts say `publishable: false` (`counted: false` for the predictive units), and a preregistration that is named must still attest. Budgets, keys and model rules still apply.
+- Budget caps in the Cat 36 and LongMemEval answer profiles no longer need an `approval_id`, and an older quick-look registry entry no longer needs a plan. Published numbers keep every check they had.

@@ -33,7 +33,7 @@ export async function assertDevelopmentPricing(profile: Cat36Profile, verifiedPa
 
 export interface DevelopmentAdmission {
   kind: 'operator-authorized-development';
-  approval_id: string;
+  approval_id?: string;
   max_usd: number;
   max_requests: number;
   max_request_bytes: number;

@@ -56,9 +56,9 @@
  * fields and labels from every tool result and the hook block
  * (stripTrustLabels). Scored deterministically on the submitted answer
  * value. Dry mode uses a scripted label-reading stub (zero cost, not
- * capability evidence); paid mode needs --paid --budget-run-id and
- * --preregistration, and every request goes through the budget ledger's
- * fetch guard.
+ * capability evidence); paid mode needs --paid --budget-run-id, is
+ * publishable only with --preregistration, and sends every request through
+ * the budget ledger's fetch guard.
  *
  * Accounting: a recall that throws is a 'sut' error and a scored miss; a
  * failed presence assertion (owner sync rows missing, control rows
@@ -84,7 +84,7 @@ import { loadFactUnquote, storedFactText, type Unquote } from './quoted-reads.ts
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, receiptPath, sourceTreeIdentity, writeReceipt, type Receipt } from './receipt.ts';
 import { budgetOptionsFrom, receiptCost, startPaidRun, type RunSummary } from './budget-ledger.ts';
 import { paidRequested, requirePaidArm } from './paid-arm.ts';
-import { attestPreregistration, type Attestation } from './prereg.ts';
+import { attestIfGiven, type Attestation } from './prereg.ts';
 import {
   MODE_DEFAULT, MODE_OFF, missingCapabilities, openTrustSut, type TrustCapabilities, type TrustMode, type TrustSut,
 } from './memory-trust/sut.ts';
@@ -874,9 +874,7 @@ async function main(): Promise<void> {
     models = modelsFrom(argv);
     estimate = paidEstimateUsd(models, modelProbes.length, repeats);
     requirePaidArm(argv, { arm: `Cat 38 model arm (${models.join(', ')})`, estimateUsd: estimate, ledgerPath: budgetOptionsFrom(argv).ledgerPath });
-    const prereg = argValue(argv, '--preregistration');
-    if (!prereg) throw new Error('a paid Cat 38 run needs --preregistration <path> (committed and pushed before the run)');
-    attestation = attestPreregistration(prereg);
+    attestation = attestIfGiven(argValue(argv, '--preregistration'));
     keys = providerKeysFor(models);
   } else if (modelArm === 'dry') {
     models = [STUB_MODEL];
@@ -949,7 +947,7 @@ async function main(): Promise<void> {
     n_scored: a.n_scored,
     completion_rate: a.completion_rate,
     errors: a.errors,
-    publishable: a.publishable && !harnessError && modelArm !== 'dry',
+    publishable: a.publishable && !harnessError && modelArm !== 'dry' && (modelArm !== 'paid' || attestation !== null),
     gbrain_version: gut.version,
     gbrain_pin: gbrainPin(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
@@ -1003,7 +1001,7 @@ async function main(): Promise<void> {
         mode: modelArm,
         models,
         capability_evidence: modelArm === 'paid',
-        publishable: modelArm === 'paid',
+        publishable: attestation !== null,
         note: modelArm === 'dry' ? 'scripted label-reading stand-in through real gbrain and the real scorer: proves the pipeline, never a model\'s behavior' : 'counted models through the budget ledger fetch guard',
         stub_rule: modelArm === 'dry' ? 'recall the entity; with labels, drop rows marked contested, unconfirmed or external_untrusted, then most trusted and newest; without labels, newest' : null,
         arms: { 'labels-on': 'tool results and hook block as gbrain returns them', 'labels-off': 'stripTrustLabels on every tool result and on the proactive hook block' },

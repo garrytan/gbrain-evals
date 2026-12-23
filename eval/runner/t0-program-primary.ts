@@ -44,7 +44,7 @@
  * Usage:
  *   bun eval/runner/t0-program-primary.ts --gbrain <checkout>@<ref> --output <dir> [--seeds a,b] [--tasks id,..]
  *     [--readers <newest Opus>,<newest Gemini>,particle-1] [--arms baseline,...] [--repeat N] [--concurrency N]
- *     [--paid --budget-run-id <id>] [--preregistration <path>]   (paid brief arms require --preregistration)
+ *     [--paid --budget-run-id <id>] [--preregistration <path>]
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -62,7 +62,7 @@ import { requirePaidArm, paidRequested } from './paid-arm.ts';
 import { budgetOptionsFrom, startPaidRun, receiptCost, type BudgetRun } from './budget-ledger.ts';
 import { DECIDE_OFF, enterHermeticEnv, type HermeticEnv } from './hermetic-env.ts';
 import { readCells, summarize } from './t0/analyze.ts';
-import { attestPreregistration, type Attestation } from './prereg.ts';
+import { attestIfGiven, type Attestation } from './prereg.ts';
 import { NEWEST } from './frontier-models.ts';
 
 export const T0_VERSION = 't0-program-primary-v1';
@@ -355,7 +355,7 @@ export function writeReceipt(out: string, attestation: Attestation | null = null
   const brief = cells.some(c => isBriefArm(c.arm)) ? (v2 ? summarizeBriefV2(cells as unknown as BriefCell[]) : summarizeBrief(cells as unknown as BriefCell[])) : null;
   const detected = (arm: string) => { const m = summary.mutants.filter(x => x.arm === arm); return m.length ? m.every(x => x.detected) : null; };
   writeFileSync(join(out, 'receipt.json'), JSON.stringify({
-    schema: 't0-receipt/v1', runner: T0_VERSION, verdict: 'report-only', gbrain_evals_head: head, finished_at: new Date().toISOString(), ...(attestation ? { preregistration_attestation: attestation } : {}),
+    schema: 't0-receipt/v1', runner: T0_VERSION, verdict: 'report-only', gbrain_evals_head: head, finished_at: new Date().toISOString(), publishable: attestation !== null, ...(attestation ? { preregistration_attestation: attestation } : {}),
     data: {
       metrics: { forced_drop_detected: detected('mutant-forced-drop'), stale_correction_detected: detected('mutant-stale-correction'), scored_fraction: summary.cells / Math.max(1, summary.cells + errors), harness_errors: errors, ...(brief ? { brief_guard_misses: brief.pooled.arms['brief-on'].guard.miss, brief_development_signal: brief.development_signal } : {}) },
       summary,
@@ -395,9 +395,7 @@ export async function main(argv: string[]) {
   const repeat = Number(flag(argv, '--repeat') ?? 1);
   const concurrency = Number(flag(argv, '--concurrency') ?? 3);
   const onlyTasks = flag(argv, '--tasks')?.split(',');
-  const preregPath = flag(argv, '--preregistration');
-  if (!scripted && arms.some(isBriefArm) && !preregPath) throw new Error('paid brief arms need --preregistration <committed, pushed preregistration>');
-  const attestation = !scripted && preregPath ? attestPreregistration(preregPath) : null;
+  const attestation = scripted ? null : attestIfGiven(flag(argv, '--preregistration'));
 
   const world = generateWorld(seeds);
   const problems = world.personas.flatMap(solvabilityProblems);
