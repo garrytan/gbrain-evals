@@ -7,7 +7,7 @@ function row(label: string, setting: Setting, repeat: number, exact: number, hop
   const turns = [1, 2, 3].map(i => ({ turn_index: i, turn_id: ['active_inventory', 'audit_and_supersession', 'recent_arrivals'][i - 1], stop: 'submitted', answer: { exact_match: i <= exact, submitted: true }, trace: { tool_hops: hops }, usage, usd: usd / 3, steps: [] }));
   return { label, setting, model: 'm', repeat, served_models: ['m'], summary: { session_id: `${label}-${setting}-${repeat}`, arm: 'arm1_proactive_tail', repeat, model: 'm', turns, exact_complete_turns: exact, usd, usage, non_cached_input: 10, warm_steps: 0, prefix_sha256_mutated_steps: 0, first_step_cache_read: 0, session_all3_pass: exact === 3 } as unknown as SessionScoreSummary };
 }
-const manifest = (label: string, settings: Setting[], o: Partial<RunManifest> = {}): RunManifest => ({ label, settings, models: ['m'], repeats: 2, pilot: false, scripted: false, seed: 1, corpus_sha256: 'c', product: {}, harness_commit: 'h', preregistration: 'p', max_turns: 12, max_output_tokens: { m: 1 }, ...o });
+const manifest = (label: string, settings: Setting[], o: Partial<RunManifest> = {}): RunManifest => ({ label, settings, models: ['m'], repeats: 2, pilot: false, scripted: false, seed: 1, corpus_sha256: 'c', product: {}, harness: { git_head: 'h', sha256: 's' }, preregistration: 'p', max_turns: 12, max_output_tokens: { m: 1 }, ...o });
 
 describe('proactive loading across releases', () => {
   const next = { manifest: manifest('new', ['on', 'off']), rows: [row('new', 'on', 1, 3, 2, 3), row('new', 'on', 2, 3, 2, 3), row('new', 'off', 1, 0, 6, 9), row('new', 'off', 2, 3, 6, 9)] };
@@ -20,10 +20,15 @@ describe('proactive loading across releases', () => {
     expect(c['new on / new off']).toMatchObject({ exact_turns: { pairs: 2, diff: 0.5, lo: 0, hi: 1 }, tool_calls_per_turn: { diff: -4 }, usd_per_session: { diff: -6 } });
     expect(c['new on / previous on']).toMatchObject({ exact_turns: { diff: 0 }, tool_calls_per_turn: { diff: -2, lo: -2, hi: -2 } });
   });
+  test('reports how often three tries in a row are right, once there are three', () => {
+    const three = { manifest: manifest('new', ['on'], { repeats: 4 }), rows: [1, 2, 3, 4].map(i => row('new', 'on', i, i === 4 ? 0 : 3, 2, 3)) };
+    expect(report([three]).arms[0]!.pass_3!.pass_hat_k.unbiased).toBeCloseTo(0.25);
+    expect(report([next, previous]).arms[0]!.pass_3).toBeNull();
+  });
   test('names a missing or doubled session, and refuses runs that differ in more than the build', () => {
     expect(report([{ ...next, rows: next.rows.slice(1) }, previous])).toMatchObject({ complete: false, missing: ['new on m 1'] });
     expect(report([{ ...next, rows: [...next.rows, next.rows[0]!] }, previous]).complete).toBe(false);
-    expect(() => report([next, { ...previous, manifest: manifest('previous', ['on'], { harness_commit: 'other' }) }])).toThrow('differ in harness_commit');
+    expect(() => report([next, { ...previous, manifest: manifest('previous', ['on'], { harness: { git_head: 'h', sha256: 'edited' } }) }])).toThrow('differ in harness');
     expect(() => report([next, { ...previous, manifest: manifest('new', ['on']) }])).toThrow('same label and arm');
   });
   test('accepts a vendor prefix or a date on the served name, and nothing else', () => {
@@ -32,6 +37,7 @@ describe('proactive loading across releases', () => {
     expect(servedAsAsked('anthropic:claude-opus-5-6', ['claude-opus-5-5'])).toBe(false);
     expect(servedAsAsked('anthropic:claude-opus-5-6', ['claude-opus-5-6', 'claude-opus-5-5'])).toBe(false);
     expect(servedAsAsked('gemini:gemini-4-neon', [])).toBe(false);
+    expect(servedAsAsked('gemini:gemini-4-neon', ['gemini-4-neon', null])).toBe(false);
   });
   test('the interval is deterministic', () => { expect(pairedDiff([[1, 0], [0, 0], [1, 1]])).toEqual(pairedDiff([[1, 0], [0, 0], [1, 1]])); });
 });

@@ -20,7 +20,7 @@ Regression check on a fixed public test set that earlier published runs used. It
 ## Build and data
 
 - **New gbrain ("new"):** the newest gbrain release when the counted run starts. Its tag and commit are added below as a dated amendment before the first counted call, and the build is frozen from then on.
-- **Previous gbrain ("previous"):** `v0.60.879.0`. If the amendment names a different release, it says why.
+- **Previous gbrain ("previous"):** the release marked stable when the counted runs start. That's `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`) today. If the new release is already the stable one by then, it's the stable release just before it. `v0.60.882.0` has two known regressions, so it's skipped, and the stable release before it is used instead. The amendment names the exact commit.
 - **Test set:** the 142-page synthetic Harbor Operations brain, seed `20261208`, digest `7d2b9823e49b8fcfb40a29dde3908d77ff405072e13fceb4268fe48d8c04b444`. A session is three questions in one conversation, and each needs a complete list.
 - **gbrain-evals commit:** recorded in every run's manifest, and the same for every arm.
 
@@ -73,7 +73,7 @@ None. The run is in the under-500 tier, and 10 sessions per model and arm is fix
 
 ## Budget
 
-Every paid request is reserved against a private ledger before it's sent, with a cap set in the ledger. Reaching the cap pauses the run until the cap is extended; the run then resumes from its saved sessions and never ends incomplete. `particle-1` runs only inside a granted window.
+The nine benchmarks of this series share one fixed spending total. It includes trials, retries, failed runs and judge checks. Every paid request is reserved against a private ledger before it's sent, and the ledger enforces the total. A run that reaches it stops and is reported as incomplete. Only the owner can raise the total. `particle-1` runs only inside a granted window.
 
 ## Disclosures
 

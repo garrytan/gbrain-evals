@@ -22,12 +22,13 @@ import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { withHermeticEnv } from '../hermetic-env.ts';
 import {
-  buildHarborBrain, buildVerifiedCorpus, INVENTORY_PROACTIVE_MAX_TURNS, maxOutputFor, paidRunBudgetOptions, runInventorySession, runKeylessBaseline, scrubAttemptError, scriptedOracle, strictFlagValue, summarizeProviderMetadata,
+  buildHarborBrain, buildVerifiedCorpus, INVENTORY_PROACTIVE_MAX_TURNS, maxOutputFor, paidRunBudgetOptions, runInventorySession, runKeylessBaseline, scrubAttemptError, scriptedOracle, strictFlagValue,
 } from '../inventory-proactive.ts';
 import { ledgerCaps, requirePaidArm, requireRs1Window } from '../paid-arm.ts';
 import { attestPreregistration } from '../prereg.ts';
 import { sourceTreeIdentity } from '../receipt.ts';
 import { seededRandom } from '../stats/paired.ts';
+import { summarizePassK, type PassKSummary } from '../stats/pass-k.ts';
 import { DEFAULT_CORPUS_SEED } from './corpus.ts';
 import { isCompleteSession, isMissingBillingUsage, summarizeArm, type ArmAggregateSummary, type ArmId, type SessionScoreSummary } from './scorer.ts';
 
@@ -36,13 +37,13 @@ export const ARM_OF = { on: 'arm1_proactive_tail', off: 'arm0_cold_start' } as c
 export type Setting = keyof typeof ARM_OF;
 
 export interface SessionRow { label: string; setting: Setting; model: string; repeat: number; served_models: string[]; summary: SessionScoreSummary }
-export interface RunManifest { label: string; settings: Setting[]; models: string[]; repeats: number; pilot: boolean; scripted: boolean; seed: number; corpus_sha256: string; product: unknown; harness_commit: string | null; preregistration: string | null; max_turns: number; max_output_tokens: Record<string, number> }
+export interface RunManifest { label: string; settings: Setting[]; models: string[]; repeats: number; pilot: boolean; scripted: boolean; seed: number; corpus_sha256: string; product: unknown; harness: { git_head: string | null; sha256: string | null }; preregistration: string | null; max_turns: number; max_output_tokens: Record<string, number> }
 
 const bare = (model: string) => model.replace(/^[^:/]*[:/]/, '').toLowerCase();
-/** The served name is the asked one, optionally with a vendor prefix or a date suffix. */
-export function servedAsAsked(asked: string, served: readonly string[]): boolean {
+/** Every response names the asked model, optionally with a vendor prefix or a date suffix; null is a response without a name. */
+export function servedAsAsked(asked: string, served: ReadonlyArray<string | null>): boolean {
   const a = bare(asked);
-  return served.length > 0 && served.every(s => bare(s) === a || /^-(\d{8}|\d{4}-\d{2}-\d{2})$/.test(bare(s).startsWith(a) ? bare(s).slice(a.length) : ''));
+  return served.length > 0 && served.every(s => s !== null && (bare(s) === a || /^-(\d{8}|\d{4}-\d{2}-\d{2})$/.test(bare(s).startsWith(a) ? bare(s).slice(a.length) : '')));
 }
 const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
 const keyOf = (r: Pick<SessionRow, 'setting' | 'model' | 'repeat'>) => `${r.setting}|${r.model}|${r.repeat}`;
@@ -61,8 +62,9 @@ async function run(argv: readonly string[]): Promise<number> {
   const corpus = buildVerifiedCorpus(DEFAULT_CORPUS_SEED);
   const gut = resolveGbrainUnderTest(flag('--gbrain'));
   const preregistration = scripted ? null : attestPreregistration(flag('--prereg'), process.cwd(), new Date(), { entryId: flag('--entry'), observedJudges: [], stageUsesNoJudge: true, judgeCheckReason: 'exact-match scorer, no model judge' });
+  const tree = sourceTreeIdentity();
   const manifest: RunManifest = {
-    label, settings, models, repeats, pilot, scripted, seed: DEFAULT_CORPUS_SEED, corpus_sha256: corpus.corpus_sha256, product: productIdentityFor(gut), harness_commit: sourceTreeIdentity().git_head ?? null,
+    label, settings, models, repeats, pilot, scripted, seed: DEFAULT_CORPUS_SEED, corpus_sha256: corpus.corpus_sha256, product: productIdentityFor(gut), harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null },
     preregistration: preregistration ? flag('--prereg') : null, max_turns: INVENTORY_PROACTIVE_MAX_TURNS, max_output_tokens: Object.fromEntries(models.map(m => [m, maxOutputFor(m)])),
   };
   mkdirSync(out, { recursive: true });
@@ -74,7 +76,7 @@ async function run(argv: readonly string[]): Promise<number> {
   if (!scripted) {
     requirePaidArm(argv, { arm: `proactive loading, ${label}`, estimateUsd: null });
     const budget = budgetOptionsFrom(argv);
-    const window = models.some(m => m.startsWith('particle:')) ? requireRs1Window(argv, { what: `proactive loading, ${label}`, keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId) }) : null;
+    const window = models.some(m => m.startsWith('particle:')) ? requireRs1Window(argv, { what: `proactive loading, ${label}`, keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) }) : null;
     paid = startPaidRun('inventory-proactive-versions', paidRunBudgetOptions(budget, window?.cap_usd));
   }
   const sessionsFile = join(out, 'sessions.jsonl');
@@ -93,12 +95,12 @@ async function run(argv: readonly string[]): Promise<number> {
               handle, corpus, armId: ARM_OF[job.setting], model: job.model, repeat: job.repeat, sessionId: name.replace(/[^A-Za-z0-9.-]+/g, '-'), rawOutputPath: join(out, 'raw-sessions.jsonl'),
               abortOnInfraStop: true, abortOnMissingUsage: !scripted, throwOnArm1PrefixMutation: false, ...(scripted ? { scriptedByTurn: scriptedOracle } : {}),
             });
-            const served_models = summarizeProviderMetadata(r.provider_attempts).response_models;
+            const served = r.provider_attempts.filter(a => a.status === 'ok').map(a => a.response_model);
             const problem = !isCompleteSession(r.summary) ? `stopped at ${r.summary.turns.at(-1)?.stop}: ${r.summary.turns.at(-1)?.error ?? ''}`
               : !scripted && r.summary.turns.some(isMissingBillingUsage) ? 'a response came without usage'
-                : !scripted && !servedAsAsked(job.model, served_models) ? `asked for ${job.model}, served ${served_models.join(', ') || 'no name'}` : null;
+                : !scripted && !servedAsAsked(job.model, served) ? `asked for ${job.model}, served ${[...new Set(served.map(s => s ?? 'no name'))].join(', ') || 'nothing'}` : null;
             if (problem) throw new Error(problem);
-            appendFileSync(sessionsFile, JSON.stringify({ label, ...job, served_models, summary: r.summary } satisfies SessionRow) + '\n');
+            appendFileSync(sessionsFile, JSON.stringify({ label, ...job, served_models: [...new Set(served)].filter(s => s !== null), summary: r.summary } satisfies SessionRow) + '\n');
             console.error(`${name}: ${r.summary.exact_complete_turns} of 3 exact`);
           } catch (e) {
             stopped = `${name}: ${scrubAttemptError(e instanceof Error ? e.message : String(e))}`;
@@ -123,12 +125,18 @@ export function pairedDiff(pairs: ReadonlyArray<readonly [number, number]>): { p
   return { pairs: d.length, diff: mean(d), lo: draws[249]!, hi: draws[9749]! };
 }
 
-export interface VersionsReport { complete: boolean; missing: string[]; arms: Array<{ label: string; setting: Setting; model: string; summary: ArmAggregateSummary }>; comparisons: Array<{ model: string; a: string; b: string; exact_turns: ReturnType<typeof pairedDiff>; tool_calls_per_turn: ReturnType<typeof pairedDiff>; usd_per_session: ReturnType<typeof pairedDiff> }> }
+export interface VersionsReport { complete: boolean; missing: string[]; arms: Array<{ label: string; setting: Setting; model: string; summary: ArmAggregateSummary; pass_3: PassKSummary | null }>; comparisons: Array<{ model: string; a: string; b: string; exact_turns: ReturnType<typeof pairedDiff>; tool_calls_per_turn: ReturnType<typeof pairedDiff>; usd_per_session: ReturnType<typeof pairedDiff> }> }
+
+/** An arm's summary, and how often all of 3 tries at a question are right, with its interval over the questions. */
+function consistency(setting: Setting, sessions: readonly SessionScoreSummary[]): { summary: ArmAggregateSummary; pass_3: PassKSummary | null } {
+  const tasks = [0, 1, 2].map(i => ({ task_id: `question-${i + 1}`, outcomes: sessions.map(s => s.turns[i]!.answer.exact_match) }));
+  return { summary: summarizeArm(ARM_OF[setting], sessions), pass_3: sessions.length >= 3 ? summarizePassK(tasks, { k: 3 }) : null };
+}
 
 /** Joins runs of different builds: per arm and model, and paired by model and repeat between every two arms, over all models and for each. */
 export function report(runs: ReadonlyArray<{ manifest: RunManifest; rows: readonly SessionRow[] }>): VersionsReport {
   const first = runs[0]!.manifest;
-  for (const { manifest: m } of runs) for (const k of ['models', 'repeats', 'pilot', 'scripted', 'corpus_sha256', 'harness_commit', 'max_turns', 'max_output_tokens'] as const)
+  for (const { manifest: m } of runs) for (const k of ['models', 'repeats', 'pilot', 'scripted', 'corpus_sha256', 'harness', 'max_turns', 'max_output_tokens'] as const)
     if (JSON.stringify(m[k]) !== JSON.stringify(first[k])) throw new Error(`${m.label} and ${first.label} differ in ${k}, so their sessions can't be compared`);
   const arms = runs.flatMap(r => r.manifest.settings.map(setting => ({ label: r.manifest.label, setting, rows: r.rows.filter(x => x.setting === setting) })));
   if (new Set(arms.map(a => `${a.label}|${a.setting}`)).size !== arms.length) throw new Error('two runs have the same label and arm');
@@ -136,7 +144,7 @@ export function report(runs: ReadonlyArray<{ manifest: RunManifest; rows: readon
   const hops = (s: SessionScoreSummary) => s.turns.reduce((n, t) => n + t.trace.tool_hops, 0) / s.turns.length;
   return {
     complete: missing.length === 0, missing,
-    arms: arms.flatMap(a => first.models.map(model => ({ label: a.label, setting: a.setting, model, summary: summarizeArm(ARM_OF[a.setting], a.rows.filter(r => r.model === model).map(r => r.summary)) }))),
+    arms: arms.flatMap(a => first.models.map(model => ({ label: a.label, setting: a.setting, model, ...consistency(a.setting, a.rows.filter(r => r.model === model).map(r => r.summary)) }))),
     comparisons: arms.flatMap((a, i) => arms.slice(i + 1).flatMap(b => ['all', ...first.models].flatMap(model => {
       const of = (rows: readonly SessionRow[]) => rows.filter(r => model === 'all' || r.model === model);
       const other = new Map(of(b.rows).map(r => [`${r.model}|${r.repeat}`, r.summary]));
@@ -153,6 +161,6 @@ if (import.meta.main) {
   if (cmd === 'run') process.exit(await run(argv));
   if (cmd !== 'report' || !argv.length) throw new Error('usage: versions.ts run ... | report <run dir>...');
   const r = report(argv.map(d => ({ manifest: JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')) as RunManifest, rows: readRows<SessionRow>(join(d, 'sessions.jsonl')) })));
-  console.log(JSON.stringify({ ...r, arms: r.arms.map(({ summary: s, ...a }) => ({ ...a, sessions: s.sessions, exact_turns: s.exact_complete_turns, turns: s.turns_completed, exact_rate: s.exact_complete_rate, tool_calls_per_turn: s.mean_tool_hops_per_turn, first_call_opens_registry: s.hop1_registry_open_rate, changed_prefixes: s.prefix_sha256_mutated_steps, usd_per_correct: s.usd_per_exact_complete_turn })) }, null, 1));
+  console.log(JSON.stringify({ ...r, arms: r.arms.map(({ summary: s, pass_3, ...a }) => ({ ...a, sessions: s.sessions, exact_turns: s.exact_complete_turns, turns: s.turns_completed, exact_rate: s.exact_complete_rate, all_of_3_right: pass_3?.pass_hat_k ?? null, tool_calls_per_turn: s.mean_tool_hops_per_turn, first_call_opens_registry: s.hop1_registry_open_rate, changed_prefixes: s.prefix_sha256_mutated_steps, usd_per_correct: s.usd_per_exact_complete_turn })) }, null, 1));
   process.exit(r.complete ? 0 : 1);
 }

@@ -37,7 +37,7 @@ if (import.meta.main) {
   mkdirSync(home);
   mkdirSync(records);
   const run = (cmd: string, args: string[], ok: number[] = [0]) => {
-    const r = spawnSync(cmd, args, { env: { ...keylessEnv(), HOME: home }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
+    const r = spawnSync(cmd, args, { env: { ...keylessEnv(), HOME: home, GBRAIN_HOME: home }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 1 << 28 });
     if (!ok.includes(r.status ?? -1)) throw new Error(`dedupe-apply: ${args.slice(-6).join(' ')} failed (exit ${r.status ?? r.signal}): ${(r.stderr ?? '').slice(-800)}`);
     return r.stdout;
   };
