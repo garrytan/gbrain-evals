@@ -83,6 +83,8 @@ export function recountDir(dir: string, resamples = BOOTSTRAP_RESAMPLES): CellRe
   for (const s of readJsonl(join(dir, 'searches.jsonl'))) { const k = s.cell; const a = searchesBy.get(k) ?? []; a.push(s); searchesBy.set(k, a); }
   const plansBy = new Map<string, Any[]>();
   for (const p of readJsonl(join(dir, 'plans.jsonl'))) { const k = p.cell + '#' + p.arm; const a = plansBy.get(k) ?? []; a.push(p); plansBy.set(k, a); }
+  const seen = new Set<string>();
+  for (const c of cells) { if (seen.has(c.cell)) throw new Error(dir + ' holds ' + c.cell + ' twice; a crash left it half written, so remove one copy or run it again'); seen.add(c.cell); }
   const out: CellResult[] = [];
   for (const c of cells) {
     if (!doneSet.has(c.cell)) continue;
@@ -153,9 +155,12 @@ export function applyReruns(cells: CellResult[], reruns: CellResult[]): void {
 /** Rows of one cell as QueryRows, for the pooled bootstrap. */
 function queryRowsOf(dir: string, cell: string): QueryRow[] {
   const rows = readJsonl(join(dir, 'searches.jsonl')).filter(r => r.cell === cell);
-  const qs = [...new Set(rows.map(r => r.q as number))];
+  const qs = [...new Set(rows.map(r => r.q as number))].sort((a, b) => a - b);
   return qs.map(q => ({ c: rows.filter(r => r.q === q && r.arm === 'C').map(r => r.ms), t: rows.filter(r => r.q === q && r.arm === 'T').map(r => r.ms), recallC: null, recallT: null }));
 }
+
+/** Cells with the same key ran the same queries: the set is drawn from the corpus, its size and the query seed, not from the engine. */
+export const querySetKey = (c: Pick<CellResult, 'cell' | 'size' | 'query_set'>) => [c.size, c.query_set, c.cell.split('|').at(-1)].join('|');
 
 export interface SanityResult { label: string; cells: number; identical_sql_settings: boolean; mismatches: string[]; same_pages_min: number; same_pages_ok: boolean; pooled_p50: Interval | null; pooled_ok: boolean; single_cells_missing_1: string[] }
 
@@ -176,7 +181,7 @@ export function sanity(dirs: string[], cells: CellResult[], resamples = BOOTSTRA
     }
     const warmDirs = (c: CellResult) => dirs.find(d => readJsonl(join(d, 'cells-done.jsonl')).some(r => r.cell === c.cell))!;
     const warm = sc.filter(c => c.cache === 'warm');
-    const pooled = warm.length ? pooledRatio(warm.map(c => queryRowsOf(warmDirs(c), c.cell)), 0.5, hash32(label.length, 0x5a), resamples) : null;
+    const pooled = warm.length ? pooledRatio(warm.map(c => queryRowsOf(warmDirs(c), c.cell)), 0.5, hash32(label.length, 0x5a), resamples, warm.map(querySetKey)) : null;
     const minSame = sc.length ? Math.min(...sc.map(c => c.same_pages)) : NaN;
     out.push({
       label, cells: sc.length, identical_sql_settings: mismatches.length === 0, mismatches: mismatches.slice(0, 20), same_pages_min: minSame, same_pages_ok: sc.every(c => c.same_pages >= 0.99),
@@ -192,8 +197,9 @@ export function decide(dirs: string[], cells: CellResult[], resamples = BOOTSTRA
   const pooledCells = valid.filter(c => c.realistic && c.affected && c.cache === 'warm' && c.reached_any);
   const dirOf = (c: CellResult) => dirs.find(d => readJsonl(join(d, 'cells-done.jsonl')).some(r => r.cell === c.cell))!;
   const rows = pooledCells.map(c => queryRowsOf(dirOf(c), c.cell));
+  const sets = pooledCells.map(querySetKey);
   const none: Interval = { est: NaN, lo: NaN, hi: NaN };
-  const pooled = rows.length ? { p50: pooledRatio(rows, 0.5, 0x9817, resamples), p95: pooledRatio(rows, 0.95, 0x9818, resamples) } : { p50: none, p95: none };
+  const pooled = rows.length ? { p50: pooledRatio(rows, 0.5, 0x9817, resamples, sets), p95: pooledRatio(rows, 0.95, 0x9818, resamples, sets) } : { p50: none, p95: none };
   const verdicts: CellVerdict[] = valid.filter(c => c.affected).map(c => ({ realistic: c.realistic, affected: true, warm: c.cache === 'warm', recall: c.final_recall, latency: c.final_latency, size: c.size, reached: c.reached_any }));
   return { pooled_cells: pooledCells.length, pooled, ...outcome(verdicts, pooled), invalid_cells: cells.filter(c => c.invalid).map(c => c.cell) };
 }

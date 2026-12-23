@@ -1,6 +1,7 @@
 /**
  * Statistics and cell states for the filtered vector search experiment, exactly as its preregistration's "Metric and
- * denominator" and "Decision rule" fix them (docs/benchmarks/2026-11-26-filtered-vector-material-preregistration.md).
+ * denominator" and "Decision rule" fix them (docs/benchmarks/2026-11-26-filtered-vector-material-preregistration.md),
+ * except that the pooled bootstrap now draws shared queries together; that page's pooled intervals came from the old one.
  * Pure functions: the run writes raw rows, and recount.ts computes every published number from them with these.
  */
 import { rng } from './attributes.ts';
@@ -106,21 +107,27 @@ export function latencyState(s: Pick<CellStats, 'p50' | 'p95'>): LatencyState {
 }
 
 /**
- * Geometric mean of the p50 (or p95) ratio over a set of cells, with a joint percentile bootstrap that resamples queries
- * within each cell independently.
+ * Geometric mean of the p50 (or p95) ratio over a set of cells, with a joint percentile bootstrap over queries. `sets`
+ * names each cell's query set, and a cell's rows are in query order. Cells that ran the same queries share each draw, so
+ * a slow query moves all of them together; drawing them apart made the interval too narrow. A cell that ran only the
+ * first queries of its set keeps the draws that fall inside it. Without `sets`, every cell is its own set.
  */
-export function pooledRatio(cells: QueryRow[][], q: 0.5 | 0.95, seedKey: number, resamples = BOOTSTRAP_RESAMPLES): Interval {
+export function pooledRatio(cells: QueryRow[][], q: 0.5 | 0.95, seedKey: number, resamples = BOOTSTRAP_RESAMPLES, sets: readonly string[] = cells.map((_, i) => String(i))): Interval {
+  if (sets.length !== cells.length) throw new Error('pooledRatio needs one query set per cell');
   const logRatio = (rows: QueryRow[], idx: ArrayLike<number>) => Math.log(percentile(pool(rows, idx, 't'), q) / percentile(pool(rows, idx, 'c'), q));
   const est = Math.exp(mean(cells.map(rows => logRatio(rows, Array.from({ length: rows.length }, (_, i) => i)))));
+  const size = new Map<string, number>();
+  cells.forEach((rows, i) => size.set(sets[i]!, Math.max(size.get(sets[i]!) ?? 0, rows.length)));
   const next = rng(seedKey);
+  const draw = (n: number) => Int32Array.from({ length: n }, () => Math.floor(next() * n));
   const draws: number[] = [];
   for (let b = 0; b < resamples; b++) {
+    const drawn = new Map([...size].map(([set, n]) => [set, draw(n)]));
     let s = 0;
-    for (const rows of cells) {
-      const idx = new Int32Array(rows.length);
-      for (let i = 0; i < rows.length; i++) idx[i] = Math.floor(next() * rows.length);
-      s += logRatio(rows, idx);
-    }
+    cells.forEach((rows, i) => {
+      const own = drawn.get(sets[i]!)!.filter(x => x < rows.length);
+      s += logRatio(rows, own.length ? own : draw(rows.length));
+    });
     draws.push(Math.exp(s / cells.length));
   }
   return { est, lo: percentile(draws, 0.025), hi: percentile(draws, 0.975) };

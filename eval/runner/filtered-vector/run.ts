@@ -9,7 +9,8 @@
  * inside the attempt's own transaction and settings), one untimed warm-up per query and arm, then the timed repeats in
  * alternating arm order. Cold cells restart Postgres, drop the page cache and open fresh engines before each timed
  * search. Raw rows go to JSONL under --out, held per cell until the cell finishes; recount.ts computes every number from
- * them. A cell already in cells-done.jsonl is skipped, so a stopped run resumes.
+ * them. A cell already in cells-done.jsonl is skipped, so a stopped run resumes, but only with the settings, builds and
+ * corpus files its manifest records. A fresh PGLite run needs an empty --data-dir.
  *
  * --engine pglite runs the same grid on gbrain's PGLite engine in --data-dir: one database, with each arm's searchVector
  * (from its own gbrain tree) called on the same engine instance, and cold searches close and reopen the engine after
@@ -37,6 +38,7 @@ import {
   type Attribute, type Caller, type FilterSpec, type Mode, type PageAttributes,
 } from './attributes.ts';
 import { buildTreatment, sha256 } from './patch-arm.ts';
+import { requireEmptyFolder, requireSameRun, RunLog } from './run-files.ts';
 import { attemptKind, boostedSlug, firstSentence, queryPlan, type AttemptKind } from './harness.ts';
 
 type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -90,15 +92,9 @@ const KEEP = has('keep');
 mkdirSync(OUT, { recursive: true });
 const log = (m: string) => console.error('[fv ' + new Date().toISOString().slice(11, 19) + '] ' + m);
 const append = (file: string, row: unknown) => appendFileSync(join(OUT, file), JSON.stringify(row) + '\n');
-/** A cell's rows are held until the cell finishes, so a stopped run leaves no partial cell behind. */
-const pending = new Map<string, string[]>();
-const stage = (file: string, row: unknown) => { const rows = pending.get(file) ?? []; rows.push(JSON.stringify(row)); pending.set(file, rows); };
-function commitCell(cell: string) {
-  for (const [file, rows] of pending) appendFileSync(join(OUT, file), rows.join('\n') + '\n');
-  pending.clear();
-  append('cells-done.jsonl', { cell, at: new Date().toISOString() });
-}
-const done = new Set<string>(existsSync(join(OUT, 'cells-done.jsonl')) ? readFileSync(join(OUT, 'cells-done.jsonl'), 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l).cell as string) : []);
+const runLog = new RunLog(OUT);
+const done = runLog.done;
+const stage = runLog.stage.bind(runLog);
 
 // ---------------------------------------------------------------------------
 // Arms: two module graphs, one per gbrain tree
@@ -247,8 +243,18 @@ async function disconnectAll(): Promise<void> {
 }
 
 const created = !prior;
+let harnessCommit = '';
+try { harnessCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch {}
+const identity = {
+  label: LABEL, engine: ENGINE, image: IMAGE, corpus: CORPUS,
+  corpus_files: CORPUS === 'wiki' ? Object.fromEntries(['pages.tsv', 'chunks.txt', 'vectors.f32'].map(f => [f, execFileSync('sha256sum', [join(CORPUS_DIR, f)], { encoding: 'utf8' }).split(' ')[0]])) : null,
+  chunks: CHUNKS, dims: DIMS, seed: SEED, attr_seed: ATTR_SEED, query_seed: QUERY_SEED, latent: CORPUS === 'latent' ? params : null,
+  gbrain_commit: execFileSync('git', ['-C', CONTROL, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), harness_commit: harnessCommit, arm_files: armFiles,
+  queries: QUERIES, queries_untrusted: QUERIES_UNTRUSTED, cold_queries: COLD_QUERIES, truth: TRUTH, exact_check: TRUTH === 'brute' ? EXACT_CHECK : null, repeats: REPEATS, capture: CAPTURE,
+};
+if (prior) requireSameRun(prior, { ...identity, ...(ENGINE === 'pglite' ? { db: DATA_DIR } : {}) });
+else if (ENGINE === 'pglite') requireEmptyFolder(DATA_DIR, '--data-dir');
 if (created && admin) await admin.unsafe('CREATE DATABASE ' + dbName);
-if (created && ENGINE === 'pglite') rmSync(DATA_DIR, { recursive: true, force: true });
 let engines: Record<Arm, Any> = await connectAll();
 const control = () => engines.C;
 
@@ -366,15 +372,10 @@ if (created) {
     " current_setting('max_parallel_workers_per_gather') AS max_parallel_workers_per_gather, current_setting('jit') AS jit," +
     " pg_relation_size('idx_chunks_embedding')::float8 AS index_bytes, (SELECT count(*) FROM content_chunks)::int AS chunks, (SELECT count(*) FROM pages)::int AS pages");
   if (Number(env.chunks) !== CHUNKS || Number(env.pages) !== N) throw new Error('loaded ' + env.chunks + ' chunks and ' + env.pages + ' pages, expected ' + CHUNKS + ' and ' + N);
-  const gbrainCommit = execFileSync('git', ['-C', CONTROL, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
-  let harnessCommit = '';
-  try { harnessCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(); } catch {}
-  const corpusFiles = CORPUS === 'wiki' ? Object.fromEntries(['pages.tsv', 'chunks.txt', 'vectors.f32'].map(f => [f, execFileSync('sha256sum', [join(CORPUS_DIR, f)], { encoding: 'utf8' }).split(' ')[0]])) : null;
   writeFileSync(manifestPath, JSON.stringify({
-    db: ENGINE === 'pglite' ? DATA_DIR : dbName, label: LABEL, engine: ENGINE, image: IMAGE, corpus: CORPUS, corpus_files: corpusFiles, chunks: CHUNKS, dims: DIMS, seed: SEED, attr_seed: ATTR_SEED, query_seed: QUERY_SEED,
-    latent: CORPUS === 'latent' ? params : null, pages: N, gbrain_commit: gbrainCommit, harness_commit: harnessCommit, arm_files: armFiles, index_sql: buildSql,
+    db: ENGINE === 'pglite' ? DATA_DIR : dbName, ...identity, pages: N, index_sql: buildSql,
     load_seconds: loadSeconds, index_build_seconds: buildSeconds, maintenance_work_mem: mwm, env, machine: { cpus: cpus().length, mem_gb: Math.round(totalmem() / 2 ** 30) },
-    boost_map: boostMap, hard_excludes: hardExcludes, queries: QUERIES, queries_untrusted: QUERIES_UNTRUSTED, truth: TRUTH, exact_check: TRUTH === 'brute' ? EXACT_CHECK : null, repeats: REPEATS, capture: CAPTURE, started: new Date().toISOString(),
+    boost_map: boostMap, hard_excludes: hardExcludes, started: new Date().toISOString(),
   }, null, 2));
   log('loaded in ' + loadSeconds.toFixed(0) + ' s, index built in ' + buildSeconds.toFixed(0) + ' s');
 }
@@ -579,8 +580,8 @@ async function exactAll(queries: Query[], mode: Mode, f: FilterSpec, caller: Cal
     return truth;
   }
   for (const cell of open) {
-    for (const r of rows) append('oracle-check.jsonl', { cell, k, ...r });
-    append('truth-stops.jsonl', { cell, at: new Date().toISOString(), checked: checked.length, agree });
+    for (const r of rows) stage('oracle-check.jsonl', { cell, k, ...r });
+    runLog.stop(cell, { checked: checked.length, agree });
   }
   log('TRUTH STOP: ' + open.join(', ') + ': exactSql and the brute force disagree, so the cell does not run');
   return null;
@@ -736,7 +737,7 @@ async function runCell(id: string, mode: Mode, caller: Caller, f: FilterSpec, li
       }
     }
   }
-  commitCell(id);
+  runLog.finish(id);
   log(id + ' done');
 }
 
