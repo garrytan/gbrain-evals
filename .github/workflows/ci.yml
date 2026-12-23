@@ -36,12 +36,14 @@ on:
   push:
     branches: [main]
 
-# A new push to a pull request cancels that pull request's older run. Each push
-# to main and each re-run gets its own group, so every main commit keeps its run
-# and re-running an older run never cancels a newer push's run.
+# A new push to a pull request cancels that pull request's older run. On main,
+# one run goes at a time and only the newest push waits: GitHub cancels the run
+# that was waiting before it, and a run that has started always finishes. So a
+# main commit may have no run of its own. Each re-run gets its own group, so
+# re-running an older run never cancels a newer push's run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   checks:

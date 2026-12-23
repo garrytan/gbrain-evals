@@ -207,7 +207,7 @@ describe('test-shards jobs', () => {
     const runners = [...workflow.matchAll(/^\s+runs-on:\s*(\S+)$/gm)].map(m => m[1]);
     expect(runners.length).toBe(11);
     expect([...new Set(runners)]).toEqual(['ubuntu-latest']);
-    expect(workflow).toContain('cancel-in-progress: true');
+    expect(workflow).toContain("  group: ${{ github.workflow }}-${{ github.run_attempt == '1' && github.ref || github.run_id }}\n  cancel-in-progress: ${{ github.event_name == 'pull_request' }}\n");
     const job = workflow.slice(workflow.indexOf('\n  tests:'), workflow.indexOf('\n  tested-tree:'));
     expect(job).toContain("TEST_SHARDS: '2'");
     expect(job).toContain('timeout-minutes: 20');
