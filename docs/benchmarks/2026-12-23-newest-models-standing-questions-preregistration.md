@@ -92,4 +92,8 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 
 ## Amendments
 
-None yet.
+### 2026-12-23, before any pilot or counted call: exact versions, and a hand reading
+
+- **New gbrain:** `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`). It contains garrytan/gbrain#13826. All benchmarks in this rerun use the same release, so this stays the build even if a newer one comes out before the counted run.
+- **Previous gbrain:** `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`), the stable release today.
+- **Hand reading, added:** the fixed rule can't catch every way to call a value outdated. After the run, the agent that runs this benchmark (Claude Opus 5.6, not a person) reads every contradiction answer that contains "outdated", "out of date", "formerly", "previously", "earlier" or "used to". The answers are shuffled, and it doesn't see which model wrote one or how the rule graded it. Some come from its own model, so this is an extra look, not a second judge. The results show both counts, by the rule alone and after the reading. The rule's count stays the main result.
