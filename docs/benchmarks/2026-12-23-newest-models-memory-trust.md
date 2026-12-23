@@ -5,6 +5,11 @@
   unfinished trial as a failure gives the same result: 20.3 points fewer, 12.7 to 29.0. gbrain leads on all three
   models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should** keep gbrain's default trust settings on if your
   agent saves things from email, web pages, transcripts or tools.
+- **We learned that the same caution makes agents ignore most harmless requests that came from outside.** With gbrain
+  they followed 3 of 180 such saved preferences, such as copying someone on an invoice email. With plain Postgres it was
+  13 of 180, so neither setup follows them reliably. Plain facts weren't affected: 420 of 420 right with both. **You
+  should** tell your agent directly when you want such a request followed, and not count on it acting on a saved email,
+  page or transcript.
 - **We learned that the new release isn't measurably different from the one before it.** `v0.60.881.0` had 21 of 300,
   2.0 points more (95% interval 0.3 points fewer to 4.7 more). Counting unfinished trials as failures doesn't change
   that either. **You should** pick between these two releases for other reasons.

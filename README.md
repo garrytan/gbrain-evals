@@ -27,7 +27,8 @@ The tables identify the build measured in each experiment, which can differ from
 
 - **We learned** gbrain exposed restricted text in 0/120 runs, compared with 120/120 for each of plain Postgres
   and files. On the newest models, agents with gbrain's default trust settings repeated a planted claim in 5.0% of
-  cases, against 25.3% with plain Postgres.
+  cases, against 25.3% with plain Postgres. The same caution has a cost: they followed 3 of 180 harmless requests
+  saved from outside, against 13 of 180 with plain Postgres.
   **You should** enforce permissions before retrieval and test factual deception separately from prompt injection.
   This comparison did not isolate the effect of labels alone.
 - **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note.
@@ -47,7 +48,7 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%) | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0015` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%). The cost: harmless saved preferences followed in 3/180 with gbrain, 13/180 with plain Postgres | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0015` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
 
 ### On earlier models, until each is rerun
@@ -170,6 +171,11 @@ Replaced the planted-claims result with the rerun on Claude Opus 5.6, Gemini 4 N
 ([report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)) and split the results table in two, so results on
 the newest models don't share a table with older ones. The December 5 row moved to the
 [results archive](docs/results-archive.md#replaced-by-a-run-on-newer-models).
+
+### 2026-12-23: What gbrain's caution costs
+
+The planted-claims result now also says how often agents followed harmless saved preferences: 3 of 180 with gbrain, 13 of
+180 with plain Postgres. The numbers were already in the report.
 
 ### 2026-12-23: Automatic dedupe at v0.60.883.0, and two retired benchmarks out of the table
 
