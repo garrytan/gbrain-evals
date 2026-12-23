@@ -29,7 +29,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { SUSPENDED_SINCE } from './model-defaults.ts';
 import { checkGrandfatheredFrozen, checkModels, checkPractices, loadGrandfathered, outdatedModels, type PracticeEntry } from './prereg-practices.ts';
@@ -614,10 +614,19 @@ export function attestPreregistration(
   };
 }
 
-/** The attestation of a run started with a preregistration. Without one the run is private: it starts, and its receipt says its numbers can't be published. */
-export function attestIfGiven(path: string | null | undefined, cwd = process.cwd()): Attestation | null {
-  if (path) return attestPreregistration(path, cwd);
+/** The attestation of a run started with a preregistration. Without one the run is private: it starts, and its receipt says its numbers can't be published.
+ * A runner that resumes from saved results passes its output directory, so a preregistered run never picks up private results. */
+export function attestIfGiven(path: string | null | undefined, cwd = process.cwd(), resumeDir?: string): Attestation | null {
+  const marker = resumeDir ? join(resumeDir, 'private-run.txt') : null;
+  if (path) {
+    if (marker && existsSync(marker)) throw new Error(`${resumeDir} holds results of a private run, which can't be published; give this run a fresh output directory`);
+    return attestPreregistration(path, cwd);
+  }
   console.error("private run: its numbers can't be published");
+  if (marker) {
+    mkdirSync(resumeDir!, { recursive: true });
+    writeFileSync(marker, "A private run saved results here, so nothing in this directory can be published.\n");
+  }
   return null;
 }
 

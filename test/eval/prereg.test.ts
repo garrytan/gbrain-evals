@@ -151,6 +151,21 @@ describe('attestIfGiven', () => {
     expect(() => attestIfGiven('docs/x-prereg.md', dir)).toThrow(/uncommitted|not committed/);
     expect(() => attestIfGiven('docs/none.md', dir)).toThrow(/does not exist/);
   });
+
+  test('a preregistered run refuses to resume from private results', () => {
+    const dir = repo();
+    const remote = mkdtempSync(join(tmpdir(), 'prereg-remote-'));
+    execFileSync('git', ['init', '-q', '--bare'], { cwd: remote });
+    commit(dir, 'docs/x-prereg.md', 'rule', 'prereg');
+    execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: dir });
+    execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['fetch', '-q', 'origin'], { cwd: dir, stdio: 'ignore' });
+    const out = join(dir, 'out');
+    expect(attestIfGiven('docs/x-prereg.md', dir, out)?.on_origin).toBe(true);
+    expect(attestIfGiven(undefined, dir, out)).toBeNull();
+    expect(() => attestIfGiven('docs/x-prereg.md', dir, out)).toThrow(/holds results of a private run/);
+    expect(attestIfGiven('docs/x-prereg.md', dir, join(dir, 'fresh'))?.on_origin).toBe(true);
+  });
 });
 
 describe('judge model ID matching and assertPreregisteredJudgeModels', () => {

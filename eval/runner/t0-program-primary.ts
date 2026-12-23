@@ -395,7 +395,6 @@ export async function main(argv: string[]) {
   const repeat = Number(flag(argv, '--repeat') ?? 1);
   const concurrency = Number(flag(argv, '--concurrency') ?? 3);
   const onlyTasks = flag(argv, '--tasks')?.split(',');
-  const attestation = scripted ? null : attestIfGiven(flag(argv, '--preregistration'));
 
   const world = generateWorld(seeds);
   const problems = world.personas.flatMap(solvabilityProblems);
@@ -418,9 +417,11 @@ export async function main(argv: string[]) {
   let hermetic: HermeticEnv | null = null;
   let budget: { run: BudgetRun } | null = null;
   let budgetRunId: string | null = null;
+  let attestation: Attestation | null = null;
   if (scripted) hermetic = enterHermeticEnv('t0-program-primary');
   else {
     budgetRunId = requirePaidArm(argv, { arm: 't0-program-primary', estimateUsd: estimate }).budgetRunId;
+    attestation = attestIfGiven(flag(argv, '--preregistration'), process.cwd(), out);
     budget = startPaidRun('t0-program-primary', { ...budgetOptionsFrom(argv), estimateUsd: estimate });
   }
   // Hermetic: gbrain's provider requests are answered locally with a 401 and never leave the machine (counted in gbrain_internal.requests).

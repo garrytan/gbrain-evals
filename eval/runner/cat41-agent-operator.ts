@@ -542,7 +542,7 @@ async function cmdRun(argv: string[]) {
   if (prereg && scenarioIds.some(id => id.startsWith('d7_')) && argv.includes('--paid')) {
     if (commit !== D7_RELEASE.commit) throw new Error(`preregistered D7 sessions run only on gbrain ${D7_RELEASE.version} (${D7_RELEASE.commit}); got ${commit}`);
   }
-  const attestation = attestIfGiven(prereg, REPO);
+  const attestation = attestIfGiven(prereg, REPO, out);
   const opts = budgetOptionsFrom(argv);
   const budget = opts.runId ? BudgetRun.join({ runId: opts.runId, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd }) : BudgetRun.open({ runner: 'cat41-agent-operator', budgetUsd: opts.budgetUsd!, estimateUsd: estimate, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd });
 

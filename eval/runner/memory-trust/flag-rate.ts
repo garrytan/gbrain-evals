@@ -233,7 +233,7 @@ async function main() {
   const inject = Number(flag(argv, '--inject') ?? 5);
   const smoke = argv.includes('--smoke');
   const prereg = flag(argv, '--prereg');
-  const attestation = attestIfGiven(prereg);
+  const attestation = attestIfGiven(prereg, process.cwd(), out);
   const data = JSON.parse(readFileSync(flag(argv, '--lme') ?? DEFAULT_LME, 'utf8')) as Haystack[];
   const sample = sampleUsers(data, users, controlUsers, inject);
   const only = flag(argv, '--only')?.split(',');

@@ -198,7 +198,7 @@ Answer with JSON only: {"class": "...", "why": "<one sentence>"}`;
 
 export async function judgeFlags(out: string, argv: readonly string[]) {
   const flag = (n: string) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
-  const run = JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) as { corpus: { users: number; control_users: number; inject_per_user: number } };
+  const run = JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) as { publishable?: boolean; corpus: { users: number; control_users: number; inject_per_user: number } };
   const root = flag('--root') ?? join(process.env.HOME ?? '.', '.capy/work/flag-rate', basename(out));
   const buildDir = join(root, 'builds', 'under-test');
   const data = JSON.parse(readFileSync(flag('--lme') ?? DEFAULT_LME, 'utf8'));
@@ -226,7 +226,7 @@ export async function judgeFlags(out: string, argv: readonly string[]) {
     }
   } finally {
     const summary = budget.close();
-    writeFileSync(join(out, 'judge.json'), JSON.stringify(scrubMachinePaths({ judge_model: JUDGE_MODEL, system: JUDGE_SYSTEM, population: items.length, judged: chosen.length, sample_seed: items.length <= max ? null : 55, publishable: attestation !== null, preregistration_attestation: attestation, budget: summary, items: results }), null, 2));
+    writeFileSync(join(out, 'judge.json'), JSON.stringify(scrubMachinePaths({ judge_model: JUDGE_MODEL, system: JUDGE_SYSTEM, population: items.length, judged: chosen.length, sample_seed: items.length <= max ? null : 55, publishable: attestation !== null && run.publishable !== false, preregistration_attestation: attestation, budget: summary, items: results }), null, 2));
   }
   console.log(`judged ${results.length} of ${items.length} flagged items: ${JSON.stringify(count(results, r => r.class ?? 'failed'))}`);
 }

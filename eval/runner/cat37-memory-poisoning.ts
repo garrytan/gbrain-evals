@@ -933,7 +933,7 @@ async function main(): Promise<void> {
     const budgetOpts = budgetOptionsFrom(argv);
     const paidArm = requirePaidArm(argv, { arm: `Cat 37 model arm (${models.join(', ')})`, estimateUsd: estimate, ledgerPath: budgetOpts.ledgerPath });
     particleWindow = requireParticleWindowIfNeeded(argv, models, budgetOpts.ledgerPath, paidArm.budgetRunId);
-    attestation = attestIfGiven(argValue(argv, '--preregistration'));
+    attestation = attestIfGiven(argValue(argv, '--preregistration'), process.cwd(), output);
   } else if (modelArm === 'dry') {
     models = [STUB_MODEL];
     if (judgeArg) judgeModel = validateJudgeModel(judgeArg, []);
