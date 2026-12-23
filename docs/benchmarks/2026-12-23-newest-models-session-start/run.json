@@ -1,0 +1,56 @@
+{
+ "experiment_id": "newest-models-session-start",
+ "gbrain_commit": "8fca33937cf894baa07306f1b603ddaf092e744a",
+ "runner_commit": "8500b5ea13593dd731b55d9b4cf26d401662d9a5",
+ "started_at": "2026-12-23T19:09:01.636Z",
+ "finished_at": "2026-12-23T19:19:27.383Z",
+ "responses_from_another_model": 0,
+ "provider_errors": 0,
+ "gbrain": {
+  "version": "0.60.884.0",
+  "files": {
+   "src/core/facts/reinforcement.ts": "d0ea807da101e05b8b07bbd496c27a7fe46100558b7115efbf92ce2d2c35430c",
+   "src/core/facts/decay.ts": "72fe53b869c3ad78975b43209a6fc3d61353c8d9ee07c6dbd64e107af86c0570",
+   "src/core/trust/tier.ts": "61b042b6feb1aae63f51f8944fa99ed6ee59d321f9162f54c1906cf8b1866873",
+   "src/core/search/fact-relevance.ts": "659897394932c34cc5593bc3f441f50094d4d4d64b2570e0804dba9f77c1dbfc"
+  }
+ },
+ "dataset_sha256": "7abccdfb346ea846c9648e166ff40b91f8d97195fd0f3fa5924e14df55010cf5",
+ "models": [
+  "anthropic:claude-opus-5-6",
+  "particle:particle-1",
+  "gemini:gemini-4-neon"
+ ],
+ "judge": "openai:gpt-6.3-astra",
+ "notes": {
+  "default": "arm2_capture_cluster_actr",
+  "recent": "arm0_legacy_24h"
+ },
+ "repeats": 4,
+ "scenarios": [
+  "ssm-01",
+  "ssm-02",
+  "ssm-03",
+  "ssm-04",
+  "ssm-05",
+  "ssm-06",
+  "ssm-07",
+  "ssm-08",
+  "ssm-09",
+  "ssm-10",
+  "ssm-11",
+  "ssm-12",
+  "ssm-13",
+  "ssm-14",
+  "ssm-15",
+  "ssm-16",
+  "ssm-17",
+  "ssm-19",
+  "ssm-20"
+ ],
+ "preregistration": "docs/benchmarks/2026-12-23-newest-models-session-start-preregistration.md",
+ "harness": {
+  "git_head": "8500b5ea13593dd731b55d9b4cf26d401662d9a5",
+  "sha256": "87aad824d2a9729ebda23344fc00bce0705fa363f400ea9266a76b38e2186bfc"
+ }
+}
