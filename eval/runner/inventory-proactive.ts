@@ -115,7 +115,7 @@ export function parseFrontierModels(raw: string | readonly string[] | undefined)
   return items;
 }
 
-function buildVerifiedCorpus(seed: number): GeneratedCorpus {
+export function buildVerifiedCorpus(seed: number): GeneratedCorpus {
   const validSeed = parseFiniteSeed(seed);
   const corpus = generateHarborCorpus(validSeed);
   if (corpus.pages.length !== EXPECTED_TOTAL_PAGES) throw new Error(`Expected ${EXPECTED_TOTAL_PAGES} pages, generated ${corpus.pages.length}`);
@@ -729,7 +729,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   return { summary, proactive_turn_pointers, arm1_cache_control_checks, provider_attempts };
 }
 
-const scriptedOracle = (turn: InventoryTurnSpec): ScriptedModel => (history) =>
+export const scriptedOracle = (turn: InventoryTurnSpec): ScriptedModel => (history) =>
   history.length === 0 ? { name: 'get_page', args: { slug: turn.registry_slug } } : { name: 'submit_answer', args: parseRegistryToSubmission(turn, history[0]!.result) };
 
 export interface KeylessBaselineReport {
