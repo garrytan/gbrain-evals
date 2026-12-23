@@ -84,12 +84,12 @@ describe('Particle in the freshness check (plan GST-605 Phase 1, item 6)', () =>
     expect(assess(run, [...counted, ...listed], () => true, { ledgerPrice })).toEqual({ warnings: [], blocking: [] });
   });
 
-  test('a ledger price that differs from the default tier blocks; an unlisted Particle model blocks; an unpriced one blocks', () => {
+  test('a ledger price that differs from the default tier blocks; an unlisted Particle model only warns; an unpriced one blocks, listed or not', () => {
     const wrong = assess(run, [...counted, ...listed], () => true, { ledgerPrice: () => ({ input: 0.125, output: 0.5, cache_read: 0.015 }) });
     expect(wrong.blocking).toEqual([expect.stringContaining('Particle lists its default tier at $0.25 input, $0.03 cached, $1 output')]);
     const flexOnly = listed.filter(x => !(x.id === 'particle-1' && x.service_tier === 'default'));
-    expect(assess(run, [...counted, ...flexOnly], () => true, { ledgerPrice }).blocking).toEqual([expect.stringContaining("not in Particle's model list at the default tier")]);
-    expect(assess([...run, 'particle:particle-2'], [...counted, ...listed], () => true, { ledgerPrice }).blocking).toEqual([expect.stringContaining('particle:particle-2 is not in')]);
+    expect(assess(run, [...counted, ...flexOnly], () => true, { ledgerPrice })).toEqual({ warnings: [expect.stringContaining("particle:particle-1 is not in Particle's model list at the default tier")], blocking: [] });
+    expect(assess([...run, 'particle:particle-2'], [...counted, ...listed], id => id !== 'particle:particle-2', { ledgerPrice })).toEqual({ warnings: [expect.stringContaining('particle:particle-2 is not in')], blocking: [expect.stringContaining('particle:particle-2 has no price')] });
     expect(assess(run, [...counted, ...listed], id => id !== 'particle:particle-1', { ledgerPrice }).blocking).toEqual([expect.stringContaining('particle:particle-1 has no price')]);
   });
 
