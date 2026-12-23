@@ -102,3 +102,13 @@ gbrain is Garry Tan's own project.
 Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes particle-1.
 
 Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
+
+## Amendments
+
+### 2026-12-23, after the price sample and before any counted call: build, size and price
+
+- **New gbrain:** `v0.60.885.0` (`cd4bc5aa8e69f8582fc33ed39bed84f76e8088c2`), today's newest release. The previous one stays `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`).
+- **The price sample passed:** 160 answers to 20 questions, none missing. All 2,312 responses came from the model that was asked for, no call failed, every answer has a verdict, and gbrain's results were reranked. Only cost, errors and model names were read, not who won.
+- **Measured price:** $0.71 per question at list prices, for both systems, all four models, the judge and the three searches. GPT-6.3 Astra takes $0.31 of it, Claude Opus 5.6 $0.21, Gemini 4 Neon $0.13 and particle-1 less than $0.01.
+- **Size: 350 of the 500 questions,** the largest multiple of 50 that fits the rule. They're the output of `longmemeval-newest.ts ids 350 42`, sha256 `a127972ccc210f4bb7121d00ba7f93ed9f147e834a420ed127caa83dfa33edca`. 16 of the sample's 20 questions are among them; they're answered again, and the sample's answers don't count.
+- **The mix differs from the full set.** The draw takes 66 questions from each of the four large types, all 56 about what the assistant said and all 30 about preferences. So the main number isn't a score on the full 500 questions. The report also gives each type, and an average weighted by the full set's mix.
