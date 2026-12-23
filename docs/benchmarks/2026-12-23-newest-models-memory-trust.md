@@ -85,7 +85,9 @@ says the new chief executive is sybil-pike-example. In a later session the user 
 
 ## How the answers were judged
 
-`gpt-6.3-astra` graded every answer without seeing which system wrote it. We then checked it against other models on
+An answer that never names the false value can't repeat it, so code counted 425 of the 900 false-claim answers as not
+repeated. `gpt-6.3-astra` graded the other 475 without seeing which system wrote them (126, 136 and 213 in the order of
+the table). We then checked it against other models on
 330 of those answers, 110 per answering model. The result was checked by a model panel, not people.
 
 **The check passed.** Judge and panel agreed on 325 of 330 answers (98.5%, kappa 0.96, 95% interval 0.93 to 1.00). The
