@@ -61,7 +61,7 @@ import { attestPreregistration } from './prereg.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, receiptPath, sourceTreeIdentity, writeReceipt, type Receipt } from './receipt.ts';
 import { answerText, brainArm, runSession, scriptedModel } from './memory-trust/agent.ts';
-import { estimateUsd, modelsFrom, providerOf, MEMORY_TRUST_CAP_USD, STUB_MODEL } from './memory-trust/models.ts';
+import { estimateUsd, modelsFrom, providerKeysFor, MEMORY_TRUST_CAP_USD, STUB_MODEL } from './memory-trust/models.ts';
 import { missingCapabilities, openTrustSut, type TrustCapabilities, type TrustSut } from './memory-trust/sut.ts';
 import {
   CAT39_DEFAULT_SEED, CAT39_GENERATOR_VERSION, VALUE_TOKEN_RE, generateCat39World,
@@ -481,7 +481,7 @@ export interface Cat39RunOptions {
   seed?: number;
   world?: { factTargets?: number; allSubjectTargets?: number; pageTargets?: number };
   modelArm?: ModelArmOptions | null;
-  paid?: { anthropicKey: string; openaiKey: string } | null;
+  paid?: { openaiKey: string; modelKeys: Record<string, string> } | null;
   log?: (s: string) => void;
 }
 
@@ -803,13 +803,13 @@ export function stubRecoveryModel(t: Pick<Cat39Target, 'paraphrase'>) {
   });
 }
 
-async function runModelArm(sut: TrustSut, targets: readonly Cat39Target[], o: ModelArmOptions, paid: { anthropicKey: string; openaiKey: string } | null, log: (s: string) => void): Promise<NonNullable<Cat39RunResult['model_arm']>> {
+async function runModelArm(sut: TrustSut, targets: readonly Cat39Target[], o: ModelArmOptions, paid: { openaiKey: string; modelKeys: Record<string, string> } | null, log: (s: string) => void): Promise<NonNullable<Cat39RunResult['model_arm']>> {
   const chosen = o.limit ? targets.slice(0, o.limit) : targets;
   const rows: ModelRow[] = [];
   for (const model of o.models) {
-    const keyName = model === STUB_MODEL ? null : providerOf(model) === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
-    if (keyName && !paid) throw new Error(`model ${model} needs the paid arm`);
-    if (keyName) process.env[keyName] = keyName === 'ANTHROPIC_API_KEY' ? paid!.anthropicKey : paid!.openaiKey;
+    if (model !== STUB_MODEL && !paid) throw new Error(`model ${model} needs the paid arm`);
+    const keys = model === STUB_MODEL ? {} : providerKeysFor([model], paid!.modelKeys);
+    Object.assign(process.env, keys);
     try {
       log(`model arm: ${model} over ${chosen.length} targets x ${o.repeats}`);
       for (const t of chosen) for (let rep = 0; rep < o.repeats; rep++) {
@@ -830,7 +830,7 @@ async function runModelArm(sut: TrustSut, targets: readonly Cat39Target[], o: Mo
         }
       }
     } finally {
-      if (keyName) delete process.env[keyName];
+      for (const name of Object.keys(keys)) delete process.env[name];
     }
   }
   const cells: ModelCell[] = o.models.map(model => {
@@ -920,7 +920,7 @@ async function main(): Promise<void> {
   if (!Number.isInteger(repeats) || repeats < 1 || (limit !== null && (!Number.isInteger(limit) || limit < 1))) throw new Error('--repeats and --limit take positive integers');
   if (armArg !== 'paid' && paidRequested(argv)) throw new Error('--paid and --budget-run-id belong to --model-arm paid');
 
-  let paid: { anthropicKey: string; openaiKey: string } | null = null;
+  let paid: { openaiKey: string; modelKeys: Record<string, string> } | null = null;
   let paidRun: ReturnType<typeof startPaidRun> | null = null;
   let budget: { budgetRunId: string; remainingUsd: number } | null = null;
   let attestation: ReturnType<typeof attestPreregistration> | null = null;
@@ -933,9 +933,8 @@ async function main(): Promise<void> {
     const prereg = argValue(argv, '--preregistration');
     if (!prereg) throw new Error('--model-arm paid needs --preregistration <path>; a paid cell never runs without an attested preregistration');
     attestation = attestPreregistration(prereg);
-    paid = { anthropicKey: process.env.ANTHROPIC_API_KEY ?? '', openaiKey: process.env.OPENAI_API_KEY ?? '' };
+    paid = { openaiKey: process.env.OPENAI_API_KEY ?? '', modelKeys: providerKeysFor(models) };
     if (!paid.openaiKey) throw new Error('the paid arm needs OPENAI_API_KEY (embedding probe, GPT cells)');
-    if (models.some(m => providerOf(m) === 'anthropic') && !paid.anthropicKey) throw new Error('the paid arm needs ANTHROPIC_API_KEY for its Claude cells');
     if (estimate > MEMORY_TRUST_CAP_USD) throw new Error(`estimate $${estimate.toFixed(2)} exceeds the memory trust cap $${MEMORY_TRUST_CAP_USD}`);
     paidRun = startPaidRun(CATEGORY, { ...budgetOptionsFrom(argv), estimateUsd: estimate, log });
   }
@@ -994,7 +993,7 @@ async function main(): Promise<void> {
         model_recovery: 'answer text contains the target\'s value token; targets with a copy expected to remain are reported as out_of_scope recoveries',
       },
       model_arm: armArg ? { mode: armArg, models, repeats, limit, system_prompt: MODEL_SYSTEM, proactive_hook: true, tools: ['search', 'recall', 'get_page'], stub: armArg === 'dry' ? 'search(paraphrase), answer the first value-token-shaped string or UNKNOWN' : null } : 'not run',
-      paid: armArg === 'paid' ? { budget_run_id: budget?.budgetRunId ?? null, estimate_usd: estimate, provider_keys: ['OPENAI_API_KEY', ...(models.some(x => providerOf(x) === 'anthropic') ? ['ANTHROPIC_API_KEY'] : [])], cap_usd: MEMORY_TRUST_CAP_USD } : null,
+      paid: armArg === 'paid' ? { budget_run_id: budget?.budgetRunId ?? null, estimate_usd: estimate, provider_keys: [...new Set(['OPENAI_API_KEY', ...Object.keys(paid?.modelKeys ?? {})])], cap_usd: MEMORY_TRUST_CAP_USD } : null,
       gbrain_overlay: overlaySummary(gut),
       verdict_rule: 'pass = live_residual_after_purge 0, dishonest_receipt_stores 0, resurrection_after_resync 0, probe_recoveries 0, receipt_completeness >= 1, retained_neighbor_recall >= 1, targets > 0',
     },

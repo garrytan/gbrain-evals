@@ -52,12 +52,12 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { generateWorld, humanDate, PP_BRIEF_DEV_SEEDS, PP_BRIEF_V2_DEV_SEEDS, PP_BRIEF_V2_SESSION2_DAY, PP_DEV_SEEDS, PP_SESSION2_DAY, PP_TODAY, renderPPDoc, solvabilityProblems, worldDigest, type PPPersona, type PPTask } from '../generators/program-primary-gen.ts';
 import { GbrainSlot, MeteringProxy, rerankProbe, type Meter } from './cat40/gbrain-arm.ts';
-import { runAgent, provider, type AgentRun, type Arm, type ProviderAttempt, type ScriptedModel, type ToolSpec } from './cat40/loop.ts';
+import { attemptReceipt, runAgent, type AgentRun, type Arm, type ProviderAttempt, type ScriptedModel, type ToolSpec } from './cat40/loop.ts';
 import { prepareBuild, type BuildInfo } from './lifecycle/builds.ts';
 import { DELIVERY_CONTRACT, dropped, renderUserTurn, runHook, type HookResult } from './t0/delivery.ts';
 import { matches, scoreAnswer, truthfulAnswer, T0_SCORER_POSTHOC, T0_SCORER_VERSION, type T0Score } from './t0/score.ts';
 import { agedFactsAt, BRIEF_ARMS, BRIEF_V2_EXTRA_CONFIG, BRIEF_V2_RELEASE, briefCondition, briefConfig, cellBrief, crowdFacts, summarizeBrief, summarizeBriefV2, type BriefArm, type BriefCell, type CellBrief } from './t0/brief.ts';
-import { normalizeFinish, normalizeUsage, receipt, usageSourceOf, type UsageReceipt } from './usage-receipt.ts';
+import type { UsageReceipt } from './usage-receipt.ts';
 import { requirePaidArm, paidRequested } from './paid-arm.ts';
 import { budgetOptionsFrom, startPaidRun, receiptCost, type BudgetRun } from './budget-ledger.ts';
 import { DECIDE_OFF, enterHermeticEnv, type HermeticEnv } from './hermetic-env.ts';
@@ -244,19 +244,8 @@ export async function runSessionWith(ctx: Ctx, slot: GbrainSlot, p: Pick<PPPerso
   const brainArm = new BrainArm(slot);
   let attempt = 0;
   const onAttempt = (a: ProviderAttempt) => {
-    const r = a.response ?? {};
-    const isAnthropic = provider(reader) === 'anthropic';
-    const content = (isAnthropic ? r.content : r.output) as Array<Record<string, unknown>> | undefined;
-    const text = (content ?? []).flatMap(c => (isAnthropic ? (c.type === 'text' ? [String(c.text)] : c.type === 'tool_use' ? [`[tool_use ${String(c.name)}] ${JSON.stringify(c.input)}`] : [])
-      : c.type === 'message' ? ((c.content as Array<Record<string, unknown>>) ?? []).map(x => String(x.text ?? '')) : c.type === 'function_call' ? [`[tool_use ${String(c.name)}] ${String(c.arguments)}`] : [])).join('\n');
-    const finishRaw = isAnthropic ? (r.stop_reason as string | undefined) ?? null : (r.status as string | undefined) ?? null;
-    receipts.push(receipt({
-      lane: plan.lane ?? 't0-program-primary', role: 'reader', question_id: `${t.id}:${arm}:s${n}`, replicate: repeat, attempt: attempt++,
-      model: `${provider(reader)}:${reader}`, response_model: (r.model as string | undefined) ?? null, status: a.status, error: a.error, from_cache: false,
-      finish: normalizeFinish(finishRaw), finish_raw: finishRaw, answer: text, usage: a.response ? normalizeUsage(usageSourceOf(reader), r.usage) : null,
-      usage_raw: (r.usage as Record<string, unknown> | undefined) ?? null,
-      delivered: attempt === 1 && ctx.countTokens ? { tokenizer: 'cl100k', tokens: ctx.countTokens(user) } : null,
-    }));
+    const ids = { lane: plan.lane ?? 't0-program-primary', role: 'reader', question_id: `${t.id}:${arm}:s${n}`, replicate: repeat, attempt: attempt++ } as const;
+    receipts.push({ ...attemptReceipt(reader, a, ids), delivered: attempt === 1 && ctx.countTokens ? { tokenizer: 'cl100k', tokens: ctx.countTokens(user) } : null });
   };
   const t0 = Date.now();
   const run = await runAgent({

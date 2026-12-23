@@ -1,0 +1,4 @@
+- **Four evals work with the newest models on paid runs.** Moving their models changed the provider, and part of the code still used the old one:
+  - Cat 25 sent its gpt-6.3-astra judge calls to Anthropic, so every probe would have failed judging after its answers were paid for.
+  - Cats 38 and 39 and the user-preferences run called Gemini and particle-1 without their own keys.
+  - T0 saved Gemini and particle-1 replies as empty answers with no stop reason.
