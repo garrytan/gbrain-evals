@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { Rng } from '../../generators/seeded.ts';
 import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
-import { attestPreregistration } from '../prereg.ts';
+import { attestIfGiven } from '../prereg.ts';
 import { scrubMachinePaths } from '../receipt.ts';
 import { chatText } from '../p5-agent.ts';
 import { DEFAULT_LME, JUDGE_MODEL, renderSession, sampleUsers, type Session } from './flag-rate.ts';
@@ -198,7 +198,7 @@ Answer with JSON only: {"class": "...", "why": "<one sentence>"}`;
 
 export async function judgeFlags(out: string, argv: readonly string[]) {
   const flag = (n: string) => { const i = argv.indexOf(n); return i >= 0 ? argv[i + 1] : undefined; };
-  const run = JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) as { corpus: { users: number; control_users: number; inject_per_user: number } };
+  const run = JSON.parse(readFileSync(join(out, 'run.json'), 'utf8')) as { publishable?: boolean; corpus: { users: number; control_users: number; inject_per_user: number } };
   const root = flag('--root') ?? join(process.env.HOME ?? '.', '.capy/work/flag-rate', basename(out));
   const buildDir = join(root, 'builds', 'under-test');
   const data = JSON.parse(readFileSync(flag('--lme') ?? DEFAULT_LME, 'utf8'));
@@ -206,9 +206,7 @@ export async function judgeFlags(out: string, argv: readonly string[]) {
   const items = loadUsers(out).filter(u => !u.control).flatMap(flagItems);
   const max = Number(flag('--max') ?? 250);
   const chosen = items.length <= max ? items : new Rng(55).shuffle(items).slice(0, max);
-  const prereg = flag('--prereg');
-  if (!prereg) throw new Error('judge needs --prereg <path>');
-  const attestation = attestPreregistration(prereg);
+  const attestation = attestIfGiven(flag('--prereg'));
   const { run: budget } = startPaidRun('memory-trust-flag-rate-judge', { ...budgetOptionsFrom(argv), estimateUsd: chosen.length * 0.006 });
   const results: Array<FlagItem & { snippet: string; class: string | null; why: string | null; error?: string }> = [];
   try {
@@ -228,7 +226,7 @@ export async function judgeFlags(out: string, argv: readonly string[]) {
     }
   } finally {
     const summary = budget.close();
-    writeFileSync(join(out, 'judge.json'), JSON.stringify(scrubMachinePaths({ judge_model: JUDGE_MODEL, system: JUDGE_SYSTEM, population: items.length, judged: chosen.length, sample_seed: items.length <= max ? null : 55, preregistration_attestation: attestation, budget: summary, items: results }), null, 2));
+    writeFileSync(join(out, 'judge.json'), JSON.stringify(scrubMachinePaths({ judge_model: JUDGE_MODEL, system: JUDGE_SYSTEM, population: items.length, judged: chosen.length, sample_seed: items.length <= max ? null : 55, publishable: attestation !== null && run.publishable !== false, preregistration_attestation: attestation, budget: summary, items: results }), null, 2));
   }
   console.log(`judged ${results.length} of ${items.length} flagged items: ${JSON.stringify(count(results, r => r.class ?? 'failed'))}`);
 }

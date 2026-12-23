@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertPreregisteredJudgeModels,
+  attestIfGiven,
   attestCountedRunWithJudges,
   attestPreregistration,
   checkOrder,
@@ -138,6 +139,32 @@ describe('attestPreregistration', () => {
     expect(() => attestPreregistration('docs/new-prereg.md', dir)).toThrow(/preregistration docs\/new-prereg.md, first committed 2026-11-21, has no registry entry/);
     expect(attestPreregistration('docs/old-prereg.md', dir).on_origin).toBe(true);
     expect(attestPreregistration('docs/old-prereg-addenda.md', dir).on_origin).toBe(true);
+  });
+});
+
+// Value: protects=private runs start with no registry entry, and a named preregistration is still checked; fails_when=a run with none refuses, or a bad one is taken for a private run; why_new=runners stopped refusing a missing preregistration on 2026-12-23; seam=real git repositories
+describe('attestIfGiven', () => {
+  test('no preregistration is a private run; a named one must still attest', () => {
+    const dir = repo();
+    expect(attestIfGiven(undefined, dir)).toBeNull();
+    writeFileSync(join(dir, 'docs/x-prereg.md'), 'rule');
+    expect(() => attestIfGiven('docs/x-prereg.md', dir)).toThrow(/uncommitted|not committed/);
+    expect(() => attestIfGiven('docs/none.md', dir)).toThrow(/does not exist/);
+  });
+
+  test('a preregistered run refuses to resume from private results', () => {
+    const dir = repo();
+    const remote = mkdtempSync(join(tmpdir(), 'prereg-remote-'));
+    execFileSync('git', ['init', '-q', '--bare'], { cwd: remote });
+    commit(dir, 'docs/x-prereg.md', 'rule', 'prereg');
+    execFileSync('git', ['remote', 'add', 'origin', remote], { cwd: dir });
+    execFileSync('git', ['push', '-q', 'origin', 'main'], { cwd: dir, stdio: 'ignore' });
+    execFileSync('git', ['fetch', '-q', 'origin'], { cwd: dir, stdio: 'ignore' });
+    const out = join(dir, 'out');
+    expect(attestIfGiven('docs/x-prereg.md', dir, out)?.on_origin).toBe(true);
+    expect(attestIfGiven(undefined, dir, out)).toBeNull();
+    expect(() => attestIfGiven('docs/x-prereg.md', dir, out)).toThrow(/holds results of a private run/);
+    expect(attestIfGiven('docs/x-prereg.md', dir, join(dir, 'fresh'))?.on_origin).toBe(true);
   });
 });
 

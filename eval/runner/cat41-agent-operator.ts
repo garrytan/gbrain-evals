@@ -57,7 +57,7 @@ import { BudgetRun, CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost } from 
 import { requirePaidArm } from './paid-arm.ts';
 import { McpClient } from './cat40/gbrain-arm.ts';
 import { runCli } from './lifecycle/drivers.ts';
-import { attestPreregistration } from './prereg.ts';
+import { attestIfGiven } from './prereg.ts';
 import { NEWEST } from './frontier-models.ts';
 
 export const CAT41_VERSION = 'cat41-v1';
@@ -539,11 +539,10 @@ async function cmdRun(argv: string[]) {
   const estimate = jobs.filter(j => !existsSync(join(out, 'runs', `${j.s.id}--${j.h}--r${j.r}-a0`, VERIFIER_MANIFEST_FILENAME))).reduce((a, j) => a + ESTIMATE_USD[j.h], 0);
   requirePaidArm(argv, { arm: 'cat41 agent sessions', estimateUsd: estimate, ledgerPath: budgetOptionsFrom(argv).ledgerPath });
   const prereg = flag(argv, 'preregistration');
-  if (scenarioIds.some(id => id.startsWith('d7_')) && argv.includes('--paid')) {
-    if (!prereg) throw new Error('paid D7 sessions need --preregistration <the committed, frozen D7 preregistration>');
-    if (commit !== D7_RELEASE.commit) throw new Error(`paid D7 sessions run only on gbrain ${D7_RELEASE.version} (${D7_RELEASE.commit}); got ${commit}`);
+  if (prereg && scenarioIds.some(id => id.startsWith('d7_')) && argv.includes('--paid')) {
+    if (commit !== D7_RELEASE.commit) throw new Error(`preregistered D7 sessions run only on gbrain ${D7_RELEASE.version} (${D7_RELEASE.commit}); got ${commit}`);
   }
-  const attestation = prereg ? attestPreregistration(prereg, REPO) : null;
+  const attestation = attestIfGiven(prereg, REPO, out);
   const opts = budgetOptionsFrom(argv);
   const budget = opts.runId ? BudgetRun.join({ runId: opts.runId, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd }) : BudgetRun.open({ runner: 'cat41-agent-operator', budgetUsd: opts.budgetUsd!, estimateUsd: estimate, ledgerPath: opts.ledgerPath, programCapUsd: opts.programCapUsd });
 
@@ -554,7 +553,7 @@ async function cmdRun(argv: string[]) {
     repeat, harnesses, scenarios: scenarioIds,
     docs_base: docsBase, install_spec: installSpec, budget_run_id: budget.runId, tool_result_cap: 'none (harness defaults; the evaluator adds no per-tool-result cap)',
     seed: { pages: Object.keys(SEED_PAGES).length, facts: SEED_FACTS.length },
-    ...(attestation ? { preregistration: attestation } : {}),
+    publishable: attestation !== null, ...(attestation ? { preregistration: attestation } : {}),
   };
   writeFileSync(join(out, 'meta.json'), JSON.stringify(publishable({ ...meta, started_at: new Date().toISOString() }), null, 2));
   console.log(`[cat41] ${jobs.length} runs (${scenarios.length} scenarios x ${harnesses.join('+')} x ${repeat}) against gbrain ${gut.version} @ ${commit.slice(0, 12)} -> ${out}`);

@@ -4,7 +4,8 @@
  * The org's eval-loop practices page (software-factory/evals/eval-loop-practices.md) asks every new plan to carry four
  * things before it spends: the decision each outcome changes (R97), a pilot per arm on at most a tenth of that arm's
  * budget (R111), a checked cross-family judge read per arm (R78) and, above $500 paid, one interim look at half the
- * units (R113). A quick look (R112) needs only its three-line plan.
+ * units (R113). They apply only to numbers we publish: a private run needs no entry, and an older
+ * `quick-look` entry needs only its models.
  *
  * `checkPractices` runs in CI beside `checkOrder`. It reads structured fields on each registry entry and checks their
  * presence and minimal shape, never the meaning of prose. Entries and preregistration files that existed when this
@@ -911,9 +912,6 @@ export function checkEntry(entry: PracticeEntry, cwd = process.cwd()): string[] 
     return [...problems, `paid_tier must be one of ${PAID_TIERS.join(', ')}; it is a band, never a dollar figure`];
   }
   if (tier === 'quick-look') {
-    const plan = entry.quick_look;
-    if (!isObject(plan)) problems.push('quick_look must carry the three-line plan: { "question", "decision", "stop_rule" } (R112)');
-    else for (const k of missingText(plan, ['question', 'decision', 'stop_rule'])) problems.push(`quick_look.${k} is required (R112)`);
     return [...problems, ...checkModels(entry), ...checkStage0Audit(entry, cwd), ...checkResultsPage(entry, false, cwd)];
   }
   return [

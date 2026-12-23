@@ -27,20 +27,21 @@ bun eval/runner/predictive/run.ts grammar
 - **Dry run** prints the task count, the task digest, the episode count and an estimate at the budget ledger's list prices. It starts no gbrain and no model. With `--smoke` it prints the smoke's plan.
 - **Fake** runs scripted model replies against the real gbrain under test. It needs no key and costs nothing. Its numbers prove the harness, not any model.
 - **Smoke** is a paid run of one task per surface and model at k=1 (`--tasks` and `--k` override it). It prints the measured cost per episode for each model and the full counted plan's cost projected from those measured means, beside the planning estimate. Its episodes are logged with `counted: false`.
-- **Counted** runs the full plan. Its episodes are logged with `counted: true`.
+- **Counted** runs the full plan with `--preregistration <path>`. Its episodes are logged with `counted: true`.
+- **Private** runs the full plan without one. Its episodes are logged with `counted: false`, and its numbers can't be published.
 
 Options: `--tasks N`, `--k N`, `--models a,b,c`, `--seed N`, `--pressured` (G1's time-pressure prompts), `--gbrain <checkout>@<commit>` (an overlay of another gbrain build, so two pins can be compared without changing `package.json`), `--concurrency N` (paid episodes in flight, default 2), `--retry-errored` and `--out` (a file for fake and grammar runs; a directory for paid runs, default `eval/reports/predictive/<unit>-<smoke|paid>/`).
 
 ## Paid runs
 
-A paid run starts only inside a granted paid window, and it refuses before any provider client exists unless all of these hold: a counted run passes `--preregistration <path>` and the attestation in `eval/runner/prereg.ts` succeeds (the file is committed, unchanged and on `origin`; a smoke may pass one but doesn't need it), `--paid` and `--budget-run-id` name an open budget-ledger run with enough money left for the estimate, every model's provider key is set, and `scripts/model-freshness.ts` passes for the models. Open the run once with `bun eval/runner/budget-ledger.ts open --runner <name> --budget-usd <cap>` and pass the id it prints.
+A paid run starts only inside a granted paid window, and it refuses before any provider client exists unless all of these hold: the preregistration, if `--preregistration <path>` names one, passes the attestation in `eval/runner/prereg.ts` (the file is committed, unchanged and on `origin`), `--paid` and `--budget-run-id` name an open budget-ledger run with enough money left for the estimate, every model's provider key is set, and `scripts/model-freshness.ts` passes for the models. Open the run once with `bun eval/runner/budget-ledger.ts open --runner <name> --budget-usd <cap>` and pass the id it prints.
 
 The runner process is the run's one ledger writer. It joins the open run and installs the paid-request guard once, and every episode's requests go through that guard, which reserves each request's worst case before sending and reconciles it from the provider's usage fields afterwards. Claude requests are fitted to the model with `fitAnthropicRequest`. `particle-1` uses the repository's OpenAI-compatible client, which refuses any host the ledger can't price.
 
 Cost is recorded twice, from the same provider usage fields:
 
 - `<out>/episodes.jsonl` has one row per episode state change. A finished row holds the scored record (with `usd`, priced from the episode's usage) and `usage` (requests, uncached input, output, cache reads and cache writes, summed from each response).
-- `<out>/summary.json` holds the preregistration attestation (null for a smoke run without one), the scorecards (whose cost per correct answer counts every dollar the log records for a model, errored episodes, earlier attempts of retried ones and turns billed before a cap stop included; a model, or a G3 surface, with spend but no finished episode gets a row with 0 episodes, its spend and a null cost per correct answer), the measured cost per episode by model with the counted plan's projection, and the ledger's own summary of the run (requests, reserved and actual cost, and requests charged at their reservation because usage was missing).
+- `<out>/summary.json` holds the preregistration attestation (null for a run without one), the scorecards (whose cost per correct answer counts every dollar the log records for a model, errored episodes, earlier attempts of retried ones and turns billed before a cap stop included; a model, or a G3 surface, with spend but no finished episode gets a row with 0 episodes, its spend and a null cost per correct answer), the measured cost per episode by model with the counted plan's projection, and the ledger's own summary of the run (requests, reserved and actual cost, and requests charged at their reservation because usage was missing).
 
 ### Pauses and resume
 

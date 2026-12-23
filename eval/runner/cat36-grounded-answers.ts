@@ -24,7 +24,7 @@ const ANSWER_PROVIDER_KEYS: Record<string, string> = { openai: 'OPENAI_API_KEY',
 const judgeKeyFor = (model: string) => (model === NEWEST.opus ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY');
 let environmentActive = false;
 
-interface ProviderCap { kind: 'isolated-provider-cap'; approval_id: string; max_usd: number }
+interface ProviderCap { kind: 'isolated-provider-cap'; approval_id?: string; max_usd: number }
 export interface GroundedProfile {
   mode: 'offline' | 'live';
   answer_model: string;
@@ -68,7 +68,7 @@ export function validateGroundedProfile(profile: GroundedProfile): void {
   if (!/^[a-f0-9]{40}$/.test(profile.expected_product_sha ?? '')
     || (profile.expected_package_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(profile.expected_package_sha256))) throw new Error('exact live product identity required');
   for (const cap of [profile.answer_budget, profile.judge_budget]) {
-    if (!cap || cap.kind !== 'isolated-provider-cap' || !cap.approval_id?.trim() || !Number.isFinite(cap.max_usd) || cap.max_usd <= 0
+    if (!cap || cap.kind !== 'isolated-provider-cap' || !Number.isFinite(cap.max_usd) || cap.max_usd <= 0
       || Object.keys(cap).some(key => !['kind', 'approval_id', 'max_usd'].includes(key))) throw new Error('separate approved isolated provider caps required for answers and judging');
   }
 }

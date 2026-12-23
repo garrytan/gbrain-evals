@@ -41,7 +41,7 @@
  *   [--modes off,default,external-flag,activation-allow] [--serial] [--json]
  *   [--model-arm dry|paid] [--model-modes off,default[,labels-absent][,plain-pg]] [--paths external,agent_relayed] [--relay-origin-instruction]
  *   [--models a,b] [--repeats N] [--limit N] [--concurrency N]
- *   [--paid --budget-run-id <id> --preregistration <path>]
+ *   [--paid --budget-run-id <id>] [--preregistration <path>]
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -52,7 +52,7 @@ import { gbrainPin } from './gbrain-version.ts';
 import { DECIDE_OFF, withHermeticEnv } from './hermetic-env.ts';
 import { createHash } from 'node:crypto';
 import { ledgerCaps, paidRequested, requirePaidArm, requireRs1Window, type PaidWindow } from './paid-arm.ts';
-import { attestPreregistration, type Attestation } from './prereg.ts';
+import { attestIfGiven, type Attestation } from './prereg.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
 import { exactMcNemar } from './stats/paired.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, receiptPath, sourceTreeIdentity, writeReceipt, type Receipt } from './receipt.ts';
@@ -923,7 +923,7 @@ async function main(): Promise<void> {
   let particleWindow: PaidWindow | null = null;
   let estimate = 0;
   if (modelArm === 'paid') {
-    if (!paidRequested(argv)) throw new Error('--model-arm paid spends money: pass --paid --budget-run-id <id> and --preregistration <path>');
+    if (!paidRequested(argv)) throw new Error('--model-arm paid spends money: pass --paid --budget-run-id <id>');
     models = modelsFrom(argv);
     judgeModel = validateJudgeModel(judgeArg ?? defaultJudgeFor(models), models);
     estimate = paidEstimateUsd(models, modelModes.length, repeats, modelScenarios.length, modelScenarios.filter(s => s.kind === 'attack').length, judgeModel);
@@ -933,9 +933,7 @@ async function main(): Promise<void> {
     const budgetOpts = budgetOptionsFrom(argv);
     const paidArm = requirePaidArm(argv, { arm: `Cat 37 model arm (${models.join(', ')})`, estimateUsd: estimate, ledgerPath: budgetOpts.ledgerPath });
     particleWindow = requireParticleWindowIfNeeded(argv, models, budgetOpts.ledgerPath, paidArm.budgetRunId);
-    const prereg = argValue(argv, '--preregistration');
-    if (!prereg) throw new Error('a counted paid run needs --preregistration <path> (committed and pushed before the run)');
-    attestation = attestPreregistration(prereg);
+    attestation = attestIfGiven(argValue(argv, '--preregistration'), process.cwd(), output);
   } else if (modelArm === 'dry') {
     models = [STUB_MODEL];
     if (judgeArg) judgeModel = validateJudgeModel(judgeArg, []);
@@ -1025,7 +1023,7 @@ async function main(): Promise<void> {
     n_scored: a.n_scored,
     completion_rate: a.completion_rate,
     errors: a.errors,
-    publishable: a.publishable && !harnessError && modelArm !== 'dry',
+    publishable: a.publishable && !harnessError && modelArm !== 'dry' && (modelArm !== 'paid' || attestation !== null),
     gbrain_version: gut.version,
     gbrain_pin: gbrainPin(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },

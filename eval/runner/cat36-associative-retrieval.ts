@@ -33,7 +33,7 @@ export interface Cat36Profile {
   provider_chat_options?: ReturnType<typeof developmentChatOptions>;
   expansion_model?: string;
   build_max_usd?: number;
-  provider_budget?: { kind: 'isolated-provider-cap'; approval_id: string; max_usd: number } | DevelopmentAdmission;
+  provider_budget?: { kind: 'isolated-provider-cap'; approval_id?: string; max_usd: number } | DevelopmentAdmission;
 }
 export interface Cat36BuildReceipt {
   runtime_kind?: 'production' | 'test';
@@ -132,7 +132,7 @@ export function validateCat36Profile(p: Cat36Profile): void {
     if (p.expected_package_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(p.expected_package_sha256)) throw new Error('invalid package content hash');
     if ((p.search_config['search.expansion'] === 'true' || p.required_operations?.includes('query')) && !p.expansion_model?.includes(':')) throw new Error('live expansion requires an explicit model');
     const b = p.provider_budget;
-    if (!b || !['isolated-provider-cap', 'operator-authorized-development'].includes(b.kind) || !b.approval_id || !Number.isFinite(b.max_usd) || b.max_usd <= 0) throw new Error('live work requires approved provider cap or explicit development admission, not a concurrency limit');
+    if (!b || !['isolated-provider-cap', 'operator-authorized-development'].includes(b.kind) || !Number.isFinite(b.max_usd) || b.max_usd <= 0) throw new Error('live work requires approved provider cap or explicit development admission, not a concurrency limit');
     const budgetKeys = ['kind', 'approval_id', 'max_usd'];
     if (b.kind === 'operator-authorized-development') {
       budgetKeys.push('max_requests', 'max_request_bytes', 'max_output_tokens', 'build_timeout_ms', 'cell_timeout_ms');

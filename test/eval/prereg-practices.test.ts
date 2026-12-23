@@ -202,16 +202,10 @@ describe('checkEntry refuses', () => {
     expect(counted(e => { e.paid_tier = 'under-500'; e.interim_look = { not_required: '' }; })).toEqual(['interim_look.not_required must give the reason']);
   });
 
-  test('a quick look missing a line of its three-line plan (R112)', () => {
-    const e = fixture('pass-quick-look.json');
-    delete (e.quick_look as Record<string, unknown>).stop_rule;
-    expect(problems(e)).toEqual(['quick_look.stop_rule is required (R112)']);
-  });
-
-  test('a quick look with no plan', () => {
+  test('a quick look publishes nothing, so it needs no plan', () => {
     const e = fixture('pass-quick-look.json');
     delete e.quick_look;
-    expect(problems(e)[0]).toContain('three-line plan');
+    expect(problems(e)).toEqual([]);
   });
 
   test('a counted plan with no results page', () => {

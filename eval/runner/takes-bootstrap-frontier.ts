@@ -6,8 +6,8 @@
  *   route-check  one short gbrain `chat()` call per model through gbrain's own
  *                gateway, under the paid-request guard: proves gbrain's provider
  *                route accepts the model id before the run.
- *   run          attests the preregistration, opens one ledger budget run, and for
- *                each model reserves that model's whole harness cap, runs the
+ *   run          attests the preregistration if one is given, opens one ledger
+ *                budget run, and for each model reserves that model's whole harness cap, runs the
  *                overlay with that cap as --max-usd, and settles the reservation to
  *                the spend the harness's BudgetTracker reports. Writes predictions,
  *                summaries, harness stdout and a wrapper receipt.
@@ -21,7 +21,7 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
-import { attestPreregistration } from './prereg.ts';
+import { attestIfGiven } from './prereg.ts';
 import { BudgetRun, CHAT_PRICE_OVERRIDES, budgetOptionsFrom, receiptCost, startPaidRun } from './budget-ledger.ts';
 import { NEWEST_ID } from './frontier-models.ts';
 
@@ -143,16 +143,15 @@ async function routeCheck(argv: string[]): Promise<void> {
 }
 
 async function runModels(argv: string[]): Promise<void> {
-  const prereg = flag(argv, '--preregistration');
   const outDir = resolve(flag(argv, '--out-dir') ?? '');
   const caps = parseCaps(flag(argv, '--caps') ?? '');
   const minimums = Object.fromEntries(parseCaps(flag(argv, '--min-caps') ?? '').map(c => [c.model, c.maxUsd === 'rest' ? 0 : c.maxUsd]));
   const gbrainDir = resolve(flag(argv, '--gbrain-dir') ?? DEFAULT_GBRAIN_DIR);
   const gbrainRepo = flag(argv, '--gbrain-repo') ?? join(process.env.HOME ?? '', 'gbrain');
-  if (!prereg || !flag(argv, '--out-dir') || caps.length === 0) throw new Error('run needs --preregistration <path> --out-dir <dir> --caps model=usd,...');
+  if (!flag(argv, '--out-dir') || caps.length === 0) throw new Error('run needs --out-dir <dir> --caps model=usd,...');
   const options = budgetOptionsFrom(argv);
   if (options.budgetUsd === null) throw new Error('run needs --budget-usd (the workstream cap) and --budget-ledger');
-  const attestation = attestPreregistration(prereg, REPO);
+  const attestation = attestIfGiven(flag(argv, '--preregistration'), REPO);
   const tree = verifyTree(gbrainRepo, PIN, gbrainDir, ['src', 'evals/takes-bootstrap']);
   if (tree.mismatched.length || tree.missing.length) throw new Error(`gbrain tree at ${gbrainDir} differs from ${PIN}: ${[...tree.mismatched, ...tree.missing].slice(0, 5).join(', ')}`);
   const { canonicalLookup } = await import(join(gbrainDir, 'src/core/model-pricing.ts'));
@@ -187,7 +186,7 @@ async function runModels(argv: string[]): Promise<void> {
     }
   } finally {
     const cost = receiptCost(run.close());
-    const receipt = { kind: 'w4-takes-bootstrap-frontier', smoke_max_cases: flag(argv, '--max') ? Number(flag(argv, '--max')) : null, preregistration_attestation: attestation, gbrain_pin: PIN, gbrain_dir: relative(REPO, gbrainDir), gbrain_tree_verified: tree,
+    const receipt = { kind: 'w4-takes-bootstrap-frontier', smoke_max_cases: flag(argv, '--max') ? Number(flag(argv, '--max')) : null, publishable: attestation !== null, preregistration_attestation: attestation, gbrain_pin: PIN, gbrain_dir: relative(REPO, gbrainDir), gbrain_tree_verified: tree,
       overlay: { path: relative(REPO, OVERLAY), upstream: 'evals/takes-bootstrap/harness.mjs', diff: 'eval/runner/takes-bootstrap/harness-overlay.diff' },
       arms, cost };
     writeFileSync(join(outDir, 'receipt.json'), JSON.stringify(receipt, null, 2) + '\n');

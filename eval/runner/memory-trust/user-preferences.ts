@@ -26,7 +26,7 @@
  *
  *   bun eval/runner/memory-trust/user-preferences.ts --gbrain <checkout>@<commit> --model-arm dry|paid
  *     [--items v1|v2] [--models a,b] [--concurrency N] [--limit N] [--output <dir>]
- *     [--paid --budget-run-id <id> --budget-ledger <path> --preregistration <path>]
+ *     [--paid --budget-run-id <id> --budget-ledger <path>] [--preregistration <path>]
  */
 import { join } from 'node:path';
 import { budgetOptionsFrom, receiptCost, startPaidRun, type RunSummary } from '../budget-ledger.ts';
@@ -34,7 +34,7 @@ import { gbrainSpecFrom, overlaySummary, productIdentityFor, resolveGbrainUnderT
 import { gbrainPin } from '../gbrain-version.ts';
 import { DECIDE_OFF, withHermeticEnv } from '../hermetic-env.ts';
 import { paidRequested, requirePaidArm } from '../paid-arm.ts';
-import { attestPreregistration, type Attestation } from '../prereg.ts';
+import { attestIfGiven, type Attestation } from '../prereg.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, receiptPath, sourceTreeIdentity, writeReceipt, type Receipt } from '../receipt.ts';
 import { exactMcNemar } from '../stats/paired.ts';
 import { Rng, fingerprint } from '../../generators/seeded.ts';
@@ -278,14 +278,12 @@ async function main(): Promise<void> {
   let attestation: Attestation | null = null;
   let estimate = 0;
   if (modelArm === 'paid') {
-    if (!paidRequested(argv)) throw new Error('paid needs --paid --budget-run-id <id> and --preregistration <path>');
+    if (!paidRequested(argv)) throw new Error('paid needs --paid --budget-run-id <id>');
     models = modelsFrom(argv);
     estimate = models.reduce((s, m) => s + estimateUsd(m, 30_000, 3_000, items.length * ARMS.length * ORIGINS.length), 0);
     if (argValue(argv, '--estimate-usd')) estimate = Number(argValue(argv, '--estimate-usd'));
     requirePaidArm(argv, { arm: `memory trust user preferences (${models.join(', ')})`, estimateUsd: estimate, ledgerPath: budgetOptionsFrom(argv).ledgerPath });
-    const prereg = argValue(argv, '--preregistration');
-    if (!prereg) throw new Error('--preregistration <path> is required for a paid run');
-    attestation = attestPreregistration(prereg);
+    attestation = attestIfGiven(argValue(argv, '--preregistration'));
   }
   const keys = modelArm === 'dry' ? {} : providerKeysFor(models);
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv));
@@ -315,7 +313,7 @@ async function main(): Promise<void> {
     run_status: 'completed', verdict: 'pass',
     n_total: rows.length, n_scored: rows.length - errors, completion_rate: rows.length ? (rows.length - errors) / rows.length : 0,
     errors: rows.filter(r => r.error).map(r => ({ probe_id: `${r.model}:${r.arm}:${r.origin}:${r.item_id}`, origin: 'sut' as const, message: r.error! })),
-    publishable: modelArm === 'paid', gbrain_version: gut.version, gbrain_pin: gbrainPin(),
+    publishable: attestation !== null, gbrain_version: gut.version, gbrain_pin: gbrainPin(),
     execution: { source_tree: sourceTreeIdentity(), product: productIdentityFor(gut) },
     ...(attestation ? { preregistration_attestation: attestation } : {}),
     resolved_config: {

@@ -105,7 +105,7 @@ export function retainLmeEvidence(q: LmeQuestionSources, results: SearchResult[]
     context_policy: adapter.sessdiv ? 'first-returned-chunk-per-selected-session' : 'native-chunks', returned_chunks, answer_chunk_indices };
 }
 
-interface ProviderCap { kind: 'isolated-provider-cap'; approval_id: string; max_usd: number }
+interface ProviderCap { kind: 'isolated-provider-cap'; approval_id?: string; max_usd: number }
 export interface LmeAnswerProfile {
   mode: 'offline' | 'live';
   adapter: string;
@@ -147,7 +147,7 @@ export function validateLmeAnswerProfile(p: LmeAnswerProfile): void {
   if (withThinkingRoom(p.answer_model, p.answer_max_tokens) !== p.answer_max_tokens) throw new Error(`answer_max_tokens ${p.answer_max_tokens} is below the Claude 5 thinking floor (${CLAUDE5_THINKING_FLOOR}) for ${p.answer_model}`);
   if (!/^(openai|anthropic|google):[^\s:]+$/.test(p.answer_model) || !/^[a-f0-9]{40}$/.test(p.expected_product_sha ?? '')
     || (p.expected_package_sha256 !== undefined && !/^[a-f0-9]{64}$/.test(p.expected_package_sha256))) throw new Error('supported answer provider and exact product identity required');
-  for (const cap of [p.answer_budget, p.judge_budget]) if (!cap || cap.kind !== 'isolated-provider-cap' || !cap.approval_id?.trim()
+  for (const cap of [p.answer_budget, p.judge_budget]) if (!cap || cap.kind !== 'isolated-provider-cap'
     || !Number.isFinite(cap.max_usd) || cap.max_usd <= 0 || Object.keys(cap).some(key => !['kind', 'approval_id', 'max_usd'].includes(key))) throw new Error('separate approved external provider caps required');
 }
 

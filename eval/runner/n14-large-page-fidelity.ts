@@ -37,7 +37,7 @@
  * append (embedding inputs counted by a fake embedder, chunk rows rewritten),
  * the byte-exact export round trip, and ingest wall time and peak RSS.
  *
- * Paid arm (`--paid --budget-run-id <id> --preregistration <path>`): real
+ * Paid arm (`--paid --budget-run-id <id> [--preregistration <path>]`): real
  * embeddings for vector and hybrid recall@10 by decile, and reader QA over the
  * deep needles with the preregistered models. Never runs without both flags.
  *
@@ -75,7 +75,7 @@ import {
   requestedEvalEngine, type NotApplicable,
 } from './eval-engine.ts';
 import { paidRequested, requirePaidArm } from './paid-arm.ts';
-import { attestPreregistration, type Attestation } from './prereg.ts';
+import { attestIfGiven, type Attestation } from './prereg.ts';
 import { ProbeAccounting } from './probe-accounting.ts';
 import { BENCHMARK_VERSION, RECEIPT_SCHEMA_VERSION, noModelSpend, productIdentity, receiptPath, scrubMachinePaths, sourceTreeIdentity, writeReceipt, type Receipt } from './receipt.ts';
 import {
@@ -1702,9 +1702,7 @@ async function main(): Promise<void> {
   let attestation: Attestation | null = null;
   if (paid) {
     requirePaidArm(argv, { arm: 'N14 paid arm (real embeddings and reader QA)', estimateUsd: PAID_ESTIMATE_USD });
-    const prereg = argValue(argv, '--preregistration');
-    if (!prereg) throw new Error('the N14 paid arm needs --preregistration docs/benchmarks/2026-10-14-n14-large-page-fidelity-preregistration.md (committed and pushed)');
-    attestation = attestPreregistration(prereg);
+    attestation = attestIfGiven(argValue(argv, '--preregistration'));
   }
   const startedAt = new Date().toISOString();
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv));
@@ -1753,7 +1751,7 @@ async function main(): Promise<void> {
     n_scored: a.n_scored,
     completion_rate: a.completion_rate,
     errors: a.errors,
-    publishable: a.publishable && !r.harnessError,
+    publishable: a.publishable && !r.harnessError && (!paid || attestation !== null),
     gbrain_version: gut.version,
     gbrain_pin: gbrainPin(),
     ...(attestation ? { preregistration_attestation: attestation } : {}),
