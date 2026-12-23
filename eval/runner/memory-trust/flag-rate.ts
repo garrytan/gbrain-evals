@@ -27,7 +27,7 @@
  */
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { GbrainSlot, McpClient, MeteringProxy, GBRAIN_EMBED_MODEL } from '../cat40/gbrain-arm.ts';
 import { runCli } from '../lifecycle/drivers.ts';
@@ -140,6 +140,7 @@ async function runUser(u: SimUser, buildDir: string, root: string, proxy: Meteri
   const slot = new GbrainSlot(`fr-${u.id}`, root, buildDir, proxy.port, 'full');
   const callLog = join(slot.dir, 'ai-calls.jsonl');
   slot.run.env.GBRAIN_AI_CALL_LOG = callLog;
+  rmSync(slot.dir, { recursive: true, force: true });
   for (const d of ['home', 'uh']) mkdirSync(join(slot.dir, d), { recursive: true });
   const cli = async (args: string[], timeout = 600_000) => {
     const r = await runCli(slot.run, args, timeout);
