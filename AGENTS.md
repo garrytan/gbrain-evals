@@ -30,33 +30,4 @@ README's current state is three parts: what gbrain does, current results, and ho
 The model summary now points to one list, `eval/runner/frontier-models.json`, and covers judges and panels as well as
 the models under test (Garry Tan, 2026-12-23). A protocol's judge no longer stays in a new run.
 
-### 2026-12-22: Wire anthropic:claude-opus-5-6 as the active frontier Opus model
-
-The model summary updates the active frontier Opus model from `claude-opus-5-5` to `claude-opus-5-6` (and the primary
-pair to `claude-opus-5-6` and `particle-1`, plus `anthropic:claude-opus-5-6` for active cross-family judging) for new
-runs, while keeping `claude-opus-5-5` priced and routable for frozen preregistrations, historical receipts, and explicit
-5.5 controls.
-
-### 2026-12-11: Wire openai:gpt-6.3-astra as the active OpenAI frontier judge (R160)
-
-The model summary updates the active cross-family OpenAI frontier judge example from `openai:gpt-6.2-astra` to
-`openai:gpt-6.3-astra` for new runs (per Garry Tan's 2026-12-11 R160 directive), while keeping `gpt-6.2-astra` and
-`gpt-6-astra` priced and routable for frozen preregistrations, historical receipts, and replays.
-
-### 2026-12-06: Replace gpt-6.2-sol with gemini-4-neon in the active frontier roster
-
-The model summary switches new and upcoming model-comparison runs to `claude-opus-5-5` and `gemini-4-neon` plus
-`particle-1`, replacing `gpt-6.2-sol` per Garry Tan's 2026-12-06 direction. Cross-family judging (no Google model
-judging `gemini-4-neon`, R138 3-family panels excluding the judge's family and Google off Neon sensitivity checks) and
-all frozen/in-flight preregistrations and published rows keep their original models.
-
-### 2026-12-01: Add gemini-4-neon to the frontier models under test
-
-The model summary adds `gemini-4-neon` beside `claude-opus-5-5` and `gpt-6.2-sol` as a frontier model under test,
-keeps `claude-opus-5-5` and `particle-1` as the first-table primary pair, and notes that no Google model judges
-`gemini-4-neon`'s counted rows.
-
-### 2026-11-21: gpt-4o and gpt-4o-mini suspended for new campaigns
-
-The model summary adds the suspension and the per-entry model list that CI and the launch check read. Earlier history
-of this file is in CHANGELOG.md.
+Earlier entries are in git history.
