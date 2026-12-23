@@ -53,11 +53,12 @@ export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>
   ]),
   find_pages: new Set(['pattern', 'type', 'types', 'limit', 'source_id']),
   wanted_pages: new Set(['source_id', 'limit', 'offset', 'count_only']),
-  resolve_slugs: new Set(['slugs', 'source_id', 'source_ids', 'prefer_source_id']),
+  resolve_slugs: new Set(['slugs', 'source_id', 'source_ids', 'prefer_source_id', 'partial']),
   search: new Set([
     'query', 'limit', 'offset', 'match', 'cursor', 'mode', 'source_id', 'source_ids',
     'types', 'where', 'snippet_chars', 'return_unit', 'return_window', 'token_budget',
     'salience', 'recency', 'fields', 'include_meta', 'min_trust',
+    'since', 'until', 'libraries', 'include_libraries', 'library_pins',
   ]),
   query: new Set([
     'query', 'image', 'image_mime', 'limit', 'offset', 'types', 'where', 'snippet_chars',
@@ -66,12 +67,14 @@ export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>
     'until', 'source_id', 'source_ids', 'cross_modal', 'embedding_column',
     'adaptive_return', 'autocut', 'relational', 'include_meta', 'min_trust', 'explain',
     'explain_target',
+    'libraries', 'include_libraries', 'library_pins',
   ]),
   recall: new Set([
     'entity', 'question', 'query', 'budget_tokens', 'budget_policy', 'source_id',
     'source_ids', 'since', 'include_undated', 'session_id', 'include_expired',
     'supersessions', 'limit', 'grep', 'include_pending', 'return_unit', 'return_window',
     'include_meta', 'min_trust', 'max_chars',
+    'libraries', 'include_libraries', 'library_pins',
   ]),
   memory_recall: new Set([
     'query', 'max_chars', 'query_keep', 'acting_user', 'source_id', 'source_ids',
@@ -80,6 +83,7 @@ export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>
     'entities', 'budget_tokens', 'since', 'session_id', 'include_private', 'min_trust',
     'include_quarantined', 'counterparty', 'intent', 'source_id', 'entity_refs',
     'prefer_source_id', 'profile', 'include_rules', 'at_risk',
+    'project',
   ]),
   delta: new Set([
     'since', 'since_slug', 'cursor', 'entities', 'budget_tokens', 'session_id',
@@ -122,6 +126,7 @@ export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>
     'items', 'provenance', 'ttl', 'valid_from', 'entity', 'infer_entity', 'kind',
     'share', 'visibility', 'replaces', 'claim_metric', 'claim_value', 'claim_unit',
     'claim_period', 'facet',
+    'promote_from_library',
   ]),
   add_timeline_entry: new Set([
     'request_id', 'expected_revision', 'force', 'slug', 'date', 'summary', 'detail',
@@ -130,6 +135,7 @@ export const DECLARED_TOOL_ARG_KEYS: Readonly<Record<string, ReadonlySet<string>
   forget: new Set([
     'source_id', 'expected_revision', 'force', 'request_id', 'id', 'ids', 'fact_id',
     'entity', 'reason',
+    'semantic_review',
   ]),
 };
 

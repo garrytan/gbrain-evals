@@ -35,8 +35,9 @@ gbrain's seam for a frozen candidate list.
 runtime state (`disabled` in every build in scope).
 
 `GbrainQuerySystem` also writes `HELD_GBRAIN_DEFAULTS` from [gbrain-under-test.ts](../../gbrain-under-test.ts):
-`search.query_facts_block=false`, `search.saved_facts_supersede=false` and `search.remote_page_cap=0`, gbrain's behavior
-before v0.60.491.0, so its arms measure what they measured before the re-pin to v0.60.531.0. A memory-qa `--pin` or
+`search.query_facts_block=false`, `search.saved_facts_supersede=false`, `search.remote_page_cap=0` and
+`search.evidence_date_header=false`, gbrain's behavior before v0.60.491.0, so its arms measure what they measured before
+the re-pin to v0.60.531.0. A memory-qa `--pin` or
 `--config` value for one of these keys overrides it. The capability record lists the values written as
 `held_defaults` and names the change in `deviations_from_vendor_code`.
 
@@ -96,6 +97,10 @@ const live = await c.live('live-parity', question, 25, 8000);
 ```
 
 ## Changelog
+
+### 2026-12-23: the date line gbrain puts on each result is held off
+
+The Pins section names a fourth held default, `search.evidence_date_header`, on by default in gbrain since v0.60.872.0.
 
 ### 2026-11-16: The fixtures section links the pin
 

@@ -19,6 +19,13 @@
       "issue": "garrytan/gbrain-evals#870",
       "change": "The longmemeval-answers live-profile prerequisite names the judge by the newest-models list (the newest GPT, or the newest Opus for an OpenAI answer model) instead of claude-haiku-5-5.",
       "reason": "New runs take every judge from eval/runner/frontier-models.json, so a written-out id would go stale with each new model."
+    },
+    {
+      "date": "2026-12-23",
+      "eval_sha": "8d615a9d07a56d65608f8183d220218dd15f89fb",
+      "issue": "garrytan/gbrain-evals#885",
+      "change": "native_contracts.cat33.required_slices names the pair slices anthropic:claude-haiku-5-5>anthropic:claude-opus-5-6 and its reverse (were claude-haiku-5-5 and claude-sonnet-5-5).",
+      "reason": "Cat 33's stronger model is now the newest Opus (SKILLOPT_MODELS in eval/runner/cat30-skillopt-improvement.ts). The inventory hash changes with this amendment; profiles registered against the old hash must be registered again."
     }
   ],
   "unmapped_native_contract_policy": "blocked; supplied metrics, floors or a runner pass verdict cannot substitute for a committed reviewed native mapping",
@@ -8238,8 +8245,8 @@
       "required_slices": [
         "seed-missing-structure",
         "seed-no-verdict",
-        "anthropic:claude-haiku-5-5>anthropic:claude-sonnet-5-5",
-        "anthropic:claude-sonnet-5-5>anthropic:claude-haiku-5-5"
+        "anthropic:claude-haiku-5-5>anthropic:claude-opus-5-6",
+        "anthropic:claude-opus-5-6>anthropic:claude-haiku-5-5"
       ],
       "evidence_blockers": [],
       "absolute_floor_policy": "Only the explicitly registered native bounds apply; numeric range endpoints are not quality floors.",

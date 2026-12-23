@@ -67,6 +67,10 @@ describe('native operation serialization checks', () => {
     expect(quotedChunkBody(fenceTranscriptText('a ``` run inside', 'notes/shared'), 'notes/shared')).toBe('a ``` run inside');
     expect(operationSerializationViolations([quoted(publicSource.text)], sources)).toEqual([]);
     expect(operationSerializationViolations({ source_id: publicSource.source_id, slug: publicSource.slug, chunks: [{ chunk_text: fenceTranscriptText(publicSource.text, publicSource.slug), quoted: 'transcript' }] }, sources)).toEqual([]);
+    const dated = (row: ReturnType<typeof quoted>, header = '[observed 2025-01-01]') => ({ ...row, chunk_text: `${header}\n${row.chunk_text}` });
+    expect(operationSerializationViolations([dated(quoted(publicSource.text)), dated(quoted(publicSource.text), '[observed unknown]')], sources)).toEqual([]);
+    expect(operationSerializationViolations([dated(quoted('Generated narrative.'))], sources)).toContain('chunk_text_not_original_source');
+    expect(operationSerializationViolations([dated(quoted(publicSource.text), '[observed by a model]')], sources)).toContain('chunk_text_not_original_source');
     expect(operationSerializationViolations([quoted('Generated narrative.')], sources)).toContain('chunk_text_not_original_source');
     expect(operationSerializationViolations([quoted(publicSource.text, 'notes/other')], sources)).toContain('chunk_text_not_original_source');
     expect(operationSerializationViolations([{ ...quoted(publicSource.text), quoted: undefined }], sources)).toContain('chunk_text_not_original_source');

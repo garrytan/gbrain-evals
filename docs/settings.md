@@ -24,13 +24,15 @@ LongMemEval retrieval rows were measured before v0.60.332.0 and do not test coll
 From v0.60.164.0, `query` also adds up to three matching saved facts as rows of their own (`search.query_facts_arm`,
 on by default and outside the mode bundles), and since v0.60.491.0 a `query` with a token budget puts up to 40 dated
 saved facts first instead (`search.query_facts_block`, on by default; since v0.60.555.0 never more than the `query`'s
-`limit`, and none on a `query` without a budget). Four more defaults outside the bundles arrived
+`limit`, and none on a `query` without a budget). Five more defaults outside the bundles arrived
 after v0.60.454.0: `search` puts a newer correction ahead of the saved fact it corrects (`search.saved_facts_supersede`,
 v0.60.493.0); a remote `search` or `query` that names no `limit` keeps at most 3 pages that matched only by meaning
 (`search.remote_page_cap`, v0.60.506.0; `0` turns it off); text from conversation, chat, email and meeting pages
 comes back inside a quote fence marked as source material (v0.60.507.0, v0.60.521.0); and a remote reader, such as an
 agent over MCP, gets any text below the owner's own notes (agent-written, tool data, external, or with no recorded
-origin) in the same fence (v0.60.536.0 to v0.60.541.0; local reads are unchanged). No setting turns either fence off. Since v0.60.575.0 the keyword arm also
+origin) in the same fence (v0.60.536.0 to v0.60.541.0; local reads are unchanged). No setting turns either fence off. The
+fifth puts a line such as `[observed 2026-03-05]` at the head of each result's text (`search.evidence_date_header`,
+v0.60.872.0; `false` turns it off). Since v0.60.575.0 the keyword arm also
 runs one more statement for a question that names an identifier (`#412`, a long digit run, a code, an email or a URL),
 resolves a hyphenated handle such as `dan-example` to the page it names, and ranks the any-word retry by rare words for
 questions of up to 12 words (was 4); no setting turns these off. Since v0.60.725.0 a `search` or `query` on a brain
@@ -175,6 +177,11 @@ the [refresh report](benchmarks/2026-09-09-retrieval-refresh.md) gives the full
 reproducible matrix used here.
 
 ## Changelog
+
+### 2026-12-23: The date line on each result
+
+The list of read defaults outside the mode bundles gains `search.evidence_date_header`, on by default since gbrain
+v0.60.872.0.
 
 ### 2026-11-16: The opening links the pin
 

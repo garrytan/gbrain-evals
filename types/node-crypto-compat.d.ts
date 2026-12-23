@@ -1,5 +1,6 @@
 // gbrain v0.60.808.0+ verifies FIPS 204 `ml-dsa-65` release keys via `KeyObject.asymmetricKeyType`
 // (Node 24 / Bun 1.4.4), which the hoisted @types/node 18 `KeyType` union does not include yet.
+// v0.60.883.0+ passes those keys to `diffieHellman`.
 import type {
   JsonWebKeyInput,
   KeyLike,
@@ -26,6 +27,7 @@ declare module 'node:crypto' {
   export function createPublicKey(
     key: PublicKeyInput | string | Buffer | KeyObject | NodeKeyObject | JsonWebKeyInput,
   ): KeyObject;
+  export function diffieHellman(options: { privateKey: KeyObject; publicKey: KeyObject }): Buffer;
   export function sign(
     algorithm: string | null | undefined,
     data: NodeJS.ArrayBufferView,

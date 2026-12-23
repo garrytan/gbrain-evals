@@ -122,9 +122,9 @@ export async function loadConnectorModules(load: <T>(rel: string) => Promise<T>)
  * text inside the fence, unwrapped by the build's own `unquoteTranscriptText`, so a frozen list re-resolves against the
  * stored chunks and readers get the text they got before; `quoted` stays on the row, delivered match spans move back
  * onto the unwrapped text (a NUL marks each offset, which stored text cannot hold), and the delivery record counts
- * those blocks. A token budget still counts the fence, and a tool-call block gbrain summarized stays summarized (a
- * frozen row's text then differs from its stored chunk, which the re-resolution check refuses). A fenced row this
- * build cannot unwrap throws.
+ * those blocks. The `[observed <date>]` line that `search.evidence_date_header` puts before a fence goes with it. A
+ * token budget still counts both, and a tool-call block gbrain summarized stays summarized (a frozen row's text then
+ * differs from its stored chunk, which the re-resolution check refuses). A fenced row this build cannot unwrap throws.
  */
 export function storedText(rows: DeliveredRow[], unquote: ConnectorModules['unquote']): DeliveredRow[] {
   return rows.map(r => {
