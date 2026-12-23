@@ -65,7 +65,7 @@
       ],
       "judge_check": {
         "model_judge": false,
-        "reason": "Answers are graded by the fixed rule in eval/runner/pinned-questions-newest.ts, which matches December's model judges on 946 of 960 published answers."
+        "reason": "Answers are graded by the fixed rule in eval/runner/pinned-questions-newest.ts, which matches December's model judges on 946 of 960 published answers. gpt-6.3-astra also reads the contradiction answers the rule could misgrade; its count is shown beside the rule's and is never the score."
       },
       "interim_look": {
         "not_required": "under-500 tier; 240 questions per model is fixed, with no early stopping rule"

@@ -85,5 +85,5 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 
 ### 2026-12-23, before any pilot or counted call: exact versions
 
-- **New gbrain:** `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`). All benchmarks in this rerun use the same release, so this stays the build even if a newer one comes out before the counted run.
+- **New gbrain:** `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`). If a newer release comes out before this benchmark's first counted call, another dated amendment names it.
 - **Previous gbrain:** `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`), the stable release today.
