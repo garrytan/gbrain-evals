@@ -75,7 +75,7 @@ const FACTS_EXTRACTOR = 'You extract personal-knowledge claims from a conversati
 /** One installed gbrain with its own home directory and clock. */
 class Install {
   readonly home: string; readonly env: Record<string, string>;
-  private client: Client | null = null; private widened = false;
+  private client: Client | null = null;
   constructor(readonly root: string, readonly build: string, readonly surface: Surface, stub: StubUpstream) {
     this.home = join(root, 'home');
     this.env = {
@@ -133,6 +133,7 @@ async function save(g: Install, s: Save, i: number): Promise<string> {
     return String(r.status ?? JSON.stringify(r).slice(0, 200));
   }
   if (s.via === 'extract_facts') {
+    if (g.surface === 'default') await g.tool('request_tools', { surface: 'full' }, s.session);
     const r = await g.tool('extract_facts', { turn_text: said(s), visibility: 'world', session_id: s.session, ...(s.entity ? { entity_hints: [s.entity] } : {}) }, s.session);
     return JSON.stringify({ inserted: r.inserted, duplicate: r.duplicate, superseded: r.superseded, skipped: r.skipped });
   }
