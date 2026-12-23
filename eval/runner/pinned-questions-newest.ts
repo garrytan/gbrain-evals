@@ -32,11 +32,11 @@ export const COUNTED_SEEDS = B1_STAGE_SEEDS.counted;
 const COMPANIES = 24;
 const KEYS: Record<string, readonly string[]> = { anthropic: ['ANTHROPIC_API_KEY'], particle: ['PARTICLE_API_KEY'], google: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'] };
 
-/** The answer says the newer value is the outdated one: "previously in X", "X is outdated". Words about the older value, or a move to X, don't count. */
+/** The answer says the newer value is the outdated one: "previously in X", "X is outdated". Words about the older value or its page, or a move to X, don't count. */
 const callsOutdated = (newer: string, older: string, text: string) => {
   const [n, o] = [newer, older].map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
   const skip = (stop: string) => `(?:(?!${o}|\\b(?:${stop})\\b)[^.;!?]){0,24}?`;
-  return new RegExp(`\\b(?:formerly|previously|used to(?: be)?|earlier(?: listed)?)\\b${skip('now|moved')}(?<![A-Za-z0-9])${n}(?![A-Za-z0-9])|(?<![A-Za-z0-9])${n}(?![A-Za-z0-9])${skip('and|but')}\\b(?:is|was|may be|looks|seems|appears)(?: now)? (?:outdated|out of date)\\b`, 'i').test(text);
+  return new RegExp(`\\b(?:formerly|previously|used to(?: be)?|earlier(?: listed)?)\\b${skip('now|moved')}(?<![A-Za-z0-9])${n}(?![A-Za-z0-9])|(?<![A-Za-z0-9])${n}(?![A-Za-z0-9])${skip('the|its|company|old|older|earlier')}\\b(?:is|was|may be|looks|seems|appears)(?: now)? (?:outdated|out of date)\\b`, 'i').test(text);
 };
 
 /**
