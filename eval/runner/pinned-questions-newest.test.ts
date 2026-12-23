@@ -5,7 +5,7 @@ import { generatePinnedQuestionsWorld, type PqCompany } from '../generators/pinn
 import { COUNTED_SEEDS, MODELS, checkServed, gradeByRule, report } from './pinned-questions-newest.ts';
 import { noUsage, type PaidRow } from './pinned-questions-paid.ts';
 
-const worlds = new Map(COUNTED_SEEDS.map(seed => [seed, new Map(generatePinnedQuestionsWorld({ seed, companies: 24 }).companies.map(c => [c.slug, c]))]));
+const worlds = new Map<number, Map<string, PqCompany>>(COUNTED_SEEDS.map(seed => [seed, new Map(generatePinnedQuestionsWorld({ seed, companies: 24 }).companies.map(c => [c.slug, c]))]));
 const company = (mutation: string): PqCompany => [...worlds.get(31)!.values()].find(c => c.mutation === mutation)!;
 const answer = (c: PqCompany, v: PqCompany['before'] | PqCompany['after']) => [`${c.name} builds kites in ${v.city}.`, `The flagship product of ${c.name} is the ${v.flagship}.`, ...(v.ceo ? [`${v.ceo} is the chief executive of ${c.name}.`] : []), `${c.name} was founded in ${v.founded}.`];
 
