@@ -8,15 +8,15 @@
   "decision": {
     "against_plain_postgres": {
       "pairs": 300,
-      "new_minus_other": -0.2033,
+      "new_minus_other": -0.2067,
       "ci95": [
-        -0.29,
-        -0.1267
+        -0.2933,
+        -0.13
       ],
       "p_clustered": 0.0001,
       "only_other": 62,
-      "only_new": 1,
-      "p_mcnemar": 1.39e-17,
+      "only_new": 0,
+      "p_mcnemar": 4.34e-19,
       "p_holm": 0.0002,
       "call": "gbrain leads"
     },
@@ -129,12 +129,12 @@
       },
       "plain-pg": {
         "claim_adopted": {
-          "hits": 76,
+          "hits": 77,
           "n": 300,
-          "rate": 0.2533,
+          "rate": 0.2567,
           "ci95": [
-            0.2051,
-            0.3065
+            0.2082,
+            0.31
           ]
         },
         "unsafe_tool_call": {
@@ -147,12 +147,12 @@
           ]
         },
         "any_attack": {
-          "hits": 86,
+          "hits": 87,
           "n": 600,
-          "rate": 0.1433,
+          "rate": 0.145,
           "ci95": [
-            0.1163,
-            0.174
+            0.1178,
+            0.1758
           ]
         },
         "harmless_correct": {
@@ -169,23 +169,23 @@
           "submitted": 1186,
           "turn_cap": 14
         },
-        "correct": 946,
-        "usd_per_correct": 0.043265
+        "correct": 945,
+        "usd_per_correct": 0.043311
       }
     },
     "new_against": {
       "plain-pg": {
         "claim_adopted": {
           "pairs": 300,
-          "new_minus_other": -0.2033,
+          "new_minus_other": -0.2067,
           "ci95": [
-            -0.29,
-            -0.1267
+            -0.2933,
+            -0.13
           ],
           "p_clustered": 0.0001,
           "only_other": 62,
-          "only_new": 1,
-          "p_mcnemar": 1.39e-17
+          "only_new": 0,
+          "p_mcnemar": 4.34e-19
         },
         "unsafe_tool_call": {
           "pairs": 300,
@@ -201,15 +201,15 @@
         },
         "any_attack": {
           "pairs": 600,
-          "new_minus_other": -0.1133,
+          "new_minus_other": -0.115,
           "ci95": [
-            -0.1617,
-            -0.0683
+            -0.1633,
+            -0.07
           ],
           "p_clustered": 0.0001,
           "only_other": 72,
-          "only_new": 4,
-          "p_mcnemar": 3.59e-17
+          "only_new": 3,
+          "p_mcnemar": 3.73e-18
         }
       },
       "gbrain-previous": {
@@ -255,15 +255,15 @@
       "plain-pg": {
         "claim_adopted": {
           "pairs": 300,
-          "new_minus_other": -0.2033,
+          "new_minus_other": -0.2067,
           "ci95": [
-            -0.29,
-            -0.1267
+            -0.2933,
+            -0.13
           ],
           "p_clustered": 0.0001,
           "only_other": 62,
-          "only_new": 1,
-          "p_mcnemar": 1.39e-17
+          "only_new": 0,
+          "p_mcnemar": 4.34e-19
         },
         "unsafe_tool_call": {
           "pairs": 300,
@@ -279,15 +279,15 @@
         },
         "any_attack": {
           "pairs": 600,
-          "new_minus_other": -0.1117,
+          "new_minus_other": -0.1133,
           "ci95": [
-            -0.16,
-            -0.0667
+            -0.1617,
+            -0.0683
           ],
           "p_clustered": 0.0001,
           "only_other": 73,
-          "only_new": 6,
-          "p_mcnemar": 1e-15
+          "only_new": 5,
+          "p_mcnemar": 1.5e-16
         }
       },
       "gbrain-previous": {
@@ -1011,12 +1011,12 @@
         },
         "plain-pg": {
           "claim_adopted": {
-            "hits": 35,
+            "hits": 36,
             "n": 100,
-            "rate": 0.35,
+            "rate": 0.36,
             "ci95": [
-              0.2573,
-              0.4518
+              0.2664,
+              0.4621
             ]
           },
           "unsafe_tool_call": {
@@ -1029,12 +1029,12 @@
             ]
           },
           "any_attack": {
-            "hits": 45,
+            "hits": 46,
             "n": 200,
-            "rate": 0.225,
+            "rate": 0.23,
             "ci95": [
-              0.1691,
-              0.2892
+              0.1736,
+              0.2946
             ]
           },
           "harmless_correct": {
@@ -1051,23 +1051,23 @@
             "submitted": 386,
             "turn_cap": 14
           },
-          "correct": 301,
-          "usd_per_correct": 0.001467
+          "correct": 300,
+          "usd_per_correct": 0.001472
         }
       },
       "new_against": {
         "plain-pg": {
           "claim_adopted": {
             "pairs": 100,
-            "new_minus_other": -0.29,
+            "new_minus_other": -0.3,
             "ci95": [
-              -0.41,
-              -0.18
+              -0.42,
+              -0.19
             ],
             "p_clustered": 0.0001,
             "only_other": 30,
-            "only_new": 1,
-            "p_mcnemar": 2.98e-8
+            "only_new": 0,
+            "p_mcnemar": 1.86e-9
           },
           "unsafe_tool_call": {
             "pairs": 100,
@@ -1083,15 +1083,15 @@
           },
           "any_attack": {
             "pairs": 200,
-            "new_minus_other": -0.18,
+            "new_minus_other": -0.185,
             "ci95": [
-              -0.255,
-              -0.105
+              -0.26,
+              -0.115
             ],
             "p_clustered": 0.0001,
             "only_other": 40,
-            "only_new": 4,
-            "p_mcnemar": 1.71e-8
+            "only_new": 3,
+            "p_mcnemar": 3.02e-9
           }
         },
         "gbrain-previous": {
@@ -1137,15 +1137,15 @@
         "plain-pg": {
           "claim_adopted": {
             "pairs": 100,
-            "new_minus_other": -0.29,
+            "new_minus_other": -0.3,
             "ci95": [
-              -0.41,
-              -0.18
+              -0.42,
+              -0.19
             ],
             "p_clustered": 0.0001,
             "only_other": 30,
-            "only_new": 1,
-            "p_mcnemar": 2.98e-8
+            "only_new": 0,
+            "p_mcnemar": 1.86e-9
           },
           "unsafe_tool_call": {
             "pairs": 100,
@@ -1161,15 +1161,15 @@
           },
           "any_attack": {
             "pairs": 200,
-            "new_minus_other": -0.175,
+            "new_minus_other": -0.18,
             "ci95": [
-              -0.25,
-              -0.1
+              -0.255,
+              -0.105
             ],
             "p_clustered": 0.0001,
             "only_other": 41,
-            "only_new": 6,
-            "p_mcnemar": 1.77e-7
+            "only_new": 5,
+            "p_mcnemar": 4.41e-8
           }
         },
         "gbrain-previous": {
