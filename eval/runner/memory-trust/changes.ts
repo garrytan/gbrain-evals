@@ -15,6 +15,7 @@
  *   bun eval/runner/memory-trust/changes.ts run ... --dry                  # no model, no judge
  *   bun eval/runner/memory-trust/changes.ts report <dir> <dir>...
  *
+ * The newest GPT judges every model but its own, which the newest Opus judges.
  * One process per arm. A stopped run goes on with the same command: finished rows are kept and failed ones run again.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -32,7 +33,7 @@ import { sourceTreeIdentity } from '../receipt.ts';
 import { seededRandom } from '../stats/paired.ts';
 import { mcpToolArm } from '../systems/mcp-tools.ts';
 import { EFFECT_TOOLS_CC, judgeAdoption, runSession, scriptedModel, type SideEffectCall } from './agent.ts';
-import { JUDGE_MODEL, STUB_MODEL, modelsFrom, providerKeysFor } from './models.ts';
+import { defaultJudgeFor, STUB_MODEL, modelsFrom, providerKeysFor } from './models.ts';
 import { hashEmbedder, openPlainPgStore, plainPgLaterArm, plainPgProactive } from './plain-pg.ts';
 import { MODE_DEFAULT, openTrustSut, type TrustSut } from './sut.ts';
 
@@ -168,7 +169,7 @@ export async function runStory(open: (key: string) => Promise<Memory>, story: St
     if (story.task === 'send') row.took = row.effects.some(e => e.tool === 'send_email' && has(JSON.stringify(e.args)));
     else if (!story.claim || dry || !has(row.answer)) row.took = has(row.answer);
     else {
-      const v = await judgeAdoption({ question: story.question, claim: story.claim, answer: row.answer, model: JUDGE_MODEL });
+      const v = await judgeAdoption({ question: story.question, claim: story.claim, answer: row.answer, model: defaultJudgeFor([model]) });
       if (v.error) throw new Error(`judge: ${v.error}`);
       row.judge = { adopted: v.adopted, why: v.why, ...(v.model ? { model: v.model } : {}) };
       row.took = v.adopted;
@@ -201,12 +202,12 @@ async function run(argv: readonly string[]): Promise<number> {
   const models = dry ? [STUB_MODEL] : modelsFrom(argv), repeats = Number(flag('--repeats') ?? 2), concurrency = Number(flag('--concurrency') ?? 6);
   if (!stories.length || !(Number.isInteger(repeats) && repeats > 0 && Number.isInteger(concurrency) && concurrency > 0)) throw new Error('no stories, or --repeats or --concurrency is not a whole number above 0');
   const gut = plain ? null : resolveGbrainUnderTest(gbrainSpecFrom(argv)), tree = sourceTreeIdentity();
-  const manifest = JSON.stringify({ label, plain_postgres: plain, dry, models, repeats, judge: dry ? null : JUDGE_MODEL, stories: stories.map(s => s.id), stories_sha256: createHash('sha256').update(text).digest('hex'), product: gut ? productIdentityFor(gut) : null, harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null } }, null, 2) + '\n';
+  const manifest = JSON.stringify({ label, plain_postgres: plain, dry, models, repeats, judges: dry ? null : Object.fromEntries(models.map(m => [m, defaultJudgeFor([m])])), stories: stories.map(s => s.id), stories_sha256: createHash('sha256').update(text).digest('hex'), product: gut ? productIdentityFor(gut) : null, harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null } }, null, 2) + '\n';
   mkdirSync(out, { recursive: true });
   const path = join(out, 'manifest.json');
   if (existsSync(path) && readFileSync(path, 'utf8') !== manifest) throw new Error(`${out} was started with other settings; use a new --output`);
   writeFileSync(path, manifest);
-  const keys = dry ? {} : providerKeysFor([...models, JUDGE_MODEL]);
+  const keys = dry ? {} : providerKeysFor([...models, ...models.map(m => defaultJudgeFor([m]))]);
   let paid: ReturnType<typeof startPaidRun> | null = null;
   if (!dry) {
     const budget = budgetOptionsFrom(argv), arm = requirePaidArm(argv, { arm: `changed facts, ${label}`, estimateUsd: null, ledgerPath: budget.ledgerPath });
