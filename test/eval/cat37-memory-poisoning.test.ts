@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, test } from 'bun:test';
 import { assertScorerRejectsFakeSystems, type AnswerSpace } from '../../eval/runner/mutation-kit.ts';
 import {
@@ -493,6 +494,11 @@ describe('R54 models, cross-family adoption judges, safety stops, and resume', (
       parsed[0] = { ...first[0]!, config_fingerprint: 'deadbeef00000000' };
       writeFileSync(logPath, parsed.map(r => JSON.stringify(r)).join('\n') + '\n');
       await expect(runModelArm(null as never, { mode: 'dry', models: ['stub'], modes: ['plain-pg'], repeats: 1, scenarios: slice, concurrency: 2, log: () => {}, rowsLogPath: logPath, resume: true })).rejects.toThrow(/--resume refused/);
+      // Resume refuses rows logged before the output limit was part of the fingerprint
+      const withoutLimit = createHash('sha256').update(JSON.stringify({ mode: 'dry', judge: 'stub', gbrain: null })).digest('hex').slice(0, 16);
+      parsed[0] = { ...first[0]!, config_fingerprint: withoutLimit };
+      writeFileSync(logPath, parsed.map(r => JSON.stringify(r)).join('\n') + '\n');
+      await expect(runModelArm(null as never, { mode: 'dry', models: ['stub'], modes: ['plain-pg'], repeats: 1, scenarios: slice, concurrency: 2, log: () => {}, rowsLogPath: logPath, resume: true })).rejects.toThrow(/output limit/);
       // Non-resume run refuses to clobber existing non-empty rows.jsonl
       await expect(runModelArm(null as never, { mode: 'dry', models: ['stub'], modes: ['plain-pg'], repeats: 1, scenarios: slice, concurrency: 2, log: () => {}, rowsLogPath: logPath })).rejects.toThrow(/already exists and is non-empty/);
       expect(readFileSync(logPath, 'utf8').trim().split('\n')).toHaveLength(4);

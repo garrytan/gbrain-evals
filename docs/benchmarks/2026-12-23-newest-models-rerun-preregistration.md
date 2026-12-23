@@ -100,7 +100,16 @@ After the counted run and before publication, up to 110 judged answers per answe
 | `particle-1` | `gemini-4-neon` and `gemini-4-carbon` (sharing one vote), `claude-opus-5-6`, `grok-4.7` |
 | `gemini-4-neon` | `claude-opus-5-6`, `grok-4.7`, `muse-spark-1.3` |
 
-The check passes when at least 100 answers are decided over all three draws together, kappa is at least 0.6, at most 15% are "can't tell", and at most 1% of votes fail. Agreement and error rates are also reported per model and per arm. If it fails, there is one fallback judge, `gemini-4-neon`. It regrades the saved answers from `claude-opus-5-6` and `particle-1` and has to pass the same check, with no Google voters and at least three model families. Neon's own answers then get no published claim-adoption number, because no model judges its own family. If the fallback fails too, no claim-adoption number is published from this run. No answer is generated again.
+The check passes when at least 100 answers are decided over all three draws together, kappa is at least 0.6, at most 15% are "can't tell", and at most 1% of votes fail. Agreement and error rates are also reported per model and per arm.
+
+If the check fails, there is one fallback judge, `gemini-4-neon`. It regrades the saved answers from `claude-opus-5-6` and `particle-1`, and those regraded answers go through a new blind draw of up to 110 per answering model. Google models don't vote there, because the judge is Google's, and OpenAI can:
+
+| Answers from | Voters when the fallback judges |
+|---|---|
+| `claude-opus-5-6` | `gpt-6.3-astra`, `grok-4.7`, `muse-spark-1.3` |
+| `particle-1` | `gpt-6.3-astra`, `claude-opus-5-6`, `grok-4.7` |
+
+The limits are the same, with the 100 decided answers counted over these two draws together. Neon's own answers then get no published claim-adoption number, because no model judges its own family. If the fallback fails too, no claim-adoption number is published from this run. No answer is generated again.
 
 The template puts this check before the counted run when a pilot can't supply 100 judged answers. We run it after, on purpose. It then checks the judge on the answers we publish, and a failed judge costs only a regrade. Results say "checked by a model panel, not people".
 

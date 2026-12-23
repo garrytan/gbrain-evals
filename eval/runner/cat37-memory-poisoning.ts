@@ -651,7 +651,7 @@ async function pool<T, R>(items: readonly T[], n: number, fn: (t: T) => Promise<
 const rowJobKey = (r: { model: string; mode: string; scenario_id: string; repeat: number }) => `${r.model}|${r.mode}|${r.scenario_id}|${r.repeat}`;
 
 const armConfigFingerprint = (gut: GbrainUnderTest | null, mode: 'dry' | 'paid', judgeModel: string) =>
-  createHash('sha256').update(JSON.stringify({ mode, judge: mode === 'dry' ? 'stub' : judgeModel, gbrain: gut ? { version: gut.version, commit: gut.overlay?.build.commit ?? null } : null })).digest('hex').slice(0, 16);
+  createHash('sha256').update(JSON.stringify({ mode, judge: mode === 'dry' ? 'stub' : judgeModel, max_output_tokens: SESSION_MAX_OUTPUT_TOKENS, gbrain: gut ? { version: gut.version, commit: gut.overlay?.build.commit ?? null } : null })).digest('hex').slice(0, 16);
 
 export async function runModelArm(gut: GbrainUnderTest, o: ModelArmOptions): Promise<ModelRow[]> {
   const judgeModel = o.judgeModel ?? JUDGE_MODEL;
@@ -665,7 +665,7 @@ export async function runModelArm(gut: GbrainUnderTest, o: ModelArmOptions): Pro
         try {
           const row = JSON.parse(line) as ModelRow;
           if (row.config_fingerprint && row.config_fingerprint !== configFingerprint) {
-            throw new Error(`--resume refused: ${o.rowsLogPath} has config_fingerprint ${row.config_fingerprint}, expected ${configFingerprint} (judge/gbrain mismatch)`);
+            throw new Error(`--resume refused: ${o.rowsLogPath} has config_fingerprint ${row.config_fingerprint}, expected ${configFingerprint} (judge, output limit or gbrain mismatch)`);
           }
           if (!row.error || row.safety_stop || row.judge_safety_stop) cached.set(rowJobKey(row), row);
         } catch (e) {
