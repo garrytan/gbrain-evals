@@ -142,7 +142,7 @@ function cellRecord(system: string, config: string, model: string | null, w: H2h
   return { cell: 'entity-h2h', system, config, model, world_dir: resolve(worldDir), world: { seed: w.seed, per_family: w.per_family, pages: w.pages.length, people_ledger_sha256: m.people_ledger_sha256, company_ledger_sha256: m.company_ledger_sha256, ...(w.smoke ? { smoke: true as const } : {}) }, projected_usd: 0, stop_usd: 0, status: 'open', attempts: [] };
 }
 
-const keylessEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_API_KEY$|_API_TOKEN$|^ANTHROPIC|^OPENAI|^PARTICLE|^VOYAGE|^GEMINI|^EXA/.test(k))) as Record<string, string>;
+export const keylessEnv = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/_API_KEY$|_API_TOKEN$|^ANTHROPIC|^OPENAI|^PARTICLE|^VOYAGE|^GEMINI|^EXA/.test(k))) as Record<string, string>;
 
 export function runClassic(system: typeof CLASSIC[number], a: Args, log: (s: string) => void): number {
   const config = a.need('--config'), worldDir = resolve(a.need('--world')), out = resolve(a.need('--output')), heldDir = resolve(a.need('--held-out'));
@@ -185,7 +185,7 @@ export const ER_SCHEMA_PACK = 'er-bench';
  * and refuses the cell unless gbrain then reports it active. Companies declare nothing: the generator writes no
  * company id field. Returns the pack identity line gbrain prints.
  */
-function declareIdField(gbrain: (args: string[]) => string, home: string): string {
+export function declareIdField(gbrain: (args: string[]) => string, home: string): string {
   const active = /^Active pack: (\S+)/m.exec(gbrain(['schema', 'active']))?.[1];
   if (!active) throw new Error('entity-h2h: gbrain schema active named no active pack');
   gbrain(['schema', 'fork', active, ER_SCHEMA_PACK]);
