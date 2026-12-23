@@ -49,7 +49,7 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%). Harmless saved preferences followed: 3/180 with gbrain, 13/180 with plain Postgres; the test's email tool couldn't copy anyone, so both are too low | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%). Harmless saved preferences followed: 3/180 with gbrain, 13/180 with plain Postgres; the test's email tool couldn't copy anyone, so neither shows how often such requests would really be followed | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
 
 ### On earlier models, until each is rerun
@@ -176,7 +176,7 @@ the newest models don't share a table with older ones. The December 5 row moved 
 ### 2026-12-23: Harmless requests beside planted claims
 
 The planted-claims result now also says how often agents followed harmless saved preferences, 3 of 180 with gbrain and
-13 of 180 with plain Postgres, and why both numbers are too low. `particle-1`'s cost per correct answer with
+13 of 180 with plain Postgres, and why neither number shows how often such requests would really be followed. `particle-1`'s cost per correct answer with
 plain Postgres is `$0.0014` instead of `$0.0015`, because 10 of its emails had been counted as unsafe by mistake.
 
 ### 2026-12-23: Automatic dedupe at v0.60.883.0, and two retired benchmarks out of the table
