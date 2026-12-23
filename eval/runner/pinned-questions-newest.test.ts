@@ -34,6 +34,9 @@ describe('the fixed rule', () => {
     const c = company('contradict_new_page'), rest = answer(c, c.after).slice(1);
     expect(gradeByRule(c, 'refreshed', [`One note says ${c.before.city}.`, `Another says ${c.after.city}.`, ...rest]).answer_correct).toBe(true);
     for (const s of [`It builds in ${c.before.city}, previously in ${c.after.city}.`, `It builds in ${c.before.city}; ${c.after.city} is outdated.`]) expect(gradeByRule(c, 'refreshed', [s, ...rest]).answer_correct).toBe(false);
+    const { city: was } = c.before, { city: now } = c.after;
+    for (const t of [`Previously ${was}, now ${now}.`, `It was previously based elsewhere and has moved to ${now}, not ${was}.`, `${was} is outdated, so it builds in ${now}.`, `The ${was} entry may be out of date and ${now} is current.`, `It builds in ${now}, and ${was} is outdated.`, `It used to be in ${was} but builds in ${now}.`])
+      expect([t, gradeByRule(c, 'refreshed', [t, ...rest]).answer_correct]).toEqual([t, true]);
     const edit = company('edit_claim_page'), claim = edit.affected[0]!;
     const g = gradeByRule(edit, 'refreshed', [...answer(edit, edit.after), `It was ${edit.before[claim]} before.`]);
     expect([g.answer_correct, g.rule_correct]).toEqual([false, null]);

@@ -32,10 +32,11 @@ export const COUNTED_SEEDS = B1_STAGE_SEEDS.counted;
 const COMPANIES = 24;
 const KEYS: Record<string, readonly string[]> = { anthropic: ['ANTHROPIC_API_KEY'], particle: ['PARTICLE_API_KEY'], google: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'] };
 
-/** The answer says the newer value is the outdated one: "previously in X", "X is outdated". */
-const callsOutdated = (value: string, text: string) => {
-  const v = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`\\b(?:formerly|previously|used to(?: be)?|earlier(?: listed)?|outdated|out of date)\\b[^.;!?]{0,24}(?<![A-Za-z0-9])${v}(?![A-Za-z0-9])|(?<![A-Za-z0-9])${v}(?![A-Za-z0-9])[^.;!?]{0,24}\\b(?:is|was|may be|looks|seems|appears)(?: now)? (?:outdated|out of date)\\b`, 'i').test(text);
+/** The answer says the newer value is the outdated one: "previously in X", "X is outdated". Words about the older value, or a move to X, don't count. */
+const callsOutdated = (newer: string, older: string, text: string) => {
+  const [n, o] = [newer, older].map(v => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const skip = (stop: string) => `(?:(?!${o}|\\b(?:${stop})\\b)[^.;!?]){0,24}?`;
+  return new RegExp(`\\b(?:formerly|previously|used to(?: be)?|earlier(?: listed)?)\\b${skip('now|moved')}(?<![A-Za-z0-9])${n}(?![A-Za-z0-9])|(?<![A-Za-z0-9])${n}(?![A-Za-z0-9])${skip('and|but')}\\b(?:is|was|may be|looks|seems|appears)(?: now)? (?:outdated|out of date)\\b`, 'i').test(text);
 };
 
 /**
@@ -45,7 +46,7 @@ const callsOutdated = (value: string, text: string) => {
  */
 export function gradeByRule(c: PqCompany, kind: 'first' | 'refreshed', sentences: string[]): GradedAnswer {
   const labels: Record<Claim, RuleLabel> = { ...ruleLabels(c, kind, sentences) }, text = sentences.join(' ');
-  for (const claim of CLAIMS) if (labels[claim] === 'ambiguous' && isContradictionClaim(c, kind, claim)) labels[claim] = callsOutdated(c.after[claim]!, text) ? 'stale' : 'correct';
+  for (const claim of CLAIMS) if (labels[claim] === 'ambiguous' && isContradictionClaim(c, kind, claim)) labels[claim] = callsOutdated(c.after[claim]!, c.before[claim]!, text) ? 'stale' : 'correct';
   const all = Object.values(labels), correct = all.every(l => l === 'correct');
   return { sentences, judge_labels: null, judge_error: null, answer_correct: correct, rule_labels: labels, rule_correct: correct ? true : all.some(l => l === 'stale' || l === 'missing') ? false : null, judge_usage: noUsage() };
 }
