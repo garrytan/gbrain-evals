@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { join } from 'node:path';
 import type { SessionScoreSummary } from './scorer.ts';
 import { pairedDiff, report, servedAsAsked, type RunManifest, type SessionRow, type Setting } from './versions.ts';
 
@@ -30,6 +31,11 @@ describe('proactive loading across releases', () => {
     expect(report([{ ...next, rows: [...next.rows, next.rows[0]!] }, previous]).complete).toBe(false);
     expect(() => report([next, { ...previous, manifest: manifest('previous', ['on'], { harness: { git_head: 'h', sha256: 'edited' } }) }])).toThrow('differ in harness');
     expect(() => report([next, { ...previous, manifest: manifest('new', ['on']) }])).toThrow('same label and arm');
+  });
+  test('refuses an output folder inside the checkout, which the manifest hashes', () => {
+    const r = Bun.spawnSync([process.execPath, join(import.meta.dir, 'versions.ts'), 'run', '--scripted', '--label', 'x', '--arms', 'on', '--output', join(import.meta.dir, 'never-created')]);
+    expect(r.exitCode).not.toBe(0);
+    expect(r.stderr.toString()).toContain('--output must be outside the checkout');
   });
   test('accepts a vendor prefix or a date on the served name, and nothing else', () => {
     expect(servedAsAsked('particle:particle-1', ['particle-ai/particle-1'])).toBe(true);

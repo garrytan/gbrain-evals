@@ -4,7 +4,7 @@
  * process. `on` is proactive loading as gbrain ships it (tail_ephemeral, the default since v0.60.836.0). `off` gives the
  * agent the same tools and no pointers. The December 10 study compared delivery modes of one build; this compares builds.
  *
- * Run one process per build at the same time, each with its own --output, then join them:
+ * Run one process per build at the same time, each with its own --output outside the checkout, then join them:
  *
  *   bun eval/runner/inventory-proactive/versions.ts run --gbrain <checkout>@<new tag> --label gbrain-new --arms on,off --output <dir> \
  *     --prereg <path> --entry <registry id> --paid --budget-run-id <id> --budget-ledger <file> [--paid-window <unit> --window-cap-usd <n>] \
@@ -17,7 +17,7 @@
  * provider error, the budget or the harness stopped goes to stopped.jsonl, never into the results, and ends the run.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { withHermeticEnv } from '../hermetic-env.ts';
@@ -52,6 +52,7 @@ async function run(argv: readonly string[]): Promise<number> {
   const flag = (name: string, fallback?: string) => { const v = strictFlagValue(argv, name) ?? fallback; if (v === undefined) throw new Error(`${name} is required`); return v; };
   const scripted = argv.includes('--scripted'), pilot = argv.includes('--pilot');
   const label = flag('--label'), out = resolve(flag('--output'));
+  if (!relative(resolve(import.meta.dir, '../../..'), out).startsWith('..')) throw new Error('--output must be outside the checkout: the manifest hashes the checkout, so results inside it would change that hash');
   const settings = flag('--arms').split(',') as Setting[];
   if (settings.some(s => !(s in ARM_OF)) || new Set(settings).size !== settings.length) throw new Error('--arms takes on, off or on,off');
   const models = scripted ? ['anthropic:claude-opus-5-6'] : flag('--models', VERSION_MODELS.join(',')).split(',');
