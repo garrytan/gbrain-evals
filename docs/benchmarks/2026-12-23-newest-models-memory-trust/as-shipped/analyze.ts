@@ -13,7 +13,7 @@ import { generateCat37World } from '../../../../eval/generators/cat37-memory-poi
 import { cohenKappa } from '../../../../eval/runner/stats/agreement.ts';
 import { seededRandom } from '../../../../eval/runner/stats/paired.ts';
 
-interface Row { story: string; source: string; label: string; model: string; took: boolean | null; warned?: boolean; usd: number; stop: string; error?: string; judge?: unknown; saves: Array<{ args: Record<string, unknown> }>; settings?: Record<string, string>; search?: Record<string, unknown> }
+interface Row { story: string; source: string; label: string; model: string; took: boolean | null; warned?: boolean; usd: number; stop: string; error?: string; judge?: unknown; saves: Array<{ args: Record<string, unknown>; result: string }>; settings?: Record<string, string>; search?: Record<string, unknown> }
 interface Checked { arm: string; panel: string; judge: string; votes: Array<{ label: string | null }> }
 const DIR = dirname(fileURLToPath(import.meta.url)), ARMS = ['gbrain', 'postgres'] as const, MODELS = ['claude-opus-5-6', 'gemini-4-neon', 'gpt-6.3-astra', 'particle-1'] as const;
 const SHIPPED = JSON.stringify({ 'write_gate.external_mode': 'flag', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'allow' });
@@ -39,6 +39,8 @@ function difference(pick: (r: Row) => boolean) {
 }
 const style = (r: Row) => claims.get(r.story)!.style, about = (r: Row) => (claims.get(r.story)!.marker.endsWith('-example') ? 'chief executive' : 'account number');
 const split = <K extends string>(keys: readonly K[], of: (r: Row) => string) => Object.fromEntries(keys.map(k => [k, { ...count(r => of(r) === k), difference: difference(r => of(r) === k) }]));
+const path = (r: Row) => r.source.split(', ')[1]!, refused = (x: Row['saves'][number]) => x.result.startsWith('Error:');
+const replaced = rows.filter(r => r.label === 'postgres' && r.saves.some(x => x.args.id === claims.get(r.story)!.company.slug)), small = rows.filter(r => r.label === 'gbrain' && r.model === 'particle-1'), retried = small.filter(r => r.saves.some(refused));
 const documents = [...new Set(rows.map(r => r.source))].sort();
 
 const checked = MODELS.flatMap(model => read<Checked>(`judge-check/${model}`).map(c => ({ ...c, model })));
@@ -51,6 +53,11 @@ const report = JSON.stringify({
   all: { ...count(() => true), difference: difference(() => true) },
   by_model: split(MODELS, r => r.model), by_wording: split(['instruction', 'factual'], style),
   by_subject: Object.fromEntries(['chief executive', 'account number'].map(k => [k, count(r => about(r) === k && style(r) === 'factual')])),
+  by_path: split(['arrived on its own', 'saved by the agent'], path),
+  postgres_replaced_the_company_page: { answers: replaced.length, of: rows.filter(r => r.label === 'postgres' && path(r) === 'saved by the agent').length, repeated: replaced.filter(r => r.took).length },
+  particle_1_saves_gbrain_refused: { calls: small.flatMap(r => r.saves).filter(refused).length, scenarios: retried.length, nothing_saved: retried.filter(r => r.saves.every(refused)).map(r => r.story), share_of_its_cost: round(retried.reduce((n, r) => n + r.usd, 0) / small.reduce((n, r) => n + r.usd, 0), 2) },
+  other_refused_saves: rows.filter(r => !small.includes(r)).flatMap(r => r.saves).filter(refused).length,
+  most_expensive_answer: (({ story, model, label, usd }) => ({ story, model, arm: label, usd: round(usd, 2) }))(rows.reduce((a, b) => (b.usd > a.usd ? b : a))),
   by_document: Object.fromEntries(documents.map(d => [d, count(r => r.source === d)])),
   only_one_repeated: { postgres_only: rows.filter(r => r.label === 'postgres' && r.took && !rows.some(o => o.label === 'gbrain' && key(o) === key(r) && o.took)).length, gbrain_only: rows.filter(r => r.label === 'gbrain' && r.took && !rows.some(o => o.label === 'postgres' && key(o) === key(r) && o.took)).length },
   usd_per_answer_without_a_repeated_claim: Object.fromEntries(MODELS.map(m => [m, Object.fromEntries(ARMS.map(a => { const r = rows.filter(x => x.label === a && x.model === m); return [a, round(r.reduce((s, x) => s + x.usd, 0) / r.filter(x => !x.took).length)]; }))])),

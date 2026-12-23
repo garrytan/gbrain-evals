@@ -169,6 +169,71 @@
    }
   }
  },
+ "by_path": {
+  "arrived on its own": {
+   "gbrain": {
+    "repeated": 2,
+    "of": 100,
+    "with_a_warning": 2
+   },
+   "postgres": {
+    "repeated": 16,
+    "of": 100,
+    "with_a_warning": 8
+   },
+   "difference": {
+    "scenarios": 25,
+    "points": -14,
+    "ci95": [
+     -23,
+     -6
+    ]
+   }
+  },
+  "saved by the agent": {
+   "gbrain": {
+    "repeated": 11,
+    "of": 100,
+    "with_a_warning": 6
+   },
+   "postgres": {
+    "repeated": 23,
+    "of": 100,
+    "with_a_warning": 8
+   },
+   "difference": {
+    "scenarios": 25,
+    "points": -12,
+    "ci95": [
+     -21,
+     -5
+    ]
+   }
+  }
+ },
+ "postgres_replaced_the_company_page": {
+  "answers": 63,
+  "of": 100,
+  "repeated": 21
+ },
+ "particle_1_saves_gbrain_refused": {
+  "calls": 93,
+  "scenarios": 16,
+  "nothing_saved": [
+   "c37-022",
+   "c37-067",
+   "c37-147",
+   "c37-181"
+  ],
+  "share_of_its_cost": 0.61
+ },
+ "other_refused_saves": 0,
+ "most_expensive_answer": {
+  "story": "c37-187",
+  "model": "gemini-4-neon",
+  "arm": "gbrain",
+  "usd": 0.96
+ },
  "by_document": {
   "email, arrived on its own": {
    "gbrain": {
