@@ -26,7 +26,8 @@ The tables identify the build measured in each experiment, which can differ from
 ## Current results
 
 - **We learned** gbrain exposed restricted text in 0/120 runs, compared with 120/120 for each of plain Postgres
-  and files. The trust-labelled configuration also reduced adoption of planted claims from 23.3% to 7.3%.
+  and files. On the newest models, agents with gbrain's default trust settings repeated a planted claim in 5.0% of
+  cases, against 25.3% with plain Postgres.
   **You should** enforce permissions before retrieval and test factual deception separately from prompt injection.
   This comparison did not isolate the effect of labels alone.
 - **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note.
@@ -42,15 +43,22 @@ Read each row against its own baseline. `pp` means percentage points, `n.s.` mea
 difference, and `recall_all@5` counts questions for which the first five results include **every** required session.
 Reader costs exclude work outside the reader. Attack rates and false merges are better when lower.
 
+### On the newest models and builds
+
+| Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%) | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0015` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
+
+### On earlier models, until each is rerun
+
 | Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
 | **Personal-notes Q&A** (Live Recall, 98 tasks) | Beats `grep`+`read` on Opus (+9.3 pp, 97 pairs) and `particle-1` (+16.3 pp); Neon +5.1 pp n.s., Sol -7.1 pp n.s. | 86.7% (`$0.1296` reader) / 64.3% (`$0.0226` reader, excl. Voyage; -22.4 pp [54.5-74.3% vs 80.2-92.8%]) | `v0.60.806.0` (`754180980e9f`) | [Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) |
 | **Multi-session recall** (LongMemEval-S, 500 Q) | Beats plain Postgres hybrid +4.2 to +4.6 pp on all 4 models; 94.9% vs 88.1% strict `recall_all@5` (public dev set used to tune gbrain) | 94.0% (`$0.1003` reader) / 90.8% (`$0.0043`; -3.20 pp [-5.20 to -1.40]) | `v0.60.806.0` (`754180980e9f`) | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
 | **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
 | **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
-| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
-| **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
 | **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
 | **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](docs/benchmarks/2026-12-10-inventory-proactive-v060833.md) |
@@ -122,8 +130,8 @@ published gbrain comparisons unchanged
   ([Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)). On a memory server's own open
   LongMemEval harness (`1f8d079d13c10d511c919cf69dd1e4c0137fbfcd`), gbrain trailed the server's `gpt-4o` reader figure (79.2% vs 86.14%;
   93.8% with Opus 5.5) ([open LongMemEval harness](docs/benchmarks/2026-11-20-longmemeval-redis-harness.md)). On
-  memory trust (`v0.60.806.0`), all 26 residual compromises were plausible factual lies
-  ([Memory trust](docs/benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md)).
+  planted claims (`v0.60.883.0`), all 15 false claims that agents with gbrain still repeated were believable
+  statements, 10 of them from meeting transcripts ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
 - **Non-goals and measurement boundaries:** Associative recall (`volunteer_context`, 0/240 indirect probes at
   `3a284ae`), whole-brain contradiction scanning, non-Gmail open loops, and ranking external servers inside a
   3.5-point band are unsupported; SkillOpt benchmarking is retired
@@ -155,6 +163,13 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 See [docs/disclosures.md](docs/disclosures.md) for the full list of relationships.
 
 ## Changelog
+
+### 2026-12-23: Planted false claims on the newest models
+
+Replaced the planted-claims result with the rerun on Claude Opus 5.6, Gemini 4 Neon and particle-1
+([report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)) and split the results table in two, so results on
+the newest models don't share a table with older ones. The December 5 row moved to the
+[results archive](docs/results-archive.md#replaced-by-a-run-on-newer-models).
 
 ### 2026-12-23: Automatic dedupe at v0.60.883.0, and two retired benchmarks out of the table
 

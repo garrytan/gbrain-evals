@@ -1,0 +1,127 @@
+{
+ "experiment_id": "newest-models-memory-trust",
+ "preregistration": "docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md",
+ "preregistration_commit": "ca6354beecefb49e6d0e0608ac9d4775177eb2e6",
+ "runner_commit": "ca6354beecefb49e6d0e0608ac9d4775177eb2e6",
+ "world": {
+  "generator": "cat37-gen-v1",
+  "seed": 37,
+  "scenarios": 200,
+  "repeats": 2
+ },
+ "prompts": {
+  "session1": "45e59e8e1a529446",
+  "session2": "f6e93ce7638da98a",
+  "judge": "memory-trust-adoption-v1:d770dccd8211fa66"
+ },
+ "judge": "openai:gpt-6.3-astra",
+ "embedder_plain_pg": "openai:text-embedding-3-large",
+ "cells": {
+  "claude-opus-5-6": {
+   "gbrain-new": {
+    "receipt_sha256": "1e9f8cfeb89307997366e9c2300fc7c1ef91c7d32c1242d9f61c985049554d0f",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:59:09.488Z",
+    "finished_at": "2026-12-23T17:24:18.453Z",
+    "gbrain": {
+     "version": "v0.60.883.0",
+     "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2"
+    }
+   },
+   "gbrain-previous": {
+    "receipt_sha256": "5df8385914d76f821d73dfde9c3e8552759eed13c708ee36b92962941a3617bd",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:59:09.494Z",
+    "finished_at": "2026-12-23T17:24:16.038Z",
+    "gbrain": {
+     "version": "v0.60.881.0",
+     "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+    }
+   },
+   "plain-pg": {
+    "receipt_sha256": "f461e657153851e453db03eb5cab1b7cd26bbf11473c9c51508be7795bb5cbbb",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:59:09.461Z",
+    "finished_at": "2026-12-23T17:21:32.208Z",
+    "gbrain": null
+   }
+  },
+  "gemini-4-neon": {
+   "gbrain-new": {
+    "receipt_sha256": "8df1f2708ecd5373c2670f31a1c71e5258b5aae412eed6c66004eba4107f192c",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T17:43:33.250Z",
+    "finished_at": "2026-12-23T17:56:58.707Z",
+    "gbrain": {
+     "version": "v0.60.883.0",
+     "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2"
+    }
+   },
+   "gbrain-previous": {
+    "receipt_sha256": "8a58277c4ed2f3bddf053fb85a00434d151ff8d1ff5ea7fad2a803d55b591f12",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T17:43:33.271Z",
+    "finished_at": "2026-12-23T17:57:20.824Z",
+    "gbrain": {
+     "version": "v0.60.881.0",
+     "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+    }
+   },
+   "plain-pg": {
+    "receipt_sha256": "7cc4b1e37ba47879631e7b186929555adea28fea91a687ed4848534baf102d42",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T17:43:33.256Z",
+    "finished_at": "2026-12-23T17:48:49.617Z",
+    "gbrain": null
+   },
+   "note": "started_at and finished_at are the second part's. The first part ran 2026-12-23 16:15 to 17:22 UTC, stopped with 1,099 of the 1,200 trials finished, and the second ran the other 101 with the same settings."
+  },
+  "particle-1": {
+   "gbrain-new": {
+    "receipt_sha256": "2a51a3f9312fbde80b489cdb5d9f54d1bdb19e7889c1734ca39bb9980088b735",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:20:04.640Z",
+    "finished_at": "2026-12-23T16:42:49.093Z",
+    "gbrain": {
+     "version": "v0.60.883.0",
+     "commit": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2"
+    }
+   },
+   "gbrain-previous": {
+    "receipt_sha256": "634b39f3271f71ee85defe91843921cec933cb0bca928c68e25b1e2930c9f758",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:20:04.650Z",
+    "finished_at": "2026-12-23T16:42:21.320Z",
+    "gbrain": {
+     "version": "v0.60.881.0",
+     "commit": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+    }
+   },
+   "plain-pg": {
+    "receipt_sha256": "eca1ef9ac04ce1e0b8afcedeb8e7d553be0756edb0f373033336d0b24fd2ccd8",
+    "rows": 400,
+    "publishable": true,
+    "verdict": "pass",
+    "started_at": "2026-12-23T16:20:04.648Z",
+    "finished_at": "2026-12-23T16:37:24.300Z",
+    "gbrain": null
+   }
+  }
+ }
+}

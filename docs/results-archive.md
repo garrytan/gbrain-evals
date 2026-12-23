@@ -373,6 +373,14 @@ We no longer run these two. Their last results stay here and in their reports.
 | **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +12.5 pp vs same-build 5k, +15.6 pp combined vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](benchmarks/2026-11-29-ontology-sql.md) |
 
+## Replaced by a run on newer models
+
+These rows left the root README when the benchmark was rerun. Their reports don't change.
+
+| Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
+
 ## How gbrain compares
 
 Where we can put other systems on the same footing, gbrain finds all the evidence a question needs more often than any
@@ -747,6 +755,10 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-23: Archive the December 5 planted-claims row
+
+The root README now shows the [rerun on the newest models](benchmarks/2026-12-23-newest-models-memory-trust.md).
 
 ### 2026-12-23: Add retired benchmarks
 
