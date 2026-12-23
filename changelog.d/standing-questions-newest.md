@@ -1,0 +1,2 @@
+- Add `eval/runner/pinned-questions-newest.ts`, which reruns the standing-question benchmark on the newest models. A fixed rule grades the answers instead of a model judge. On the 960 answers published on December 1 it agrees with the judges on 946; the other 14 are the judge errors that report already describes.
+- Register that rerun ([preregistration](docs/benchmarks/2026-12-23-newest-models-standing-questions-preregistration.md)).

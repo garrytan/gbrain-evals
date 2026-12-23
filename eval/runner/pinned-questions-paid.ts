@@ -917,6 +917,9 @@ const callRecord = (r: QReceipt, usage: Usage, failure: string | null, safetyFin
 const FAILURE_LINE = /\[questions\] refresh of \S+ failed: (.*)/;
 const modelText = (r: QReceipt) => (r.answer ?? []).filter(s => s.origin === 'model');
 
+/** Grades answers in code instead of with a judge; `name` goes in the rows' judge_model and in the checkpoint key. */
+export interface Grader { name: string; grade: (c: PqCompany, kind: 'first' | 'refreshed', sentences: string[]) => GradedAnswer }
+
 /** One (model, seed) unit: a fresh brain, every question pinned, changed, refreshed and graded. */
 /**
  * One answer graded: rule labels from the synthetic tokens beside the judge's labels from one call, and one retry on
@@ -948,7 +951,7 @@ export async function gradeAnswer(gateway: Gateway, meter: (fn: () => Promise<vo
   return g;
 }
 
-async function runUnit(gut: GbrainUnderTest, gateway: Gateway, gatewayConfig: (chatModel: string) => Record<string, unknown>, usage: { current: Usage | null }, finish: { current: SafetyFinish | null | undefined }, model: string, world: PqWorld, maxOutputTokens?: number, opts: { rubric?: JudgeRubric; secondaryRubric?: JudgeRubric; waitMs?: number } = {}): Promise<PaidRow[]> {
+async function runUnit(gut: GbrainUnderTest, gateway: Gateway, gatewayConfig: (chatModel: string) => Record<string, unknown>, usage: { current: Usage | null }, finish: { current: SafetyFinish | null | undefined }, model: string, world: PqWorld, maxOutputTokens?: number, opts: { rubric?: JudgeRubric; secondaryRubric?: JudgeRubric; waitMs?: number; grader?: Grader } = {}): Promise<PaidRow[]> {
   const rubric = opts.rubric ?? 'single-answer';
   const waitMs = opts.waitMs ?? WAIT_MS;
   const { PGLiteEngine } = await importGbrain<{ PGLiteEngine: new () => Engine }>(gut, 'src/core/pglite-engine.ts');
@@ -1037,9 +1040,9 @@ async function runUnit(gut: GbrainUnderTest, gateway: Gateway, gatewayConfig: (c
     await engine.disconnect().catch(() => {});
   }
 
-  const judge = judgeFor(model);
-  gateway.configureGateway(gatewayConfig(judge));
-  const grade = (c: PqCompany, kind: 'first' | 'refreshed', sentences: string[], r: JudgeRubric = rubric) => gradeAnswer(gateway, metered, judge, c, kind, sentences, { rubric: r });
+  const judge = opts.grader?.name ?? judgeFor(model);
+  if (!opts.grader) gateway.configureGateway(gatewayConfig(judge));
+  const grade = async (c: PqCompany, kind: 'first' | 'refreshed', sentences: string[], r: JudgeRubric = rubric) => opts.grader ? opts.grader.grade(c, kind, sentences) : gradeAnswer(gateway, metered, judge, c, kind, sentences, { rubric: r });
   const rows: PaidRow[] = [];
   for (const p of pending) {
     const refreshedSentences = p.refreshed.map(s => s.text);
@@ -1110,7 +1113,7 @@ export interface PaidRunResult { worlds: PqWorld[]; rows: PaidRow[]; acc: ProbeA
  * What a checkpointed unit must match to be reused: whether it is a counted unit, mode, gbrain build, generator, world
  * size, output cap, judge prompt, and the runner's and generator's own source (WAIT_MS, the judge routing, the grading and every other constant here).
  */
-export function checkpointKey(o: { mode: PaidMode['kind']; gut: GbrainUnderTest; companies?: number; maxOutputTokens?: number; stage?: Stage; rubric?: JudgeRubric; secondaryRubric?: JudgeRubric }): string {
+export function checkpointKey(o: { mode: PaidMode['kind']; gut: GbrainUnderTest; companies?: number; maxOutputTokens?: number; stage?: Stage; rubric?: JudgeRubric; secondaryRubric?: JudgeRubric; grader?: Grader }): string {
   const rubric = o.rubric ?? 'single-answer';
   return JSON.stringify({
     runner_sha256: RUNNER_SOURCE_SHA256,
@@ -1119,6 +1122,7 @@ export function checkpointKey(o: { mode: PaidMode['kind']; gut: GbrainUnderTest;
     judge_prompt_sha256: judgePromptSha256(rubric),
     ...(rubric !== 'single-answer' ? { rubric } : {}),
     ...(o.secondaryRubric ? { secondary_rubric: o.secondaryRubric } : {}),
+    ...(o.grader ? { grader: o.grader.name } : {}),
   });
 }
 
@@ -1280,7 +1284,7 @@ export async function withGateway<T>(mode: PaidMode, gut: GbrainUnderTest, body:
   });
 }
 
-export async function runPinnedQuestionsPaid(opts: { gut: GbrainUnderTest; models: readonly string[]; seeds: readonly number[]; companies?: number; maxOutputTokens?: number; stage?: Stage; rubric?: JudgeRubric; secondaryRubric?: JudgeRubric; waitMs?: number; output: string; mode: PaidMode; log?: (s: string) => void }): Promise<PaidRunResult> {
+export async function runPinnedQuestionsPaid(opts: { gut: GbrainUnderTest; models: readonly string[]; seeds: readonly number[]; companies?: number; maxOutputTokens?: number; stage?: Stage; rubric?: JudgeRubric; secondaryRubric?: JudgeRubric; waitMs?: number; grader?: Grader; output: string; mode: PaidMode; log?: (s: string) => void }): Promise<PaidRunResult> {
   const log = opts.log ?? (() => {});
   const models = opts.models.map(canonicalModel);
   for (const m of models) judgeFor(m);
@@ -1288,7 +1292,7 @@ export async function runPinnedQuestionsPaid(opts: { gut: GbrainUnderTest; model
       mkdirSync(opts.output, { recursive: true });
       const worlds = opts.seeds.map(seed => generatePinnedQuestionsWorld({ seed, companies: opts.companies }));
       const ckPath = join(opts.output, 'checkpoint.ndjson');
-      const ckKey = checkpointKey({ mode: opts.mode.kind, gut: opts.gut, companies: opts.companies, maxOutputTokens: opts.maxOutputTokens, stage: opts.stage, rubric: opts.rubric, secondaryRubric: opts.secondaryRubric });
+      const ckKey = checkpointKey({ mode: opts.mode.kind, gut: opts.gut, companies: opts.companies, maxOutputTokens: opts.maxOutputTokens, stage: opts.stage, rubric: opts.rubric, secondaryRubric: opts.secondaryRubric, grader: opts.grader });
       const done = readCheckpoint(ckPath, log).filter(x => x.key === ckKey);
       const acc = new ProbeAccounting(models.length * worlds.reduce((a, w) => a + w.companies.length, 0));
       const rows: PaidRow[] = [];
@@ -1303,7 +1307,7 @@ export async function runPinnedQuestionsPaid(opts: { gut: GbrainUnderTest; model
         } else {
           const attempt = (prior?.attempt ?? 0) + 1;
           try {
-            unit = await runUnit(opts.gut, gateway, gatewayConfig, usage, finish, model, world, opts.maxOutputTokens, { rubric: opts.rubric, secondaryRubric: opts.secondaryRubric, waitMs: opts.waitMs });
+            unit = await runUnit(opts.gut, gateway, gatewayConfig, usage, finish, model, world, opts.maxOutputTokens, { rubric: opts.rubric, secondaryRubric: opts.secondaryRubric, waitMs: opts.waitMs, grader: opts.grader });
           } catch (e) {
             const msg = `${model} seed ${world.seed}: ${redactProviderText(e instanceof Error ? e.message : String(e))}`;
             harnessErrors.push(msg);

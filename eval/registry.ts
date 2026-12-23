@@ -1952,6 +1952,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'memscore.ts': { role: 'unified MemScore 3-tuple (quality, retrieved-context efficiency, isolated search latency) aggregator, engine/host guard, and Markdown/JSON formatter (sb2-11 D1, GST-5490)', part_of: 'longmemeval-retrieval' },
   'metrics.ts': { role: 'shared retrieval metrics' },
   'mutation-kit.ts': { role: 'scorer mutation kit: fake systems every category scorer must fail' },
+  'pinned-questions-newest.ts': { role: 'standing questions on the newest models: the paid arm graded by a fixed rule, one model per process, resumable', part_of: 'pinned-questions' },
   'pinned-questions-rescore.ts': { role: 'pinned-questions paid arm, judge-only: re-judges the counted refreshed answers under the rule for answers that give both values, behind its own agreement gate (preregistration amendment of 2026-11-24)', part_of: 'pinned-questions-refresh' },
   'people-round-trip-score.ts': { role: 'people round-trip scoring: owner-visible snapshot comparison per family, trust tier drops, orphans, owner edits and per-kind metrics', part_of: 'people-merge-round-trip' },
   'pinned-questions-score.ts': { role: 'pinned-questions scoring: sentence flag confusion, question signal, spillover and latency summaries', part_of: 'pinned-questions' },
