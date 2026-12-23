@@ -1,5 +1,8 @@
 # No-query startup memory: counted confirmation of `recency_head` (sb2-03 Phase 2) on gbrain v0.60.817.0
 
+**Corrected on December 23, 2026:** on a real install, the 90-day list holds 2 of the 10 older notes, not half of them, and
+this run didn't test planted notes. [What was wrong](../corrections.md#startup-memory). The figures below stay as measured.
+
 We learned that gbrain's opt-in `recency_head` startup ranking brings back standing preferences and repeated facts after
 a quiet gap that the 24-hour default drops, and that it does so without hurting fresh sessions or letting a planted note
 through. You should rank startup memory this way, and gbrain should make it the default. It still finds only half of

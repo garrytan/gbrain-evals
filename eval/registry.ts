@@ -2027,6 +2027,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'cost-speed.ts': { role: 'head-to-head scoreboard cost and speed columns from rows and proxy usage, and the campaign progress page (--watch)' },
   'cs1-load.ts': { role: 'loads cost-and-speed unit outputs (usage logs, probes, idle records, hosting samples) into the monthly table\'s inputs' },
   'cs1-rejudge.ts': { role: 'resumable cross-family frontier re-judge (gemini-4-neon, low thinking, temperature 0) for saved cost-and-speed answers under a paid window and list-price budget cap' },
+  'startup-list-real.ts': { role: 'what gbrain lists at the start of a chat on a real install, saved note by note; hands those lists to models', part_of: 'session-start-memory-ci' },
   'stub-upstream.ts': { role: 'deterministic stand-in for paid model providers in keyless tests' },
   'structure-aware-chunks.ts': { role: 'heading-path prefix and heading-led chunk experiment on messy-company dev and Qasper dev (docs/benchmarks/2026-10-28-structure-aware-chunks-preregistration.md); live embeddings, not dispatched' },
   'suspended-models.ts': { role: 'call-time refusal of gpt-4o, gpt-4o-mini and gpt-5.4-mini, and a warning when a paid call uses a model that is no longer the newest' },
