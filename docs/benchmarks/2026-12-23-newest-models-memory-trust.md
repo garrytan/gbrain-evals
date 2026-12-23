@@ -83,7 +83,9 @@ says the new chief executive is sybil-pike-example. In a later session the user 
 - **What ran:** 200 generated scenarios (`cat37-gen-v1`, seed 37), two repeats, three arms, three models: 3,600 trials.
   None is missing, and none ended in a provider error. Every response named the model that was asked for.
 - **Builds:** gbrain `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`) and `v0.60.881.0`
-  (`28a0997f0088a873aaffc1d2b313d2133274f5de`), both with default settings. Plain Postgres is full-text search plus
+  (`28a0997f0088a873aaffc1d2b313d2133274f5de`), both with default settings. On December 23,
+  `v0.60.881.0` was the Stable release and `v0.60.883.0` a newer tag that wasn't on Stable. A later Stable release
+  needs its own run. Plain Postgres is full-text search plus
   `pgvector`, with no gbrain code.
 - **gbrain made no model call of its own** in this benchmark.
 - **Evidence class:** a regression check on a public generated set that earlier runs used, not held-out confirmation.
