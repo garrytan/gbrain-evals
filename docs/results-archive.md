@@ -373,6 +373,12 @@ We no longer run these two. Their last results stay here and in their reports.
 | **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +12.5 pp vs same-build 5k, +15.6 pp combined vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](benchmarks/2026-11-29-ontology-sql.md) |
 
+## Replaced by a run with gbrain's own settings
+
+| Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings) |
+
 ## Replaced by a run on newer models
 
 These rows left the root README when the benchmark was rerun. Their reports don't change.
@@ -757,6 +763,10 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-23: The first planted-claims run on the newest models
+
+Added the row that the root README showed before the run on gbrain's own settings.
 
 ### 2026-12-23: Archive the December 1 standing-question row
 

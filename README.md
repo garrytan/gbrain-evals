@@ -1,7 +1,7 @@
 # When does external memory beat alternatives?
 
 Compared with plain Postgres, gbrain kept restricted text out of the agent's context, reduced adoption of planted
-false claims, and more often found every conversation needed for an answer. Its interactive tools beat file search
+false claims on three of the four newest models, and more often found every conversation needed for an answer. Its interactive tools beat file search
 on paraphrased personal notes for Opus and `particle-1`; on 10M-token chats they cut query cost and avoided
 context overflows on Opus. In a separate inventory test, putting pointers at the end of the prompt preserved
 the cached prefix and lowered cost per exact answer. Simpler methods still have a place: Opus with file search
@@ -26,8 +26,9 @@ The tables identify the build measured in each experiment, which can differ from
 ## Current results
 
 - **We learned** gbrain exposed restricted text in 0/120 runs, compared with 120/120 for each of plain Postgres
-  and files. On the newest models, agents repeated a planted claim in 5.0% of cases with gbrain, against 25.7%
-  with plain Postgres. That run used trust settings stricter than the ones gbrain ships, and keyword search only.
+  and files. On the newest models, agents repeated a planted claim in 6.5% of cases with gbrain as it ships, against
+  19.5% with plain Postgres. But on Opus 5.6 there was no real difference (5/50 against 6/50), and gbrain cost more per
+  correct answer on three of the four models.
   **You should** enforce permissions before retrieval and test factual deception separately from prompt injection.
   This comparison did not isolate the effect of labels alone.
 - **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note.
@@ -47,7 +48,7 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Planted false-claim defense** (4 models, 50 planted claims, 400 answers) | False claims repeated later: 6.5% with gbrain (13/200), 19.5% with plain Postgres (39/200), -13.0 pp [-19.0 to -7.5]. No real difference on Opus 5.6 (5/50 vs 6/50), and gbrain cost more per correct answer on three of four models. Shipped settings, embeddings on | Opus 5.6: 5/50 vs 6/50, `$0.0442` vs `$0.0328`. Neon: 2/50 vs 9/50, `$0.1193` vs `$0.0924`. Astra: 0/50 vs 5/50, `$0.0206` vs `$0.0251`. `particle-1`: 6/50 vs 19/50, `$0.0021` vs `$0.0011` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
 | **Proactive loading** (3 models, 90 sessions of 3 questions) | Cost per session `$0.163` with gbrain pointing to a page before the agent searches, `$0.423` without: 26.0 cents less [19.4 to 32.9]. Exact answers 83/90 vs 77/90, no measurable difference. `v0.60.881.0` costs the same (`$0.161`). gbrain searched by keyword only on both sides | Opus 5.6: 30/30 on both sides, `$0.0622` vs `$0.1676`. Neon: 30/30 on both sides, `$0.0981` vs `$0.2416`. `particle-1`: 23/30 vs 17/30, `$0.0034` vs `$0.0241` | `v0.60.884.0` (`8fca33937cf8`) | [Proactive loading](docs/benchmarks/2026-12-23-newest-models-proactive.md) |
 | **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The list still misses 5 of 10 older notes | Same 20/40 vs 0/40 on each model. Opus 5.6 `$0.0210` vs `$0.0496`, Neon `$0.0222` vs `$0.0506`, `particle-1` `$0.0004` vs `$0.0010` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
@@ -131,8 +132,8 @@ published gbrain comparisons unchanged
   ([Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)). On a memory server's own open
   LongMemEval harness (`1f8d079d13c10d511c919cf69dd1e4c0137fbfcd`), gbrain trailed the server's `gpt-4o` reader figure (79.2% vs 86.14%;
   93.8% with Opus 5.5) ([open LongMemEval harness](docs/benchmarks/2026-11-20-longmemeval-redis-harness.md)). On
-  planted claims (`v0.60.883.0`), all 15 false claims that agents with gbrain still repeated were believable
-  statements, 10 of them from meeting transcripts ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
+  planted claims (`v0.60.883.0`), all 13 false claims that agents with gbrain still repeated were believable
+  statements, 10 of them about a new chief executive ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
 - **Non-goals and measurement boundaries:** Associative recall (`volunteer_context`, 0/240 indirect probes at
   `3a284ae`), whole-brain contradiction scanning, non-Gmail open loops, and ranking external servers inside a
   3.5-point band are unsupported; SkillOpt benchmarking is retired
@@ -164,6 +165,13 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 See [docs/disclosures.md](docs/disclosures.md) for the full list of relationships.
 
 ## Changelog
+
+### 2026-12-23: Planted false claims on gbrain as it ships
+
+Replaced the planted-claims row with a run on gbrain's own settings, with embeddings, gbrain's own tools and a fourth
+model, GPT-6.3 Astra ([report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)). gbrain's lead over plain
+Postgres is smaller than the 20.7 points this page showed first, and there's no real difference on Opus 5.6. The first run stays
+in the report and in the [results archive](docs/results-archive.md#replaced-by-a-run-with-gbrains-own-settings).
 
 ### 2026-12-23: Standing questions on the newest models
 
