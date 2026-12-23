@@ -28,7 +28,7 @@
  *
  * Usage:
  *   GBRAIN_EVAL_CONFIG=put_page.similar_pages=true bun eval/runner/save-notes-dedup.ts --gbrain <checkout>@<ref> \
- *     --output <dir> [--work <dir outside any git worktree>] [--models <newest Opus>,<newest particle>] [--seeds 1,2,3]
+ *     --output <dir> [--work <dir outside any git worktree>] [--models a,b] [--seeds 1,2,3]
  *     [--tasks-per-seed 20] [--pilot | --limit N] [--slots 2] [--max-turns 40] [--paid --budget-usd N | --paid --budget-run-id <id>]
  *   bun eval/runner/save-notes-dedup.ts ... --scripted        (a naive scripted writer, $0: proves the plumbing and the classifier)
  *   bun eval/runner/save-notes-dedup.ts compare <receipt A> <receipt B>
@@ -54,10 +54,10 @@ import { writeReceipt } from './receipt.ts';
 import {
   DEV_SEEDS, SAVE_NOTES_GENERATOR_VERSION, generateSaveNotesWorld, normName, slugify, validateTemplates, type SaveNotesTask, type SaveNotesWorld,
 } from '../generators/save-notes-dedup-gen.ts';
-import { NEWEST } from './frontier-models.ts';
+import { UNDER_TEST } from './frontier-models.ts';
 
 export const CATEGORY = 'save-notes-dedup';
-export const DEFAULT_MODELS = [NEWEST.opus, NEWEST.particle];
+export const DEFAULT_MODELS = UNDER_TEST;
 const REPO = resolve(import.meta.dir, '../..');
 
 export interface H5bRow { id: string; cluster: string; [field: string]: unknown }

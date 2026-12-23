@@ -540,7 +540,7 @@ describe('the run config', () => {
     expect(modelRuleViolations({ ...MODEL_CONFIG, judge: { id: 'particle:particle-1', family: 'particle' } })).toEqual(['particle:particle-1 never judges a counted cell']);
     expect(ROUTED_PROVIDERS).toEqual(['anthropic', 'openai', 'particle', 'gemini']);
     expect(MODEL_CONFIG.models_not_run).toEqual([]);
-    expect(workloadModelsNotRun(['anthropic', 'openai'])).toEqual([{ model: 'particle:particle-1', reason: 'workload-suites has no particle: route' }]);
+    expect(workloadModelsNotRun(['anthropic', 'openai', 'gemini'])).toEqual([{ model: 'particle:particle-1', reason: 'workload-suites has no particle: route' }]);
     const out = mkdtempSync(join(tmpdir(), 'wl-check-')); dirs.push(out);
     await runSuite(SUITES.beliefs, { smoke: true, output: out });
     expect(JSON.parse(readFileSync(join(out, 'check-receipt.json'), 'utf8')).models.models_not_run).toEqual([]);

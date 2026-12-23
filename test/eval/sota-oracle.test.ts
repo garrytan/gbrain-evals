@@ -17,7 +17,7 @@ import { loadFixture } from '../../eval/runner/memory-qa/corpus.ts';
 import { judgeFor } from '../../eval/runner/nightly/adapters.ts';
 import { CACHE_SCHEMA, freshness, OutcomeCache, staleMessage } from '../../eval/runner/sota/cache.ts';
 import { a4Rows, a4Spec, EXPORT_READER, main, ORACLE_READERS, oracleJudge, oraclePrompt, oracleSpec, poolItems, runOracle } from '../../eval/runner/sota/oracle.ts';
-import { FRONTIER_READERS } from '../../eval/runner/systems/baselines.ts';
+import { SOTA_READERS } from '../../eval/runner/systems/baselines.ts';
 
 const roots: string[] = [];
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), 'sota-oracle-')); roots.push(d); return d; };
@@ -123,7 +123,7 @@ describe('oracle specs', () => {
     expect(oracleSpec('lme-s', 'openai:gpt-6.1-sol')).toMatchObject({ max_tokens: 8192, judge: NEWEST_ID.opus });
     expect(oracleSpec('beam-1m', NEWEST_ID.gemini)).toMatchObject({ max_tokens: 32_768, judge: NEWEST_ID.gpt });
     expect(oracleSpec('beam-1m', 'particle:particle-1')).toMatchObject({ max_tokens: 16_000, judge: NEWEST_ID.gpt });
-    expect(ORACLE_READERS).toEqual([...FRONTIER_READERS, 'particle:particle-1']);
+    expect(ORACLE_READERS).toEqual([...SOTA_READERS, 'particle:particle-1']);
     expect(ORACLE_READERS).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, 'particle:particle-1']);
     expect(EXPORT_READER).toBe('openai:gpt-6.1-sol');
     expect([poolItems('beam-1m').length, poolItems('lme-s').length]).toEqual([126, 50]);

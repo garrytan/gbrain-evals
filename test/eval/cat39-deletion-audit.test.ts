@@ -246,10 +246,10 @@ describe('end to end on the pinned gbrain', () => {
 });
 
 describe('the paid model arm', () => {
-  // Value: protects=each paid Cat 38, 39 and user-preferences agent is called with its own provider's key inside the hermetic run; fails_when=a Gemini or Particle model gets OpenAI's key or a blank one, so every call answers 401; why_new=the default agents became Opus, Gemini Neon and particle-1; seam=globalThis.fetch; no_claim=the providers accept the keys
+  // Value: protects=each paid Cat 38, 39 and user-preferences agent is called with its own provider's key inside the hermetic run; fails_when=a Gemini or Particle model gets OpenAI's key or a blank one, so every call answers 401; why_new=the default agents are Opus, Gemini Neon, GPT and particle-1; seam=globalThis.fetch; no_claim=the providers accept the keys
   test('every default model is called at its own provider with its own key, and a missing key is named before anything runs', async () => {
     const env = { ANTHROPIC_API_KEY: 'key-a', OPENAI_API_KEY: 'key-o', GEMINI_API_KEY: 'key-g', PARTICLE_API_KEY: 'key-p' };
-    expect(providerKeysFor(COUNTED_MODELS, env)).toEqual({ ANTHROPIC_API_KEY: 'key-a', GEMINI_API_KEY: 'key-g', PARTICLE_API_KEY: 'key-p' });
+    expect(providerKeysFor(COUNTED_MODELS, env)).toEqual({ ANTHROPIC_API_KEY: 'key-a', GEMINI_API_KEY: 'key-g', OPENAI_API_KEY: 'key-o', PARTICLE_API_KEY: 'key-p' });
     expect(() => providerKeysFor(COUNTED_MODELS, { ...env, GEMINI_API_KEY: undefined })).toThrow(`needs GEMINI_API_KEY for ${NEWEST.gemini}`);
     const realFetch = globalThis.fetch;
     const keyAt: Record<string, string> = {};

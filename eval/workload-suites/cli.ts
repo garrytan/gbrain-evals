@@ -115,7 +115,7 @@ if (import.meta.main) {
     const plans = ids.map(id => dryRunPlan(SUITES[id].generate({ seed: seedArg ? Number(seedArg) : SUITES[id].defaultSeed, smoke }), target));
     if (json) console.log(JSON.stringify({ models: MODEL_CONFIG, plans }, null, 2));
     else {
-      console.log(`Paid-run plan (no spend). Fixed reader ${MODEL_CONFIG.fixed_reader.id}; sweep ${MODEL_CONFIG.frontier_sweep.map(m => m.id).join(', ')}; judge ${MODEL_CONFIG.judge.id} (${MODEL_CONFIG.status}).`);
+      console.log(`Paid-run plan (no spend). Fixed reader ${MODEL_CONFIG.fixed_reader.id}; sweep ${MODEL_CONFIG.frontier_sweep.map(m => m.id).join(', ')}; judge ${MODEL_CONFIG.judge.id}, ${MODEL_CONFIG.openai_judge.id} for OpenAI readers (${MODEL_CONFIG.status}).`);
       for (const p of plans) console.log(`  ${p.suite}: ${p.arms} arms, ~${p.ingest_tokens_per_arm} ingest tokens per arm, ${p.reader_calls.fixed} fixed-reader calls + ${p.reader_calls.frontier_sweep} sweep calls, ~${p.reader_input_tokens} reader input tokens, at most ${p.judge_calls_max} judge calls`);
       console.log(`  ${plans[0]!.note}`);
     }

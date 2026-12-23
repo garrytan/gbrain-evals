@@ -32,7 +32,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { CHAT_PRICE_OVERRIDES, PARTICLE_PRICE_BEFORE_2026_12_23, type ChatPrice } from '../../budget-ledger.ts';
 import { lookupEmbeddingPrice } from '../../../../node_modules/gbrain/src/core/embedding-pricing.ts';
-import { FRONTIER_READERS, READER_WINDOWS } from '../../systems/baselines.ts';
+import { SOTA_READERS, READER_WINDOWS } from '../../systems/baselines.ts';
 import type { Outcome } from '../../memory-qa/outcomes.ts';
 import { BG1_DEV_ALIAS_CONVERSATIONS, BG1_DEV_ALIAS_MISSPELLING_QUESTIONS, BG1_N_FINAL, BG1C_N_FINAL, BG1C2_N_FINAL, BGW_WORLDS_PER_WEEK, bgwSlotOf } from '../../memory-qa/bg1-names.ts';
 import { NEWEST_ID, newestJudgeIdFor } from '../../frontier-models.ts';
@@ -1214,10 +1214,10 @@ export function generateSmokeCells(): CellDefinition[] {
  * the crew's judge for particle-1 (GBEV-3, 2026-11-12). No write-to-queryable probes. Outside the counted list, the block totals and the publication (addon_cells).
  */
 /** The SOTA leader cache's judge for each frontier reader, as nightly/adapters.ts judgeFor: the newest Opus for OpenAI readers, the newest GPT otherwise. */
-export const SOTA_LEADER_JUDGES: Record<string, string> = Object.fromEntries(FRONTIER_READERS.map(r => [r, newestJudgeIdFor(r)]));
+export const SOTA_LEADER_JUDGES: Record<string, string> = Object.fromEntries(SOTA_READERS.map(r => [r, newestJudgeIdFor(r)]));
 export function generateSotaDevCells(): CellDefinition[] {
   const arms = (label: string): ArmSpec[] => [
-    { id: 'whole-agent', mode: 'agent', label, readers: [...FRONTIER_READERS], frontier: { ...perReader([...FRONTIER_READERS]), judges: [...new Set(Object.values(SOTA_LEADER_JUDGES))].sort(), judge_by_reader: { ...SOTA_LEADER_JUDGES } } },
+    { id: 'whole-agent', mode: 'agent', label, readers: [...SOTA_READERS], frontier: { ...perReader([...SOTA_READERS]), judges: [...new Set(Object.values(SOTA_LEADER_JUDGES))].sort(), judge_by_reader: { ...SOTA_LEADER_JUDGES } } },
     { id: 'whole-agent-particle', mode: 'agent', label: `${label} (particle-1)`, readers: [NEWEST_ID.particle],
       frontier: { ...perReader([NEWEST_ID.particle]), judges: [NEWEST_ID.opus], judge_by_reader: { [NEWEST_ID.particle]: NEWEST_ID.opus } } },
   ];
@@ -1239,7 +1239,7 @@ const perReader = (readers: string[]): NonNullable<ArmDefinition['frontier']> =>
  */
 export function generateSotaLeaderCells(): CellDefinition[] {
   const short = (reader: string) => ({ anthropic: 'opus', openai: 'gpt', gemini: 'neon' })[reader.split(':')[0]!] ?? reader.split(':')[1]!;
-  const arms = (id: string, mode: ArmMode, label: string): ArmSpec[] => FRONTIER_READERS.map(r => ({ id: `${id}-${short(r)}`, mode, label: `${label} (${r})`, readers: [r], frontier: perReader([r]) }));
+  const arms = (id: string, mode: ArmMode, label: string): ArmSpec[] => SOTA_READERS.map(r => ({ id: `${id}-${short(r)}`, mode, label: `${label} (${r})`, readers: [r], frontier: perReader([r]) }));
   const extra = { block: 'SOTA-leader' as const, probes: { sample: 0, seed: 'sota-probes-leader', conversations: 0 }, runner: 'in-process' as const, descriptiveView: false as const };
   return [
     makeCell('SOTA-leader-beam', 'baseline-file-agent', 'baseline', arms('whole-agent', 'agent', 'file agent, uncapped grep, 40 turns'), extra),
