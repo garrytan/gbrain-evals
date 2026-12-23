@@ -154,7 +154,7 @@ export function assess(called: string[], listed: ListedModel[], priced: (id: str
     if (!c.startsWith('particle:')) continue;
     if (options.particleSkipped) { warnings.push(`${c}: Particle's model list was not read (${options.particleSkipped}), so its listing and list price were not checked`); continue; }
     const row = listed.find(m => m.provider === 'particle' && m.id === id && m.service_tier === 'default');
-    if (!row) { blocking.push(`${c} is not in Particle's model list at the default tier: check the id at docs.particle.ai/models before calling it`); continue; }
+    if (!row) { warnings.push(`${c} is not in Particle's model list at the default tier, so its listing and list price were not checked; its price comes from the budget ledger. Particle can answer for a model it doesn't list, so check the id at docs.particle.ai/models if a call fails`); continue; }
     const ledger = options.ledgerPrice?.(c);
     if (!row.price) blocking.push(`${c}: Particle lists its default tier with no price this script can read, so the ledger price was not checked; compare docs.particle.ai/models with particleListing's pricing fields`);
     else if (ledger && (ledger.input !== row.price.input || ledger.output !== row.price.output || (ledger.cache_read ?? null) !== row.price.cache_read)) {

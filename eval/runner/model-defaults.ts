@@ -345,7 +345,7 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
   'Cats 30-33 SkillOpt': { kind: 'waits-for-gbrain', reason: 'deprecated categories whose target is deliberately a weak model; every call goes through gbrain, which cannot turn thinking off for claude-opus-5-6 or claude-sonnet-5-6 until garrytan/gbrain#13105 lands' },
   'N2 contradiction judge': { kind: 'product-default-mirror', reason: "measures gbrain's contradiction judge with the model gbrain picks by default (TIER_DEFAULTS.utility); it moves when gbrain's default moves" },
   'N7 open-loop extractor': { kind: 'product-default-mirror', reason: "measures gbrain's default chat model (the gateway default); it moves when gbrain's default moves" },
-  'harness dev lane BEAM judge': { kind: 'pinned-harness', reason: "the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge" },
+  'harness dev lane BEAM judge': { kind: 'pinned-harness', reason: "moves before the next BEAM run; until then the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge" },
   'ontology-sql BEAM protocol judge': { kind: 'pinned-harness', reason: "runs as cells of the pinned agent-memory harness, which fixes BEAM's rubric judge to gemini-3.5-flash" },
   'sealed confirmation reader and judge': dated('sealed confirmation protocol: frozen request payloads'),
   'lifecycle-lite reader and judge': dated('docs/benchmarks/2026-10-06-oss-memory-shootout-lifecycle-lite-preregistration.md freezes the runner file by hash; its gpt-4o defaults are refused, so a new run passes --reader and --judge'),
