@@ -8,8 +8,8 @@
  *   bun eval/runner/filtered-vector/patch-arm.ts <control checkout> <treatment dir>
  */
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { cpSync, existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 
 export const ARM_PATCHES = [
   {
@@ -36,17 +36,28 @@ export function applyPatch(text: string, patch: { file: string; from: string; to
 
 export interface ArmRecord { file: string; control_sha256: string; treatment_sha256: string }
 
-/** Copies the control checkout (with its node_modules) to `treatment` and patches it. */
+/** Names the folders buildTreatment made; only those are ever deleted. */
+export const TREATMENT_MARKER = '.filtered-vector-treatment.json';
+const inside = (parent: string, child: string) => { const r = relative(parent, child); return r === '' || !r.startsWith('..'); };
+
+/**
+ * Copies the control checkout (with its node_modules) to `treatment` and patches it. An earlier treatment is replaced; any
+ * other folder with files in it is refused, and so is one that overlaps the control checkout.
+ */
 export function buildTreatment(control: string, treatment: string): ArmRecord[] {
   if (!existsSync(join(control, 'src/core/postgres-engine.ts'))) throw new Error(`${control} is not a gbrain checkout`);
+  if (inside(resolve(control), resolve(treatment)) || inside(resolve(treatment), resolve(control))) throw new Error(`the treatment folder ${treatment} overlaps the control checkout ${control}`);
+  if (existsSync(treatment) && readdirSync(treatment).length && !existsSync(join(treatment, TREATMENT_MARKER))) throw new Error(`${treatment} holds files patch-arm.ts didn't write; name a new folder, or delete this one yourself`);
   rmSync(treatment, { recursive: true, force: true });
   cpSync(control, treatment, { recursive: true, verbatimSymlinks: true });
-  return ARM_PATCHES.map(patch => {
+  const records = ARM_PATCHES.map(patch => {
     const before = readFileSync(join(control, patch.file), 'utf8');
     const after = applyPatch(before, patch);
     writeFileSync(join(treatment, patch.file), after);
     return { file: patch.file, control_sha256: sha256(before), treatment_sha256: sha256(after) };
   });
+  writeFileSync(join(treatment, TREATMENT_MARKER), JSON.stringify(records, null, 2) + '\n');
+  return records;
 }
 
 if (import.meta.main) {

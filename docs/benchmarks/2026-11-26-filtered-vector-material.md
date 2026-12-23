@@ -382,7 +382,7 @@ run directory. Unpack them and recount from the repository root:
 mkdir -p /tmp/fv && for f in docs/benchmarks/2026-11-26-filtered-vector-material/runs/*.tar.zst; do n=$(basename "$f" .tar.zst); mkdir -p "/tmp/fv/$n" && zstd -dc --long=27 "$f" | tar xf - -C "/tmp/fv/$n"; done
 bun eval/runner/filtered-vector/recount.ts --out /tmp/fv-recount --resamples 10000 $(ls -d /tmp/fv/*/ | grep -v -e '-rr-' -e '/s1b-') $(ls -d /tmp/fv/*-rr-*/ | sed 's/^/--rerun /')
 bun eval/runner/filtered-vector/recount.ts --out /tmp/fv-recount-1b --resamples 10000 $(ls -d /tmp/fv/s1b-*/)
-bun eval/runner/filtered-vector/tables.ts --recount /tmp/fv-recount --stage1b /tmp/fv-recount-1b $(ls -d /tmp/fv/*/ | grep -v /s1b-)
+bun eval/runner/filtered-vector/tables.ts --recount /tmp/fv-recount --stage1b /tmp/fv-recount-1b --stage1b-cells 252 $(ls -d /tmp/fv/*/ | grep -v /s1b-)
 ```
 
 The stage 1 recount takes about 90 minutes on one core at 10,000 resamples. Its output is committed in
@@ -404,6 +404,14 @@ Postgres settings.
 gbrain is Garry Tan's own project.
 
 ## Changelog
+
+### 2026-12-23: The recount draws shared queries together
+
+The pooled intervals on this page treated every cell's queries as separate, although cells on the same corpus ran the
+same queries. `recount.ts` now draws them together. On this page's raw rows (400 resamples) the pooled p50 interval
+stays 0.741 to 0.743, and the p95 interval widens to 0.796 to 0.803 (was 0.797 to 0.802). No conclusion changes, and the
+committed recounts are the original ones. `tables.ts` now also needs the number of registered stage 1b cells, and all
+252 are there.
 
 ### 2026-11-28: Results
 

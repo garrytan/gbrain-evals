@@ -1,0 +1,1 @@
+- Fix five problems in the date-filtered search runner (`eval/runner/filtered-vector`): a fresh run no longer deletes a folder it didn't create, an interrupted cell no longer counts twice, a resumed run refuses other settings or builds, stage 1b passes only with every registered cell, and the pooled interval draws shared queries together. The November results stand.

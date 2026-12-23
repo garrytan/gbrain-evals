@@ -4,7 +4,7 @@
  * (docs/benchmarks/2026-11-26-filtered-vector-material-preregistration.md), computed from recount.ts's output and, for
  * the pages that incomplete searches returned, the raw run rows. Nothing is typed by hand.
  *
- *   bun eval/runner/filtered-vector/tables.ts --recount <stage 1 recount dir> [--stage1b <stage 1b recount dir>] <run dir>...
+ *   bun eval/runner/filtered-vector/tables.ts --recount <stage 1 recount dir> [--stage1b <stage 1b recount dir> --stage1b-cells <registered cells>] <run dir>...
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -82,11 +82,14 @@ export function incompleteTable(cells: CellResult[], dirs: string[]): string {
   return table(['cell', 'C incomplete', 'T incomplete', 'C pages (median, incomplete)', 'T pages (median, incomplete)', 'recall C', 'recall T', 'recall state'], rows);
 }
 
-export function stage1bTable(cells: CellResult[]): string {
+/** Stage 1b passes only on its whole registered grid: a missing or invalid cell can hide a loss. */
+export function stage1bTable(cells: CellResult[], registeredCells: number): string {
   const flip = cells.filter(c => c.affected && flipsUnderRule(c));
   const rows = flip.map(c => [name(c), c.recall_state, c.latency_state, f(c.stats.p50.ratio.est), f(c.stats.p95.ratio.est), c.stats.recall ? f(c.stats.recall.diff.lo, 3) : 'n/a']);
-  const pass = flip.length > 0 && flip.every(c => c.recall_state === 'safe' && c.latency_state !== 'regresses');
-  return (pass ? 'PASS' : 'FAIL') + ': ' + flip.length + ' flip-side cells, ' + flip.filter(c => c.latency_state === 'improves').length + ' improve, ' + flip.filter(blocks).length + ' block.\n\n'
+  const counted = new Set(cells.filter(c => !c.invalid).map(c => c.cell)).size;
+  const complete = counted === registeredCells;
+  const pass = complete && flip.length > 0 && flip.every(c => c.recall_state === 'safe' && c.latency_state !== 'regresses');
+  return (pass ? 'PASS' : complete ? 'FAIL' : 'INCOMPLETE, ' + counted + ' of ' + registeredCells + ' registered cells counted') + ': ' + flip.length + ' flip-side cells, ' + flip.filter(c => c.latency_state === 'improves').length + ' improve, ' + flip.filter(blocks).length + ' block.\n\n'
     + table(['cell', 'recall', 'latency', 'p50 T/C', 'p95 T/C', 'recall interval low end'], rows);
 }
 
@@ -128,12 +131,14 @@ if (import.meta.main) {
   const take = (n: string) => { const i = argv.indexOf(n); if (i < 0) return undefined; const v = argv[i + 1]; argv.splice(i, 2); return v; };
   const recount = resolve(take('--recount') ?? 'recount');
   const s1b = take('--stage1b');
+  const registered = Number(take('--stage1b-cells'));
+  if (s1b && !(registered > 0)) throw new Error('--stage1b needs --stage1b-cells <the number of cells its preregistration lists>');
   const cells: CellResult[] = JSON.parse(readFileSync(join(recount, 'cells.json'), 'utf8'));
   const dirs = argv.map(d => resolve(d));
   const out = ['## States by engine, corpus and caller', stateTable(cells), '## The rule\'s flip side in stage 1', ruleTable(cells), '## Cells that lose, stay unresolved or regress', blockingTable(cells),
     '## Re-runs', rerunTable(cells), '## Searches gbrain flagged incomplete', incompleteTable(cells, dirs)];
   const stage1b: CellResult[] | null = s1b ? JSON.parse(readFileSync(join(resolve(s1b), 'cells.json'), 'utf8')) : null;
-  if (stage1b) out.push('## Stage 1b', stage1bTable(stage1b));
+  if (stage1b) out.push('## Stage 1b', stage1bTable(stage1b, registered));
   out.push('## Figures in the prose', figures(cells, stage1b, dirs));
   console.log(out.join('\n\n'));
 }
