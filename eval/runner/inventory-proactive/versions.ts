@@ -52,7 +52,7 @@ async function run(argv: readonly string[]): Promise<number> {
   const flag = (name: string, fallback?: string) => { const v = strictFlagValue(argv, name) ?? fallback; if (v === undefined) throw new Error(`${name} is required`); return v; };
   const scripted = argv.includes('--scripted'), pilot = argv.includes('--pilot');
   const label = flag('--label'), out = resolve(flag('--output'));
-  if (!relative(resolve(import.meta.dir, '../../..'), out).startsWith('..')) throw new Error('--output must be outside the checkout: the manifest hashes the checkout, so results inside it would change that hash');
+  if (!relative(resolve(import.meta.dir, '../../..'), out).startsWith('../')) throw new Error('--output must be outside the checkout: the manifest hashes the checkout, so results inside it would change that hash');
   const settings = flag('--arms').split(',') as Setting[];
   if (settings.some(s => !(s in ARM_OF)) || new Set(settings).size !== settings.length) throw new Error('--arms takes on, off or on,off');
   const models = scripted ? ['anthropic:claude-opus-5-6'] : flag('--models', VERSION_MODELS.join(',')).split(',');

@@ -20,10 +20,8 @@ const SOURCES = ['work', 'home'] as const;
 
 /** sha256 of every file under a folder, by relative path. */
 export function hashTree(dir: string): Map<string, string> {
-  return new Map((readdirSync(dir, { recursive: true, withFileTypes: true })).filter(e => e.isFile()).map(e => {
-    const path = join(e.parentPath, e.name);
-    return [path.slice(dir.length + 1), createHash('sha256').update(readFileSync(path)).digest('hex')] as const;
-  }));
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter(e => e.isFile()).map(e => join(e.parentPath, e.name)).sort();
+  return new Map(files.map(path => [path.slice(dir.length + 1), createHash('sha256').update(readFileSync(path)).digest('hex')]));
 }
 /** Files added, removed or changed between two hashes. */
 export const changedFiles = (a: ReadonlyMap<string, string>, b: ReadonlyMap<string, string>) => [...new Set([...a.keys(), ...b.keys()])].filter(k => a.get(k) !== b.get(k)).sort();
