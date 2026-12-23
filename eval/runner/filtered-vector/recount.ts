@@ -62,7 +62,7 @@ export function summarizePlans(captures: Any[]): PlanSummary {
 
 export interface CellResult {
   cell: string; cellKey: string; label: string; corpus: string; chunks: number; size: string; mode: string; caller: string; filter: string; kind: string;
-  affected: boolean; realistic: boolean; limit: number; cache: string; queries: number; query_set: string; share_measured: number; eligible_pages: number;
+  affected: boolean; realistic: boolean; limit: number; cache: string; queries: number; query_set: string; query_key: string; share_measured: number; eligible_pages: number;
   stats: CellStats; recall_diff_sd: number; recall10: { c: number; t: number } | null; same_pages: number; repeat_stable: { c: number; t: number };
   errors: { c: number; t: number }; invalid: boolean; incomplete: { c: number; t: number }; reached: number; reached_any: boolean;
   recall_state: RecallState; latency_state: LatencyState; plans: { C: PlanSummary; T: PlanSummary } | null;
@@ -76,6 +76,8 @@ const meanOf = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs
 /** All cells of one run dir, computed from its raw rows. */
 export function recountDir(dir: string, resamples = BOOTSTRAP_RESAMPLES): CellResult[] {
   const cells = readJsonl(join(dir, 'cells.jsonl'));
+  const manifestFile = join(dir, 'manifest.json');
+  const manifest = JSON.parse((existsSync(manifestFile) && readFileSync(manifestFile, 'utf8').trim()) || '{}');
   const doneSet = new Set(readJsonl(join(dir, 'cells-done.jsonl')).map(r => r.cell));
   const exactBy = new Map<string, Any>();
   for (const e of readJsonl(join(dir, 'exact.jsonl'))) exactBy.set(e.cell + '#' + e.q, e);
@@ -125,7 +127,7 @@ export function recountDir(dir: string, resamples = BOOTSTRAP_RESAMPLES): CellRe
     out.push({
       cell: c.cell, cellKey: c.cell.split('|').slice(0, -1).join('|'), label: c.label, corpus: c.corpus, chunks: c.chunks, size: c.corpus + '-' + c.chunks, mode: c.mode, caller: c.caller,
       filter: c.filter, kind: c.kind, affected: c.affected, realistic: c.corpus === 'wiki' || c.chunks <= REALISTIC_MAX_CHUNKS, limit: k, cache: c.cache,
-      queries: qs.length, query_set: c.query_set, share_measured: c.share_measured, eligible_pages: c.eligible_pages, stats, recall_diff_sd: sd,
+      queries: qs.length, query_set: c.query_set, query_key: querySetKey({ ...c, queries: qs.length }, manifest), share_measured: c.share_measured, eligible_pages: c.eligible_pages, stats, recall_diff_sd: sd,
       recall10: pair(recall10), same_pages: qs.length ? same / qs.length : NaN, repeat_stable: { c: multi ? stableC / multi : NaN, t: multi ? stableT / multi : NaN },
       errors: { c: errC, t: errT }, invalid: errC > ERROR_LIMIT * nC || errT > ERROR_LIMIT * nT,
       incomplete: { c: rows.filter(r => r.arm === 'C' && r.incomplete).length, t: tRows.filter(r => r.incomplete).length },
@@ -159,8 +161,15 @@ function queryRowsOf(dir: string, cell: string): QueryRow[] {
   return qs.map(q => ({ c: rows.filter(r => r.q === q && r.arm === 'C').map(r => r.ms), t: rows.filter(r => r.q === q && r.arm === 'T').map(r => r.ms), recallC: null, recallT: null }));
 }
 
-/** Cells with the same key ran the same queries: the set is drawn from the corpus, its size and the query seed, not from the engine. */
-export const querySetKey = (c: Pick<CellResult, 'cell' | 'size' | 'query_set'>) => [c.size, c.query_set, c.cell.split('|').at(-1)].join('|');
+/**
+ * Cells with the same key ran the same queries: the set follows from the corpus, the seeds and the filter, not from the
+ * engine. A shorter independent set is the start of a longer one. A stratified set also depends on its length, because
+ * half of it comes from each pool of pages.
+ */
+export function querySetKey(cell: { corpus: string; chunks: number; query_set: string; query_seed?: number; queries: number }, manifest: { seed?: number; attr_seed?: number; dims?: number; corpus_files?: unknown }): string {
+  const stratified = cell.query_set.startsWith('stratified');
+  return JSON.stringify([cell.corpus, cell.chunks, manifest.seed, manifest.dims, manifest.corpus_files, cell.query_seed, cell.query_set, ...(stratified ? [manifest.attr_seed, cell.queries] : [])]);
+}
 
 export interface SanityResult { label: string; cells: number; identical_sql_settings: boolean; mismatches: string[]; same_pages_min: number; same_pages_ok: boolean; pooled_p50: Interval | null; pooled_ok: boolean; single_cells_missing_1: string[] }
 
@@ -181,7 +190,7 @@ export function sanity(dirs: string[], cells: CellResult[], resamples = BOOTSTRA
     }
     const warmDirs = (c: CellResult) => dirs.find(d => readJsonl(join(d, 'cells-done.jsonl')).some(r => r.cell === c.cell))!;
     const warm = sc.filter(c => c.cache === 'warm');
-    const pooled = warm.length ? pooledRatio(warm.map(c => queryRowsOf(warmDirs(c), c.cell)), 0.5, hash32(label.length, 0x5a), resamples, warm.map(querySetKey)) : null;
+    const pooled = warm.length ? pooledRatio(warm.map(c => queryRowsOf(warmDirs(c), c.cell)), 0.5, hash32(label.length, 0x5a), resamples, warm.map(c => c.query_key)) : null;
     const minSame = sc.length ? Math.min(...sc.map(c => c.same_pages)) : NaN;
     out.push({
       label, cells: sc.length, identical_sql_settings: mismatches.length === 0, mismatches: mismatches.slice(0, 20), same_pages_min: minSame, same_pages_ok: sc.every(c => c.same_pages >= 0.99),
@@ -197,7 +206,7 @@ export function decide(dirs: string[], cells: CellResult[], resamples = BOOTSTRA
   const pooledCells = valid.filter(c => c.realistic && c.affected && c.cache === 'warm' && c.reached_any);
   const dirOf = (c: CellResult) => dirs.find(d => readJsonl(join(d, 'cells-done.jsonl')).some(r => r.cell === c.cell))!;
   const rows = pooledCells.map(c => queryRowsOf(dirOf(c), c.cell));
-  const sets = pooledCells.map(querySetKey);
+  const sets = pooledCells.map(c => c.query_key);
   const none: Interval = { est: NaN, lo: NaN, hi: NaN };
   const pooled = rows.length ? { p50: pooledRatio(rows, 0.5, 0x9817, resamples, sets), p95: pooledRatio(rows, 0.95, 0x9818, resamples, sets) } : { p50: none, p95: none };
   const verdicts: CellVerdict[] = valid.filter(c => c.affected).map(c => ({ realistic: c.realistic, affected: true, warm: c.cache === 'warm', recall: c.final_recall, latency: c.final_latency, size: c.size, reached: c.reached_any }));

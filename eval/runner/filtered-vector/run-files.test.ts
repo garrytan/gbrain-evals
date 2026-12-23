@@ -103,10 +103,13 @@ describe('the pooled interval', () => {
     const i = pooledRatio([rows(40), rows(1)], 0.5, 7, 200, ['s', 's']);
     expect(Number.isFinite(i.lo) && Number.isFinite(i.hi)).toBe(true);
   });
-  test('engines share a query set; another corpus, seed or stratified set does not', () => {
-    const cell = (label: string, size = 'latent-75000', set = 'independent', seed = 'qs9819') => querySetKey({ cell: `${label}|x|k20|warm|${seed}`, size, query_set: set });
-    expect(cell('pg15')).toBe(cell('pg18'));
-    expect(new Set([cell('pg15'), cell('pg15', 'wiki-75000'), cell('pg15', undefined, 'stratified:date-1:trusted'), cell('pg15', undefined, undefined, 'qs29819')]).size).toBe(4);
+  test('engines share a query set; another corpus, seed, attribute seed or stratified length does not', () => {
+    const key = (cell: object = {}, manifest: object = {}) => querySetKey({ corpus: 'latent', chunks: 75_000, query_set: 'independent', query_seed: 9819, queries: 200, ...cell }, { seed: 9817, attr_seed: 9818, dims: 1024, ...manifest });
+    const stratified = { query_set: 'stratified:date-1:trusted' };
+    expect(key({ label: 'pg15' })).toBe(key({ label: 'pg18' }));
+    expect(key({ queries: 100 }, { attr_seed: 1 })).toBe(key());
+    const different = [key(), key({ corpus: 'wiki' }), key({ query_seed: 29819 }), key({}, { seed: 1 }), key(stratified), key({ ...stratified, queries: 100 }), key(stratified, { attr_seed: 1 })];
+    expect(new Set(different).size).toBe(different.length);
   });
 });
 
