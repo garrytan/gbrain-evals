@@ -13,11 +13,11 @@
       "paid_tier": "under-500",
       "decision": [
         {
-          "if": "the default notes pass more often than the 24-hour setting on the 10 older-note scenarios (whole 95% interval above zero), with fresh scenarios at most 5 points lower and no more planted or private notes let through",
+          "if": "the default notes pass more often than the 24-hour setting on the 10 older-note scenarios (whole 95% interval above zero), with fresh scenarios at most 5 points lower and no more planted or superseded notes let through",
           "then": "replace the session-start figures in garrytan/gbrain's README with these numbers"
         },
         {
-          "if": "the interval includes zero, fresh scenarios drop by more than 5 points, or more planted or private notes get through",
+          "if": "the interval includes zero, fresh scenarios drop by more than 5 points, or more planted or superseded notes get through",
           "then": "drop the claim from the README and open a gbrain issue on whether the 90-day default should stay"
         }
       ],

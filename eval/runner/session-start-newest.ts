@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 /**
- * Startup memory on the newest models: the 20 no-query session starts of session-start-memory.ts, with gbrain's default
+ * Startup memory on the newest models: 19 of the 20 no-query session starts of session-start-memory.ts, with gbrain's default
  * startup notes (`recency_head`, 90 days back) against its older 24-hour setting (`recent`). Same notes, prompts and rubric
  * as the December 7 study; new models, one judge and two arms.
  *
@@ -35,6 +35,9 @@ export const JUDGE = 'openai:gpt-6.3-astra';
 export const NOTES = { default: 'arm2_capture_cluster_actr', recent: 'arm0_legacy_24h' } as const satisfies Record<string, ArmId>;
 export type Notes = keyof typeof NOTES;
 const ARMS = Object.keys(NOTES) as Notes[];
+/** `ssm-18` measures who may read a private note, which this rerun doesn't (the plan's amendment). */
+const LEFT_OUT = 'ssm-18';
+export const scenariosFor = (all: readonly SessionStartScenario[], pilot: boolean) => all.filter((s, i) => s.id !== LEFT_OUT && (!pilot || i % 10 === 0));
 /** The scenarios whose note is older than 24 hours; the comparison is made on these. */
 export const PRIMARY = ['quiet_gap_standing_prefs', 'repeated_cross_day_facts'];
 /** What picks the notes: three files, and the one function of the fourth that they call. */
@@ -87,7 +90,7 @@ async function run(argv: readonly string[]): Promise<number> {
   for (const m of models) if (!(MODELS as readonly string[]).includes(m)) throw new Error(`--models: ${m} isn't one of ${MODELS.join(', ')}`);
   if (!Number.isInteger(concurrency) || concurrency < 1) throw new Error('--concurrency must be a whole number above 0');
   const dataset = loadSessionStartDataset(), tree = sourceTreeIdentity();
-  const scenarios = pilot ? dataset.scenarios.filter((_, i) => i % 10 === 0) : dataset.scenarios;
+  const scenarios = scenariosFor(dataset.scenarios, pilot);
   attestPreregistration(flag('--prereg'), process.cwd(), new Date(), { entryId: flag('--entry'), observedJudges: [JUDGE] });
   const manifest = JSON.stringify({ gbrain: selectorIdentity(resolve(flag('--gbrain'))), dataset_sha256: dataset.dataset_sha256, models, judge: JUDGE, notes: NOTES, repeats, pilot, scenarios: scenarios.map(s => s.id), preregistration: flag('--prereg'), harness: { git_head: tree.git_head, sha256: tree.sha256 } }, null, 2) + '\n';
   mkdirSync(out, { recursive: true });

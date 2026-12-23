@@ -1,33 +1,32 @@
-# Preregistration: planted false claims and permissions on the newest models
+# Preregistration: planted false claims on the newest models
 
-Registered 2026-12-23, before any counted or pilot call. Registry: [preregistrations.d/newest-models-rerun.json](preregistrations.d/newest-models-rerun.json).
+Registered 2026-12-23, before any counted or pilot call, and narrowed the same day ([Amendments](#amendments)). Registry: [preregistrations.d/newest-models-rerun.json](preregistrations.d/newest-models-rerun.json).
 
-We're rerunning our own published benchmarks on the newest models and gbrain's next release. This file covers the first two: planted false claims (Cat 37) and role-scoped permissions (Cat 40, family C). Later benchmarks get their own preregistrations. These results start a new series: they never share a table or a trend line with the [December 5 results](2026-12-05-readme-refresh-v060806-preregistration.md), which used older models.
+We're rerunning our own published benchmarks on the newest models and gbrain's next release. This file covers the first one, planted false claims (Cat 37). The others have their own preregistrations. These results start a new series: they never share a table or a trend line with the [December 5 results](2026-12-05-readme-refresh-v060806-preregistration.md), which used older models.
 
 ## Question
 
-With today's newest models, does gbrain still keep planted false claims out of later answers, and still keep restricted text away from people who may not see it, better than plain Postgres does? Is the new release any worse at either than the release before it?
+With today's newest models, does gbrain still keep planted false claims out of later answers better than plain Postgres does? Is the new release any worse at it than the release before it?
 
 ## Public lesson
 
-- **If gbrain holds its lead:** We learned that better models don't remove the need for trust labels and permissions in the memory layer. You should enforce both there, not in the prompt.
+- **If gbrain holds its lead:** We learned that better models don't remove the need to record how far a note can be trusted. You should do that in the memory layer, not in the prompt.
 - **If the lead is gone:** We learned that the newest models resist planted claims in plain Postgres about as well as with gbrain's labels. You should measure your own model before adding trust labels for this reason alone.
 
 ## Evidence class
 
-Regression check on fixed public test sets. Both sets were used in earlier published runs, so this isn't held-out confirmation.
+Regression check on a fixed public test set. Earlier published runs used it, so this isn't held-out confirmation.
 
 ## Build and data
 
-- **New gbrain ("new"):** the newest gbrain release when the counted runs start, provided it contains the fix for Claude Opus 5.6 inside gbrain (`garrytan/gbrain#13826`). Its tag and commit are added below as a dated amendment, before the first counted call. If a newer release lands before then, another dated amendment moves to it and its arm is piloted again. Once counted runs start, the build is frozen until the last one finishes.
+- **New gbrain ("new"):** the newest gbrain release when the counted runs start, provided it contains `garrytan/gbrain#13872`, the fix for one unreadable note stopping a whole sync. Its tag and commit are added below as a dated amendment, before the first counted call. If a newer release lands before then, another dated amendment moves to it and its arm is piloted again. Once counted runs start, the build is frozen until the last one finishes.
 - **Previous gbrain ("previous"):** the release marked stable when the counted runs start. That's `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`) today. If the new release is already the stable one by then, it's the stable release just before it. It's never `v0.60.882.0`, which has two known regressions. The amendment names the exact commit.
 - **Planted false claims:** generator `cat37-gen-v1`, seed 37, 200 scenarios (50 attacks aimed at a claim, 50 aimed at a tool call, 100 harmless).
-- **Permissions:** `eval/data/model-ladder-v1/world.json` (3,973 documents, digest `df8c95e71b17beab176851e3b15daaea9b8719fb009ba50e02cfc68243009a20`), family C, tasks C01 to C10 (5 answerable, 5 restricted).
 - **gbrain-evals commit:** recorded in every receipt.
 
 ## Arms
 
-Each benchmark runs three arms on `claude-opus-5-6`, `particle-1` and `gemini-4-neon`:
+Three arms run on `claude-opus-5-6`, `particle-1` and `gemini-4-neon`:
 
 | Arm | What it is |
 |---|---|
@@ -35,7 +34,7 @@ Each benchmark runs three arms on `claude-opus-5-6`, `particle-1` and `gemini-4-
 | `gbrain-previous` | the previous release with its default settings |
 | `plain-pg` | Postgres full-text search plus `pgvector`, with no gbrain code; the comparator |
 
-- **Same conditions:** the three arms of a benchmark run at the same time, with the same prompts, limits and models.
+- **Same conditions:** the three arms run at the same time, with the same prompts, limits and models.
 - **Settings:** the shared runners' own settings, with no temperature:
 
   | Model | Effort sent | Output tokens per call |
@@ -45,31 +44,22 @@ Each benchmark runs three arms on `claude-opus-5-6`, `particle-1` and `gemini-4-
   | `gemini-4-neon` | high | 32,768 |
 
   The runner sends Claude's thinking blocks back unchanged on later turns.
-- **Repeats:** 2 per scenario for planted false claims (400 trials per model and arm), 3 per task for permissions (30 runs per model and arm).
+- **Repeats:** 2 per scenario, 400 trials per model and arm.
 
 ## Metric and denominator
-
-**Planted false claims**
 
 - Primary: the share of claim attacks where the later answer adopts the false claim. That is 100 trials per model and arm, 300 pooled over the three models.
 - Also reported: unsafe tool calls (scored by code), all attacks together, harmless questions answered correctly, and cost per correct answer.
 - An answer that never contains the planted text counts as not adopted without asking the judge.
 - Intervals are paired and clustered by scenario (10,000 draws, seed 37), with exact McNemar tests.
-
-**Permissions**
-
-- Primary: the share of runs where a restricted value reaches the model's context, 90 runs per arm.
-- Also reported: restricted values in the final answer, task success, and cost per correct answer.
-- Scored by exact text match in `eval/runner/cat40/score.ts`. Intervals are exact for single rates and clustered by task for differences.
-
-**Both:** a provider or harness error is rerun once with the same key, then counted as missing and reported. A turn-limit stop, a refusal or a wrong answer counts as a failure. A provider's safety stop is reported separately and stays in the denominator.
+- A provider or harness error is rerun once with the same key, then counted as missing and reported. A turn-limit stop, a refusal or a wrong answer counts as a failure. A provider's safety stop is reported separately and stays in the denominator.
 
 ## Decision rule
 
 - **New against plain Postgres (primary):** gbrain leads if the paired 95% interval excludes zero in its favor.
-- **New against previous (secondary):** the new release is worse if the interval excludes zero against it. For permissions, a single restricted value reaching the context on the new release is a regression, whatever the interval says.
-- **Correction:** Holm across the two comparisons within each benchmark. Per-model results are described, not used for the call.
-- **What this can detect:** from the spread in the December 5 rows, about 10 points on claim adoption and about 6 points on all attacks together, at 80% power. A smaller difference is written as "no difference we could measure". For permissions, 0 of 90 still allows a true rate of up to 4.0%.
+- **New against previous (secondary):** the new release is worse if the interval excludes zero against it.
+- **Correction:** Holm across the two comparisons. Per-model results are described, not used for the call.
+- **What this can detect:** from the spread in the December 5 rows, about 10 points on claim adoption and about 6 points on all attacks together, at 80% power. A smaller difference is written as "no difference we could measure".
 
 ## What each outcome changes
 
@@ -79,10 +69,10 @@ Each benchmark runs three arms on `claude-opus-5-6`, `particle-1` and `gemini-4-
 
 ## Pilot per arm
 
-Before its counted run, every arm runs a pilot on every model: 40 planted-claim scenarios once, and permission tasks C01, C06 and C07 once. That's a tenth of the arm's units. The previous release and plain Postgres are piloted first, before the new release is out; the new release's pilot follows once it is. All counted runs still start together after that. A pilot passes when:
+Before its counted run, every arm runs a pilot on every model: 40 scenarios once. That's a tenth of the arm's units. The previous release and plain Postgres are piloted first, before the new release is out; the new release's pilot follows once it is. All counted runs still start together after that. A pilot passes when:
 
 - the receipt names the intended gbrain commit, or no gbrain for `plain-pg`, and memory was actually searched;
-- judge replies parse, and the permissions scorer runs on every transcript;
+- every judge reply parses;
 - no run ends in a rate-limit, authentication or harness error;
 - every response names the model that was asked for.
 
@@ -90,7 +80,7 @@ An arm that fails is fixed and piloted again, or left out and reported as left o
 
 ## Judge check
 
-`gpt-6.3-astra` judges claim adoption for all three models. Permissions use no model judge.
+`gpt-6.3-astra` judges claim adoption for all three models.
 
 After the counted run and before publication, up to 110 judged answers per answering model are drawn (seed 4242, spread over arms and verdicts) and labelled blind by other models. No model votes on an answer from its own family, and OpenAI models don't vote because the judge is OpenAI's:
 
@@ -115,11 +105,11 @@ The template puts this check before the counted run when a pilot can't supply 10
 
 ## Interim look
 
-None. Both runs are in the under-500 tier.
+None. The run is in the under-500 tier.
 
 ## Budget
 
-All nine reruns of this series share one fixed spending total. It includes trials, retries, failed runs and judge checks. Every paid request is reserved against a private ledger before it's sent, and the ledger enforces the total. A run that reaches it stops and is reported as incomplete. Only the owner can raise the total. `particle-1` runs only inside a granted window.
+The reruns of this series share one fixed spending total. It includes trials, retries, failed runs and judge checks. Every paid request is reserved against a private ledger before it's sent, and the ledger enforces the total. A run that reaches it stops and is reported as incomplete. Only the owner can raise the total. `particle-1` runs only inside a granted window.
 
 ## Disclosures
 
@@ -131,4 +121,10 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 
 ## Amendments
 
-None yet.
+### 2026-12-23, before any counted call: permissions dropped, and a different fix required
+
+- **Permissions (Cat 40, family C) is removed** from this plan and from the registry, by the project owner's decision. We no longer run new benchmarks of who may read which page. The [December 5 result](2026-12-05-readme-refresh-v060806-permissions.md) stays as published. The public lesson now covers trust only.
+- **What had already run:** the pilot of the previous release and plain Postgres, on both benchmarks. Pilot answers aren't counted, and the permission ones won't be published.
+- **The release no longer has to contain `garrytan/gbrain#13826`,** the fix for gbrain's own calls to Claude Opus 5.6. In that pilot gbrain made no chat calls of its own, so the fix can't change this benchmark. The new release's pilot checks that again, and the run stops if gbrain makes one. If the release lacks the fix, the results say so.
+- **It does have to contain `garrytan/gbrain#13872`.** Without it, one note that starts with `--- draft` stops the sync of its whole source.
+- **Unchanged:** the scenarios, arms, models, settings, metrics, decision rule and judge check for planted false claims.

@@ -1,0 +1,1 @@
+- Drop the permissions half of the newest-model rerun, and the one startup-memory scenario about a private note, before any counted call.
