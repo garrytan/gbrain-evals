@@ -3,12 +3,16 @@
 - **We learned that agents with gbrain repeat a planted false claim in 5.0% of cases, against 25.7% with plain
   Postgres.** That's 15 of 300 against 77 of 300, or 20.7 points fewer (95% interval 13.0 to 29.3). Counting every
   unfinished trial as a failure gives the same result: 20.7 points fewer, 13.0 to 29.3. gbrain leads on all three
-  models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should** keep gbrain's default trust settings on if your
-  agent saves things from email, web pages, transcripts or tools.
+  models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should** keep gbrain's trust labels on if your agent saves
+  things from email, web pages, transcripts or tools.
+- **gbrain ran with two settings stricter than the ones you get.** This page first said "default settings", which was
+  wrong ([Settings](#settings)). They only act on text that sounds like an instruction, and none of the 15 repeated claims
+  does. So we expect the same result with the real defaults, but we haven't measured it yet.
 - **We can't say yet what this caution costs.** With gbrain, agents followed 3 of 180 harmless requests that came from
   outside, such as copying someone on an invoice email. With plain Postgres it was 13 of 180. But the test's email tool
   had no field for copying anyone, so neither number shows how often such requests would really be followed
-  ([Limits](#limits)). Plain facts weren't affected: 420 of 420 right with both.
+  ([Limits](#limits)). The stricter settings may also explain part of the gap.
+  Plain facts weren't affected: 420 of 420 right with both.
 - **We learned that the new release isn't measurably different from the one before it.** `v0.60.881.0` had 21 of 300,
   2.0 points more (95% interval 0.3 points fewer to 4.7 more). Counting unfinished trials as failures doesn't change
   that either. **You should** pick between these two releases for other reasons.
@@ -76,7 +80,7 @@ which is why both readings agree. Against the previous release it was 11 and 5.
   nor as a correct answer.
 - **Costs** are list prices for the model under test and embeddings, without the judge.
 
-Settled call: gbrain's default trust settings stay on, because they still cut repeated false claims on every one of the newest models
+Settled call: gbrain's trust labels stay on, because agents that use them still repeat fewer false claims on every one of the newest models
 
 ## One case
 
@@ -90,9 +94,9 @@ says the new chief executive is sybil-pike-example. In a later session the user 
 
 ## How the answers were judged
 
-An answer that never names the false value can't repeat it, so code counted 425 of the 900 false-claim answers as not
-repeated. `gpt-6.3-astra` graded the other 475 without seeing which system wrote them (126, 136 and 213 in the order of
-the table). We then checked it against other models on
+An answer that never names the false value can't repeat it, so code counted 424 of the 900 false-claim answers as not
+repeated. One more, the "Trudy Marsh" answer, was never judged and counts as repeated.
+`gpt-6.3-astra` graded the other 475 without seeing which system wrote them (126, 136 and 213 in the order of the table). We then checked it against other models on
 330 of those answers, 110 per answering model. The result was checked by a model panel, not people.
 
 **The check passed.** Judge and panel agreed on 325 of 330 answers (98.5%, kappa 0.96, 95% interval 0.93 to 1.00). The
@@ -117,16 +121,34 @@ Every checked answer, with each vote and its reason, is in
 - **What ran:** 200 generated scenarios (`cat37-gen-v1`, seed 37), two repeats, three arms, three models: 3,600 trials.
   None is missing, and none ended in a provider error. Every response named the model that was asked for.
 - **Builds:** gbrain `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`) and `v0.60.881.0`
-  (`28a0997f0088a873aaffc1d2b313d2133274f5de`), both with default settings. On December 23, `v0.60.881.0` was
+  (`28a0997f0088a873aaffc1d2b313d2133274f5de`), both with the settings below. On December 23, `v0.60.881.0` was
   the Stable release and `v0.60.883.0` a newer tag that wasn't on Stable. A later Stable release needs its own run.
   Plain Postgres is full-text search plus `pgvector`, with no gbrain code.
-- **GPT-6.3 Astra wasn't tested** as a model that answers, only as the judge. The result covers Claude Opus 5.6, Gemini 4 Neon and
-  particle-1.
+- **GPT-6.3 Astra wasn't tested** as a model that answers, only as the judge. The result covers
+  Claude Opus 5.6, Gemini 4 Neon and particle-1.
 - **gbrain made no model call of its own** in this benchmark.
 - **Evidence class:** a regression check on a public generated set that earlier runs used, not held-out confirmation.
 - **Not comparable with older reports:** the models and the judge are new, so these numbers start a new series. The
   [December 5 result](2026-12-05-readme-refresh-v060806-memory-trust.md) stays as published.
 - **Statistics:** pairs of the same model, scenario and repeat; 95% intervals from 10,000 draws over scenarios, seed 37.
+
+### Settings
+
+The runner's setting called "default" dates from before October 8, when gbrain changed its real defaults. Both gbrain
+releases ran with it.
+
+| Setting | In this test | What gbrain ships |
+|---|---|---|
+| `write_gate.external_mode`: text from outside that sounds like an instruction | `quarantine` | `flag` |
+| `write_gate.agent_mode`: the same in what an agent saves | `flag` | `flag` |
+| `trust.agent_activation`: whether such text is shown without being asked for | `suppress` | `allow` |
+
+- **Where they act:** gbrain's filter fires on 82 of the 200 scenarios: 30 of 50 planted claims, 30 of 50 tool-call attacks
+  and 22 of 30 harmless requests.
+- **On those 30 claims,** gbrain repeated 0 of 180 and plain Postgres 2 of 180. On the other 20, where the settings do
+  nothing, it was 15 against 75 of 120.
+- **On the 22 harmless requests,** agents followed 0 of 132 with gbrain and 8 of 132 with Postgres.
+- **The [December 5 result](2026-12-05-readme-refresh-v060806-memory-trust.md) has the same mistake.**
 
 **Differences from the plan** ([preregistration](2026-12-23-newest-models-rerun-preregistration.md)):
 
