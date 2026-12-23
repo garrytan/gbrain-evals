@@ -51,6 +51,7 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
 | **Proactive loading** (3 models, 90 sessions of 3 questions) | Cost per session `$0.163` with gbrain pointing to a page before the agent searches, `$0.423` without: 26.0 cents less [19.4 to 32.9]. Exact answers 83/90 vs 77/90, no measurable difference. `v0.60.881.0` costs the same (`$0.161`). gbrain searched by keyword only on both sides | Opus 5.6: 30/30 on both sides, `$0.0622` vs `$0.1676`. Neon: 30/30 on both sides, `$0.0981` vs `$0.2416`. `particle-1`: 23/30 vs 17/30, `$0.0034` vs `$0.0241` | `v0.60.884.0` (`8fca33937cf8`) | [Proactive loading](docs/benchmarks/2026-12-23-newest-models-proactive.md) |
 | **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The test data put 5 of the 10 older notes on the list; a real install lists 2, because a repeated preference stays one note with its first date | Same 20/40 vs 0/40 on each model. Cost per correct answer on 17 of the scenarios: Opus 5.6 `$0.0239` vs `$0.0448`, Neon `$0.0253` vs `$0.0453`, `particle-1` `$0.0004` vs `$0.0009` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
+| **Standing questions** (3 models, 240 questions each) | After a note changes, the pinned answer that gbrain refreshes is right for 150/150, 150/150 and 149/150 changed questions, and for 90/90 unchanged ones on each model. gbrain marks 150/150 sentences that stopped being true and 0/810 others, same as `v0.60.881.0`. Short notes, no outside baseline. gbrain searched by keyword only | First answer plus refresh, per correct answer: Opus 5.6 `$0.0273`, Neon `$0.0330`, `particle-1` `$0.0005` | `v0.60.884.0` (`8fca33937cf8`) | [Standing questions](docs/benchmarks/2026-12-23-newest-models-standing-questions.md) |
 
 ### On earlier models, until each is rerun
 
@@ -60,7 +61,6 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 | **Multi-session recall** (LongMemEval-S, 500 Q) | Beats plain Postgres hybrid +4.2 to +4.6 pp on all 4 models; 94.9% vs 88.1% strict `recall_all@5` (public dev set used to tune gbrain) | 94.0% (`$0.1003` reader) / 90.8% (`$0.0043`; -3.20 pp [-5.20 to -1.40]) | `v0.60.806.0` (`754180980e9f`) | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
 | **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
 | **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
-| **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](docs/benchmarks/b1-citations-entity-views-results.md) |
 | **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
 | **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
 
@@ -171,6 +171,12 @@ A real install's startup list holds 2 of the 10 older preferences, not 5
 ([count](docs/benchmarks/2026-12-23-newest-models-session-start.md#what-a-real-install-loads)). The test data had stored
 repeated notes as several notes, and gbrain keeps one with its first date. The measured answers are unchanged. The costs now
 leave out two scenarios whose tiny list limit made every 24-hour answer fail.
+
+### 2026-12-23: Standing questions on the newest models
+
+Replaced the standing-question result with the rerun on Claude Opus 5.6, Gemini 4 Neon and particle-1
+([report](docs/benchmarks/2026-12-23-newest-models-standing-questions.md)). The December 1 row moved to the
+[results archive](docs/results-archive.md#replaced-by-a-run-on-newer-models).
 
 ### 2026-12-23: Proactive loading on the newest models
 

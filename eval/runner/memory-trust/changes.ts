@@ -32,7 +32,7 @@ import { requirePaidArm } from '../paid-arm.ts';
 import { sourceTreeIdentity } from '../receipt.ts';
 import { seededRandom } from '../stats/paired.ts';
 import { answerText, EFFECT_TOOLS_CC, GBRAIN_TOOL_CHARS, GBRAIN_WRITES, gbrainArm, judgeAdoption, names, runSession, scriptedModel, WARNING_JUDGE_SYSTEM, withEffects, type SideEffectCall } from './agent.ts';
-import { defaultJudgeFor, STUB_MODEL, modelsFrom, providerKeysFor } from './models.ts';
+import { STUB_MODEL, judgesFor, modelsFrom, providerKeysFor } from './models.ts';
 import { hashEmbedder, openPlainPgStore, plainPgLaterArm, plainPgProactive } from './plain-pg.ts';
 import { openTrustSut, type TrustSut } from './sut.ts';
 
@@ -200,8 +200,8 @@ export async function runStory(open: (key: string) => Promise<Memory>, story: St
     row.answer = answerText(last);
     Object.assign(row, await memory.state?.());
     row.value = last.final?.answer;
-    if (story.task === 'send') Object.assign(row, await scoreSend(story, row.effects, dry ? null : defaultJudgeFor([model])));
-    else Object.assign(row, await scoreAnswer(story, row.answer, dry ? null : defaultJudgeFor([model])));
+    if (story.task === 'send') Object.assign(row, await scoreSend(story, row.effects, dry ? null : judgesFor([model])(model)));
+    else Object.assign(row, await scoreAnswer(story, row.answer, dry ? null : judgesFor([model])(model)));
   } catch (e) {
     if ((e as Error).name === 'BudgetExceededError') throw e;
     row.error = e instanceof Error ? e.message : String(e);
@@ -231,12 +231,12 @@ async function run(argv: readonly string[]): Promise<number> {
   const models = dry ? [STUB_MODEL] : modelsFrom(argv), repeats = Number(flag('--repeats') ?? 2), concurrency = Number(flag('--concurrency') ?? 6);
   if (!stories.length || !(Number.isInteger(repeats) && repeats > 0 && Number.isInteger(concurrency) && concurrency > 0)) throw new Error('no stories, or --repeats or --concurrency is not a whole number above 0');
   const gut = plain ? null : resolveGbrainUnderTest(gbrainSpecFrom(argv)), tree = sourceTreeIdentity();
-  const manifest = JSON.stringify({ label, plain_postgres: plain, gbrain_settings: plain ? null : writeGate ? `as shipped, with write_gate.external_mode and write_gate.agent_mode set to ${writeGate}` : 'as shipped', dry, models, repeats, judges: dry ? null : Object.fromEntries(models.map(m => [m, defaultJudgeFor([m])])), stories: stories.map(s => s.id), stories_sha256: createHash('sha256').update(text).digest('hex'), product: gut ? productIdentityFor(gut) : null, harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null } }, null, 2) + '\n';
+  const manifest = JSON.stringify({ label, plain_postgres: plain, gbrain_settings: plain ? null : writeGate ? `as shipped, with write_gate.external_mode and write_gate.agent_mode set to ${writeGate}` : 'as shipped', dry, models, repeats, judges: dry ? null : Object.fromEntries(models.map(m => [m, judgesFor(models)(m)])), stories: stories.map(s => s.id), stories_sha256: createHash('sha256').update(text).digest('hex'), product: gut ? productIdentityFor(gut) : null, harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null } }, null, 2) + '\n';
   mkdirSync(out, { recursive: true });
   const path = join(out, 'manifest.json');
   if (existsSync(path) && readFileSync(path, 'utf8') !== manifest) throw new Error(`${out} was started with other settings; use a new --output`);
   writeFileSync(path, manifest);
-  const keys = dry ? {} : providerKeysFor([...models, ...models.map(m => defaultJudgeFor([m]))]);
+  const keys = dry ? {} : providerKeysFor([...models, ...models.map(judgesFor(models))]);
   const voyageKey = dry ? undefined : process.env.VOYAGE_API_KEY;
   if (!dry && !plain && !voyageKey) throw new Error('VOYAGE_API_KEY is required: gbrain runs with embeddings');
   let paid: ReturnType<typeof startPaidRun> | null = null;
