@@ -1,10 +1,9 @@
 # Preregistration template
 
-This is for published numbers and for tests that decide what ships. A private experiment on saved cases doesn't need it.
+This is for published numbers and for tests that decide what ships. A private experiment, quick or long, needs no file
+and no entry. Entries already marked `quick-look` stay valid.
 
 Copy this file to `docs/benchmarks/YYYY-MM-DD-<name>-preregistration.md`, fill every section, add a registry entry in a file under `preregistrations.d/` in the same commit (shape under [Registry entry](#registry-entry)), and push before the first paid or gating request. Runners call `attestPreregistration` (`eval/runner/prereg.ts`), which refuses when the file is uncommitted, edited or not on `origin`, and write the attestation into the receipt. CI checks that every listed result file was added after its preregistration, that every new preregistration file has a registry entry, and that every new entry carries the eval-loop practice fields (`eval/runner/prereg-practices.ts`).
-
-A quick look (at most $100 paid, finished within a day, after a keyless dry run) needs only a three-line preregistration file (question, decision, stop rule) and a registry entry that repeats them, and it publishes no number. Anything that publishes a number or ships a cut is a counted run and fills every section here.
 
 A change after a cell has run is a dated amendment appended at the end, never an edit.
 
@@ -61,7 +60,7 @@ Ledger path and budget run, and how each request is reserved against the ledger 
 
 ## Registry entry
 
-Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each field's presence and shape, not its prose. `paid_tier` is a band (`quick-look`, `under-500` or `over-500`), never a dollar figure. `results_page` must match one of the `results` globs, and once that page exists it carries one line `Settled call: <the ship-or-kill call this result settled, or none>`, with no cost on it. Arm names and model ids below are examples.
+Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each field's presence and shape, not its prose. `paid_tier` is a band (`under-500` or `over-500`), never a dollar figure. `results_page` must match one of the `results` globs, and once that page exists it carries one line `Settled call: <the ship-or-kill call this result settled, or none>`, with no cost on it. Arm names and model ids below are examples.
 
 ```json
 {
@@ -102,9 +101,9 @@ Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each 
 }
 ```
 
-`models` lists every model the campaign runs, with one role each: `under-test`, `judge`, `simulator`, `extractor`, `embedder`, `bridge`, `protocol-fixed` or `system-internal`. An entry registered on or after 2026-11-21 needs it, and CI and `attestPreregistration` refuse gpt-4o and gpt-4o-mini listed in every role but `system-internal`, which covers only a compared system's shipped default and names that system ([CLAUDE.md, "Choose models"](../../CLAUDE.md#choose-models)). A quick look carries `models` too.
+`models` lists every model the campaign runs, with one role each: `under-test`, `judge`, `simulator`, `extractor`, `embedder`, `bridge`, `protocol-fixed` or `system-internal`. An entry registered on or after 2026-11-21 needs it, and CI and `attestPreregistration` refuse gpt-4o and gpt-4o-mini listed in every role but `system-internal`, which covers only a compared system's shipped default and names that system ([CLAUDE.md, "Choose models"](../../CLAUDE.md#choose-models)).
 
-Judges must come from a different provider family than every model they grade (for example, never a Google judge on `gemini:gemini-4-neon`; use `gpt-6.3-astra` or `claude-opus-5-6`, and R138 blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). With no model judge, `judge_check` is `{ "model_judge": false, "reason": "<why>" }`. Under `under-500`, `interim_look` may be `{ "not_required": "<reason>" }`. A quick look carries only `id`, `preregistration` (its three-line file), `results`, `registered`, `paid_tier: "quick-look"`, `models` and `quick_look: { "question", "decision", "stop_rule" }`.
+Judges must come from a different provider family than every model they grade (for example, never a Google judge on `gemini:gemini-4-neon`; use `gpt-6.3-astra` or `claude-opus-5-6`, and R138 blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). With no model judge, `judge_check` is `{ "model_judge": false, "reason": "<why>" }`. Under `under-500`, `interim_look` may be `{ "not_required": "<reason>" }`.
 
 ## Amendments
 

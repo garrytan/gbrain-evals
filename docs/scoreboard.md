@@ -201,8 +201,8 @@ gbrain-evals maintainer thread answers within 7 days. Bring the `explain` output
 configuration as a capability-record override, the conformance run, and the dev rerun.
 
 An accepted configuration adds a new row, run on public dev data, beside the original row. A published row is never
-edited or replaced, and both rows stay linked. A rerun on held-out data is a new costed campaign that needs approval;
-the scoreboard never spends on its own.
+edited or replaced, and both rows stay linked. A rerun on held-out data is a new costed campaign; the scoreboard
+never spends on its own.
 
 ## Refresh
 
@@ -214,6 +214,10 @@ preregistration.
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
+
+### 2026-12-23: A held-out rerun no longer names a separate approval
+
+A disputed row's rerun on held-out data is still a new costed campaign, and the scoreboard still never spends on its own.
 
 ### 2026-12-17: doctor provider-host price probes and cell.providers key checks
 

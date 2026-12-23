@@ -67,11 +67,9 @@ Use tables and charts when they improve understanding. Keep original charts with
 - **Keep large archives out of git.** A compressed receipt archive over 5 MiB, or a results change adding more than 25 MiB in all, goes to a GitHub Release with `bun eval/runner/receipt-artifacts.ts publish`, which pins its URL, sha256 and size in `docs/receipts-manifest.json` under `external_archives`; recounts read it through `fetchReceiptArchive`, which refuses mismatched bytes. CI's `added-files` job refuses a large added file unless `scripts/added-file-allowlist.json` lists its path and blob id with a reason. [docs/receipt-archives.md](docs/receipt-archives.md) has the steps. Never rewrite history to remove an archive already committed.
 - **Disclose missing evidence.** A historical table without raw results stays historical. New measurements belong beside it, with their own date and code identity.
 - **Protect private data.** Public examples use the fictional corpora or generic placeholders. Do not publish real personal notes, names or secrets.
-- **For published numbers, and tests that decide what ships, plan the eval loop before spending.** A private experiment on saved cases needs no registry entry: keep to its budget, use the right model and settings, give every arm the same cases, grade blind and make a few quick test calls first. Every preregistration registered on or after 2026-11-19 follows the team's eval-loop practices page (`software-factory/evals/eval-loop-practices.md` in the team drive), and `bun eval/runner/prereg.ts` refuses its registry entry in CI unless it carries them as fields ([PREREGISTRATION-TEMPLATE.md](docs/benchmarks/PREREGISTRATION-TEMPLATE.md#registry-entry) has the shape): the `decision` each outcome changes, a pilot per arm in `pilots` on at most a tenth of that arm's budget showing the part under test ran, the judge passes and the units can be supplied, a `judge_check` (at least 100 labelled outputs for a plan frozen on or after 2026-11-22 and 40 for one frozen earlier, kappa of at least 0.6, a judge from another model family, errors read per arm) or the reason there is no model judge, and an `interim_look` at half the units with O'Brien-Fleming bounds at the plan's own alpha and a futility stop when `paid_tier` is `over-500`. A quick look (`paid_tier: "quick-look"`) carries only its question, decision and stop rule, and publishes no number. The results page the entry names carries one `Settled call:` line, the ship-or-kill call the result settled or `none`, and never its cost, which goes to the private ledger. Any Markdown file under `docs/` whose name contains `prereg` or ends in `-protocol.md` counts as a preregistration and needs a registry entry. Entries and preregistration files older than the check are listed in [preregistrations-grandfathered.json](docs/benchmarks/preregistrations-grandfathered.json) and keep their rules; CI refuses any name on that list that wasn't in the repository when the list was first committed.
-
-- **Report `pass^3` consistency beside `pass@1` (`eval/runner/stats/pass-k.ts`).** Use the shared helper in `eval/runner/stats/pass-k.ts` on multi-trial capability and reliability suites to report exact unbiased `pass@1` alongside `pass^3` (unbiased combinatorial `C(c, k) / C(n, k)` when `n >= k`, plus exact plug-in `p^k` and cluster-aware paired bootstrap 95% confidence intervals) so fragile single-trial passes stay distinct from repeatable reliability.
-- **Use `--bineval` binary YES/NO position-swapped pairwise judging with code pre-filters (`eval/runner/stats/bineval.ts`).** New pairwise LLM-judge comparisons default to the shared helper in `eval/runner/stats/bineval.ts`, which decomposes rubrics into atomic YES/NO questions, runs every LLM-judged pair in both `(A, B)` and `(B, A)` presentation orders (any order flip resolves fail-closed to `cant_tell`), enforces cross-family judging and suspended-model refusals (no model judges its own provider family, `particle-1` never judges counted cells, and suspended `gpt-4o`/`gpt-5.4-mini` models are refused), and runs deterministic code-grader pre-filters before spending judge tokens.
-- **Separate Regression (>=95%) from Capability (40-70%) lanes and emit a per-slice matrix (`eval/lanes/registry.json`, `eval/runner/lanes.ts`, `eval/runner/slice-matrix.ts`).** Track saturated suites at or above 95% (such as standing-question refresh `#724` at 240/240 and saturated keyless safety gates) in the Regression Lane and active frontier-headroom benchmarks below 95% in the Capability Lane. `bun run validate` runs `bun eval/runner/lanes.ts check` to enforce registry integrity, and warns about a suite in the wrong lane for its score; `compareRegressionRun` and `eval/runner/slice-matrix.ts` provide per-slice capability x cost x latency matrices (`n`, `pass@1`, `pass^3`, mean/p95 ms, unit `$/task`, `$/correct`) that flag any per-slice accuracy drop over 2 percentage points, any matched unit cost or latency spike over 20%, or missing/invalid observed metrics.
+- **A private experiment needs no preregistration, approval or registry entry.** Use the right model and settings, give every arm the same cases, grade blind, keep to its budget and make a few quick test calls first. It publishes no number.
+- **A published number, or a test that decides what ships, is preregistered.** The registry entry carries the fields in [PREREGISTRATION-TEMPLATE.md](docs/benchmarks/PREREGISTRATION-TEMPLATE.md#registry-entry): what each outcome changes, the pilots, the judge check and the interim look. `bun eval/runner/prereg.ts` checks them in CI.
+- **Use the shared helpers.** `eval/runner/stats/pass-k.ts` reports `pass^3` beside `pass@1` for suites with repeated trials, so a one-off pass doesn't read as a reliable one. `eval/runner/stats/bineval.ts` runs a pairwise judge in both orders on YES/NO questions, and counts a flip as `cant_tell`. `eval/lanes/registry.json` keeps saturated suites (95% or more, watched for regressions) apart from those with room to improve, and `eval/runner/slice-matrix.ts` breaks a result down by slice.
 
 The artifact manifest checks selected hashes and values; it does not verify every sentence in the docs. Review prose claims and links separately.
 
@@ -81,20 +79,17 @@ Start with the smallest check that can catch a broken setup. Read the runner's f
 
 Use the task's authorized budget and scope. Preserve failed and partial measurements. Do not regenerate benchmark corpora as part of a documentation change or to obtain a better score.
 
-For a new report:
-
-1. Write down the question, the public lesson it is after, the comparison and the decision rule before running.
-2. Verify the scorer and a small setup run.
-3. Run the agreed comparison with explicit configuration.
-4. Save the raw output, resolved settings and code identities.
-5. Write the report from the results, including unsuccessful candidates.
-6. Run the relevant artifact, data and documentation checks.
+For a published number, write the question and the decision rule before the run, and report every arm, the unsuccessful
+ones included. Save the raw output, resolved settings and code identities.
 
 ### Test lanes and CI
 
-CI is the one full test run. `.gstack/pregate.json` maps these exact /ship lane commands in `ship_lanes_from`: `bun run test`, `TEST_SHARDS=1 bun run test`, `TEST_SHARDS=2 bun run test`, `bun run test:unit` and `bun run test:py`. Once CI has passed at the branch's exact, clean tree, /ship takes that run as the lane's result (`LANE: <label> carried run=<id>/<attempt>`) instead of running the suite again, and the pregate's tests stage does the same for the test files it selects (`CI_CARRY: accepted`). Both read the record that CI's `tested-tree` job writes with `scripts/ci-tested-tree.ts`, which names the tree the run tested and every test file it ran. On a machine with fewer than 8 cores, such as a Capy cloud machine, the pregate runs no tests locally: `.gstack/pregate.json` declares a `remote_gate` and the CI runs that clear it (`remote_gate_runs`), so the tests stage waits for CI's verified run at the exact tree and clears from it (`CI_CARRY: cleared pregate.json/remote_gate`). The `remote_gate` command itself only says so and fails, because this repository has no other remote test machine.
-
-Pass the full suite to /ship as `--lane test='bun run test'` and push early, so CI runs beside the review. A pull-request run tests GitHub's merge of the branch into main, so it carries only while the branch contains main's tip. Any other lane command, the typecheck included, runs on your machine. The `tested-tree` job fails when a test file under `test/eval/` or `eval/` registers no tests, because Bun's report leaves the file out and no lane could carry; give it at least one test (a skipped one counts). The record also lists the harness Python tests under `eval/harness-provider/tests/` from the JUnit reports of CI's `harness (pytest)` job (one per pytest group that `bun run harness:test --junit-dir` runs), so a pull request that adds or changes one can carry, and it fails when a tracked `test_*.py` or `*_test.py` file there collects no tests. No lane command runs those files, so no lane's inventory lists them; the pregate requires the ones a change touches.
+CI is the one full test run. Run the tests your change touches, then push. A change we can undo needs passing tests and
+CI only, with no review and no /ship receipt: write `NOT REVIEWED: can be undone` and how to undo it in the pull request.
+Only a mistake that couldn't be undone still needs review first: lost data, a leaked secret or private detail, a wrong
+published number or spending nobody planned.
+When /ship does run, it takes CI's result for the exact tree instead of running the suite again (`.gstack/pregate.json`,
+`scripts/ci-tested-tree.ts`). CI's `tested-tree` job fails when a test file registers no tests, so give each at least one.
 
 CI clones without file contents (`filter: blob:none`) and checks out only the files its jobs read (`scripts/ci-sparse-checkout.ts`): everything outside `docs/benchmarks/`, the files directly in it, every Markdown file, the preregistration registry, every artifact the receipts manifest pins and the paths in `scripts/ci-sparse-paths.txt`. When a test starts reading another file under `docs/benchmarks/`, add that path to the list, or CI fails with a missing file.
 
@@ -134,9 +129,14 @@ review that is already running.
 
 A pull request never edits `VERSION`, the `version` in `package.json` or a released section of CHANGELOG.md. It adds its changelog entry as `changelog.d/<branch-slug>.md`: the entry text only, with no `## [x]` heading, opened with `bump: minor` or `bump: major` front matter only when the change warrants more than a patch. [changelog.d/README.md](changelog.d/README.md) has the format, and /ship writes the file in its changelog step. Write a fragment's links from the repository root, as in CHANGELOG.md, because the release copies its text into CHANGELOG.md unchanged and `scripts/check-links.py` checks fragment links from the root. `.gstack/ship-policy.json` sets `merge: direct`, `changelog_fragments`, `bump: patch` and `land.merged_checks`.
 
-Each pull request merges at its own green head. A GitHub ruleset on main requires one check, CI's `merge-gate` job, which runs after every job the merge waits on and fails unless each one succeeded, so a failed, cancelled or skipped job blocks the merge; it doesn't require the branch to be up to date with main. After /ship writes its receipt, run `gstack-ship-queue ready --pr <n> --no-screen` at that head; the merge is then `gstack-ship-queue land --pr <n> --pin <sha> --allow-repo-commands`, which merges that exact commit or nothing. When main has moved past the pull request's merge base, land builds the pin merged onto main's tip in a throwaway worktree and runs the policy's `land.merged_checks` there: `bun run validate` and `bun eval/runner/prereg.ts`, which took 3.4 minutes together in one timed run, and land stops either one at 15 minutes. Run land as a background command or with a timeout of at least 40 minutes, because a land that is killed partway leaves the land lock held, and every other land refuses with `QUEUE_LAND_LOCKED` until the same land command runs again. Land compares the merged tree's `bun.lock` and `package.json` dependencies with those of the checkout it runs from, so run it from a checkout at main's `bun.lock` with `bun install` done. It merges only when both checks pass, so a branch that is behind main doesn't have to merge main and rerun CI before it lands, unless it changes dependencies. It refuses with `QUEUE_LAND_MERGED_CHECKS` when a check fails, `QUEUE_LAND_NOT_CLEAN` on a conflict, or `QUEUE_NOT_READY` when the dependencies differ; then merge main into the branch, fix what the refusal names, and ship and report the new head. The checks are repo commands, so land runs them only with `--allow-repo-commands` and never under `--dry-run`. They don't run the unit suite or the typecheck, so CI, which runs on every push to main, stays the full check of what landed. A results pull request whose counted runs ran from commits on its own branch still merges by hand as a merge commit, so those commits stay in main's history, and it carries a fragment like any other.
+Each pull request merges at its own green head. A GitHub ruleset on main requires one check, CI's `merge-gate` job, which
+fails unless every job it waits on succeeded. The branch doesn't have to be up to date with main. Merge the exact commit
+CI passed (`gh pr merge --match-head-commit <sha>`). A results pull request whose counted runs ran from commits on its own
+branch merges as a merge commit, so those commits stay in main's history.
 
-Releases are batched: cut one when `changelog.d` on main holds three or more fragments, or once a fragment has waited a day since its pull request merged, whichever comes first, and fold every waiting fragment into it. The agent whose merge brings the count to three cuts it; otherwise the next agent to land a pull request after the day has passed cuts it, or the maintainer does in the daily pass. After a land, `git fetch origin main && bun scripts/release-due.ts` prints `RELEASE_DUE: yes` or `no` with the fragment count and the oldest fragment's wait. A release pull request needs no /ship receipt and no `ready` record, because land checks that its head is exactly the release stamp of its merge base.
+Releases are batched: cut one when `changelog.d` on main holds three or more fragments, or once a fragment has waited a
+day. `git fetch origin main && bun scripts/release-due.ts` prints whether one is due. A release pull request needs no
+/ship receipt.
 
 1. **Stamp and push the release branch.** From a checkout of this repository, preview with `gstack-release-stamp open --base main --dry-run`, which pushes nothing, then run it with `gh` switched off, so it stops after the push:
 
@@ -229,123 +229,19 @@ When a claim changes, keep the old result identifiable and explain the new evide
 
 ## Changelog
 
+### 2026-12-23: Shorter rules for private experiments, reviews and merging
+
+A private experiment, quick or long, needs no preregistration, approval or registry entry, so the separate quick-look
+rule is gone. A change we can undo needs tests and CI only. The /ship lane, carry and land walkthroughs, the six-step
+report list and the changelog entries before this date are deleted. Rules for published numbers, budgets, keys and
+serious review findings are unchanged.
+
 ### 2026-12-23: Every new run uses the newest models in every role
 
 "Choose models" is rewritten around one list, `eval/runner/frontier-models.json`, after Garry Tan's direction of
 2026-12-23. Judges move too: a benchmark's official judge no longer stays in a new run, Cat 40 Hard's `gpt-6.1-sol`
-included. gpt-4o is refused with no exception. The dated history of earlier model changes is in the entries below. The
+included. gpt-4o is refused with no exception. The
 eval-loop bullet under "Evidence rules" now says first that it covers published numbers and tests that decide what
 ships, and what a private experiment keeps instead.
 
-### 2026-12-22: Lists that only describe something warn (GST-7173)
-
-"Test lanes and CI" says which kinds of check `docs/warn-only-checks.json` holds instead of naming each one. The file
-gains three: descriptions of runner notes, data files and categories, the list a suite sits in, and the wording of
-`CITATION.cff`. Before, each failed CI. The section also gains Garry Tan's rule of
-2026-12-22: a new check blocks only when it names the permanent harm it prevents, and a serious finding closes on a test,
-a run that disproves it, or his own words.
-
-### 2026-12-22: Dashes, rule codes and reworded guide sentences warn (GST-7173)
-
-"Test lanes and CI" lists them among the checks that only warn and names `test/support/wording.ts`, the helper tests use
-for wording. Before, each failed the test that found it. Spending figures, private names and evidence beside them still
-fail.
-
-### 2026-12-22: A link to a missing heading warns instead of failing CI (GST-7173)
-
-"Test lanes and CI" says when a check may stop a change and names
-[docs/warn-only-checks.json](docs/warn-only-checks.json), the record and switch for checks that only warn. Before, a link
-to a heading that isn't there failed `bun run validate`; it now warns, and a link to a missing file still fails.
-
-### 2026-12-22: Wire anthropic:claude-opus-5-6 as the active frontier Opus model
-
-"Choose models" updates the active frontier Opus model from `claude-opus-5-5` to `claude-opus-5-6` for new runs
-(pricing at $4/$20/$0.20 per MTok with $5 cache write, frontier reasoning defaults, `FRONTIER_READERS`,
-`PRIMARY_MODELS`, active nightly/SOTA/workload/category defaults, and `ACTIVE_PANEL` in `eval/runner/stats/panel.ts`).
-All `claude-opus-5-5` pricing, routing, frozen panels (`R131_PANEL`, `R160_PANEL`), frozen preregistrations, explicit
-5.5 controls, and published receipts stay unchanged.
-
-### 2026-12-11: Wire openai:gpt-6.3-astra for active cross-family OpenAI frontier judging (R160)
-
-"Choose models" updates active cross-family OpenAI frontier judge examples from `gpt-6.2-astra` / `openai:gpt-6.2-astra`
-to `gpt-6.3-astra` / `openai:gpt-6.3-astra` for new runs (pricing, frontier reasoning defaults, and shared/category/nightly
-active default judges), and `eval/runner/stats/panel.ts` exports `R160_PANEL` / `ACTIVE_PANEL` + `R160_BACKUP_PANEL`
-(enforcing 3 distinct families with Grok/Muse backups) for new panel checks while existing frozen panel runners keep
-`R131_PANEL` and `R138_BACKUP_PANEL`. All `gpt-6.2-astra` / `gpt-6-astra` pricing, routing, frozen preregistrations,
-and published receipts stay unchanged.
-
-### 2026-12-07: Raise gemini-4-neon output floor to 32,768 tokens
-
-"Choose models" updates `gemini:gemini-4-neon`'s output floor from `16,000` to `32,768` tokens (matching
-`COMPAT_PROVIDERS.gemini.models['gemini-4-neon'].output_floor` and `DEFAULT_ROUTE_CAPS` for both reader and agent
-routes) so high-effort thinking does not truncate answers while Opus, OpenAI, `particle-1`, and calibrated Gemini
-judges (`outputFloor: 2048`) keep their existing limits.
-
-### 2026-12-06: Replace gpt-6.2-sol with gemini-4-neon in the active frontier roster
-
-"Choose models" replaces `gpt-6.2-sol` with `gemini-4-neon` for new and upcoming model-comparison runs (active frontier
-roster: `claude-opus-5-5` and `gemini-4-neon`, plus `particle-1` as the primary low-cost model), preserves cross-family
-judging (no Google model judging `gemini-4-neon`; R138 3-family panels excluding the judge's family and Google off Neon
-sensitivity checks), and keeps `gpt-6.2-sol` priced and routable only for frozen/in-flight campaigns, historical
-recounts, and explicit OpenAI/Codex harness tests.
-
-### 2026-12-06: Standardize pass^3, --bineval swap judging, eval lanes and per-slice matrices
-
-"Repository map" adds `eval/lanes/`, and "Evidence rules" documents `pass^3` consistency reporting alongside `pass@1`
-(`eval/runner/stats/pass-k.ts`), binary YES/NO `--bineval` position-swapped pairwise judging with deterministic
-code-grader pre-filters (`eval/runner/stats/bineval.ts`), Regression (>=95%) vs. Capability (40-70%) lane graduation and
-regression thresholds (`eval/lanes/registry.json`, `eval/runner/lanes.ts`, wired into `bun run validate`), and
-reusable per-slice capability x cost x latency matrices (`eval/runner/slice-matrix.ts`).
-
-### 2026-12-01: Update run-systems judge default note
-
-"Choose models" notes that `run-systems` now defaults to the calibrated cross-family frontier pair via
-`defaultJudgeFor` (#707), leaving only the Q1 cell runners picking the retiring OpenAI judges by name.
-
-### 2026-12-01: Add gemini-4-neon to the frontier models under test
-
-"Choose models" adds `gemini-4-neon` (`gemini:gemini-4-neon`) to the frontier models under test beside
-`claude-opus-5-5` and `gpt-6.2-sol`, keeps `claude-opus-5-5` and `particle-1` as the first-table primary pair, and
-extends the cross-family judge rule so no Google model judges `gemini-4-neon`'s counted rows.
-
-### 2026-11-30: Large archives go to releases, and CI checks out a sparse tree
-
-"Evidence rules" adds "Keep large archives out of git": archives over 5 MiB, or more than 25 MiB added in one change,
-go to GitHub Releases with a sha256-pinned manifest row, and CI refuses large added files unless allowlisted. "Test
-lanes and CI" says CI checks out a sparse, blobless tree and where to list a newly read receipt.
-
-### 2026-11-30: Checks for release batching and records/ placement
-
-"Versions and the changelog" names `scripts/release-due.ts`, which says whether a release is due. "Test lanes and CI"
-says `records/` holds no real person's private details or private brain content, and that a test fails a new results
-folder's row files outside `records/`.
-
-### 2026-11-29: Batched releases and a review exclusion for results folders
-
-"Versions and the changelog" cuts a release when three fragments wait or one has waited a day, instead of after every
-merge. "Test lanes and CI" says /ship's reviewers leave out bulk records in a `records/` folder under any results folder,
-so a results pull request that uses one no longer needs an exclusion pull request first.
-
-### 2026-11-22: The BEAM bridge and LongMemEval's judge retire on OpenAI on 2027-01-14
-
-"Choose models" says that `gpt-4.1-mini`, the BEAM bridge, and `gpt-4o-2024-08-06`, LongMemEval's and LoCoMo's
-official judge, retire on OpenAI on 2027-01-14, that their instruments are historical, that `judge-repeat` and
-`judgeAnswer` no longer fall back to them while the Q1 cell runners and `run-systems` still name them, and that a successor canonical judge needs an agreement check first (#352, reported by nabuhadba).
-
-### 2026-11-21: Judge checks need 100 labels, and main requires CI's merge gate
-
-"Plan the eval loop before spending" now asks a plan frozen on or after 2026-11-22 to check each model judge on at
-least 100 labelled outputs; plans frozen earlier keep 40, and kappa stays at 0.6. "Running and publishing work" adds
-the ruleset on main that requires CI's `merge-gate` job.
-
-### 2026-11-21: The runner's frontier GPT reader is gpt-6.2-sol
-
-The ledger-price sentence under "Choose models" now names `gpt-6.2-sol`, the GPT in `FRONTIER_READERS`, in place of
-`gpt-6.1-sol`.
-
-### 2026-11-21: gpt-4o and gpt-4o-mini suspended for new campaigns
-
-"Choose models" adds the suspension: a campaign registered on or after 2026-11-21 lists its models and roles in its
-registry entry, and CI and the launch check refuse gpt-4o and gpt-4o-mini listed there in any role we choose. A compared system's
-shipped default stays as shipped. The particle-1 judge bullet no longer gives `gpt-4o-2024-08-06` as an example of a
-judge that stays, because a new campaign can't use it. Earlier history of this guide is in CHANGELOG.md.
+Earlier entries are in git history.
