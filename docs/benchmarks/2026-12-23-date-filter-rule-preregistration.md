@@ -84,4 +84,8 @@ gbrain is Garry Tan's own project.
 
 ## Amendments
 
-None yet.
+### 2026-12-23, before any pilot or counted search: exact version, and which index is measured
+
+- **gbrain:** `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`). If a newer release comes out before the first counted search, another dated amendment names it.
+- **Server settings:** the same as in [November](2026-11-26-filtered-vector-material-preregistration.md), with `shared_buffers` at 25% of the machine's memory. The machine has at least 64 GB.
+- **Which index:** this release adds a second, half-precision vector index when the full one takes more than half of `shared_buffers`. Here the full index is about 3 GB and half of `shared_buffers` is at least 8 GB, so gbrain keeps searching the full index, and that's what this run measures. The manifest records both sizes, and the run isn't counted if gbrain's own check says otherwise. The results won't say anything about servers small enough to get the half-precision index.
