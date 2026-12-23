@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "newest-models-longmemeval",
+      "preregistration": "docs/benchmarks/2026-12-23-newest-models-longmemeval-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-23-newest-models-longmemeval/**",
+        "docs/benchmarks/2026-12-23-newest-models-longmemeval.md"
+      ],
+      "results_page": "docs/benchmarks/2026-12-23-newest-models-longmemeval.md",
+      "registered": "2026-12-23",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "gbrain's answers beat plain Postgres's on most of the four models (interval above zero, Holm-corrected p below 0.05)",
+          "then": "replace the LongMemEval-S figures in garrytan/gbrain's README with these numbers"
+        },
+        {
+          "if": "gbrain leads on no model",
+          "then": "take the claim out of the README"
+        },
+        {
+          "if": "the new release's strict top five is worse than the previous one's (interval below zero)",
+          "then": "open a gbrain issue naming the questions it lost"
+        }
+      ],
+      "arms": [
+        "new",
+        "plain",
+        "previous"
+      ],
+      "models": [
+        {
+          "model": "claude-opus-5-6",
+          "role": "under-test"
+        },
+        {
+          "model": "particle:particle-1",
+          "role": "under-test"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "under-test"
+        },
+        {
+          "model": "openai:gpt-6.3-astra",
+          "role": "under-test"
+        },
+        {
+          "model": "openai:gpt-6.3-astra",
+          "role": "judge"
+        },
+        {
+          "model": "gemini:gemini-4-neon",
+          "role": "judge"
+        },
+        {
+          "model": "gemini:gemini-4-carbon",
+          "role": "judge"
+        },
+        {
+          "model": "anthropic:claude-opus-5-6",
+          "role": "judge"
+        },
+        {
+          "model": "xai:grok-4.7",
+          "role": "judge"
+        },
+        {
+          "model": "meta:muse-spark-1.3",
+          "role": "judge"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "new",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names the new release, its vectors were stored and its results were reranked",
+          "judge_passes": "every judge reply on the pilot has a verdict; the panel check runs as its own stage before publication",
+          "units_supplied_at_rate": "20 questions finish with no provider error"
+        },
+        {
+          "arm": "plain",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the rows come from plain Postgres search and no gbrain code ran",
+          "judge_passes": "every judge reply on the pilot has a verdict; the panel check runs as its own stage before publication",
+          "units_supplied_at_rate": "20 questions finish with no provider error"
+        },
+        {
+          "arm": "previous",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the receipt names the previous release, its vectors were stored and its results were reranked",
+          "judge_passes": "no judge; the evidence list scores this arm",
+          "units_supplied_at_rate": "20 questions finish with no provider error"
+        }
+      ],
+      "judge_check": {
+        "judges": [
+          {
+            "model": "openai:gpt-6.3-astra",
+            "grades": [
+              "claude-opus-5-6",
+              "particle:particle-1",
+              "gemini:gemini-4-neon"
+            ],
+            "labelled_outputs": 200,
+            "kappa_min": 0.6
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "grades": [
+              "openai:gpt-6.3-astra"
+            ],
+            "labelled_outputs": 200,
+            "kappa_min": 0.6
+          }
+        ],
+        "read_per_arm": true
+      },
+      "interim_look": {
+        "not_required": "under-500 tier; the number of questions is fixed before the first counted call"
+      }
+    }
+  ]
+}

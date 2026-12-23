@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateWorld, humanDate } from '../../eval/generators/program-primary-gen.ts';
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { DEFAULT_READERS, revisionOf, runSessionWith, scriptedReader, scriptedWriter, systemPrompt, ARMS, COUNTED_READERS, type CellRecord } from '../../eval/runner/t0-program-primary.ts';
 import { DELIVERY_CONTRACT, dropped, renderUserTurn, type HookResult } from '../../eval/runner/t0/delivery.ts';
 import { scoreAnswer } from '../../eval/runner/t0/score.ts';
@@ -33,15 +34,15 @@ describe('T0 delivery contract', () => {
 });
 
 describe('T0 request receipts', () => {
-  // Value: protects=every default reader's receipts keep the answer, the stop reason and the model that answered; fails_when=a Gemini or Particle reply is read as an OpenAI Responses one and saved as an empty answer with no stop reason; why_new=the default readers became Opus, Gemini Neon and particle-1; seam=globalThis.fetch and a slot with no gbrain; no_claim=the providers' real replies
+  // Value: protects=every default reader's receipts keep the answer, the stop reason and the model that answered; fails_when=a Gemini or Particle reply is read as an OpenAI Responses one and saved as an empty answer with no stop reason; why_new=the default readers are Opus, Gemini Neon, GPT and particle-1; seam=globalThis.fetch and a slot with no gbrain; no_claim=the providers' real replies
   test('each default reader\'s receipt holds what it answered and why it stopped', async () => {
     const realFetch = globalThis.fetch;
-    const env = Object.fromEntries(['ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'PARTICLE_API_KEY'].map(k => [k, process.env[k]]));
+    const env = Object.fromEntries(['ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'OPENAI_API_KEY', 'PARTICLE_API_KEY'].map(k => [k, process.env[k]]));
     for (const k of Object.keys(env)) process.env[k] = 'test-key-not-real';
     const usage = { input_tokens: 5, output_tokens: 2, prompt_tokens: 5, completion_tokens: 2, total_tokens: 7 };
     globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
       const { model } = JSON.parse(String(init?.body)) as { model: string };
-      return Response.json({ id: 'r', model, usage, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Friday' }], choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Friday' } }] });
+      return Response.json({ id: 'r', model, usage, stop_reason: 'end_turn', content: [{ type: 'text', text: 'Friday' }], choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Friday' } }], status: 'completed', output: [{ type: 'message', content: [{ type: 'output_text', text: 'Friday' }] }] });
     }) as unknown as typeof fetch;
     const dir = mkdtempSync(join(tmpdir(), 't0-receipts-'));
     mkdirSync(join(dir, 'src'));
@@ -53,7 +54,7 @@ describe('T0 request receipts', () => {
         const receipts: UsageReceipt[] = [];
         await runSessionWith(ctx, slot, persona, task, reader, 'release', 0, 1, receipts, { day: '2026-01-01' } as Parameters<typeof runSessionWith>[9]);
         expect(receipts.length).toBeGreaterThan(0);
-        expect(receipts[0]).toMatchObject({ response_model: reader, status: 'ok', answer: 'Friday', finish: 'stop' });
+        expect(receipts[0]).toMatchObject({ response_model: reader, status: 'ok', answer: 'Friday', finish: reader === NEWEST.gpt ? 'completed' : 'stop' });
         expect(receipts[0]!.finish_raw).toBeTruthy();
       }
     } finally {

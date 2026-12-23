@@ -1,0 +1,22 @@
+{
+ "experiment_id": "newest-models-proactive",
+ "gbrain_commits": {
+  "gbrain-new": "8fca33937cf894baa07306f1b603ddaf092e744a",
+  "gbrain-previous": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+ },
+ "runner_commit": "86592ce62a3e7168807965cf2ed79e5c4e621649",
+ "first_answer_at": "2026-12-23T19:49:29.030Z",
+ "last_answer_at": "2026-12-23T20:05:43.101Z",
+ "responses": 819,
+ "responses_from_another_model": 0,
+ "provider_errors": 0,
+ "models": [
+  "anthropic:claude-opus-5-6",
+  "particle:particle-1",
+  "gemini:gemini-4-neon"
+ ],
+ "repeats": 10,
+ "corpus_sha256": "7d2b9823e49b8fcfb40a29dde3908d77ff405072e13fceb4268fe48d8c04b444",
+ "seed": 20261208,
+ "preregistration": "docs/benchmarks/2026-12-23-newest-models-proactive-preregistration.md"
+}

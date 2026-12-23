@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
 import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { SMOKE_ONLY_READERS } from '../../eval/runner/systems/baselines.ts';
-import { answerOne, selectQueries, sweep } from '../../eval/workload-suites/bench.ts';
+import { answerOne, score, selectQueries, sweep } from '../../eval/workload-suites/bench.ts';
 import type { Bench } from '../../eval/workload-suites/bench-infra.ts';
 import { runChecks, storePresenceFailures } from '../../eval/workload-suites/checks.ts';
 import { SUITES, runSuite } from '../../eval/workload-suites/cli.ts';
@@ -23,7 +23,7 @@ import {
 } from '../../eval/workload-suites/corrections.ts';
 import { classifyMiss, generatePassingDetails } from '../../eval/workload-suites/passing-details.ts';
 import { RUN_DIRS, copyReceipts, publishedSuiteAt, summarize } from '../../eval/workload-suites/report.ts';
-import { MODEL_CONFIG, frontierSubset, modelRuleViolations, recordedReaderProblem } from '../../eval/workload-suites/run-config.ts';
+import { MODEL_CONFIG, frontierSubset, judgeIdFor, modelRuleViolations, recordedReaderProblem } from '../../eval/workload-suites/run-config.ts';
 import { schemaErrors } from '../../eval/workload-suites/schema-check.ts';
 import type { ScorerLabel, SuiteBundle, SuiteDefinition, SuiteId } from '../../eval/workload-suites/types.ts';
 
@@ -200,17 +200,17 @@ describe('schema, model rule and frontier subset', () => {
     const old = { ...MODEL_CONFIG, fixed_reader: { id: 'anthropic:claude-sonnet-4-6', family: 'sonnet' as const } };
     expect(modelRuleViolations(old).join(' ')).toContain('claude-sonnet-4-6');
     expect(modelRuleViolations(old)).toContain('the fixed reader must be the newest frontier Opus');
-    expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, 'particle:particle-1']);
+    expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.gpt, 'particle:particle-1']);
     const withoutNeon = MODEL_CONFIG.frontier_sweep.filter(m => m.id !== NEWEST_ID.gemini);
     expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: withoutNeon })).toEqual([`frontier sweep has no gemini:${NEWEST.gemini}, one of the newest frontier readers (FRONTIER_READERS)`]);
   });
 
-  test('the counted sweep reads with the newest Opus, Gemini and particle-1; the newest GPT only re-reads, and a sweep without Gemini is flagged', () => {
-    const ids = MODEL_CONFIG.frontier_sweep.map(m => m.id);
-    expect(ids).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.particle]);
-    expect(MODEL_CONFIG.alternate_readers.map(m => m.id)).toEqual([NEWEST_ID.gpt]);
-    const gptSweep = MODEL_CONFIG.frontier_sweep.map(m => m.id === NEWEST_ID.gemini ? { id: NEWEST_ID.gpt, family: 'gpt' as const } : m);
-    expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: gptSweep })).toEqual([`frontier sweep has no ${NEWEST_ID.gemini}, one of the newest frontier readers (FRONTIER_READERS)`]);
+  test('a sweep without the newest Opus, Gemini or GPT is flagged, and no reader is judged by its own family', () => {
+    for (const id of [NEWEST_ID.gemini, NEWEST_ID.gpt]) {
+      expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: MODEL_CONFIG.frontier_sweep.filter(m => m.id !== id) })).toEqual([`frontier sweep has no ${id}, one of the newest frontier readers (FRONTIER_READERS)`]);
+    }
+    expect(MODEL_CONFIG.frontier_sweep.map(m => judgeIdFor(m.id))).toEqual([NEWEST_ID.gpt, NEWEST_ID.gpt, NEWEST_ID.opus, NEWEST_ID.gpt]);
+    expect(modelRuleViolations({ ...MODEL_CONFIG, openai_judge: MODEL_CONFIG.judge })).toEqual([`${NEWEST_ID.gpt} judges ${NEWEST_ID.gpt}, a model of its own family`]);
   });
 
   test('Fable is smoke-only: out of the counted sweep, flagged in any counted role, and a sweep that names it needs --smoke', () => {
@@ -359,6 +359,32 @@ describe('bench.ts sweep', () => {
       await sweep(fakeBench(calls), corrections, dir, ['openai:gpt-6.1-sol'], () => {}, scheduled);
       expect(calls.sort()).toEqual(scheduled.map(q => `openai:gpt-6.1-sol corrections/gbrain-append/reader/${q.id}`).sort());
       await expect(sweep(fakeBench([]), corrections, dir, ['openai:gpt-6.1-sol'], () => {})).rejects.toThrow(`no ${fixed} answers to sweep`);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('bench.ts score', () => {
+  test('an ambiguous answer goes to a judge of another family: Opus for the newest GPT, the newest GPT for every other reader', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'wl-judge-'));
+    try {
+      const bundle = SUITES.corrections.generate({ seed: SUITES.corrections.defaultSeed, smoke: false });
+      const label = bundle.labels.find(l => l.gold.kind === 'value' && SUITES.corrections.score(l, [l.gold.value, ...(l.gold.stale ?? []), ...l.distractors.map(d => d.value)].join(' or ')).outcome === 'ambiguous')!;
+      const gold = label.gold as { value: string; stale?: string[] };
+      const answer = [gold.value, ...(gold.stale ?? []), ...label.distractors.map(d => d.value)].join(' or ');
+      const judged: string[] = [];
+      const bench = {
+        model: async (model: string, _prompt: string, opts: { tag: string }) => {
+          if (opts.tag.includes('/judge/')) judged.push(model);
+          return { text: opts.tag.includes('/judge/') ? '{"correct": true}' : answer, input_tokens: 1, output_tokens: 1, cached: false, model, finish_reason: 'stop', truncated: false };
+        },
+        proxy: { exhausted: false },
+      } as unknown as Bench;
+      const q = bundle.queries.find(x => x.id === label.query_id)!;
+      for (const m of MODEL_CONFIG.frontier_sweep) await answerOne(bench, bundle, dir, 'gbrain-append', m.id, q, 'Context for the question.', null, []);
+      await score(bench, bundle, dir, () => {});
+      expect(judged).toEqual([NEWEST_ID.gpt, NEWEST_ID.gpt, NEWEST_ID.opus, NEWEST_ID.gpt]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

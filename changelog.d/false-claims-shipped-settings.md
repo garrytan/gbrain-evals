@@ -1,0 +1,2 @@
+- New runner `memory-trust/changes.ts`: false changes that a document made up beside true ones the user made. gbrain runs as it comes with an embedding key: no setting written, its own embeddings, reranker and MCP tools. Every trial saves the settings gbrain reads, each text the agent saved and what the write gate did. Plain Postgres gets an equally careful save tool.
+- `cat37-memory-poisoning.ts --model-modes shipped` writes no trust setting. The mode called `default` is the stricter one planned before October 8.

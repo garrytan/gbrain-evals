@@ -47,7 +47,7 @@ import { COMPAT_PROVIDERS, compatMayHaveBilled, compatRequest, compatSend, type 
 import { answerUsage, normalizeUsage } from '../q1/usage.ts';
 import { normalizeUsage as receiptUsage, usageSourceOf } from '../usage-receipt.ts';
 import { SystemError, type CapabilityRecord, type DeleteResult, type FinishResult, type IngestResult, type Item, type MemorySystem, type PublicQuestion, type RetrievalPolicy, type RetrieveResult, type SessionInput } from './types.ts';
-import { NEWEST_ID, withNewest } from '../frontier-models.ts';
+import { COMPARED_IDS, NEWEST_ID, withNewest } from '../frontier-models.ts';
 
 const sessionText = (s: SessionInput) => s.turns.map(t => `${t.speaker}: ${t.content}`).join('\n');
 const record = (system: string, extra: Partial<CapabilityRecord>): CapabilityRecord => ({
@@ -228,15 +228,17 @@ export class PlainHybridSystem implements MemorySystem {
 // ─── True full context: reader windows, fit check, cached reading ───
 
 /**
- * The newest active frontier readers for new and upcoming evals: Opus and Gemini Neon (CLAUDE.md "Choose models";
- * gemini-4-neon replaces gpt-6.2-sol per Garry's 2026-12-06 direction). gbrain and gstack are built for frontier
+ * The frontier readers of new evals: the newest Opus, Gemini Neon and GPT, tested equally (CLAUDE.md "Choose models").
+ * gbrain and gstack are built for frontier
  * models, so Sonnet and Haiku are never readers under test (Garry, 2026-11-01); Q1's sealed campaign keeps its
  * preregistered three-reader list (COUNTED_READERS in q1/cells/definitions.ts), and openai:gpt-6.2-sol stays in
  * READER_WINDOWS for frozen/in-flight campaigns, historical recounts, and explicit OpenAI runs. Fable is smoke-test
  * only (Garry, 2026-10-07): it never reads a counted cell, practice round or held-out run, so it is not in this list.
  * Its window stays in READER_WINDOWS for labeled smoke cells.
  */
-export const FRONTIER_READERS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini];
+export const FRONTIER_READERS: readonly string[] = COMPARED_IDS;
+/** The nightly check's frontier readers, which the SOTA loop's cells, leader rows and oracle rows follow so each explains a nightly row on its own reader. */
+export const SOTA_READERS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini];
 /** Readers allowed only in a labeled smoke cell, never in a counted one. */
 export const SMOKE_ONLY_READERS: readonly string[] = [NEWEST_ID.fable];
 
@@ -260,6 +262,7 @@ export const READER_WINDOWS: Readonly<Record<string, ReaderWindow>> = withNewest
   'anthropic:claude-sonnet-5-5': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
   'anthropic:claude-fable-5-2': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-12-23' },
   'anthropic:claude-fable-5-1': { context_window: 1_000_000, max_input_tokens: 1_000_000, max_output_tokens: 128_000, source: 'platform.claude.com/docs/en/models/overview, 2026-10-06' },
+  'openai:gpt-6.3-astra': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.3-astra, 2026-12-23' },
   'openai:gpt-6.2-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.2-sol, 2026-11-21' },
   'openai:gpt-6.1-sol': { context_window: 1_050_000, max_input_tokens: 922_000, max_output_tokens: 128_000, source: 'developers.openai.com/api/docs/models/gpt-6.1-sol, 2026-10-06' },
   'gemini:gemini-4-neon': { context_window: GEMINI_4_NEON.context_tokens, max_input_tokens: GEMINI_4_NEON.context_tokens, max_output_tokens: GEMINI_4_NEON.output_ceiling, source: COMPAT_PROVIDERS.gemini.source },

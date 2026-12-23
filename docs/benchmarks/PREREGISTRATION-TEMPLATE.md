@@ -25,7 +25,7 @@ gbrain commit, gbrain-evals commit, dataset or fixture identity with hashes, see
 
 ## Arms
 
-Each arm with exact model ids (the newest of each family, from [frontier-models.json](../../eval/runner/frontier-models.json)), reasoning effort, output limits, temperature, prompts (by hash) and settings. Which arm is the comparator.
+Each arm with exact model ids (the newest of each family, from [frontier-models.json](../../eval/runner/frontier-models.json)), reasoning effort, output limits, temperature, prompts (by hash) and settings. A model comparison tests the newest Claude Opus, Gemini Neon and GPT Astra equally: same questions, same repeats, and fewer questions for every model if the run has to shrink. Which arm is the comparator.
 
 ## Metric and denominator
 
@@ -81,8 +81,10 @@ Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each 
       "models": [
         { "model": "claude-opus-5-6", "role": "under-test" },
         { "model": "gemini:gemini-4-neon", "role": "under-test" },
+        { "model": "gpt-6.3-astra", "role": "under-test" },
         { "model": "particle:particle-1", "role": "under-test" },
         { "model": "gpt-6.3-astra", "role": "judge" },
+        { "model": "claude-opus-5-6", "role": "judge" },
         { "model": "gpt-4o-mini", "role": "system-internal", "system": "<compared system that ships it as its default>" }
       ],
       "pilots": [
@@ -91,7 +93,8 @@ Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each 
       ],
       "judge_check": {
         "judges": [
-          { "model": "gpt-6.3-astra", "grades": ["claude-opus-5-6", "gemini:gemini-4-neon", "particle-1"], "labelled_outputs": 100, "kappa_min": 0.6 }
+          { "model": "gpt-6.3-astra", "grades": ["claude-opus-5-6", "gemini:gemini-4-neon", "particle-1"], "labelled_outputs": 100, "kappa_min": 0.6 },
+          { "model": "claude-opus-5-6", "grades": ["gpt-6.3-astra"], "labelled_outputs": 100, "kappa_min": 0.6 }
         ],
         "read_per_arm": true
       },
@@ -101,9 +104,9 @@ Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each 
 }
 ```
 
-`models` lists every model the campaign runs, with one role each: `under-test`, `judge`, `simulator`, `extractor`, `embedder`, `bridge`, `second-reader`, `protocol-fixed` or `system-internal`. A `second-reader` rereads graded answers for a count shown beside the main one and never sets the score; a model that does is a `judge`. An entry registered on or after 2026-11-21 needs it, and CI and `attestPreregistration` refuse gpt-4o and gpt-4o-mini listed in every role but `system-internal`, which covers only a compared system's shipped default and names that system ([CLAUDE.md, "Choose models"](../../CLAUDE.md#choose-models)).
+`models` lists every model the campaign runs, once per role it has: `under-test`, `judge`, `simulator`, `extractor`, `embedder`, `bridge`, `second-reader`, `protocol-fixed` or `system-internal`. A `second-reader` rereads graded answers for a count shown beside the main one and never sets the score; a model that does is a `judge`. An entry registered on or after 2026-11-21 needs it, and CI and `attestPreregistration` refuse gpt-4o and gpt-4o-mini listed in every role but `system-internal`, which covers only a compared system's shipped default and names that system ([CLAUDE.md, "Choose models"](../../CLAUDE.md#choose-models)).
 
-Judges must come from a different provider family than every model they grade (for example, never a Google judge on `gemini:gemini-4-neon`; use `gpt-6.3-astra` or `claude-opus-5-6`, and R138 blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). With no model judge, `judge_check` is `{ "model_judge": false, "reason": "<why>" }`. Under `under-500`, `interim_look` may be `{ "not_required": "<reason>" }`.
+Judges must come from a different provider family than every model they grade (for example, never a Google judge on `gemini:gemini-4-neon`; use `gpt-6.3-astra`, and `claude-opus-5-6` for Astra's own answers, and R138 blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). With no model judge, `judge_check` is `{ "model_judge": false, "reason": "<why>" }`. Under `under-500`, `interim_look` may be `{ "not_required": "<reason>" }`.
 
 ## Amendments
 

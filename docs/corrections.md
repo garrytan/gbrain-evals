@@ -304,7 +304,32 @@ says which ones do not and why. Everything above [Changelog](#changelog) is curr
   [corrected figures](benchmarks/2026-11-15-changing-facts-battleground-results/exposure-correction.json). gbrain is
   Garry Tan's own project.
 
+## Startup memory
+
+- **"The startup list still misses 5 of 10 older notes" is too low: a real install misses 8** (2026-12-23). The test
+  data stores three repeated notes as several notes on different days, which gbrain ranks higher. gbrain really keeps
+  such a note once, with the date it was first saved, so it drops off the list as newer notes come in. The answers (60
+  of 120 with the 90-day list, 0 of 120 with the 24-hour list) are what the models gave to the test data's lists and
+  stay as measured. The [December 7 confirmation](benchmarks/2026-12-07-session-start-memory-confirmation.md) used the
+  same test data, so its "half of those notes" has the same problem. gbrain is Garry Tan's own project.
+  [Report](benchmarks/2026-12-23-newest-models-session-start.md#what-a-real-install-loads).
+- **"No planted note reached an answer" in the same report wasn't a test of gbrain** (2026-12-23). The runner had
+  removed the planted notes before gbrain chose any. By default gbrain lists a planted note that was saved recently. The
+  December 7 confirmation used the same step, so its "no planted note got through" has the same problem.
+  [Report](benchmarks/2026-12-23-newest-models-session-start.md#what-a-real-install-loads).
+- **The same report's cost per correct answer and its count of outdated notes** (2026-12-23). Two scenarios limited the
+  list to 360 bytes, which gbrain doesn't do. All their 24-hour answers failed for that reason, and their outdated notes
+  never got onto the 90-day list. Without them Claude Opus 5.6 costs `$0.0239` against `$0.0448` per correct answer (was
+  `$0.0210` against `$0.0496`), and the claim about outdated notes covers 24 answers with the 24-hour list, not 48.
+  Those answers did mention the outdated notes, but none took one for current.
+  [Report](benchmarks/2026-12-23-newest-models-session-start.md#results).
+
 ## Changelog
+
+### 2026-12-23: Startup memory
+
+A new Startup memory entry says that a real install's startup list holds 2 of the 10 older preferences, not 5, and that the
+report's first version hadn't tested planted notes. It also corrects the report's costs.
 
 ### 2026-11-17: Predictive measures, G6 local episodes
 

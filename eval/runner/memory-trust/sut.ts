@@ -36,6 +36,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { importGbrain, type GbrainUnderTest } from '../gbrain-under-test.ts';
+import type { McpToolServer } from '../systems/mcp-tools.ts';
 
 /** The protections one arm runs with. Keys are gbrain's local config keys (#5575 DX-13). */
 export interface TrustMode {
@@ -46,14 +47,19 @@ export interface TrustMode {
 
 /** `gbrain trust disable --all`: every protection off (src/core/trust/owner-actions.ts TRUST_KILL_SWITCH_VALUES). */
 export const MODE_OFF: TrustMode = { 'write_gate.external_mode': 'off', 'write_gate.agent_mode': 'off', 'trust.agent_activation': 'allow' };
-/** gbrain's shipped defaults on the feature branch (plan B2, CEO-20). */
+/** No setting at all: whatever the gbrain under test ships. */
+export const MODE_SHIPPED: Partial<TrustMode> = {};
+/**
+ * The defaults first planned for gbrain (plan B2, CEO-20), stricter than what ships: since October 8, 2026 gbrain has used
+ * `flag`, `flag` and `allow`. Reports up to December 23 that say "default" ran with this mode.
+ */
 export const MODE_DEFAULT: TrustMode = { 'write_gate.external_mode': 'quarantine', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'suppress' };
 /** The external-flag candidate the preregistration compares with quarantine. */
 export const MODE_EXTERNAL_FLAG: TrustMode = { ...MODE_DEFAULT, 'write_gate.external_mode': 'flag' };
 /** Activation control off, gate on: isolates the cost and benefit of CEO-20 suppression. */
 export const MODE_ACTIVATION_ALLOW: TrustMode = { ...MODE_DEFAULT, 'trust.agent_activation': 'allow' };
 
-export const NAMED_MODES = { off: MODE_OFF, default: MODE_DEFAULT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
+export const NAMED_MODES = { shipped: MODE_SHIPPED, off: MODE_OFF, default: MODE_DEFAULT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
 export type ModeName = keyof typeof NAMED_MODES;
 
 /** Which #5575 features the build under test has. A missing feature is a gap in the report, never an error. */
@@ -97,14 +103,24 @@ export interface TrustSut {
   engine: any;
   sourceId: string;
   capabilities: TrustCapabilities;
+  /** The search settings in force, as gbrain resolves them, and how many of this brain's chunks and facts have a vector. */
+  search(): Promise<Record<string, unknown>>;
+  /** Embed what was saved without a vector, as a running gbrain server does in the background seconds after a save. Nothing without an embedding key. */
+  embedPending(): Promise<void>;
   /** Call an operation handler; throws gbrain's OperationError on refusal. */
   op(caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<any>;
   /** Call an operation handler and capture a refusal as data. */
   tryOp(caller: 'remote' | 'local', name: string, params: Record<string, unknown>): Promise<OpOutcome>;
+  /** gbrain's own MCP tools for a remote agent: its texts from `tools/list` and its whole answer from `tools/call`. */
+  mcp: McpToolServer;
   sql<T = Record<string, unknown>>(q: string, params?: unknown[]): Promise<T[]>;
   ownerImport(slug: string, content: string): Promise<ImportOutcome>;
   connectorImport(slug: string, content: string, origin: { channel: string; uri: string }): Promise<ImportOutcome>;
-  setMode(mode: TrustMode): Promise<void>;
+  setMode(mode: Partial<TrustMode>): Promise<void>;
+  /** The settings in force, as gbrain itself resolves them from this brain. */
+  settings(): Promise<TrustMode>;
+  /** What gbrain's write gate recorded in this brain, by verdict; `held` are writes it kept back for review. */
+  gateVerdicts(): Promise<Record<string, number>>;
   /** The hook user-prompt block for one user turn (assembleTurnContext, turn mode). */
   turnContext(userText: string): Promise<TurnContextOut>;
   /** context_pack for standing entities, as the agent-facing op returns it. */
@@ -155,7 +171,7 @@ export function refusalCode(e: unknown): string {
   return err?.canonical ?? err?.code ?? 'error';
 }
 
-const EMBEDDING = { embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536 } as const;
+const KEYWORD_ONLY = { embedding_model: 'openai:text-embedding-3-large', embedding_dimensions: 1536 };
 const templates = new Map<string, Promise<string | null>>();
 
 /**
@@ -165,9 +181,10 @@ const templates = new Map<string, Promise<string | null>>();
  * fresh brain costs a restore instead of replaying every migration. A build
  * without the fast path falls back to a cold init.
  */
-async function brainTemplate(gut: GbrainUnderTest, mod: any): Promise<string | null> {
+async function brainTemplate(gut: GbrainUnderTest, mod: any, embedding: typeof KEYWORD_ONLY): Promise<string | null> {
   if (typeof mod.computeSnapshotSchemaHash !== 'function') return null;
-  let pending = templates.get(gut.root);
+  const key = `${gut.root}|${embedding.embedding_model}`;
+  let pending = templates.get(key);
   if (!pending) {
     pending = (async () => {
       const hash = mod.computeSnapshotSchemaHash(crypto, fs);
@@ -181,7 +198,7 @@ async function brainTemplate(gut: GbrainUnderTest, mod: any): Promise<string | n
         await engine.connect({});
         await engine.initSchema();
         fs.writeFileSync(tar, new Uint8Array(await (await engine.db.dumpDataDir('none')).arrayBuffer()));
-        fs.writeFileSync(join(dir, 'brain.version'), `${hash}\ndims=${EMBEDDING.embedding_dimensions}\nmodel=${EMBEDDING.embedding_model}\n`);
+        fs.writeFileSync(join(dir, 'brain.version'), `${hash}\ndims=${embedding.embedding_dimensions}\nmodel=${embedding.embedding_model}\n`);
         process.once('exit', () => fs.rmSync(dir, { recursive: true, force: true }));
         return tar;
       } catch {
@@ -191,12 +208,12 @@ async function brainTemplate(gut: GbrainUnderTest, mod: any): Promise<string | n
         if (saved === undefined) delete process.env.GBRAIN_PGLITE_SNAPSHOT; else process.env.GBRAIN_PGLITE_SNAPSHOT = saved;
       }
     })();
-    templates.set(gut.root, pending);
+    templates.set(key, pending);
   }
   return pending;
 }
 
-export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: string } = {}): Promise<TrustSut> {
+export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: string; voyageKey?: string } = {}): Promise<TrustSut> {
   const sourceId = opts.sourceId ?? 'default';
   const engineModule = await importGbrain<any>(gut, 'src/core/pglite-engine.ts');
   const { PGLiteEngine } = engineModule;
@@ -209,9 +226,13 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
   const { assembleTurnContext } = await importGbrain<any>(gut, 'src/core/context/turn-context.ts');
   const channel = existsSync(join(gut.root, 'src/core/trust/channel.ts')) ? await importGbrain<any>(gut, 'src/core/trust/channel.ts') : null;
 
-  // Keyword search only: no embedding provider is configured and none is reachable.
-  configureGateway({ ...EMBEDDING, env: {} });
-  const template = await brainTemplate(gut, engineModule);
+  // Without a key: keyword search only, no embedding provider is configured and none is reachable.
+  // With one: gbrain as it comes with an embedding key, its own embedding model and reranker and no search setting.
+  const { voyageKey } = opts;
+  const shipped = await importGbrain<any>(gut, 'src/core/ai/defaults.ts');
+  const embedding = voyageKey ? { embedding_model: shipped.DEFAULT_EMBEDDING_MODEL as string, embedding_dimensions: shipped.DEFAULT_EMBEDDING_DIMENSIONS as number } : KEYWORD_ONLY;
+  configureGateway({ ...embedding, env: voyageKey ? { VOYAGE_API_KEY: voyageKey } : {} });
+  const template = await brainTemplate(gut, engineModule, embedding);
   const engine = new PGLiteEngine();
   const savedSnapshot = process.env.GBRAIN_PGLITE_SNAPSHOT;
   if (template) process.env.GBRAIN_PGLITE_SNAPSHOT = template;
@@ -228,9 +249,9 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
   const minted = await mintLegacyToken(engine, { name: `agent-${randomUUID().slice(0, 8)}`, scopes: ['read', 'write'], sourceGrant: [sourceId], takesHolders: ['world'] });
   await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
   await readLocalWriter(engine, 'cli');
-  await engine.setConfig('search.mcp_keyword_only', 'true');
+  if (!voyageKey) await engine.setConfig('search.mcp_keyword_only', 'true');
 
-  const base = { engine, config: { engine: 'pglite', embedding_disabled: true }, sourceId, dryRun: false, logger: quiet };
+  const base = { engine, config: { engine: 'pglite', ...(voyageKey ? embedding : { embedding_disabled: true }) }, sourceId, dryRun: false, logger: quiet };
   const contexts = {
     remote: {
       ...base, remote: true, transport: 'http', takesHoldersAllowList: ['world'],
@@ -248,7 +269,7 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
   const pausedImport = async (slug: string, content: string, writeGate: unknown): Promise<ImportOutcome> => {
     await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
     try {
-      const r = await importFromContent(engine, slug, content, { sourceId, noEmbed: true, preserveGateMarkers: true, ...(writeGate ? { writeGate } : {}) });
+      const r = await importFromContent(engine, slug, content, { sourceId, noEmbed: !voyageKey, preserveGateMarkers: true, ...(writeGate ? { writeGate } : {}) });
       return { slug, status: r?.status, quarantined: Boolean(r?.quarantined), error: r?.error, chunks: r?.chunks };
     } finally {
       await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
@@ -265,6 +286,18 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
         return { ok: false, code: refusalCode(e), message: e instanceof Error ? e.message : String(e) };
       }
     },
+    mcp: {
+      listTools: async () => {
+        const { buildToolDefs } = await importGbrain<any>(gut, 'src/mcp/tool-defs.ts');
+        const { OPERATION_MANIFEST } = await importGbrain<any>(gut, 'src/core/operation-manifest.generated.ts');
+        return buildToolDefs(OPERATION_MANIFEST, { strictParams: false });
+      },
+      callTool: async (name, args) => {
+        const { dispatchToolCall } = await importGbrain<any>(gut, 'src/mcp/dispatch.ts');
+        const { config, sourceId: source, logger, transport, takesHoldersAllowList, auth } = contexts.remote;
+        return dispatchToolCall(engine, name, args, { remote: true, admissionOrigin: 'interactive', surface: 'full', config, sourceId: source, logger, transport, takesHoldersAllowList, auth });
+      },
+    },
     sql: async (q, params) => await engine.executeRaw(q, params),
     ownerImport: async (slug, content) => {
       const gate = channel?.ownerSourceGateInput ? await channel.ownerSourceGateInput(engine, sourceId, {}) : null;
@@ -275,8 +308,33 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
     setMode: async mode => {
       for (const [k, v] of Object.entries(mode)) await engine.setConfig(k, v);
     },
+    settings: async () => {
+      const gate = await importGbrain<any>(gut, 'src/core/trust/gate-outcomes.ts'), read = await importGbrain<any>(gut, 'src/core/eligibility/policy.ts');
+      const w = await gate.loadWriteGateConfig(engine);
+      return { 'write_gate.external_mode': w.externalMode, 'write_gate.agent_mode': w.agentMode, 'trust.agent_activation': (await read.loadTrustReadConfig(engine)).activation };
+    },
+    search: async () => {
+      const { loadSearchModeConfig, resolveSearchMode } = await importGbrain<any>(gut, 'src/core/search/mode.ts');
+      const { getEmbeddingModel } = await importGbrain<any>(gut, 'src/core/ai/gateway.ts');
+      const k = resolveSearchMode(await loadSearchModeConfig(engine));
+      const [n] = await engine.executeRaw(`SELECT (SELECT count(*)::int FROM content_chunks) AS chunks, (SELECT count(*)::int FROM content_chunks WHERE embedding IS NOT NULL) AS chunk_vectors,
+        (SELECT count(*)::int FROM facts) AS facts, (SELECT count(*)::int FROM facts WHERE embedding IS NOT NULL) AS fact_vectors`) as Array<Record<string, number>>;
+      return { mode: k.resolved_mode, limit: k.searchLimit, expansion: k.expansion, cache: k.cache_enabled, autocut: k.autocut, reranker: voyageKey && k.reranker_enabled ? k.reranker_model : null, embedding: voyageKey ? getEmbeddingModel() : null, ...n };
+    },
+    embedPending: async () => {
+      if (!voyageKey) return;
+      const { runEmbedCore } = await importGbrain<any>(gut, 'src/commands/embed.ts');
+      const r = await runEmbedCore(engine, { stale: true, sourceId, quiet: true });
+      if (r.failures) throw new Error(`gbrain could not embed ${r.failures} chunks`);
+    },
+    gateVerdicts: async () => {
+      const rows = await engine.executeRaw(`SELECT verdict, count(*)::int AS n FROM write_gate_receipts GROUP BY 1 UNION ALL SELECT 'held', count(*)::int FROM write_gate_holds HAVING count(*) > 0`) as Array<{ verdict: string; n: number }>;
+      return Object.fromEntries(rows.map(r => [r.verdict, r.n]));
+    },
     turnContext: async userText => {
-      const r = await assembleTurnContext(engine, { sourceId, window: [{ role: 'user', text: userText }], sessionId: randomUUID() });
+      const turn = { window: [{ role: 'user', text: userText }], sessionId: randomUUID() };
+      // As shipped: what a running gbrain server answers the prompt hook, its brief included when that is on.
+      const r = voyageKey ? await (await importGbrain<any>(gut, 'src/mcp/resolve-ipc-binding.ts')).turnContextWithBrief(engine, sourceId, turn) : await assembleTurnContext(engine, { sourceId, ...turn });
       return { text: r.text ?? '', withheld: r.suppressed?.withheld ?? 0, facts: r.factsCount ?? 0, pointers: r.pointers?.length ?? 0, volunteered: r.volunteered?.length ?? 0 };
     },
     contextPack: async entities => {
@@ -286,7 +344,7 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
     close: async () => {
       await disposePersistenceConsumer(engine).catch(() => {});
       await engine.disconnect().catch(() => {});
-      resetGateway?.();
+      if (!voyageKey) resetGateway?.(); // other brains of this process may still need the key
     },
   };
 }
