@@ -1,6 +1,10 @@
 import { describe, expect, test } from 'bun:test';
+import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
-import { CHECK_ITEMS, drawForCheck, PRIMARY, report, selectorIdentity, servedAsAsked, startOf, type AnswerRow, type Notes } from './session-start-newest.ts';
+import { parseAbsoluteRubricReply } from './session-start-memory.ts';
+import { CHECK_ITEMS, drawForCheck, PRIMARY, report, selectorIdentity, servedAsAsked, settledGrade, startOf, type AnswerRow, type Notes } from './session-start-newest.ts';
 
 const dataset = loadSessionStartDataset(), byId = new Map(dataset.scenarios.map(s => [s.id, s]));
 const scenarios = dataset.scenarios.map(s => s.id);
@@ -38,6 +42,18 @@ describe('startup memory on the newest models', () => {
     expect(a.items).toEqual(drawForCheck([...rows], 'm', byId).items);
     expect([...a.verdicts.values()].filter(v => v === 'pass').length).toBe(CHECK_ITEMS / 2);
     expect(JSON.stringify(a.items[0])).not.toContain('verdict');
+  });
+  test('a cut-off answer and a verdict with a line missing never pass', () => {
+    const s = byId.get('ssm-01')!, reply = (skip?: string) => JSON.stringify({ criteria: s.evaluation.rubric.filter(c => c.id !== skip).map(c => ({ id: c.id, verdict: 'yes', evidence: 'x' })) });
+    const whole = parseAbsoluteRubricReply(reply(), s, 'an answer'), short = parseAbsoluteRubricReply(reply('bold_owners'), s, 'an answer');
+    expect([whole.passed, short.passed, !!short.judge_parse_error]).toEqual([true, true, true]);
+    expect([settledGrade(whole, 'stop'), settledGrade(whole, 'length'), settledGrade(whole, 'max_tokens'), settledGrade(short, 'stop')].map(g => [g.passed, g.cant_tell])).toEqual([[true, false], [false, false], [false, false], [false, true]]);
+  });
+  test('the judge check refuses an unfinished run and leaves nothing behind', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ssn-'));
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ models: ['m'], scenarios, repeats: 4 }));
+    const p = Bun.spawnSync(['bun', join(import.meta.dir, 'session-start-newest.ts'), 'check', dir]);
+    expect([p.exitCode, p.stderr.toString().includes('is missing 160 answers'), existsSync(join(dir, 'judge-check.json'))]).toEqual([1, true, false]);
   });
   test('refuses a checkout whose note selector differs from the installed one', () => {
     expect(() => selectorIdentity(import.meta.dir)).toThrow();

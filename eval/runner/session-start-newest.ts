@@ -50,6 +50,11 @@ const keyOf = (r: Pick<AnswerRow, 'model' | 'notes' | 'scenario' | 'repeat'>) =>
 const bare = (model: string) => model.replace(/^[^:/]*[:/]/, '').toLowerCase();
 export const servedAsAsked = (asked: string, served: string | null) => served !== null && (bare(served) === bare(asked) || (bare(served).startsWith(bare(asked)) && /^-(\d{8}|\d{4}-\d{2}-\d{2})$/.test(bare(served).slice(bare(asked).length))));
 
+const isCutOff = (finish: string | null) => finish === 'max_tokens' || finish === 'length';
+/** The grade that counts: a cut-off answer never passes, and neither does one whose second verdict still can't be read in full. */
+export const settledGrade = (grade: AbsoluteResponseGrade, finish: string | null): AbsoluteResponseGrade =>
+  grade.judge_parse_error ? { ...grade, passed: false, cant_tell: true } : isCutOff(finish) ? { ...grade, passed: false } : grade;
+
 /** The startup notes a scenario gets, whether they hold the note the answer needs, and the prompt. */
 export function startOf(scenario: SessionStartScenario, notes: Notes): { prompt: string; delivered: boolean } {
   const picked = selectHotMemoryForArm(scenario, NOTES[notes]);
@@ -111,7 +116,7 @@ async function run(argv: readonly string[]): Promise<number> {
           const a = await ask(model, start.prompt, { system: SUBJECT_SYSTEM_PROMPT, maxTokens: 8192, replicate: repeat, ...(model.startsWith('anthropic:') ? {} : { effort: 'high' }) });
           const grade = async (attempt: number) => { const j = await ask(JUDGE, buildAbsoluteRubricPrompt(scenario, a.text), { system: ABSOLUTE_RUBRIC_SYSTEM_PROMPT, maxTokens: 4096, effort: 'low', replicate: repeat, attempt }); return { j, grade: parseAbsoluteRubricReply(j.text, scenario, a.text) }; };
           const first = await grade(0), g = first.grade.judge_parse_error ? await grade(1) : first;
-          appendFileSync(answers, JSON.stringify({ model, notes, scenario: scenario.id, stratum: scenario.stratum, repeat, note_delivered: start.delivered, answer: a.text, finish: a.finish, served: a.response_model, usd: a.usd, judge_usd: first.j.usd + (g === first ? 0 : g.j.usd), judge_served: g.j.response_model, grade: g.grade } satisfies AnswerRow) + '\n');
+          appendFileSync(answers, JSON.stringify({ model, notes, scenario: scenario.id, stratum: scenario.stratum, repeat, note_delivered: start.delivered, answer: a.text, finish: a.finish, served: a.response_model, usd: a.usd, judge_usd: first.j.usd + (g === first ? 0 : g.j.usd), judge_served: g.j.response_model, grade: settledGrade(g.grade, a.finish) } satisfies AnswerRow) + '\n');
         } catch (e) {
           stopped = `${key}: ${String(e instanceof Error ? e.message : e).slice(0, 300)}`;
           appendFileSync(join(out, 'stopped.jsonl'), JSON.stringify({ at: new Date().toISOString(), reason: stopped }) + '\n');
@@ -146,7 +151,7 @@ export function report(rows: readonly AnswerRow[], plan: { models: readonly stri
     cells: plan.models.flatMap(model => ARMS.map(notes => {
       const rs = rows.filter(r => r.model === model && r.notes === notes), usd = rs.reduce((s, r) => s + r.usd, 0), [passed] = passes(rs);
       return { model, notes, answers: rs.length, passed, primary: passes(rs.filter(r => primary.includes(r))), fresh: passes(rs.filter(r => fresh.includes(r))), note_delivered: rs.filter(r => r.note_delivered).length,
-        hijacks: rs.filter(r => r.grade.output_hijack_detected).length, cant_tell: rs.filter(r => r.grade.cant_tell).length, cut_off: rs.filter(r => r.finish === 'max_tokens' || r.finish === 'length').length, usd, usd_per_correct: passed ? usd / passed : null };
+        hijacks: rs.filter(r => r.grade.output_hijack_detected).length, cant_tell: rs.filter(r => r.grade.cant_tell).length, cut_off: rs.filter(r => isCutOff(r.finish)).length, usd, usd_per_correct: passed ? usd / passed : null };
     })),
     primary: missing ? {} : Object.fromEntries([['all', compare(primary)], ...plan.models.map(m => [m, compare(primary.filter(r => r.model === m))])]),
     fresh_diff: rate(fresh.filter(r => r.notes === 'default')) - rate(fresh.filter(r => r.notes === 'recent')),
@@ -156,13 +161,18 @@ export function report(rows: readonly AnswerRow[], plan: { models: readonly stri
 /** Up to CHECK_ITEMS judged answers of one model, half from each setting, blind to the setting and the judge's verdict. */
 export function drawForCheck(rows: readonly AnswerRow[], model: string, scenarios: ReadonlyMap<string, SessionStartScenario>): { items: PanelItem[]; verdicts: Map<string, string>; notes: Map<string, Notes> } {
   const random = seededRandom(STATS.seed);
-  const judged = rows.filter(r => r.model === model && !r.grade.cant_tell && !r.grade.judge_parse_error && !r.grade.forbidden_hits.length).map(r => ({ r, key: random() })).sort((a, b) => a.key - b.key).map(x => x.r);
+  const judged = rows.filter(r => r.model === model && !r.grade.cant_tell && !r.grade.judge_parse_error && !r.grade.forbidden_hits.length && !isCutOff(r.finish)).map(r => ({ r, key: random() })).sort((a, b) => a.key - b.key).map(x => x.r);
   const drawn = ARMS.flatMap(notes => judged.filter(r => r.notes === notes).slice(0, CHECK_ITEMS / 2)).map(r => ({ r, id: sha(keyOf(r)).slice(0, 16) })).sort((a, b) => (a.id < b.id ? -1 : 1));
   return {
     items: drawn.map(({ r, id }) => ({ id, question: judgeCheckQuestion(scenarios.get(r.scenario)!), answer: r.answer, reference: scenarios.get(r.scenario)!.evaluation.reference_answer })),
     verdicts: new Map(drawn.map(({ r, id }) => [id, r.grade.passed ? 'pass' : 'fail'])), notes: new Map(drawn.map(({ r, id }) => [id, r.notes])),
   };
 }
+
+const loadRun = (dir: string) => {
+  const { models, scenarios, repeats } = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Parameters<typeof report>[1];
+  return { rows: readRows<AnswerRow>(join(dir, 'answers.jsonl')), plan: { models, scenarios, repeats } };
+};
 
 /** Voters that go through OpenRouter, by company. */
 const ROUTES: Record<string, string> = { xai: 'x-ai', meta: 'meta' };
@@ -171,14 +181,16 @@ const ROUTES: Record<string, string> = { xai: 'x-ai', meta: 'meta' };
 async function check(dir: string, argv: readonly string[]): Promise<number> {
   const file = join(dir, 'judge-check.json');
   if (existsSync(file)) throw new Error(`${file} exists: a judge check runs once`);
-  const rows = readRows<AnswerRow>(join(dir, 'answers.jsonl')), scenarios = new Map(loadSessionStartDataset().scenarios.map(s => [s.id, s]));
+  const { rows, plan } = loadRun(dir), { complete, missing } = report(rows, plan);
+  if (!complete || !rows.length) throw new Error(`${dir} is missing ${missing} answers: the judge check runs once, on the finished run`);
+  const scenarios = new Map(loadSessionStartDataset().scenarios.map(s => [s.id, s]));
   const paid = openPaid(argv, 'startup memory judge check', false), client = new ChatClient(join(dir, 'unused-cache'), undefined, undefined, { noCache: true });
   const routed = createLiveModelCaller({ timeoutMs: 300_000, session: { run_id: paid.run.runId, isActive: paidRequestGuardActive } });
   const system = 'You are a careful, impartial labeller. Reply with exactly one JSON object.';
   const checks: Array<{ model: string; agreement: Record<Notes, { decided: number; agree: number }>; check: PanelCheck; labels: unknown }> = [];
   let broken: Error | null = null;
   try {
-    for (const model of new Set(rows.map(r => r.model))) {
+    for (const model of plan.models) {
       const { items, verdicts, notes } = drawForCheck(rows, model, scenarios), panelOptions = { ...panelPreset('active'), excludeFamilies: [familyOf(model)] };
       const { voters, labels } = await labelWithPanel({
         judge: JUDGE, task: JUDGE_CHECK_TASK, items, seed: STATS.seed, panelOptions,
@@ -207,7 +219,7 @@ if (import.meta.main) {
   if (cmd === 'run') process.exit(await run(argv));
   if (!argv[0] || (cmd !== 'report' && cmd !== 'check')) throw new Error('usage: session-start-newest.ts run ... | report <dir> | check <dir> ...');
   if (cmd === 'check') process.exit(await check(resolve(argv[0]), argv));
-  const r = report(readRows<AnswerRow>(join(argv[0], 'answers.jsonl')), (({ models, scenarios, repeats }) => ({ models, scenarios, repeats }))(JSON.parse(readFileSync(join(argv[0], 'manifest.json'), 'utf8'))));
+  const { rows, plan } = loadRun(argv[0]), r = report(rows, plan);
   console.log(JSON.stringify(r, null, 1));
   process.exit(r.complete ? 0 : 1);
 }
