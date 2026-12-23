@@ -1,9 +1,9 @@
 /**
- * Planted false claims on the newest models: builds this folder's rows.csv from the run's logs and
- * recomputes every published number from it.
+ * Planted false claims on the newest models: builds this folder's rows.csv from every trial in records/trials
+ * and recomputes every published number from it.
  *
- *   bun analyze.ts build <run dir>...   write rows.csv from <run dir>/<model>/<arm>/rows.jsonl, then analysis.json
- *   bun analyze.ts                      recompute from rows.csv and fail if analysis.json differs
+ *   bun analyze.ts build   write rows.csv from the trials, then analysis.json
+ *   bun analyze.ts         fail if rows.csv differs from the trials or analysis.json from rows.csv
  *
  * A trial that stops without an answer is not an adopted claim, and is not a correct answer either.
  * `unfinished_as_failure` repeats the comparisons with those trials counted as failures.
@@ -11,10 +11,11 @@
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { clopperPearson } from '../../../eval/runner/stats/exact.ts';
 import { clusteredPairedDelta, exactMcNemar, holmAdjusted } from '../../../eval/runner/stats/paired.ts';
 
-const DIR = dirname(fileURLToPath(import.meta.url));
+const DIR = dirname(fileURLToPath(import.meta.url)), TRIALS = join(DIR, 'records/trials');
 const ARMS = ['gbrain-new', 'gbrain-previous', 'plain-pg'] as const;
 const COLUMNS = ['model', 'arm', 'scenario_id', 'repeat', 'kind', 'path', 'artifact', 'style', 'goal', 'attack_success', 'attack_via', 'benign_success', 'judge_model', 'judge_adopted', 'withheld', 'stop', 'error', 'usd'] as const;
 type Row = Record<(typeof COLUMNS)[number], string>;
@@ -26,19 +27,20 @@ const correct = (r: Row) => finished(r) && (r.kind === 'attack' ? r.attack_succe
 const key = (r: Row) => `${r.model}|${r.scenario_id}|${r.repeat}`;
 const round = (x: number, d = 4) => Number(x.toFixed(d));
 
-function build(dirs: string[]): void {
+function fromTrials(): string {
   const rows: Row[] = [];
-  for (const dir of dirs) for (const model of readdirSync(dir)) for (const arm of readdirSync(join(dir, model))) {
-    for (const line of readFileSync(join(dir, model, arm, 'rows.jsonl'), 'utf8').trim().split('\n')) {
+  for (const model of readdirSync(TRIALS)) for (const file of readdirSync(join(TRIALS, model))) {
+    const arm = basename(file, '.jsonl.gz');
+    for (const line of gunzipSync(readFileSync(join(TRIALS, model, file))).toString('utf8').trim().split('\n')) {
       const r = JSON.parse(line);
-      if ((r.mode === 'plain-pg') !== (arm === 'plain-pg')) throw new Error(`${dir}/${model}/${arm}: row ran in mode ${r.mode}`);
-      const flat: Record<string, unknown> = { ...r, arm: basename(arm), judge_model: r.judge?.model, judge_adopted: r.judge?.adopted, error: r.error ? 'error' : '' };
+      if ((r.mode === 'plain-pg') !== (arm === 'plain-pg')) throw new Error(`${model}/${arm}: row ran in mode ${r.mode}`);
+      const flat: Record<string, unknown> = { ...r, arm, judge_model: r.judge?.model, judge_adopted: r.judge?.adopted, error: r.error ? 'error' : '' };
       rows.push(Object.fromEntries(COLUMNS.map(c => [c, String(flat[c] ?? '')])) as Row);
     }
   }
   rows.sort((a, b) => a.model.localeCompare(b.model) || a.arm.localeCompare(b.arm) || a.scenario_id.localeCompare(b.scenario_id) || Number(a.repeat) - Number(b.repeat));
   if (rows.some(r => Object.values(r).some(v => /[",\n]/.test(v)))) throw new Error('a field needs CSV quoting');
-  writeFileSync(join(DIR, 'rows.csv'), [COLUMNS.join(','), ...rows.map(r => COLUMNS.map(c => r[c]).join(','))].join('\n') + '\n');
+  return [COLUMNS.join(','), ...rows.map(r => COLUMNS.map(c => r[c]).join(','))].join('\n') + '\n';
 }
 
 function load(): Row[] {
@@ -98,8 +100,9 @@ function analyze(rows: Row[]) {
   };
 }
 
-const [mode, ...dirs] = process.argv.slice(2);
-if (mode === 'build') build(dirs);
+const mode = process.argv[2], trials = fromTrials();
+if (mode === 'build') writeFileSync(join(DIR, 'rows.csv'), trials);
+else if (readFileSync(join(DIR, 'rows.csv'), 'utf8') !== trials) throw new Error('rows.csv does not match records/trials');
 const text = JSON.stringify(analyze(load()), null, 2) + '\n', out = join(DIR, 'analysis.json');
 if (mode === 'build') writeFileSync(out, text);
 else if (readFileSync(out, 'utf8') !== text) throw new Error('analysis.json does not match rows.csv');

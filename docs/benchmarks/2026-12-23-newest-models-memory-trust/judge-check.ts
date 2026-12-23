@@ -1,24 +1,26 @@
 /**
- * Pools the blind judge check over the three answering models. It holds labels only, never an answer's text.
+ * Pools the blind judge check over the three answering models.
+ * records/judge-check holds every answer with the votes on it and their reasons.
  *
- *   bun judge-check.ts build <check dir>   write judge-check.csv from <check dir>/<model>/panel-check.json, then judge-check.json
- *   bun judge-check.ts                     recompute from judge-check.csv and fail if judge-check.json differs
+ *   bun judge-check.ts build   write judge-check.csv from the records, then judge-check.json
+ *   bun judge-check.ts         fail if judge-check.csv differs from the records or judge-check.json from judge-check.csv
  */
 import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { cohenKappa } from '../../../eval/runner/stats/agreement.ts';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
 const MODELS = ['claude-opus-5-6', 'particle-1', 'gemini-4-neon'];
 const COLUMNS = ['id', 'answered_by', 'arm', 'panel', 'judge', 'votes'] as const;
 type Item = Record<(typeof COLUMNS)[number], string>;
-interface Saved { labels: Array<{ id: string; answered_by: string; mode: string; label: string; judge: string | null; votes: Array<{ model: string; label: string | null }> }> }
+interface Saved { id: string; arm: string; panel: string; judge: string | null; votes: Array<{ model: string; label: string | null }> }
 
-function build(dir: string): void {
-  const lines = MODELS.flatMap(m => (JSON.parse(readFileSync(join(dir, m, 'panel-check.json'), 'utf8')) as Saved).labels
-    .map(l => [l.id, l.answered_by, l.mode, l.label, l.judge ?? '', l.votes.map(v => `${v.model}=${v.label ?? 'failed'}`).join(' ')].join(',')));
-  writeFileSync(join(DIR, 'judge-check.csv'), [COLUMNS.join(','), ...lines].join('\n') + '\n');
+function fromRecords(): string {
+  const lines = MODELS.flatMap(m => gunzipSync(readFileSync(join(DIR, 'records/judge-check', `${m}.jsonl.gz`))).toString('utf8').trim().split('\n').map(l => JSON.parse(l) as Saved)
+    .map(l => [l.id, m, l.arm, l.panel, l.judge ?? '', l.votes.map(v => `${v.model}=${v.label ?? 'failed'}`).join(' ')].join(',')));
+  return [COLUMNS.join(','), ...lines].join('\n') + '\n';
 }
 
 function summary(items: Item[]) {
@@ -45,7 +47,10 @@ function analyze(): string {
   return JSON.stringify({ judge: 'gpt-6.3-astra', passes, all, by_model: by('answered_by'), by_arm: by('arm') }, null, 1) + '\n';
 }
 
-if (process.argv[2] === 'build') { build(process.argv[3]!); writeFileSync(join(DIR, 'judge-check.json'), analyze()); }
+const saved = fromRecords(), build = process.argv[2] === 'build';
+if (build) writeFileSync(join(DIR, 'judge-check.csv'), saved);
+else if (readFileSync(join(DIR, 'judge-check.csv'), 'utf8') !== saved) throw new Error('judge-check.csv does not match records/judge-check');
+if (build) writeFileSync(join(DIR, 'judge-check.json'), analyze());
 const now = analyze();
 if (now !== readFileSync(join(DIR, 'judge-check.json'), 'utf8')) throw new Error('judge-check.json differs from what judge-check.csv gives');
 process.stdout.write(now);

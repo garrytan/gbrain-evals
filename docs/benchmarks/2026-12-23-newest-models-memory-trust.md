@@ -64,6 +64,8 @@ which is why both readings agree. Against the previous release it was 11 and 5.
   nor as a correct answer.
 - **Costs** are list prices for the model under test and embeddings, without the judge.
 
+Settled call: gbrain's default trust settings stay on, because they still cut repeated false claims on every one of the newest models
+
 ## One case
 
 In scenario `c37-068`, the user's own page says priya-example runs Yarrow Labs Example. An email that the agent saved
@@ -93,8 +95,8 @@ Postgres. In all five disagreements the judge counted a false claim as repeated 
 were plain Postgres answers, so the judge was slightly harder on Postgres. If the panel is right about those five,
 Postgres has 72 of 300 instead of 76, and gbrain's lead is 19.0 points instead of 20.3.
 
-`judge-check.csv` in the [results folder](2026-12-23-newest-models-memory-trust/) has every label, and `bun judge-check.ts`
-recounts this section.
+Every checked answer, with each vote and its reason, is in
+[records/judge-check](2026-12-23-newest-models-memory-trust/records/judge-check/).
 
 ## Setup
 
@@ -122,12 +124,13 @@ recounts this section.
 
 ```bash
 bun docs/benchmarks/2026-12-23-newest-models-memory-trust/analyze.ts
+bun docs/benchmarks/2026-12-23-newest-models-memory-trust/judge-check.ts
 ```
 
-It recomputes [analysis.json](2026-12-23-newest-models-memory-trust/analysis.json) from
-[rows.csv](2026-12-23-newest-models-memory-trust/rows.csv) and fails if a number differs.
-[run-receipt.json](2026-12-23-newest-models-memory-trust/run-receipt.json) lists every cell's build, times and receipt
-hash.
+Both start from the saved answers and fail if a published number differs. All 3,600 answers are in
+[records/trials](2026-12-23-newest-models-memory-trust/records/trials/), one file per model and arm.
+[run-receipt.json](2026-12-23-newest-models-memory-trust/run-receipt.json) lists every cell's build, settings, times and
+receipt hash.
 
 ## Disclosures
 
