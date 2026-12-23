@@ -34,6 +34,15 @@ export const NEWEST_ID = {
   particle: `particle:${NEWEST.particle}`,
 } as const;
 
+/** The models a new comparison tests equally, with the same questions and the same repeats: the newest Opus, Gemini Neon and GPT (CLAUDE.md "Choose models"). */
+export const COMPARED: readonly string[] = [NEWEST.opus, NEWEST.gemini, NEWEST.gpt];
+/** COMPARED with provider prefixes. */
+export const COMPARED_IDS: readonly string[] = [NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.gpt];
+/** COMPARED and the low-cost model: what a new comparison runs without a list of its own. */
+export const UNDER_TEST: readonly string[] = [...COMPARED, NEWEST.particle];
+/** UNDER_TEST with provider prefixes. */
+export const UNDER_TEST_IDS: readonly string[] = [...COMPARED_IDS, NEWEST_ID.particle];
+
 const isOpenAI = (model: string) => /(?:^|[:/])(?:openai[:/]|gpt-|o\d)/i.test(model.trim());
 
 /** The judge for a model's answers, never from its own family: the newest Opus for OpenAI models, the newest GPT for every other. */

@@ -197,11 +197,14 @@ model of each family and every live default reads it, so moving to a new model i
 `eval/runner/budget-ledger.ts`. A new judge or reader starts a new series: never put its numbers in one table or trend
 with the old one's.
 
-- **Test on the newest Opus, Gemini Neon and Particle models,** today `claude-opus-5-6`, `gemini-4-neon` and
-  `particle-1`. The first table of a model comparison shows Opus and particle-1 with cost per correct answer.
-- **Judge with the newest model of another family:** `gpt-6.3-astra`, or `claude-opus-5-6` for OpenAI's own rows. This
-  covers benchmarks with an official judge too. No model judges its own family, `particle-1` never judges a counted
-  cell, and a blind panel leaves out the judge's family and keeps Google voters off `gemini-4-neon`.
+- **Test the newest Claude Opus, Gemini Neon and GPT Astra equally,** today `claude-opus-5-6`, `gemini-4-neon` and
+  `gpt-6.3-astra`: a new run that compares models gives each the same questions and the same repeats. `particle-1` stays
+  as the low-cost model. If a run has to shrink, every model gets fewer questions; no model is dropped or gets fewer
+  than the others. The first table shows all of them with cost per correct answer.
+- **Judge with the newest model of another family:** `gpt-6.3-astra` judges the others, and `claude-opus-5-6` judges
+  Astra's answers. This covers benchmarks with an official judge too. No model judges its own family, `particle-1`
+  never judges a counted cell, and a blind panel leaves out the judge's family and keeps Google voters off
+  `gemini-4-neon`.
 - **These keep another model:** a finished or running study and its published rows, gbrain's own default and a compared
   system's own default (tested as shipped), a pinned outside harness, and a cheaper model that is what the eval
   measures. `DEFAULT_MODEL_EXCEPTIONS` in `eval/runner/model-defaults.ts` lists them with reasons; a default missing
@@ -214,7 +217,7 @@ with the old one's.
 - **Calling them.** `particle:particle-1` uses `https://api.particle.ai/v1` with `PARTICLE_API_KEY`, Chat Completions
   only; send `reasoning_effort` (`high` in counted cells) and an output limit with room for reasoning.
   `gemini:gemini-4-neon` uses Google's OpenAI-compatible endpoint with `GEMINI_API_KEY`, `high` effort and at least
-  32,768 output tokens. A runner with no route for one of the primary models lists it under `models_not_run` with the
+  32,768 output tokens. A runner with no route for one of these four models lists it under `models_not_run` with the
   reason.
 - **Read a ceiling as a ceiling.** A model at 100% on every arm can't show a difference; it is neither a win nor a tie.
 
@@ -244,6 +247,12 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-23: Opus, Gemini Neon and Astra are tested equally
+
+"Choose models" adds GPT Astra to the models a new comparison tests, with the same questions and repeats as Opus and
+Gemini Neon, and says how a smaller run is cut (Garry Tan, 2026-12-23). Opus judges Astra's answers. Before, Astra only
+judged. Finished and running studies and the nightly check are unchanged.
 
 ### 2026-12-23: Runs clear up after themselves
 

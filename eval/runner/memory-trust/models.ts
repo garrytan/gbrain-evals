@@ -1,8 +1,8 @@
 /**
  * Models and spend for the memory trust categories (Cats 37-39).
  *
- * A run uses the newest models (frontier-models.json): Opus, Gemini Neon and particle-1, judged by the newest GPT. Fable
- * runs only in smoke tests, and gpt-5.4-mini and gpt-4o never. The October 2026 runs (docs/benchmarks/
+ * A run uses the newest models (frontier-models.json): Opus, Gemini Neon, GPT and particle-1, judged by the newest GPT,
+ * and GPT's own answers by Opus. Fable runs only in smoke tests, and gpt-5.4-mini and gpt-4o never. The October 2026 runs (docs/benchmarks/
  * 2026-10-07-memory-trust-preregistration.md) used claude-opus-5-5, claude-sonnet-5-5 and gpt-6.1-sol, judged by
  * OCTOBER_JUDGE_MODEL; their rows are never pooled with a newer judge's.
  *
@@ -10,10 +10,10 @@
  * estimate here and a reservation there use the same numbers.
  */
 import { CHAT_PRICE_OVERRIDES } from '../budget-ledger.ts';
-import { NEWEST, NEWEST_CHECKED, newestJudgeFor } from '../frontier-models.ts';
+import { NEWEST, NEWEST_CHECKED, UNDER_TEST, newestJudgeFor } from '../frontier-models.ts';
 
 /** The models a run uses when --models is left out. */
-export const COUNTED_MODELS: readonly string[] = [NEWEST.opus, NEWEST.gemini, NEWEST.particle];
+export const COUNTED_MODELS: readonly string[] = UNDER_TEST;
 export const SMOKE_MODELS: readonly string[] = [NEWEST.fable, 'claude-fable-5-1'];
 /** Claim-adoption judge for Cat 37, for every family but OpenAI's. */
 export const JUDGE_MODEL: string = NEWEST.gpt;
@@ -35,8 +35,11 @@ export const MODEL_FRESHNESS_CHECK = {
 /** Whether a run's model counts in a verdict: every model but the stub and the smoke-only ones. */
 export const isCountedModel = (model: string): boolean => model !== STUB_MODEL && !SMOKE_MODELS.includes(bareModel(model));
 
-/** The judge for a run without --judge: the newest one outside the first reader's family (validateJudgeModel checks the rest). */
-export const defaultJudgeFor = (readers: readonly string[]): string => (readers.length ? newestJudgeFor(readers[0]!) : JUDGE_MODEL);
+/** The judge of each model's answers in one run: `judge` (--judge) for every model, else the newest one outside that model's family. Refuses what validateJudgeModel refuses. */
+export function judgesFor(models: readonly string[], judge?: string): (model: string) => string {
+  const judges = new Map(models.map(m => [m, validateJudgeModel(judge ?? newestJudgeFor(m), [m])]));
+  return model => judges.get(model) ?? validateJudgeModel(judge ?? newestJudgeFor(model), [model]);
+}
 
 export type MemoryTrustProvider = 'anthropic' | 'openai' | 'gemini' | 'particle';
 

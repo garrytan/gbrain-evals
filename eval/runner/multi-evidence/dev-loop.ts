@@ -3,7 +3,7 @@
  * items, the shape behind "partial evidence", the nightly check's top failure cause.
  *
  *   bun eval/runner/multi-evidence/dev-loop.ts --out <dir> [--gbrain <tag|sha|branch>] [--gbrain-clone <path>]
- *     [--arms base[,cap2x,batch]] [--readers <newest Opus>,<newest Gemini>] [--suites a,b] [--items x,y] [--k N]
+ *     [--arms base[,cap2x,batch]] [--readers a,b] [--suites a,b] [--items x,y] [--k N]
  *     [--fake | --paid --budget-ledger <path> (--budget-run-id <id> | --budget-usd <n>)] [--cat40-slot-allowance-usd 4]
  *     [--slots-from <tag|sha|branch>] [--cat40-slots N]
  *     [--agent-noise 0.167]
@@ -17,7 +17,7 @@
  * The dev set (eval/data/multi-evidence/devset-v1.json, select.ts) holds the nightly's Cat 40 Hard world M tasks,
  * LongMemEval-S dev questions and public BEAM-1M dev questions whose gold has at least two items, BEAM and LME items only
  * when the answerability check passes them. Each suite runs through the nightly adapter that already measures it
- * (eval/runner/nightly/adapters.ts): Cat 40 cells through the Cat 40 runner with Opus 5.5 and GPT-6.1 Sol as agents on
+ * (eval/runner/nightly/adapters.ts): Cat 40 cells through the Cat 40 runner with the --readers models as agents on
  * gbrain's MCP tools, and the QA suites through memory-qa, where gbrain's search ranks sessions and a reader answers from
  * the top ones, judged by a model of the other family (adapters.ts judgeFor).
  *
@@ -53,12 +53,12 @@ import { qualifiedModel, type Outcome } from '../nightly/outcome.ts';
 import { PaidArmRefusal, requirePaidArm } from '../paid-arm.ts';
 import { agentItem, agentWhy, minDetectable, missed, qaItem, qaWhy, slices, trialDiscordance, type ArmName, type Call, type ItemRow, type Slice, type WhyRow } from './score.ts';
 import { loadMeDevSet, type MeDevSet } from './select.ts';
-import { NEWEST } from '../frontier-models.ts';
+import { COMPARED } from '../frontier-models.ts';
 
 const REPO = resolve(import.meta.dir, '../../..');
 export const BASE_TURN_CAP = (JSON.parse(readFileSync(join(REPO, 'docs/benchmarks/cat40-hard/knobs.frozen.json'), 'utf8')) as { max_turns: number }).max_turns;
 export const BASE_QA_SESSIONS = 5;
-export const READERS: string[] = [NEWEST.opus, NEWEST.gemini];
+export const READERS: readonly string[] = COMPARED;
 /** "All gold delivered" disagreement between trials of one build: Cat 40 world M, nightly 2026-11-16 master, k = 3, 144 trial pairs. */
 export const AGENT_NOISE = 0.167;
 /** A progress line this often, so a VM watchdog that kills silent commands (ubi-runner's 30 minutes) never fires on a long arm. */
@@ -129,7 +129,7 @@ export function parseArgs(argv: readonly string[]): LoopArgs {
   const usd = flag('--budget-usd');
   return {
     out, report, gbrain: flag('--gbrain') ?? null, clone: resolve(flag('--gbrain-clone') ?? process.env.GBRAIN_REPO ?? join(REPO, '../gbrain')),
-    arms: (['base', 'cap2x', 'batch'] as ArmName[]).filter(a => arms.includes(a)), readers: list('--readers') ?? READERS, suites: list('--suites'), items: list('--items'),
+    arms: (['base', 'cap2x', 'batch'] as ArmName[]).filter(a => arms.includes(a)), readers: list('--readers') ?? [...READERS], suites: list('--suites'), items: list('--items'),
     k: Math.max(1, Math.floor(num('--k', 1))), fake, paid, budgetLedger: flag('--budget-ledger') ? resolve(flag('--budget-ledger')!) : null, budgetRunId: flag('--budget-run-id') ?? null,
     budgetUsd: usd === undefined ? null : Number(usd), slotAllowanceUsd: num('--cat40-slot-allowance-usd', 4), agentNoise: num('--agent-noise', AGENT_NOISE), fetch: !argv.includes('--no-fetch'),
     slotsFrom: flag('--slots-from') ?? null, cat40Slots: flag('--cat40-slots') === undefined ? null : Math.max(1, Math.floor(num('--cat40-slots', 5))),

@@ -545,12 +545,12 @@ describe('the budget ledger prices every table host', () => {
 });
 
 describe('PRIMARY_MODELS and models_not_run', () => {
-  test('the primary models are claude-opus-5-5 and particle-1', () => {
-    expect([...PRIMARY_MODELS]).toEqual([NEWEST_ID.opus, 'particle:particle-1']);
+  test('the primary models are the newest Opus, Gemini Neon and GPT, and particle-1', () => {
+    expect([...PRIMARY_MODELS]).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.gpt, 'particle:particle-1']);
   });
 
-  test('a lane lists each primary model it cannot route, with the reason, and nothing when it routes both', () => {
-    expect(modelsNotRun('workload-suites', m => m.startsWith('anthropic:'))).toEqual([{ model: 'particle:particle-1', reason: 'workload-suites has no particle: route' }]);
+  test('a lane lists each primary model it cannot route, with the reason, and nothing when it routes them all', () => {
+    expect(modelsNotRun('workload-suites', m => !m.startsWith('particle:'))).toEqual([{ model: 'particle:particle-1', reason: 'workload-suites has no particle: route' }]);
     expect(modelsNotRun('memory-qa', () => true)).toEqual([]);
   });
 });

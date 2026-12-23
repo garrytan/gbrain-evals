@@ -34,7 +34,7 @@ import { loadDevSet } from '../nightly/devset.ts';
 import { judgeFor } from '../nightly/adapters.ts';
 import { qaPromptVersion } from '../nightly/judge-cache.ts';
 import { COMPAT_PROVIDERS } from '../providers/openai-compatible.ts';
-import { FRONTIER_READERS } from '../systems/baselines.ts';
+import { SOTA_READERS } from '../systems/baselines.ts';
 import { ANSWERABILITY_DIR, ORACLE_PASS, ORACLE_SCHEMA, SOURCES } from './answerability.ts';
 import { CACHE_SCHEMA, freshness, OutcomeCache, type Row, type Spec, type Usage } from './cache.ts';
 import { assertNoSealedIds } from './sealed-guard.ts';
@@ -44,7 +44,7 @@ const sha16 = (...parts: Array<string | Uint8Array>) => { const h = createHash('
 const sha256 = (s: string) => createHash('sha256').update(s).digest('hex');
 
 /** The readers the oracle buys: the nightly's frontier readers and particle-1, so a nightly row has an oracle row on its own reader. */
-export const ORACLE_READERS = [...FRONTIER_READERS, 'particle:particle-1'] as const;
+export const ORACLE_READERS = [...SOTA_READERS, 'particle:particle-1'] as const;
 /** The answerability oracle files' reader: A4's on BEAM-1M, and on LongMemEval the export built to match it. Frozen with those files. */
 export const EXPORT_READER = 'openai:gpt-6.1-sol';
 /** The nightly suite whose items and output limit each benchmark takes. */

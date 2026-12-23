@@ -16,7 +16,7 @@
  *           (no retrieval, no ingest). A smoke sweep re-reads every scheduled
  *           smoke question instead, and a sweep with nothing to read fails.
  *   score   deterministic scoring of every answer; only `ambiguous` answers go
- *           to the fixed judge. Writes results.json.
+ *           to a judge of another family. Writes results.json.
  *
  * Every answer receipt keeps the exact prompt, the delivered-context tokens
  * (cl100k), the retrieval metadata and the model's usage. Reader and judge
@@ -37,7 +37,7 @@ import { ComparatorCorrectionAdapter, GbrainCorrectionAdapter, type RetrieveRece
 import { CORRECTION_ARMS, runCorrectionArm, type ArmId, type CorrectionItem } from './corrections.ts';
 import { classifyMiss } from './passing-details.ts';
 import { publishedSuiteAt } from './report.ts';
-import { MODEL_CONFIG, frontierSubset, recordedReaderProblem } from './run-config.ts';
+import { MODEL_CONFIG, frontierSubset, judgeIdFor, recordedReaderProblem } from './run-config.ts';
 import type { HarnessQuery, Outcome, ScorerLabel, SuiteBundle, SuiteId } from './types.ts';
 
 export const TARGET_TOKENS = 8000;
@@ -431,7 +431,7 @@ export async function score(bench: Bench | null, bundle: SuiteBundle, dir: strin
         if (outcome === 'ambiguous' && bench) {
           const wrong = [...(label.gold.kind === 'value' ? label.gold.stale ?? [] : []), ...label.distractors.map(d => d.value)].filter(v => countValue(r.answer, v) > 0);
           const prompt = JUDGE_PROMPT.replace('{question}', q.query).replace('{gold}', q.gold_answers.join('; ')).replace('{wrong}', wrong.join('; ') || 'none').replace('{answer}', r.answer);
-          const reply = await bench.model(MODEL_CONFIG.judge.id, prompt, { tag: `${bundle.suite}/${arm}/judge/${r.query_id}`, maxTokens: 2000 });
+          const reply = await bench.model(judgeIdFor(model), prompt, { tag: `${bundle.suite}/${arm}/judge/${r.query_id}`, maxTokens: 2000 });
           const m = /\{\s*"correct"\s*:\s*(true|false)\s*\}/.exec(reply.text);
           if (m) { judged = true; correct = m[1] === 'true'; outcome = correct ? 'correct' : 'wrong'; }
         }
