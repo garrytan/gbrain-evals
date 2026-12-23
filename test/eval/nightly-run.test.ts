@@ -157,7 +157,7 @@ describe('adapter commands', () => {
     const dirs = { root: '/r', slots: '/s', cells: '/c' };
     const paid = cat40Commands(run, ctx(), '/cache/world/world.json', dirs);
     expect(paid.cells.join(' ')).toContain('--arms gbrain --gbrain-label gbrain-hard --tasks H1-02,H1-03 --repeat 3');
-    expect(paid.cells.join(' ')).toContain('--models claude-opus-5-5,gpt-6.1-sol --judge gpt-6.1-sol --budget-run-id nightly:2026-11-09:master-x --budget-ledger /ledger.sqlite');
+    expect(paid.cells.join(' ')).toContain('--models claude-opus-5-5,gpt-6.1-sol --judge gpt-6.3-astra --budget-run-id nightly:2026-11-09:master-x --budget-ledger /ledger.sqlite');
     expect(paid.world[1]!.join(' ')).toContain('--mode hard --seed 20261021 --knobs ' + join(ROOT, 'docs/benchmarks/cat40-hard/knobs.frozen.json') + ' --scale large');
     expect(paid.slots).toHaveLength(5);
     expect([paid.cells, ...paid.slots].every(cmd => cmd.includes('--dev-set'))).toBe(true);

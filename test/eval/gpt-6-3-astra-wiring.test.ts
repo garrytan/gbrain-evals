@@ -146,7 +146,7 @@ describe('gpt-6.3-astra pricing and routing (keyless)', () => {
     expect(defaultModelProblem('openai:gpt-6.3-astra')).toBeNull();
     expect(judgeModelProblem('openai:gpt-6.3-astra')).toBeNull();
     expect(suspendedModelProblem('openai:gpt-6.3-astra')).toBeNull();
-    expect(suspendedCallProblem('openai:gpt-6.3-astra', {})).toBeNull();
+    expect(suspendedCallProblem('openai:gpt-6.3-astra')).toBeNull();
   });
 
   test('frontier-eval and model-defaults enforce reasoning-loop floors for gpt-6.3-astra and gpt-6.2-astra', () => {
@@ -308,10 +308,10 @@ describe('historical gpt-6.2-astra and gpt-6-astra compatibility remains untouch
         cache_write_12h: 50,
       },
     });
-    expect(CURRENT_GENERATION).toContain('gpt-6.2-astra');
-    expect(CURRENT_GENERATION).toContain('gpt-6-astra');
-    expect(defaultModelProblem('openai:gpt-6.2-astra')).toBeNull();
-    expect(defaultModelProblem('openai:gpt-6-astra')).toBeNull();
+    for (const old of ['gpt-6.2-astra', 'gpt-6-astra']) {
+      expect(CURRENT_GENERATION).not.toContain(old);
+      expect(defaultModelProblem(`openai:${old}`)).toContain('not the newest model of its family');
+    }
   });
 
   test('frozen R131_PANEL, live-recall legacy/r138 profiles, and published campaign judges stay immutable', () => {

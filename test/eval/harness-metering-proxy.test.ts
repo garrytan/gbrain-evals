@@ -590,7 +590,7 @@ describe('particle through the metering proxy', () => {
       expect(line.request).toEqual({ effort_sent: 'high', effort_effective: 'high', effort_effective_source: 'docs.particle.ai and GET /v1/models, checked 2026-10-31', output_limit_field: 'max_completion_tokens', output_limit: 16_000 });
       expect(line.reserved_usd).toBeCloseTo(reservationUsd(priceRequest('https://api.particle.ai/v1/chat/completions', req.body)!), 12);
       const usage = res.usage as { prompt_tokens: number; completion_tokens: number };
-      expect(line.actual_usd).toBeCloseTo((usage.prompt_tokens * 0.25 + usage.completion_tokens * 1.0) / 1e6, 12);
+      expect(line.actual_usd).toBeCloseTo((usage.prompt_tokens * 0.07 + usage.completion_tokens * 0.5) / 1e6, 12);
       expect(ledgerStatus({ ledgerPath: p.ledgerPath, runId: p.run.runId }).run!.committed_usd).toBeCloseTo(line.actual_usd!, 12);
       expect(p.proxy.stats().byProvider.particle).toMatchObject({ requests: 1, refused: 0 });
     } finally { await p.close(); }

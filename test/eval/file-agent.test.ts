@@ -740,7 +740,7 @@ describe('file agent with particle-1 (plan GST-605 Phase 3)', () => {
     expect(a).toMatchObject({ text: '', outcome: 'budget_not_run', stop_reason: 'budget', turns: 2, provider_input_tokens: 500 });
     expect(a.error).toStartWith('budget: Particle credit exhausted');
     expect(a.usage).toEqual({ input: 200, output: 40, cache_read: 300, cache_write: 0 });
-    expect(a.usd).toBeCloseTo((200 * 0.25 + 300 * 0.03 + 40 * 1.0) / 1e6, 12);
+    expect(a.usd).toBeCloseTo((200 * 0.07 + 300 * 0.03 + 40 * 0.5) / 1e6, 12);
     expect(n).toBe(2);
     const receipts = readFileSync(sys.receiptsPath, 'utf8').trim().split('\n').map(l => JSON.parse(l));
     expect(receipts.map(r => [r.status, r.question_id])).toEqual([['ok', ns], ['error', ns]]);

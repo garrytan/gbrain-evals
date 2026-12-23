@@ -1183,6 +1183,9 @@ interface TokenPrices { input: number; output: number; cache_read?: number; cach
  */
 export interface ChatPrice extends TokenPrices { long?: (TokenPrices & { above_input_tokens: number }) | null; max_output?: number }
 
+/** particle-1's peak list price when the runs saved before 2026-12-23 were made; a recount of those runs keeps it. */
+export const PARTICLE_PRICE_BEFORE_2026_12_23: ChatPrice = { input: 0.25, output: 1.0, cache_read: 0.03, max_output: 32_000 };
+
 /**
  * Chat list prices, USD per 1M tokens, checked against the providers' pricing
  * pages on 2026-10-02 (claude-fable-5-1 on 2026-10-05; claude-haiku-5-5 and the
@@ -1240,10 +1243,10 @@ export const CHAT_PRICE_OVERRIDES: Record<string, ChatPrice> = {
   // gpt-6.2-astra: developers.openai.com/api/docs/pricing.md, "Standard pricing data", checked 2026-11-19.
   'openai:gpt-6.2-astra': { input: 8, output: 40, cache_read: 0.4, cache_write: 10, cache_write_12h: 20, long: { above_input_tokens: 272_000, input: 16, output: 60, cache_read: 0.8, cache_write: 20, cache_write_12h: 40 } },
   'openai:gpt-6-astra': { input: 10, output: 50, cache_read: 1, cache_write: 12.5, cache_write_12h: 25, long: { above_input_tokens: 272_000, input: 20, output: 75, cache_read: 2, cache_write: 25, cache_write_12h: 50 } },
-  // docs.particle.ai/models and /usage-billing, checked 2026-10-31: peak list rates, reasoning tokens billed as output
+  // particle.ai/pricing and docs.particle.ai/usage-billing, checked 2026-12-23: peak list rates, reasoning tokens billed as output
   // inside completion_tokens, and a 32,000-token output cap when a request sends no limit. Off-peak (20:30-04:00 New York)
   // bills half and is settled here at the peak rates. Hosted web search ($0.0025 a search) is not in usage, so priceRequest refuses it.
-  'particle:particle-1': { input: 0.25, output: 1.0, cache_read: 0.03, max_output: 32_000 },
+  'particle:particle-1': { input: 0.07, output: 0.5, cache_read: 0.03, max_output: 32_000 },
   // ai.google.dev/gemini-api/docs/pricing (read 2026-11-04): $2/$10 per million through 2026-11-30 and $4/$20 from
   // 2026-12-01, thinking billed as output. GST-1365 registers the 2026-12-01 rate so a reservation is never short; until
   // then the ledger books twice the list spend, and the run reports list spend from usage beside it.

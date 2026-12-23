@@ -100,7 +100,7 @@ export function extractionCapUsd(set: SetId): number {
 export function peakReservationUsd(c: CellDefinition, pinnedJudgeCaps = true): { usd: number; by: string } {
   const L = F6_ASSUMPTIONS.lease;
   const one = (model: string, inputBytes: number, maxOut: number) => {
-    const p = CHAT_PRICE_OVERRIDES[model] ?? priceOf(model);
+    const p = model === 'particle:particle-1' ? priceOf(model) : CHAT_PRICE_OVERRIDES[model] ?? priceOf(model);
     return reservationUsd({ provider: model.split(':')[0], model: model.split(':')[1], kind: 'chat', ...p, inputTokens: inputBytes + 64, maxOutputTokens: maxOut });
   };
   const calls: Array<[string, number]> = [];

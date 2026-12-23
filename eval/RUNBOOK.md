@@ -22,7 +22,7 @@ If PGLite reports a missing `pglite.wasm`, check that `@electric-sql/pglite` is 
 | Query validation, receipt checks, keyword baseline, graph-template retrieval, type accuracy | No model API required |
 | Vector and hybrid retrieval in the multi-adapter runner | `OPENAI_API_KEY` |
 | LongMemEval retrieval | Key for the selected embedder; `ANTHROPIC_API_KEY` for generative expansion; `VOYAGE_API_KEY` for Voyage reranking |
-| Cat14 calibration and Cat15 claim extraction | `ANTHROPIC_API_KEY`; their embedding setup is handled by the runner |
+| Cat14 calibration and Cat15 claim extraction | `ANTHROPIC_API_KEY`, and `OPENAI_API_KEY` for the newest GPT judge; their embedding setup is handled by the runner |
 | Cat30–33 SkillOpt (deprecated: deleted once gbrain's removal of its iterative SkillOpt loop, due on or after 2026-12-03, reaches the pin) | `ANTHROPIC_API_KEY`; `OPENAI_API_KEY` for the default judge (`gpt-6.1-sol`), which makes LLM judge calls only in Cat32 |
 | Cat34 memory conformance | No model API; the subprocess removes provider keys |
 | Cat35 transcript distillation | `ANTHROPIC_API_KEY` and `OPENAI_API_KEY` |
@@ -114,7 +114,7 @@ Use the runner's `--ndjson` option for resumable per-question output. Preserve t
 
 ## Cat35 refuses its cost preflight
 
-The default `CAT35_HARD_STOP_USD` is $40. Since 2026-11-01 the defaults are Opus 5.5 distilling and a `gpt-6.1-sol` judge: the two-transcript smoke projects $3.24 and a full run $53.40, so a full run refuses unless you raise the cap explicitly (`CAT35_FULL=1 CAT35_HARD_STOP_USD=60 ... --budget-usd 60`). Neither projection has been measured yet. The historical full run on Sonnet 4.6 projected $45 and required an explicitly chosen $50 cap, despite measuring about $6.20 in judge and fact-extraction costs.
+The default `CAT35_HARD_STOP_USD` is $40. The defaults are the newest Opus distilling and the newest GPT judging ([the list](runner/frontier-models.json)): the two-transcript smoke projects $6.24 and a full run $86.40, so a full run refuses unless you raise the cap explicitly (`CAT35_FULL=1 CAT35_HARD_STOP_USD=90 ... --budget-usd 90`). Neither projection has been measured yet. The historical full run on Sonnet 4.6 projected $45 and required an explicitly chosen $50 cap, despite measuring about $6.20 in judge and fact-extraction costs.
 
 This preflight is deliberately conservative. More importantly, the measured receipt excludes dream-subagent spend because the underlying phase API does not expose it. A receipt total is therefore not a complete invoice.
 
@@ -218,7 +218,7 @@ bun eval/runner/cat36-grounded-answers.ts \
 bun test test/eval/cat36-grounded-answers.test.ts
 ```
 
-After separately approving the answer and judge budgets and configuring their external enforcement, use a `GroundedProfile` rather than a retrieval `Cat36Profile`. It names both models and output-token limits, the exact product identity matching the retrieval build, and separate `answer_budget`/`judge_budget` approvals. The judge must be `claude-haiku-5-5` (`GROUNDED_JUDGE_MODEL`), priced from the budget ledger's table; a replay judged by Haiku 4.5 before 2026-11-01 is a different judge identity and is never pooled with Haiku 5.5 verdicts; answer models use the public OpenAI, Anthropic, or Google gateway routes. The [protocol's grounded-answer section](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#replay-grounded-answers-as-a-separate-secondary-check) lists every field and provider prerequisite.
+After separately approving the answer and judge budgets and configuring their external enforcement, use a `GroundedProfile` rather than a retrieval `Cat36Profile`. It names both models and output-token limits, the exact product identity matching the retrieval build, and separate `answer_budget`/`judge_budget` approvals. The judge must be the [newest-models list](runner/frontier-models.json)'s GPT (`GROUNDED_JUDGE_MODEL`), or its Opus for an OpenAI answer model, priced from the budget ledger's table; replays judged by Haiku before 2026-12-23 are a different judge identity and are never pooled with these verdicts; answer models use the public OpenAI, Anthropic, or Google gateway routes. The [protocol's grounded-answer section](../docs/benchmarks/2026-09-23-situation-recall-protocol.md#replay-grounded-answers-as-a-separate-secondary-check) lists every field and provider prerequisite.
 
 ```sh
 bun eval/runner/cat36-grounded-answers.ts \

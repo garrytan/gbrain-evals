@@ -1,3 +1,4 @@
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { afterEach, describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -74,31 +75,31 @@ async function runCli(args: string[], env: Record<string, string | undefined> = 
 describe('C1 calibrated cross-family frontier judge defaults', () => {
   test('instruments.ts, qa-v2.ts, p4-stream, and feedback-think-replay use calibrated cross-family defaults while preserving historical pins', () => {
     expect(CALIBRATED_JUDGE_PRIMARY).toBe('gemini:gemini-4-neon');
-    expect(CALIBRATED_JUDGE_FOR_GOOGLE).toBe('anthropic:claude-opus-5-5');
+    expect(CALIBRATED_JUDGE_FOR_GOOGLE).toBe(NEWEST_ID.opus);
     expect(CALIBRATED_JUDGE_SETTINGS[CALIBRATED_JUDGE_PRIMARY]).toEqual({ effort: 'low', temperature: 0, max_tokens: 2048 });
     expect(existsSync(join(ROOT, CALIBRATED_JUDGE_CALIBRATION_DOC))).toBe(true);
 
-    // Every non-Google reader defaults to gemini:gemini-4-neon; Google readers default to anthropic:claude-opus-5-5.
+    // Every non-Google reader defaults to gemini:gemini-4-neon; Google readers default to the newest Opus.
     expect(defaultJudgeForReader('anthropic:claude-opus-5-5')).toBe('gemini:gemini-4-neon');
     expect(defaultJudgeForReader('openai:gpt-6.2-sol')).toBe('gemini:gemini-4-neon');
     expect(defaultJudgeForReader('gpt-6.2-sol')).toBe('gemini:gemini-4-neon');
     expect(defaultJudgeForReader('particle:particle-1')).toBe('gemini:gemini-4-neon');
-    expect(defaultJudgeForReader('gemini:gemini-4-neon')).toBe('anthropic:claude-opus-5-5');
-    expect(defaultJudgeForReader('gemini-4-neon')).toBe('anthropic:claude-opus-5-5');
+    expect(defaultJudgeForReader('gemini:gemini-4-neon')).toBe(NEWEST_ID.opus);
+    expect(defaultJudgeForReader('gemini-4-neon')).toBe(NEWEST_ID.opus);
 
     for (const bench of ['lme-s', 'custody', 'locomo', 'beam-100k', 'beam-500k', 'beam-1m', 'fixture']) {
       expect(QA_V2_DEFAULT_JUDGE[bench]).toBe('gemini:gemini-4-neon');
       expect(defaultJudgeFor(bench, 'anthropic:claude-opus-5-5')).toBe('gemini:gemini-4-neon');
       expect(defaultJudgeFor(bench, 'openai:gpt-6.2-sol')).toBe('gemini:gemini-4-neon');
       expect(defaultJudgeFor(bench, 'particle:particle-1')).toBe('gemini:gemini-4-neon');
-      expect(defaultJudgeFor(bench, 'gemini:gemini-4-neon')).toBe('anthropic:claude-opus-5-5');
+      expect(defaultJudgeFor(bench, 'gemini:gemini-4-neon')).toBe(NEWEST_ID.opus);
     }
     expect(defaultJudgeFor('unknown-bench', 'anthropic:claude-opus-5-5')).toBeUndefined();
 
     // P4-stream per-cell cross-family defaults, credential preflight, and resume guard.
     expect(defaultP4JudgeFor('lme-s', 'claude-opus-5-5')).toBe('gemini:gemini-4-neon');
     expect(defaultP4JudgeFor('lme-s', 'gpt-6.2-sol')).toBe('gemini:gemini-4-neon');
-    expect(defaultP4JudgeFor('lme-s', 'gemini-4-neon')).toBe('anthropic:claude-opus-5-5');
+    expect(defaultP4JudgeFor('lme-s', 'gemini-4-neon')).toBe(NEWEST_ID.opus);
     const p4Dir = tmp();
     expect(validateP4Judges('lme-s', ['claude-opus-5-5', 'gpt-6.2-sol'], undefined, p4Dir, { GEMINI_API_KEY: 'k' }))
       .toEqual({ 'claude-opus-5-5': 'gemini:gemini-4-neon', 'gpt-6.2-sol': 'gemini:gemini-4-neon' });
@@ -130,7 +131,7 @@ describe('C1 calibrated cross-family frontier judge defaults', () => {
     expect(fbOpus.judgeModel).toBe('gemini:gemini-4-neon');
     expect(fbOpus.judgeTemperature).toBe(0);
     const fbNeon = resolveFeedbackJudge('gemini:gemini-4-neon', undefined, undefined, { ANTHROPIC_API_KEY: 'k' });
-    expect(fbNeon.judgeModel).toBe('anthropic:claude-opus-5-5');
+    expect(fbNeon.judgeModel).toBe(NEWEST_ID.opus);
     expect(fbNeon.judgeTemperature).toBeNull();
     expect(() => resolveFeedbackJudge('gemini:gemini-4-neon', 'anthropic:claude-opus-5-5', 0.5, { ANTHROPIC_API_KEY: 'k' })).toThrow(/does not accept a custom --judge-temperature/);
     expect(() => resolveFeedbackJudge('anthropic:claude-opus-5-5', 'particle:particle-1', undefined, { PARTICLE_API_KEY: 'k' })).toThrow(/particle-1 never judges/);
@@ -459,7 +460,7 @@ describe('PR #701 follow-up hardening #1 and #2 in memory-qa preflight', () => {
         armByReader[sub.arm.reader.id] = sub.qa.judge;
       }
       expect(armByReader.opus).toBe('gemini:gemini-4-neon');
-      expect(armByReader.neon).toBe('anthropic:claude-opus-5-5');
+      expect(armByReader.neon).toBe(NEWEST_ID.opus);
 
       // 2) Explicit CLI --judge none in --arms mode produces reader-only answers with zero judge calls.
       requests.length = 0;

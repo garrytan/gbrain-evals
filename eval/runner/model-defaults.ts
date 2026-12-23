@@ -157,8 +157,7 @@ export function isFrontierReasoningModel(model: string): boolean {
 export function getFrontierReasoningDefaults(model: string): ReasoningLoopDefaults | null {
   const id = normalizeReasoningModelId(model);
   if (Object.hasOwn(FRONTIER_REASONING_DEFAULTS, id)) return FRONTIER_REASONING_DEFAULTS[id as FrontierReasoningModelId];
-  const like = NEWEST_REASONING_LIKE[id];
-  return like ? { ...FRONTIER_REASONING_DEFAULTS[like], model: id } : null;
+  return Object.hasOwn(NEWEST_REASONING_LIKE, id) ? { ...FRONTIER_REASONING_DEFAULTS[NEWEST_REASONING_LIKE[id]!], model: id } : null;
 }
 
 /** Validate reasoning-model loop timeouts and explicit output/thinking token bounds. */
@@ -349,6 +348,7 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
   'harness dev lane BEAM judge': { kind: 'pinned-harness', reason: "the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge" },
   'ontology-sql BEAM protocol judge': { kind: 'pinned-harness', reason: "runs as cells of the pinned agent-memory harness, which fixes BEAM's rubric judge to gemini-3.5-flash" },
   'sealed confirmation reader and judge': dated('sealed confirmation protocol: frozen request payloads'),
+  'lifecycle-lite reader and judge': dated('docs/benchmarks/2026-10-06-oss-memory-shootout-lifecycle-lite-preregistration.md freezes the runner file by hash; its gpt-4o defaults are refused, so a new run passes --reader and --judge'),
   'pilot judge': dated('docs/benchmarks/2026-10-08-evidence-architecture-pilot-preregistration.md, finished'),
   'pilot and evidence-brief confirmation models': dated('docs/benchmarks/2026-10-08-evidence-architecture-pilot-preregistration.md and docs/benchmarks/2026-10-08-evidence-brief-confirmation-preregistration.md, both finished'),
   'external-ideas wave A decision model': dated('docs/benchmarks/2026-10-21-external-ideas-wave-a-preregistration.md'),

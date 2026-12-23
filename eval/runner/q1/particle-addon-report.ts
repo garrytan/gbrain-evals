@@ -24,6 +24,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { PARTICLE_PRICE_BEFORE_2026_12_23 } from '../budget-ledger.ts';
 import { priceUsage } from '../cat40/loop.ts';
 import { PASS_THRESHOLD } from '../memory-qa/instruments.ts';
 import { HARNESS_FAILURES, NOT_APPLICABLE, PRODUCT_FAILURES, type Outcome } from '../memory-qa/outcomes.ts';
@@ -124,6 +125,12 @@ export function unitsOf(cells: Map<string, PublishedCell>): Unit[] {
   return units.sort((a, b) => (a.frontier.id < b.frontier.id ? -1 : 1));
 }
 
+/** particle-1's answers were bought at its earlier list price. */
+const readerUsd = (reader: string, u: AnswerRecord['usage']) => {
+  const p = PARTICLE_PRICE_BEFORE_2026_12_23;
+  return reader === PARTICLE ? (u.input * p.input + u.cache_read * p.cache_read! + u.output * p.output) / 1e6 : priceUsage(reader.slice(reader.indexOf(':') + 1), u);
+};
+
 export interface Value { conversation: string; context: string; outcome: Outcome; value: number | null; correct: boolean; usd: number }
 
 /**
@@ -139,7 +146,7 @@ export function valuesOf(cell: PublishedCell, excluded: ReadonlySet<string>, ins
     const value = NOT_APPLICABLE.has(a.outcome) || HARNESS_FAILURES.has(a.outcome) ? null : PRODUCT_FAILURES.has(a.outcome) ? 0
       : j && j.parse_ok && j.outcome === 'scored' && typeof j.score === 'number' ? j.score : null;
     const byQ = out.get(a.reader) ?? new Map<string, Value>();
-    byQ.set(a.question_id, { conversation: a.conversation, context: a.context_sha256, outcome: a.outcome, value, correct: value !== null && value >= PASS_THRESHOLD, usd: priceUsage(a.reader.slice(a.reader.indexOf(':') + 1), a.usage) });
+    byQ.set(a.question_id, { conversation: a.conversation, context: a.context_sha256, outcome: a.outcome, value, correct: value !== null && value >= PASS_THRESHOLD, usd: readerUsd(a.reader, a.usage) });
     out.set(a.reader, byQ);
   }
   return out;

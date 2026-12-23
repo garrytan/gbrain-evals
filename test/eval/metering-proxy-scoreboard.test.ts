@@ -322,7 +322,7 @@ describe('particle-1 through the lease proxy (plan GST-605 Phase 2)', () => {
       expect((await post('/harness/particle/v1/responses', particleChat())).status).toBe(403);
       const forwarded = lines().filter(l => l.outcome === 'forwarded');
       expect(forwarded.map(l => [l.provider, l.slot, l.route, l.model])).toEqual([['particle', 'harness', '/v1/chat/completions', 'particle-1'], ['particle', 'harness', '/v1/models', null]]);
-      expect(forwarded[0].actual_usd).toBeCloseTo((1000 * 0.25 + 200 * 1.0) / 1e6, 12);
+      expect(forwarded[0].actual_usd).toBeCloseTo((1000 * 0.07 + 200 * 0.5) / 1e6, 12);
       expect(proxy.meters.get('slot:harness')!.byModel).toEqual({ 'particle:particle-1': { usd: forwarded[0].actual_usd!, requests: 1 } });
     } finally { proxy.stop(); }
     const keyless = start(upstream(particleReply).fetchImpl, { ...harness, env: FAKE_ENV });
@@ -378,7 +378,7 @@ describe('particle-1 through the lease proxy (plan GST-605 Phase 2)', () => {
   test('a lease that cannot cover the reservation refuses before forwarding, with the marker the provider module reads as a proxy budget stop', async () => {
     const { classifyCompatError } = await import('../../eval/runner/providers/openai-compatible.ts');
     const up = upstream(particleReply);
-    const lease = BudgetRun.openLease({ runId: 'particle-exhausted', leaseUsd: 0.01, ledgerPath: ledgerFile() });
+    const lease = BudgetRun.openLease({ runId: 'particle-exhausted', leaseUsd: 0.005, ledgerPath: ledgerFile() });
     const proxy = new MeteringProxy({ fetchImpl: up.fetchImpl, policy: { lease, usageLog: join(tmp, 'particle-exhausted.ndjson'), ...harness } });
     proxy.start();
     try {

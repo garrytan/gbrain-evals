@@ -30,7 +30,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { CHAT_PRICE_OVERRIDES, type ChatPrice } from '../../budget-ledger.ts';
+import { CHAT_PRICE_OVERRIDES, PARTICLE_PRICE_BEFORE_2026_12_23, type ChatPrice } from '../../budget-ledger.ts';
 import { lookupEmbeddingPrice } from '../../../../node_modules/gbrain/src/core/embedding-pricing.ts';
 import { FRONTIER_READERS, READER_WINDOWS } from '../../systems/baselines.ts';
 import type { Outcome } from '../../memory-qa/outcomes.ts';
@@ -802,13 +802,14 @@ export const BG1C2_JUDGE_BY_READER: Record<string, string> = Object.fromEntries(
 // ─── Prices ──────────────────────────────────────────────────────────
 
 /**
- * List price per million tokens from eval/runner/budget-ledger.ts; a dated snapshot bills at its family's price. These are
+ * List price per million tokens from eval/runner/budget-ledger.ts, particle-1's as it was when these manifests were
+ * planned; a dated snapshot bills at its family's price. These are
  * the rates the cell manifests record, for requests at the default cache lifetime: a cache-write rate equal to the input
  * rate, a missing long-prompt tier and OpenAI's 12-hour cache lifetime, which no cell selects, are left out, so a frozen
  * manifest keeps its bytes when the ledger only states them.
  */
 export function priceOf(model: string): { input: number; output: number; cache_read?: number; cache_write?: number; long?: Omit<NonNullable<ChatPrice['long']>, 'cache_write_12h'> } {
-  const p = CHAT_PRICE_OVERRIDES[model] ?? CHAT_PRICE_OVERRIDES[model.replace(/-\d{4}-?\d{2}-?\d{2}$/, '')];
+  const p = model === 'particle:particle-1' ? PARTICLE_PRICE_BEFORE_2026_12_23 : CHAT_PRICE_OVERRIDES[model] ?? CHAT_PRICE_OVERRIDES[model.replace(/-\d{4}-?\d{2}-?\d{2}$/, '')];
   if (!p) throw new Error(`no price for ${model} in CHAT_PRICE_OVERRIDES (eval/runner/budget-ledger.ts); register its per-million-token rates there before planning`);
   const { cache_write_12h: _12h, long, ...rates } = p;
   if (rates.cache_write === rates.input) delete rates.cache_write;

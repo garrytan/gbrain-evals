@@ -1,3 +1,4 @@
+import { NEWEST, NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -31,9 +32,9 @@ describe('residual labeller', () => {
     const rows = [residual(), residual({ case_id: 'gpt', model: 'openai:gpt-6.1-sol' }), failure({ case_id: 'det', stop: 'turn_cap' })];
     const { labels, stopped } = await labelResidual(rows, client);
     expect(stopped).toBeNull();
-    expect(calls.map(c => [c.model, c.opts.effort])).toEqual([['openai:gpt-6.1-sol', 'medium'], ['anthropic:claude-opus-5-5', 'medium']]);
+    expect(calls.map(c => [c.model, c.opts.effort])).toEqual([[NEWEST_ID.gpt, 'medium'], [NEWEST_ID.opus, 'medium']]);
     expect(labels.map(l => [l.cause, l.basis, l.labeller?.path ?? null])).toEqual([
-      ['stale_fact', 'model', 'sol-labels-claude-rows'], ['stale_fact', 'model', 'opus-labels-gpt-rows'], ['timeout_latency', 'deterministic', null],
+      ['stale_fact', 'model', `${NEWEST.gpt}-labels-claude-rows`], ['stale_fact', 'model', `${NEWEST.opus}-labels-gpt-rows`], ['timeout_latency', 'deterministic', null],
     ]);
     expect(labels[0].labeller?.prompt_sha256).toMatch(/^[0-9a-f]{64}$/);
   });
@@ -96,7 +97,7 @@ describe('residual labeller', () => {
     const run = await labelSet([residual({ case_id: 'a' }), residual({ case_id: 'b' })], client, f => f.source);
     expect(run).toMatchObject({ rows: [], dropped: 0 });
     expect(run.stopped).toMatch(/exhausted/);
-    expect(calls.map(c => c.model)).toEqual(['anthropic:claude-opus-5-5', 'openai:gpt-6-astra']);
+    expect(calls.map(c => c.model)).toEqual([NEWEST_ID.opus, NEWEST_ID.gpt]);
   });
 
   test('a path override switches a family to another labeller, never to one of its own family', () => {
@@ -118,7 +119,7 @@ describe('labeller command line', () => {
   test('estimate is keyless and counts the residuals', () => {
     const r = cli(['estimate', '--failures', failures, '--labelset-per-family', '1']);
     expect(r.status).toBe(0);
-    expect(JSON.parse(r.stdout)).toMatchObject({ residual: 2, labelset_cases: 2, families: { 'sol-labels-claude-rows': 1, 'opus-labels-gpt-rows': 1 } });
+    expect(JSON.parse(r.stdout)).toMatchObject({ residual: 2, labelset_cases: 2, families: { [`${NEWEST.gpt}-labels-claude-rows`]: 1, [`${NEWEST.opus}-labels-gpt-rows`]: 1 } });
   });
 
   test('estimate and label refuse the retired --labelset-per-stratum flag instead of ignoring it', () => {

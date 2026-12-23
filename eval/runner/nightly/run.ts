@@ -19,7 +19,7 @@
  *   nightly  tool-contract-replay, concurrent-writers, system-smokes and directness-correctness, all keyless. The two write-agent suites
  *            (refresh-barrier-agents, refused-write-agents) passed every trial night after night, so they run weekly, on
  *            the matrix tier only
- *   matrix   every suite; claude-opus-5-5 and gemini-4-neon; k = 3 on agent suites, 1 on QA, except that a suite whose config
+ *   matrix   every suite; the newest Opus and Gemini (frontier-models.json); k = 3 on agent suites, 1 on QA, except that a suite whose config
  *            names stable_trials runs that many on --ref stable (Cat 40 world M runs one trial on stable and three on
  *            master; report.ts then compares the two at pass^1 and files no strong flip between unequal trial counts).
  *            The stable leg is skipped when stable is within STABLE_SKIP_RELEASES releases of master (stableLegSkip): it
@@ -80,7 +80,7 @@ export const TIERS: Record<Tier, { suites: string[] | null; readers: string[] | 
   nightly: { suites: ['tool-contract-replay', 'concurrent-writers', 'system-smokes', 'directness-correctness'], readers: [NEWEST.gemini], k: null },
   matrix: { suites: null, readers: FRONTIER, k: null },
   smoke: { suites: null, readers: FRONTIER, k: 1 },
-  bisect: { suites: null, readers: null, k: null },
+  bisect: { suites: null, readers: FRONTIER, k: null },
 };
 
 export interface NightArgs {

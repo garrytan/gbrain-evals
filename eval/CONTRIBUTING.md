@@ -5,8 +5,8 @@ Useful contributions make it easier to tell when gbrain helps. You can contribut
 Work from the repository root.
 Install with `bun install --frozen-lockfile`, and run `bun run test` for the tests under `test/eval/` and `eval/`, the Python tests and the validators.
 The gbrain under test is the one `package.json` declares, gbrain's newest release ([the pin](../docs/gbrain-under-test.md#the-pin) names its version and commit); a category scores what gbrain implements at that commit.
-Model-comparison runs follow the model rules in [CLAUDE.md](../CLAUDE.md#choose-models): gbrain and gstack are built for frontier models, so new runs test them on the newest frontier Opus and Gemini Neon (today `claude-opus-5-5` and `gemini-4-neon`, replacing `gpt-6.2-sol`) plus `particle-1` as the primary low-cost model, never use Sonnet or Haiku as a model under test, and keep judges cross-family (never Google judging `gemini-4-neon`).
-The primary models are `claude-opus-5-5` and `particle-1`, and a runner that calls models supports both (particle-1 through `eval/runner/providers/openai-compatible.ts`) or lists the one it cannot run under `models_not_run`.
+Model-comparison runs follow the model rules in [CLAUDE.md](../CLAUDE.md#choose-models): every new run takes its models from the newest-models list ([runner/frontier-models.json](runner/frontier-models.json)), tests gbrain and gstack on the newest frontier Opus and Gemini plus `particle-1` as the low-cost model, never uses Sonnet or Haiku as a model under test, and never lets a model judge its own family.
+The primary models are the list's Opus and `particle-1`, and a runner that calls models supports both (particle-1 through `eval/runner/providers/openai-compatible.ts`) or lists the one it cannot run under `models_not_run`.
 Everything above [Changelog](#changelog) is current.
 
 ## Write questions in your own words
@@ -116,7 +116,7 @@ lanes.
 3. Score the folder next to the verbatim lane:
 
    ```sh
-   CAT35_FULL=1 bun eval/runner/cat35-transcript-distill.ts --budget-usd 40 \
+   CAT35_FULL=1 CAT35_HARD_STOP_USD=<usd> bun eval/runner/cat35-transcript-distill.ts --budget-usd <usd> \
      --lanes verbatim --external-lane ext-notes --external-dir path/to/folder
    ```
 
@@ -126,9 +126,9 @@ lanes.
    `CAT35_HARD_STOP_USD` (default $40). Your lane's share is priced from the documents it read, as the judge receives
    them: every judge call that can read a document, its claims or the conversation, at the judge model's rates, each
    with its full answer allowance and one retry, so a folder of large documents judged by an Opus or GPT model can
-   exceed the default cap. The runner also refuses when the projection exceeds `--budget-usd`. With the default
-   `gpt-6.1-sol` judge, the command above projects $13.80 for the verbatim lane plus your lane's share, about $16 to $20
-   for documents the size of gbrain's published dream and facts pages, so it authorizes $40.
+   exceed the default cap. The runner also refuses when the projection exceeds `--budget-usd`. The default judge
+   is the list's newest GPT, whose projection for the command above is over the default cap, so read the projection it
+   prints and set `CAT35_HARD_STOP_USD` and `--budget-usd` above it.
 
 Your lane is judged the way gbrain's dream lane is, on recall of the planted facts with an evidence check that the quote
 the judge cites is in your document and in the conversation, plus claim grounding, distractor leakage, the usability
@@ -176,7 +176,7 @@ A category is a runner, a seeded generator, a scorer and a dated report that ans
 2. **Write the registry row first** in [registry.ts](registry.ts): a descriptive slug as `id`, the plan id as `legacy_alias`, `tier`, `script` (`runner/n<k>-<slug>.ts`), headline metric and denominator, `evidence_maturity`, and a `contract` saying what it measures, what it does not, and what counts as an error. Start `report-only` unless a rule below gates.
 3. **Preregister promotion rules in the same commit**, before the first counted run: `safety_contracts` (exact safety assertions such as zero leaks or zero prohibited output; they gate at once), `quality_thresholds` (a metric with a fixed threshold; it gates only at that threshold) and `exploratory` metrics (never gate). Each rule names a receipt path, so the runner must write that field. A safety gate also needs a utility floor (a refuse-everything system must fail it). A candidate fix never sets its own threshold, and a wave category may not gate on its bare runner verdict.
 4. **Run hermetic by default.** Wrap the run in `withHermeticEnv` from [runner/hermetic-env.ts](runner/hermetic-env.ts): it strips every provider and TypeSafe key, uses a throwaway `GBRAIN_HOME` and fails if System One could be on. Record `decide: DECIDE_OFF` in `resolved_config`.
-5. **Take the shared flags.** `--seed`, `--output <dir>` and `--gbrain <checkout>[@ref]` (copied overlay through [runner/gbrain-under-test.ts](runner/gbrain-under-test.ts)). A paid arm runs only with `--paid --budget-run-id <id>`: call `requirePaidArm` from [runner/paid-arm.ts](runner/paid-arm.ts), then `startPaidRun` from [runner/budget-ledger.ts](runner/budget-ledger.ts), so the ledger enforces the wave cap. If `all.ts` dispatches the runner, set `paidFlags: true` on its registry row so `all.ts` passes both flags. Pass every Anthropic Messages request through `fitAnthropicRequest` from [runner/anthropic-request.ts](runner/anthropic-request.ts), so a Claude 5-family model gets no temperature and no forced tool choice, which it rejects. Export each default model the runner picks, a comparison set as one list, and register it in `DEFAULTS` in [test/eval/model-defaults.test.ts](../test/eval/model-defaults.test.ts), with models under test apart from judges. The test fails on a model that is not current-generation, on a Sonnet or Haiku model under test and on a particle-1 judge. A named exception with its reason in [runner/model-defaults.ts](runner/model-defaults.ts) can excuse the first two, never a particle-1 judge.
+5. **Take the shared flags.** `--seed`, `--output <dir>` and `--gbrain <checkout>[@ref]` (copied overlay through [runner/gbrain-under-test.ts](runner/gbrain-under-test.ts)). A paid arm runs only with `--paid --budget-run-id <id>`: call `requirePaidArm` from [runner/paid-arm.ts](runner/paid-arm.ts), then `startPaidRun` from [runner/budget-ledger.ts](runner/budget-ledger.ts), so the ledger enforces the wave cap. If `all.ts` dispatches the runner, set `paidFlags: true` on its registry row so `all.ts` passes both flags. Pass every Anthropic Messages request through `fitAnthropicRequest` from [runner/anthropic-request.ts](runner/anthropic-request.ts), so a Claude 5-family model gets no temperature and no forced tool choice, which it rejects. Import each default model from [runner/frontier-models.ts](runner/frontier-models.ts) (`NEWEST`, `NEWEST_ID`, `newestJudgeFor`), never as a written-out id, export it, a comparison set as one list, and register it in `DEFAULTS` in [test/eval/model-defaults.test.ts](../test/eval/model-defaults.test.ts), with models under test apart from judges. The test fails on a model that is not the list's newest of its family, on a Sonnet or Haiku model under test and on a particle-1 judge. A named exception with its reason in [runner/model-defaults.ts](runner/model-defaults.ts) can excuse the first two, never a particle-1 judge.
 6. **Generate gold, never read it from gbrain.** A seeded generator under `generators/` writes a ledger and derives gold from it with an independent oracle. Add solvability and negative controls, and presence assertions proving the data is reachable before you measure its absence; a failed presence assertion makes the run an error, not a pass. A gbrain exception where an answer is expected is a scored miss.
 7. **Ship the tests** under `test/eval/`: a generator determinism test (same seed, same ledger hash), a scorer test with hand-built gold including a negative that must fail, a deliberately broken adapter the category must fail, and a scorer mutation suite. The mutation suite uses `assertScorerRejectsFakeSystems` from [runner/mutation-kit.ts](runner/mutation-kit.ts): the honest system must pass, and the empty, always-positive, always-refuse, stale and wrong-source fakes must fail (declare a fake not applicable only with a reason). See `test/eval/scorer-mutation.test.ts` for N3, N4 and N6. A model judge's agreement check computes Cohen's or weighted kappa with [runner/stats/agreement.ts](runner/stats/agreement.ts): declare the label classes and a per-class minimum, and gate with `passesKappa`, which fails a single-class set instead of passing it with kappa 1. When a model panel labels the check, [runner/stats/panel.ts](runner/stats/panel.ts) seats the panel, builds the blind prompts and takes the majority. `test/eval/stats-agreement.test.ts` fails on a kappa formula written anywhere else.
 8. **Print in a fixed order:** verdict, safety contracts, quality metrics with denominators, gbrain bugs with a one-line repro, receipt path. Record every gbrain finding with `upsertBug` from [runner/bug-ledger.ts](runner/bug-ledger.ts), classified as a bug against a stated contract, a feature gap or a category defect.
@@ -224,6 +224,12 @@ See [CREDITS.md](CREDITS.md) for attribution. Contributions to external question
 
 How this page changed, newest first. Measurement history lives in the dated reports and in
 [CHANGELOG.md](../CHANGELOG.md).
+
+### 2026-12-23: Models come from the newest-models list
+
+The opening and step 5 of "Add a category" name `eval/runner/frontier-models.json` instead of model ids, so they no
+longer go stale. Step 3 of the Cat 35 external lane says to set both caps from the printed projection, because the
+newest GPT judge projects more than the default cap.
 
 ### 2026-12-06: Replace `gpt-6.2-sol` with `gemini-4-neon` in the model-comparison roster
 

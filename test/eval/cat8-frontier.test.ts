@@ -9,6 +9,7 @@
  *   - Keyless planted-bug --selftest & Stage-0 5-10 transcript audit markdown emitter
  */
 
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -100,13 +101,13 @@ describe('Cat 8 4-bucket skill-trigger matrix', () => {
 describe('Cat 8 frontier model routing (R54/R150 + >=300s timeout + maxOutputTokens bounds)', () => {
   test('resolves all three active frontier models with bounded output tokens and >=300s timeout', () => {
     expect([...CAT8_FRONTIER_ROSTER]).toEqual([
-      'anthropic:claude-opus-5-5',
-      'gemini:gemini-4-neon',
-      'particle:particle-1',
+      NEWEST_ID.opus,
+      NEWEST_ID.gemini,
+      NEWEST_ID.particle,
     ]);
-    const opus = resolveCat8RouteConfig({ model: 'anthropic:claude-opus-5-5' });
-    const neon = resolveCat8RouteConfig({ model: 'gemini:gemini-4-neon' });
-    const particle = resolveCat8RouteConfig({ model: 'particle:particle-1' });
+    const opus = resolveCat8RouteConfig({ model: NEWEST_ID.opus });
+    const neon = resolveCat8RouteConfig({ model: NEWEST_ID.gemini });
+    const particle = resolveCat8RouteConfig({ model: NEWEST_ID.particle });
 
     expect([opus.provider, opus.timeoutMs, opus.maxOutputTokens]).toEqual(['anthropic', 300_000, 8_192]);
     expect([neon.provider, neon.timeoutMs, neon.maxOutputTokens]).toEqual(['gemini', 300_000, 32_768]);

@@ -46,7 +46,7 @@
  *                    that echoes expectations back.
  *
  * JUDGING:
- *   live     — a BLIND A/B judge (Haiku, temperature 0). The judge sees the
+ *   live     — a BLIND A/B judge (the newest GPT). The judge sees the
  *              question, the profile's bias tags + pattern statements (needed
  *              to judge relevance), and the two answers under neutral
  *              "Answer A"/"Answer B" labels. It NEVER sees probe notes,

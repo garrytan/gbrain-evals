@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { assertScorerRejectsFakeSystems } from '../../eval/runner/mutation-kit.ts';
+import { NEWEST_ID } from '../../eval/runner/frontier-models.ts';
 import { SMOKE_ONLY_READERS } from '../../eval/runner/systems/baselines.ts';
 import { answerOne, selectQueries, sweep } from '../../eval/workload-suites/bench.ts';
 import type { Bench } from '../../eval/workload-suites/bench-infra.ts';
@@ -204,25 +205,23 @@ describe('schema, model rule and frontier subset', () => {
     expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: withoutNeon })).toEqual(['frontier sweep has no gemini:gemini-4-neon, one of the newest frontier readers (FRONTIER_READERS)']);
   });
 
-  test('the counted sweep reads with Opus, Gemini 4 Neon, and particle-1; gpt-6.2-sol and gpt-6-astra are out of the default sweep, and a sweep without gemini-4-neon is flagged', () => {
+  test('the counted sweep reads with the newest Opus, Gemini and particle-1; the newest GPT only re-reads, and a sweep without Gemini is flagged', () => {
     const ids = MODEL_CONFIG.frontier_sweep.map(m => m.id);
-    expect(ids).toContain('gemini:gemini-4-neon');
-    expect(ids).not.toContain('openai:gpt-6.2-sol');
-    expect(ids).not.toContain('openai:gpt-6-astra');
-    expect(MODEL_CONFIG.alternate_readers.map(m => m.id)).toEqual(['openai:gpt-6-astra']);
-    const astraSweep = MODEL_CONFIG.frontier_sweep.map(m => m.id === 'gemini:gemini-4-neon' ? { id: 'openai:gpt-6-astra', family: 'gpt' as const } : m);
-    expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: astraSweep })).toEqual(['frontier sweep has no gemini:gemini-4-neon, one of the newest frontier readers (FRONTIER_READERS)']);
+    expect(ids).toEqual([NEWEST_ID.opus, NEWEST_ID.gemini, NEWEST_ID.particle]);
+    expect(MODEL_CONFIG.alternate_readers.map(m => m.id)).toEqual([NEWEST_ID.gpt]);
+    const gptSweep = MODEL_CONFIG.frontier_sweep.map(m => m.id === NEWEST_ID.gemini ? { id: NEWEST_ID.gpt, family: 'gpt' as const } : m);
+    expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: gptSweep })).toEqual([`frontier sweep has no ${NEWEST_ID.gemini}, one of the newest frontier readers (FRONTIER_READERS)`]);
   });
 
   test('Fable is smoke-only: out of the counted sweep, flagged in any counted role, and a sweep that names it needs --smoke', () => {
-    const fable = { id: 'anthropic:claude-fable-5-1', family: 'fable' as const };
+    const fable = { id: NEWEST_ID.fable, family: 'fable' as const };
     const smokeOnly = `${fable.id} is smoke-only and never reads or judges a counted cell`;
     expect(MODEL_CONFIG.frontier_sweep.map(m => m.id)).not.toContain(fable.id);
     expect(MODEL_CONFIG.smoke_only_readers).toEqual([...SMOKE_ONLY_READERS]);
     expect(modelRuleViolations({ ...MODEL_CONFIG, frontier_sweep: [...MODEL_CONFIG.frontier_sweep, fable] })).toEqual([smokeOnly]);
     expect(modelRuleViolations({ ...MODEL_CONFIG, alternate_readers: [fable] })).toEqual([smokeOnly]);
     expect(modelRuleViolations({ ...MODEL_CONFIG, judge: fable })).toEqual([smokeOnly]);
-    const refused = Bun.spawnSync(['bun', 'eval/workload-suites/bench.ts', 'beliefs', '--phase', 'sweep', '--models', `gemini:gemini-4-neon,${fable.id}`], { cwd: resolve(import.meta.dir, '../..') });
+    const refused = Bun.spawnSync(['bun', 'eval/workload-suites/bench.ts', 'beliefs', '--phase', 'sweep', '--models', `${NEWEST_ID.gemini},${fable.id}`], { cwd: resolve(import.meta.dir, '../..') });
     expect(refused.exitCode).toBe(2);
     expect(refused.stderr.toString()).toContain(`${fable.id} reads only in a labeled smoke run, never a counted one (CLAUDE.md); pass --smoke N`);
   });

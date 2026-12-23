@@ -258,10 +258,9 @@ describe('active frontier Opus 5.6 defaults across rosters, panels, nightly, SOT
     await expect(runAgentText('gemini-4-neon', 's', 'u')).rejects.toThrow(/claude-opus-5-6/);
   });
 
-  test('explicit claude-opus-5-5 controls remain priced, routable, and valid', () => {
-    expect(CURRENT_GENERATION).toContain('claude-opus-5-5');
-    expect(defaultModelProblem('anthropic:claude-opus-5-5')).toBeNull();
-    expect(underTestModelProblem('anthropic:claude-opus-5-5')).toBeNull();
+  test('claude-opus-5-5 is no longer a default but stays priced and routable for a replay or an explicit control', () => {
+    expect(CURRENT_GENERATION).not.toContain('claude-opus-5-5');
+    expect(defaultModelProblem('anthropic:claude-opus-5-5')).toContain('not the newest model of its family');
     expect(isFrontierReasoningModel('claude-opus-5-5')).toBe(true);
     expect(READER_WINDOWS['anthropic:claude-opus-5-5']).toBeDefined();
     expect(READER_TOKENIZERS['anthropic:claude-opus-5-5']?.calibrated).toBe(true);

@@ -20,9 +20,9 @@
  * matched_baseline: writer model, prompt and inputs) instead of an unknown source.
  *
  * Run:
- *   bun eval/runner/cat35-transcript-distill.ts --budget-usd 5              # BPRE smoke (default): 2 transcripts, pre-flight $3.24
- *   CAT35_FULL=1 CAT35_HARD_STOP_USD=60 bun eval/runner/cat35-transcript-distill.ts --budget-usd 60 # full 24 × 3 lanes, pre-flight $53.40
- *   The defaults are Opus 5.5 distilling and a gpt-6.1-sol judge, not yet measured. Before 2026-11-01 the smoke
+ *   bun eval/runner/cat35-transcript-distill.ts --budget-usd 10             # BPRE smoke (default): 2 transcripts
+ *   CAT35_FULL=1 CAT35_HARD_STOP_USD=90 bun eval/runner/cat35-transcript-distill.ts --budget-usd 90 # full 24 × 3 lanes
+ *   The defaults are the newest Opus distilling and the newest GPT judging (frontier-models.json), not yet measured. Before 2026-11-01 the smoke
  *   measured $0.10 / 81s on Haiku 4.5, and the full run $6.20 / 29 min on Sonnet 4.6 with a Sonnet judge.
  *
  * Every provider request is reserved in the budget ledger first
@@ -487,12 +487,12 @@ const DREAM_CONCURRENCY = 2;
 export const DISTILL_MODEL = NEWEST_ID.opus;
 // Worst-case pre-flight cost model (per-call bounds; deliberately pessimistic).
 const EST = {
-  dreamPerTranscriptFull: 1.2, // Opus 5.5 subagent, ≤16 turns, 600s cap
-  dreamPerTranscriptBpre: 0.6, // Opus 5.5, ≤8 turns
+  dreamPerTranscriptFull: 1.2, // an Opus subagent, ≤16 turns, 600s cap
+  dreamPerTranscriptBpre: 0.6, // Opus, ≤8 turns
   factsPerTranscriptFull: 0.2,
   factsPerTranscriptBpre: 0.12,
   judgePerBatchHaiku: 0.03,
-  judgePerBatchSonnet: 0.15,
+  judgePerBatchSonnet: 0.15, // Sonnet 4.6 at 15 per 1M output tokens; a dearer judge scales up from it
 };
 
 const err = (msg: string) => process.stderr.write(`[cat35] ${msg}\n`);
@@ -960,7 +960,7 @@ async function main(runTmp: string, runStamp: Date): Promise<number> {
   const judgeEst =
     // Unknown judge models estimate at the EXPENSIVE rate (only haiku earns
     // the cheap estimate) — a pricier model must not sneak past pre-flight.
-    judgeBatches * (judgeModel.includes('haiku') ? EST.judgePerBatchHaiku : EST.judgePerBatchSonnet);
+    judgeBatches * (judgeModel.includes('haiku') ? EST.judgePerBatchHaiku : EST.judgePerBatchSonnet * Math.max(1, judgePrice(judgeModel).output / 15));
   // External documents run up to 64 KiB, six times a dream document, so their
   // judge spend is priced from the documents read above.
   const externalEst = externalDocs

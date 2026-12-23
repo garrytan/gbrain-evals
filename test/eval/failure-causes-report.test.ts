@@ -1,3 +1,4 @@
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -262,6 +263,7 @@ describe('agreement', () => {
 });
 
 describe('agree and report on the command line', () => {
+  const CLAUDE_ROWS = `${NEWEST.gpt}-labels-claude-rows`;
   const dir = mkdtempSync(join(tmpdir(), 'fc-report-'));
   const deadEnv = { ...process.env, ANTHROPIC_API_KEY: '', OPENAI_API_KEY: '', PARTICLE_API_KEY: '', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9', OPENAI_BASE_URL: 'http://127.0.0.1:9/v1', BRAINBENCH_BUDGET_RUN_ID: '' };
   const cli = (args: string[]) => spawnSync('bun', ['eval/runner/failure-causes/cli.ts', ...args], { encoding: 'utf8', env: deadEnv, timeout: 60_000 });
@@ -269,10 +271,10 @@ describe('agree and report on the command line', () => {
 
   test('agree fails on an empty label set: a production path gets a failing gate, and nothing to gate fails too', () => {
     const empty = ndjson('empty.ndjson', []);
-    const production = ndjson('production.ndjson', [modelLabel(residualLabel('w', 'q1'), 'stale_fact', 'sol-labels-claude-rows')]);
+    const production = ndjson('production.ndjson', [modelLabel(residualLabel('w', 'q1'), 'stale_fact', CLAUDE_ROWS)]);
     const r = cli(['agree', '--labelset', empty, '--production', production, '--out', join(dir, 'check.json')]);
     expect(r.status).toBe(1);
-    expect(JSON.parse(r.stdout)).toEqual([expect.objectContaining({ path: 'sol-labels-claude-rows', held_out: 0, pass: false })]);
+    expect(JSON.parse(r.stdout)).toEqual([expect.objectContaining({ path: CLAUDE_ROWS, held_out: 0, pass: false })]);
     const none = cli(['agree', '--labelset', empty, '--production', empty, '--out', join(dir, 'check-none.json')]);
     expect(none.status).toBe(1);
     expect(none.stderr).toMatch(/no labeller path to gate/);
@@ -283,17 +285,17 @@ describe('agree and report on the command line', () => {
     expect(pending.basis).toBe('needs_model');
     const deterministic = classify(failure({ source: 'w', case_id: 'd1', tool_calls: toolError }));
     const classified = ndjson('classified.ndjson', [deterministic, pending]);
-    const labelled = ndjson('labelled.ndjson', [deterministic, modelLabel(pending, 'stale_fact', 'sol-labels-claude-rows')]);
+    const labelled = ndjson('labelled.ndjson', [deterministic, modelLabel(pending, 'stale_fact', CLAUDE_ROWS)]);
     const args = ['report', '--labels', `${classified},${labelled}`, '--out-dir', join(dir, 'out'), '--heading', 'Week'];
     const refused = cli(args);
     expect(refused.status).toBe(1);
-    expect(refused.stderr).toMatch(/model labels without a passing gate: sol-labels-claude-rows on sol-labels-claude-rows \(1\)/);
+    expect(refused.stderr).toContain(`model labels without a passing gate: ${CLAUDE_ROWS} on ${CLAUDE_ROWS} (1)`);
     const stamp = { taxonomy_version: TAXONOMY_VERSION, prompt_sha256: LABEL_PROMPT_SHA256 };
     const failing = join(dir, 'gates-fail.json');
-    writeFileSync(failing, JSON.stringify({ ...stamp, gates: [{ path: 'sol-labels-claude-rows', family: 'sol-labels-claude-rows', pass: false }] }));
+    writeFileSync(failing, JSON.stringify({ ...stamp, gates: [{ path: CLAUDE_ROWS, family: CLAUDE_ROWS, pass: false }] }));
     expect(cli([...args, '--gates', failing]).status).toBe(1);
     const passing = join(dir, 'gates.json');
-    writeFileSync(passing, JSON.stringify({ ...stamp, gates: [{ path: 'sol-labels-claude-rows', family: 'sol-labels-claude-rows', pass: true }] }));
+    writeFileSync(passing, JSON.stringify({ ...stamp, gates: [{ path: CLAUDE_ROWS, family: CLAUDE_ROWS, pass: true }] }));
     const r = cli([...args, '--gates', passing]);
     expect(r.status).toBe(0);
     const out = JSON.parse(r.stdout);
@@ -306,8 +308,8 @@ describe('agree and report on the command line', () => {
 
   test('report refuses a gate file stamped with another taxonomy or labeller prompt, or none; agree stamps its file and refuses older labels', () => {
     const pending = residualLabel('w', 'g1');
-    const labels = ndjson('gated.ndjson', [modelLabel(pending, 'stale_fact', 'sol-labels-claude-rows')]);
-    const gates = [{ path: 'sol-labels-claude-rows', family: 'sol-labels-claude-rows', pass: true }];
+    const labels = ndjson('gated.ndjson', [modelLabel(pending, 'stale_fact', CLAUDE_ROWS)]);
+    const gates = [{ path: CLAUDE_ROWS, family: CLAUDE_ROWS, pass: true }];
     const report = (file: string) => cli(['report', '--labels', labels, '--out-dir', join(dir, 'out-gated'), '--heading', 'Week', '--gates', file]);
     const write = (name: string, body: unknown) => { const f = join(dir, name); writeFileSync(f, JSON.stringify(body)); return f; };
     const unstamped = report(write('gates-unstamped.json', { gates }));
@@ -320,7 +322,7 @@ describe('agree and report on the command line', () => {
     const out = join(dir, 'check-stamped.json');
     expect(cli(['agree', '--labelset', empty, '--production', labels, '--out', out]).status).toBe(1);
     expect(JSON.parse(readFileSync(out, 'utf8'))).toMatchObject({ taxonomy_version: TAXONOMY_VERSION, prompt_sha256: LABEL_PROMPT_SHA256 });
-    const old = ndjson('old-labels.ndjson', [{ ...modelLabel(pending, 'stale_fact', 'sol-labels-claude-rows'), taxonomy_version: '2026-11-09.2' }]);
+    const old = ndjson('old-labels.ndjson', [{ ...modelLabel(pending, 'stale_fact', CLAUDE_ROWS), taxonomy_version: '2026-11-09.2' }]);
     const refused = cli(['agree', '--labelset', empty, '--production', old, '--out', join(dir, 'check-old.json')]);
     expect(refused.status).toBe(1);
     expect(refused.stderr).toMatch(/production labels from taxonomy 2026-11-09\.2; this code is/);

@@ -89,6 +89,14 @@ export interface CompareOutput {
   family: ComparisonFamily;
   preregistered: boolean;
   decision: FamilyDecision;
+  /** Set when the rows name their judge and the two sides were judged by different models. */
+  judge_warning?: string;
+}
+
+/** The judge models a side's rows name (`judge` or `judge_model`), or null when none does. */
+function judgesOf(rows: Array<Record<string, unknown>>): string | null {
+  const ids = new Set(rows.flatMap(r => [r.judge_model, r.judge].filter((v): v is string => typeof v === 'string' && v !== '')));
+  return ids.size ? [...ids].sort().join(', ') : null;
 }
 
 export function runCompare(args: CompareArgs): CompareOutput {
@@ -114,7 +122,11 @@ export function runCompare(args: CompareArgs): CompareOutput {
     ? { ...base, exclude_when: [...(base.exclude_when ?? []), ...args.excludeWhen], comparisons: [...base.comparisons, ...adhoc] }
     : { schema_version: 1, family_id: 'ad-hoc (not preregistered)', registered_at: new Date().toISOString(), alpha: args.alpha, seed: args.seed, draws: args.draws,
         id_field: idField, ...(args.excludeWhen.length ? { exclude_when: args.excludeWhen } : {}), comparisons: adhoc });
-  return { inputs: [a.info, b.info], family, preregistered, decision: evaluateFamily(a.rows, b.rows, family) };
+  const [judgesA, judgesB] = [judgesOf(a.rows), judgesOf(b.rows)];
+  return {
+    inputs: [a.info, b.info], family, preregistered, decision: evaluateFamily(a.rows, b.rows, family),
+    ...(judgesA && judgesB && judgesA !== judgesB ? { judge_warning: `A was judged by ${judgesA} and B by ${judgesB}: a judged metric starts a new series with a new judge, so rejudge one side before reading its difference` } : {}),
+  };
 }
 
 const pct = (x: number) => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)} pp`;
@@ -141,6 +153,7 @@ export function formatCompare(out: CompareOutput): string {
     `Paired comparison: A = ${out.inputs[0].path} (${out.inputs[0].rows} rows), B = ${out.inputs[1].path} (${out.inputs[1].rows} rows)`,
     `Family: ${d.family_id}${out.preregistered ? ` (registered ${out.family.registered_at})` : ''}; alpha ${d.alpha}; Holm over ${d.holm_family.length ? d.holm_family.join(', ') : 'no confirmatory tests'}`,
     `Verdict: ${d.verdict.toUpperCase()}${d.reasons.length ? ` (${d.reasons.join('; ')})` : ''}`,
+    ...(out.judge_warning ? [`Warning: ${out.judge_warning}`] : []),
     '',
     ...d.comparisons.flatMap(describe),
   ];

@@ -11,6 +11,7 @@
  *   - Keyless planted-bug --selftest for classify.ts + verifier.ts
  */
 
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import { describe, expect, test } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -136,11 +137,11 @@ const paidReq = (ts: number): ProviderRequest => ({
 });
 
 describe('Cat 41 model config & container resource floor vs ~3x burst ceiling', () => {
-  test('updates DEFAULT_MODELS.claude to claude-opus-5-6, keeps codex gpt-6.2-sol, and configures optional Gemini CLI model', () => {
-    expect(DEFAULT_MODELS).toEqual({ claude: 'claude-opus-5-6', codex: 'gpt-6.2-sol' });
-    expect(OPTIONAL_CLI_MODELS).toEqual({ gemini: 'gemini-4-neon' });
+  test('each CLI runs the newest model of its family, and the optional Gemini CLI too', () => {
+    expect(DEFAULT_MODELS).toEqual({ claude: NEWEST.opus, codex: NEWEST.gpt });
+    expect(OPTIONAL_CLI_MODELS).toEqual({ gemini: NEWEST.gemini });
 
-    // Confirm codexUsd pricing works cleanly for gpt-6.2-sol
+    // Confirm codexUsd pricing works cleanly for the Codex default
     const codexRun = makeResult('keyless_recall', {
       harness: 'codex',
       model: DEFAULT_MODELS.codex,
@@ -156,7 +157,7 @@ describe('Cat 41 model config & container resource floor vs ~3x burst ceiling', 
           input_tokens: 1000,
           cached_input_tokens: 200,
           output_tokens: 100,
-          model: 'gpt-6.2-sol',
+          model: DEFAULT_MODELS.codex,
         },
       ],
     });

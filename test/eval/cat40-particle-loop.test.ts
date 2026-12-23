@@ -82,7 +82,7 @@ describe('Anthropic and OpenAI loops are unchanged', () => {
 describe('particleLoop', () => {
   test('provider() routes particle-1, and its usage is priced at the ledger\'s Particle rates', () => {
     expect(provider('particle-1')).toBe('particle');
-    expect(priceUsage('particle-1', { input: 1_000_000, cache_read: 1_000_000, cache_write: 0, output: 1_000_000, requests: 1 })).toBeCloseTo(0.25 + 0.03 + 1.0, 10);
+    expect(priceUsage('particle-1', { input: 1_000_000, cache_read: 1_000_000, cache_write: 0, output: 1_000_000, requests: 1 })).toBeCloseTo(0.07 + 0.03 + 0.5, 10);
   });
 
   test('Chat Completions with tools, the nudge, tool results and one prompt cache key per conversation', async () => {

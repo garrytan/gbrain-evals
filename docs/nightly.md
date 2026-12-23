@@ -45,7 +45,7 @@ Each invocation runs one gbrain ref (`--ref master`, `--ref stable` or a commit)
 
 - **nightly** runs the four keyless suites that are cheap to repeat every night: `tool-contract-replay`,
   `concurrent-writers`, `system-smokes` and `directness-correctness`.
-- **matrix** runs every suite with both frontier readers, `claude-opus-5-5` and `gemini-4-neon`, the two write-agent
+- **matrix** runs every suite with both frontier readers, `claude-opus-5-6` and `gemini-4-neon`, the two write-agent
   suites (`refresh-barrier-agents` and `refused-write-agents`) included, so those run once a week. On matrix nights the
   report also compares master with stable, unless stable is close to master: when gbrain has two or fewer release
   tags newer than the one `stable` points to, the stable leg is skipped and master is compared with last week's
@@ -70,8 +70,8 @@ the commit the night started on, even if the tag has moved since.
 
 A reader is the model that answers or acts in a suite. The matrix and smoke tiers read with `claude-opus-5-6` and
 `gemini-4-neon`, the nightly tier defaults to `gemini-4-neon` when a paid suite is selected, and keyless suites have no
-reader. The dev set file still names `claude-opus-5-5` and `gpt-6.1-sol`, the readers its items were selected from,
-and a run with no tier readers (a bisect without `--reader`) falls back to them.
+reader. A bisect without `--reader` uses the same two. The dev set file still names `claude-opus-5-5` and
+`gpt-6.1-sol`, the readers its items were selected from.
 
 k is the number of trials per item. Agent suites run each item 3 times; QA suites, the replay, the trials, the
 smokes and `directness-correctness` run once, and the smoke tier runs everything once. One exception: Cat 40 world M's stable leg runs each item
@@ -185,8 +185,8 @@ Each night writes `report.md`, `summary.json` and `outcomes.jsonl.gz` into its n
   its title, and master's report compares master with the latest earlier matrix master night in the output folder,
   flagging at once as against stable. The automation has to put that night's `master` folder in the output folder for
   the comparison to be found; without it the report says there was nothing to compare with.
-- **particle-1's agreement with Opus.** On a night that runs particle-1 beside claude-opus-5-5 (`--readers
-  claude-opus-5-5,particle-1`), the report checks whether the low-cost reader marks the same items right and wrong as
+- **particle-1's agreement with Opus.** On a night that runs particle-1 beside claude-opus-5-6 (`--readers
+  claude-opus-5-6,particle-1`), the report checks whether the low-cost reader marks the same items right and wrong as
   Opus. particle-1 runs on the QA suites only: Part C's worker and the Cat 40 Hard runner take Claude and GPT readers,
   so the night leaves particle-1 off the agent suites. The nightly tier plans no QA suite, so pass `--suites
   lme-s-hard,beam-1m-hard` there, or use the matrix or smoke tier. particle-1's first trial of an item and Opus's first
@@ -249,10 +249,10 @@ of answers bought once, in a paid run of its own, and never calls a model.
   and the command that buys fresh rows. Rows are bought in paid runs of their own: `bun eval/runner/sota/oracle.ts run`
   for the oracle, and `bun eval/runner/sota/leader.ts run` for the leader, which runs two cells of the Q1 scoreboard's
   runner (the whole history on `lme-s-hard` questions, the grep agent on `beam-1m-hard` questions). The oracle buys
-  rows for the nightly's readers (Claude Opus 5.5, GPT-6.2 Sol and particle-1); GPT-6.1 Sol's oracle rows stay only for
+  rows for the nightly's readers (Claude Opus 5.6, Gemini 4 Neon and particle-1); GPT-6.1 Sol's oracle rows stay only for
   the answerability files, which A4's BEAM answers and the LongMemEval export froze on it. Oracle and leader answers are
-  judged by the nightly's own QA judge for that reader (GPT-6.3 Astra for Claude and particle-1, Claude Opus 5.5 for
-  GPT), so a cache row and the nightly row it explains share a judge. The leader and dev-test cells give each answer
+  judged by the nightly's own QA judge for that reader (GPT-6.3 Astra for Claude, Gemini and particle-1, Claude Opus 5.6
+  for GPT), so a cache row and the nightly row it explains share a judge. The leader and dev-test cells give each answer
   only its per-reader judge and skip the benchmark's canonical judge (GPT-4o on LongMemEval, GPT-4.1 mini on BEAM-1M),
   so no suspended or older model grades them. `leader.ts import` reuses the dev test's own
   grep-agent answers where that judge graded them. The 2026-11-12 dev test's scored Claude answers were graded by
@@ -423,6 +423,13 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 [disclosures](disclosures.md).
 
 ## Changelog
+
+### 2026-12-23: Model names match the newest-models list
+
+The tiers, the particle-1 agreement check and the oracle section still named Claude Opus 5.5 and GPT-6.2 Sol. They name
+today's models from `eval/runner/frontier-models.json`, which the nightly runner reads. A bisect without `--reader` now
+uses the newest readers too, not the dev set's. No nightly score changes: the
+nightly tier runs keyless suites only.
 
 ### 2026-12-22: The keyless example writes outside eval/reports
 
