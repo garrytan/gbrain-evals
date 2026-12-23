@@ -1,0 +1,30 @@
+{
+  "build": "v0.60.883.0 (d3c2ea076ef33c917593755e50dbc39cfc6e6eb2)",
+  "seed": 1975418963,
+  "schema_pack": "er-bench@0.0.1+b0bfb76b",
+  "world_files": 2106,
+  "files_changed_by_auto": 0,
+  "files_changed_by_reconcile": 0,
+  "classes": {
+    "C1": 39,
+    "C2": 53,
+    "C3": 43,
+    "C4": 0,
+    "C5": 100,
+    "C6": 444,
+    "C7": 20,
+    "M1": 0,
+    "X1": 0,
+    "X2": 0,
+    "C5+email+messaging": 0,
+    "C5+email+C4": 0,
+    "C5+messaging+C4": 0
+  },
+  "skipped": {
+    "large_groups": 0,
+    "already_linked": 0,
+    "decided_apart": 0,
+    "no_class": 0,
+    "copies": 245
+  }
+}

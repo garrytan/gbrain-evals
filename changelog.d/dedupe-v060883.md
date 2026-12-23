@@ -1,0 +1,1 @@
+- Remeasure automatic dedupe on gbrain `v0.60.883.0` and `v0.60.881.0` ([report](docs/benchmarks/2026-12-23-dedupe-v060883.md)): 77 of 77 links right and 0 of 676 false merges on both. LoCoMo10 and business SQL move from the README table to the results archive.
