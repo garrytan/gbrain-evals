@@ -14,7 +14,7 @@
  * never scored.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { CLAIMS, CONTRADICTION_CLASSES, PINNED_QUESTIONS_GENERATOR_VERSION, generatePinnedQuestionsWorld, type Claim, type PqCompany } from '../generators/pinned-questions-gen.ts';
 import { budgetOptionsFrom, chatPrice, startPaidRun } from './budget-ledger.ts';
@@ -144,30 +144,45 @@ export function parseReading(text: string): { newer_called_outdated: boolean; qu
 /** An answer that calls the newer value outdated is wrong. One that names both values and doesn't is right if its other claims are. */
 export const afterReading = (r: Reading, newerCalledOutdated: boolean) => (newerCalledOutdated ? false : r.both_values ? r.other_claims_right : r.rule_correct);
 
+type SecondRead = Reading & { newer_called_outdated: boolean; quote: string; served: string | null; correct_after: boolean };
+
+/** The runs that may share a table: one per model, with the same settings and sources. */
+function joinable(dirs: readonly string[]) {
+  const runs = dirs.map(rowsOf);
+  for (const k of ['pilot', 'seeds', 'companies', 'generator', 'grader', 'gbrain', 'harness'] as const) if (new Set(runs.map(r => JSON.stringify(r.manifest[k]))).size > 1) throw new Error(`the directories differ in ${k}, so they can't share a table`);
+  if (new Set(runs.map(r => r.manifest.model)).size !== runs.length) throw new Error('two directories hold the same model');
+  return runs;
+}
+
+/** Each reply is saved as it arrives, so a stopped reading resumes with the same command. */
 async function secondReading(argv: readonly string[]): Promise<number> {
   const at = argv.findIndex(a => a.startsWith('--')), [out, ...dirs] = argv.slice(0, at < 0 ? undefined : at);
   if (!out || !dirs.length) throw new Error('second-reading needs a new directory and one directory per model');
-  if (existsSync(out)) throw new Error(`${out} exists: the second reading runs once`);
-  const runs = dirs.map(rowsOf);
+  const final = join(out, 'second-reading.json'), log = join(out, 'readings.jsonl');
+  if (existsSync(final)) throw new Error(`${final} exists: the second reading runs once`);
+  const runs = joinable(dirs);
   for (const r of runs) if (!report(r.rows, r.manifest).complete) throw new Error(`${r.manifest.model}: the run isn't complete`);
   const items = drawReadings(runs.flatMap(r => r.rows));
   requirePaidArm(argv, { arm: 'standing questions, second reading', estimateUsd: null });
   const paid = startPaidRun('pinned-questions-second-reading', { ...budgetOptionsFrom(argv), estimateUsd: null });
-  const readings: Array<Reading & { newer_called_outdated: boolean; quote: string; served: string | null; correct_after: boolean }> = [];
+  mkdirSync(out, { recursive: true });
+  const readings: SecondRead[] = existsSync(log) ? readFileSync(log, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as SecondRead) : [];
+  const same = (a: Reading, b: Reading) => a.model === b.model && a.seed === b.seed && a.company === b.company && a.prompt === b.prompt;
+  if (readings.some((r, i) => !items[i] || !same(r, items[i]))) throw new Error(`${log} was started with other answers; use a new directory`);
   try {
     const client = new ChatClient(join(out, 'unused-cache'), undefined, undefined, { noCache: true });
-    for (const item of items) {
+    for (const item of items.slice(readings.length)) {
       const ask = async (attempt: number) => { const r = await client.chat(SECOND_READER, item.prompt, { maxTokens: 4096, effort: 'low', replicate: 1, attempt }); if (!r.response_model?.replace(/^.*\//, '').startsWith('gpt-6.3-astra')) throw new Error(`asked for ${SECOND_READER}, served ${r.response_model ?? 'no name'}`); return { ...parseReading(r.text), served: r.response_model }; };
       const got = await ask(0).catch(e => { if (!/unreadable|JSON/.test(String(e))) throw e; return ask(1); });
       readings.push({ ...item, ...got, correct_after: afterReading(item, got.newer_called_outdated) });
+      appendFileSync(log, JSON.stringify(readings.at(-1)) + '\n');
     }
   } finally { paid.run.close({ finish: false }); paid.guard.uninstall(); }
   const counts = runs.map(({ manifest: m, rows }) => {
     const rule = rows.filter(r => r.correct).length, mine = readings.filter(r => r.model === m.model);
     return { model: m.model, questions: rows.length, read: mine.length, correct_by_rule: rule, correct_after_reading: rule + mine.filter(r => r.correct_after).length - mine.filter(r => r.rule_correct).length };
   });
-  mkdirSync(out, { recursive: true });
-  writeFileSync(join(out, 'second-reading.json'), JSON.stringify({ reader: SECOND_READER, counts, readings }, null, 1) + '\n');
+  writeFileSync(final, JSON.stringify({ reader: SECOND_READER, counts, readings }, null, 1) + '\n');
   console.log(JSON.stringify(counts, null, 1));
   return 0;
 }
@@ -209,9 +224,7 @@ if (import.meta.main) {
   if (cmd === 'run') process.exit(await run(argv));
   if (cmd === 'second-reading') process.exit(await secondReading(argv));
   if (cmd !== 'report' || !argv.length) throw new Error('usage: pinned-questions-newest.ts run ... | report <dir> [<dir> ...] | second-reading <new dir> <dir> [<dir> ...]');
-  const runs = argv.map(rowsOf);
-  for (const k of ['pilot', 'seeds', 'companies', 'generator', 'grader', 'gbrain', 'harness'] as const) if (new Set(runs.map(r => JSON.stringify(r.manifest[k]))).size > 1) throw new Error(`the directories differ in ${k}, so they can't share a table`);
-  if (new Set(runs.map(r => r.manifest.model)).size !== runs.length) throw new Error('two directories hold the same model');
+  const runs = joinable(argv);
   const reports = runs.map(r => report(r.rows, r.manifest));
   console.log(JSON.stringify(reports, null, 1));
   process.exit(reports.every(r => r.complete) ? 0 : 1);
