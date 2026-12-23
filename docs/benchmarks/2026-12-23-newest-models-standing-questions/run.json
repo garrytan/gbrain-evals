@@ -1,0 +1,20 @@
+{
+ "experiment_id": "newest-models-standing-questions",
+ "gbrain_commits": {
+  "new": "8fca33937cf894baa07306f1b603ddaf092e744a",
+  "previous": "28a0997f0088a873aaffc1d2b313d2133274f5de"
+ },
+ "runner_commit": "86592ce62a3e7168807965cf2ed79e5c4e621649",
+ "marks_run": ["2026-12-23T19:05:16Z", "2026-12-23T19:08:44Z"],
+ "first_answer_at": "2026-12-23T20:26:14Z",
+ "last_answer_at": "2026-12-23T21:32:31Z",
+ "answered_calls": 1508,
+ "answers_from_another_model": 0,
+ "failed_calls": 2,
+ "embeddings": "off",
+ "models": ["anthropic:claude-opus-5-6", "particle:particle-1", "google:gemini-4-neon"],
+ "second_reader": "gpt-6.3-astra",
+ "generator": "pinned-questions-gen/1",
+ "seeds": [31, 32, 33, 34, 35, 36, 37, 38, 39, 40],
+ "preregistration": "docs/benchmarks/2026-12-23-newest-models-standing-questions-preregistration.md"
+}

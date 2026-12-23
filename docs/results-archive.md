@@ -390,6 +390,7 @@ These rows left the root README when the benchmark was rerun. Their reports don'
 |---|---|---|---|---|
 | **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
 | **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](benchmarks/2026-12-10-inventory-proactive-v060833.md) |
+| **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](benchmarks/b1-citations-entity-views-results.md) |
 
 ## How gbrain compares
 
@@ -770,6 +771,10 @@ Garry Tan runs Y Combinator.
 
 Added the newest-model proactive-loading row from the root README. The context engine it tested doesn't run on a normal
 install.
+
+### 2026-12-23: Archive the December 1 standing-question row
+
+The root README now shows the [rerun on the newest models](benchmarks/2026-12-23-newest-models-standing-questions.md).
 
 ### 2026-12-23: Archive the December 10 proactive-loading row
 

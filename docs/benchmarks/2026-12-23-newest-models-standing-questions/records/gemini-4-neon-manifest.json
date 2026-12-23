@@ -1,0 +1,32 @@
+{
+  "model": "google:gemini-4-neon",
+  "pilot": false,
+  "seeds": [
+    31,
+    32,
+    33,
+    34,
+    35,
+    36,
+    37,
+    38,
+    39,
+    40
+  ],
+  "companies": 24,
+  "generator": "pinned-questions-gen/1",
+  "grader": "fixed-rule/3c2d68042dea",
+  "gbrain": {
+    "package": "gbrain",
+    "declared_pin": "github:garrytan/gbrain#d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+    "declared_sha": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+    "version": "0.60.884.0",
+    "package_sha256": "5805a9b1f42444ad1fc4d79d7e3e3f29711879b969ec1e71360ac47d76926b2a",
+    "loaded_git_head": "8fca33937cf894baa07306f1b603ddaf092e744a"
+  },
+  "preregistration": "docs/benchmarks/2026-12-23-newest-models-standing-questions-preregistration.md",
+  "harness": {
+    "git_head": "86592ce62a3e7168807965cf2ed79e5c4e621649",
+    "sha256": "48ff507490978264ed723890bd6c282b92bfc4e1294e12324f7627c3d6f92661"
+  }
+}
