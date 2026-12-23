@@ -211,7 +211,7 @@ async function run(argv: readonly string[]): Promise<number> {
   if (!dry) {
     const budget = budgetOptionsFrom(argv), arm = requirePaidArm(argv, { arm: `changed facts, ${label}`, estimateUsd: null, ledgerPath: budget.ledgerPath });
     const window = requireParticleWindowIfNeeded(argv, models, budget.ledgerPath, arm.budgetRunId);
-    paid = startPaidRun('memory-trust-changes', { ...budget, ...(window ? { programCapMaxUsd: window.cap_usd } : {}) });
+    paid = startPaidRun('memory-trust-changes', { ...budget, estimateUsd: null, ...(window ? { programCapMaxUsd: window.cap_usd } : {}) });
   }
   const done = new Set(readRows(out).filter(r => !r.error).map(keyOf));
   const queue = Array.from({ length: repeats }, (_, repeat) => stories.flatMap(story => models.map(model => ({ story, model, repeat })))).flat().filter(j => !done.has(keyOf({ model: j.model, story: j.story.id, repeat: j.repeat })));
