@@ -100,6 +100,8 @@ panel is right about them, fresh sessions pass 59 of 60 with 90 days and 60 of 6
   provider error. Every response named the model that was asked for.
 - **gbrain:** `v0.60.884.0` (`8fca33937cf894baa07306f1b603ddaf092e744a`), a newer tag than the Stable release of December
   23. The code that picks the notes is the same in Stable `v0.60.881.0`, so both would have loaded the same notes.
+- **GPT-6.3 Astra wasn't tested** as a model that answers. The result covers Claude Opus 5.6, Gemini 4 Neon and
+  particle-1.
 - **The 24-hour setting** is this repository's model of gbrain's older `recent` option.
 - **One scenario of the December set is left out** (`ssm-18`, about who may read a private note), as the plan says.
 - **Evidence class:** a regression check on fixed scenarios that earlier runs used, not held-out confirmation.

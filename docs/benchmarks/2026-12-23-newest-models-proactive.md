@@ -96,6 +96,8 @@ The first question asks for every active station of a network and their number. 
 - **Builds:** gbrain `v0.60.884.0` (`8fca33937cf894baa07306f1b603ddaf092e744a`) and `v0.60.881.0`
   (`28a0997f0088a873aaffc1d2b313d2133274f5de`), the Stable release on December 23. "Off" is the same new build and tools,
   without pointers.
+- **GPT-6.3 Astra wasn't tested** as a model that answers. The result covers Claude Opus 5.6, Gemini 4 Neon and
+  particle-1.
 - **Same time:** all arms started within seconds of each other, one machine per build.
 - **Scored by code,** with no model judge.
 - **Evidence class:** a regression check on a fixed public set that earlier runs used, not held-out confirmation.
