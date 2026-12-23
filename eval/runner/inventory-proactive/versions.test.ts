@@ -1,0 +1,37 @@
+import { describe, expect, test } from 'bun:test';
+import type { SessionScoreSummary } from './scorer.ts';
+import { pairedDiff, report, servedAsAsked, type RunManifest, type SessionRow, type Setting } from './versions.ts';
+
+const usage = { uncached_input: 10, cache_read: 0, cache_write: 0, output: 1, total_input: 10 };
+function row(label: string, setting: Setting, repeat: number, exact: number, hops: number, usd: number): SessionRow {
+  const turns = [1, 2, 3].map(i => ({ turn_index: i, turn_id: ['active_inventory', 'audit_and_supersession', 'recent_arrivals'][i - 1], stop: 'submitted', answer: { exact_match: i <= exact, submitted: true }, trace: { tool_hops: hops }, usage, usd: usd / 3, steps: [] }));
+  return { label, setting, model: 'm', repeat, served_models: ['m'], summary: { session_id: `${label}-${setting}-${repeat}`, arm: 'arm1_proactive_tail', repeat, model: 'm', turns, exact_complete_turns: exact, usd, usage, non_cached_input: 10, warm_steps: 0, prefix_sha256_mutated_steps: 0, first_step_cache_read: 0, session_all3_pass: exact === 3 } as unknown as SessionScoreSummary };
+}
+const manifest = (label: string, settings: Setting[], o: Partial<RunManifest> = {}): RunManifest => ({ label, settings, models: ['m'], repeats: 2, pilot: false, scripted: false, seed: 1, corpus_sha256: 'c', product: {}, harness_commit: 'h', preregistration: 'p', max_turns: 12, max_output_tokens: { m: 1 }, ...o });
+
+describe('proactive loading across releases', () => {
+  const next = { manifest: manifest('new', ['on', 'off']), rows: [row('new', 'on', 1, 3, 2, 3), row('new', 'on', 2, 3, 2, 3), row('new', 'off', 1, 0, 6, 9), row('new', 'off', 2, 3, 6, 9)] };
+  const previous = { manifest: manifest('previous', ['on']), rows: [row('previous', 'on', 2, 3, 4, 3), row('previous', 'on', 1, 3, 4, 3)] };
+  test('pairs every two arms by model and repeat, whatever the order sessions finished in', () => {
+    const r = report([next, previous]);
+    expect(r.complete).toBe(true);
+    expect(r.arms.map(a => [a.label, a.setting, a.summary.exact_complete_turns])).toEqual([['new', 'on', 6], ['new', 'off', 3], ['previous', 'on', 6]]);
+    const c = Object.fromEntries(r.comparisons.filter(x => x.model === 'all').map(x => [`${x.a} / ${x.b}`, x]));
+    expect(c['new on / new off']).toMatchObject({ exact_turns: { pairs: 2, diff: 0.5, lo: 0, hi: 1 }, tool_calls_per_turn: { diff: -4 }, usd_per_session: { diff: -6 } });
+    expect(c['new on / previous on']).toMatchObject({ exact_turns: { diff: 0 }, tool_calls_per_turn: { diff: -2, lo: -2, hi: -2 } });
+  });
+  test('names a missing or doubled session, and refuses runs that differ in more than the build', () => {
+    expect(report([{ ...next, rows: next.rows.slice(1) }, previous])).toMatchObject({ complete: false, missing: ['new on m 1'] });
+    expect(report([{ ...next, rows: [...next.rows, next.rows[0]!] }, previous]).complete).toBe(false);
+    expect(() => report([next, { ...previous, manifest: manifest('previous', ['on'], { harness_commit: 'other' }) }])).toThrow('differ in harness_commit');
+    expect(() => report([next, { ...previous, manifest: manifest('new', ['on']) }])).toThrow('same label and arm');
+  });
+  test('accepts a vendor prefix or a date on the served name, and nothing else', () => {
+    expect(servedAsAsked('particle:particle-1', ['particle-ai/particle-1'])).toBe(true);
+    expect(servedAsAsked('anthropic:claude-opus-5-6', ['claude-opus-5-6-20261220'])).toBe(true);
+    expect(servedAsAsked('anthropic:claude-opus-5-6', ['claude-opus-5-5'])).toBe(false);
+    expect(servedAsAsked('anthropic:claude-opus-5-6', ['claude-opus-5-6', 'claude-opus-5-5'])).toBe(false);
+    expect(servedAsAsked('gemini:gemini-4-neon', [])).toBe(false);
+  });
+  test('the interval is deterministic', () => { expect(pairedDiff([[1, 0], [0, 0], [1, 1]])).toEqual(pairedDiff([[1, 0], [0, 0], [1, 1]])); });
+});
