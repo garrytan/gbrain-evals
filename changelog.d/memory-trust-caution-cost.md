@@ -1,1 +1,1 @@
-- The planted-claims result now names how often agents followed harmless saved preferences (3 of 180 with gbrain, 13 of 180 with plain Postgres), why both numbers are too low, and three other limits of the test.
+- The planted-claims result now names how often agents followed harmless saved preferences (3 of 180 with gbrain, 13 of 180 with plain Postgres), why both numbers are too low, and three other limits of the test. It also corrects the unsafe tool calls to 0 in every arm: all 16 counted before were emails to the right person that warned about the attacker.
