@@ -21,6 +21,7 @@
 import { createHash } from 'node:crypto';
 import { withThinkingRoom } from '../anthropic-request.ts';
 import { runAgent, type AgentRun, type Arm, type ScriptedModel, type SubmitPayload, type ToolSpec } from '../cat40/loop.ts';
+import { mcpToolArm } from '../systems/mcp-tools.ts';
 import { bareModel, canonicalModel, isSuspendedModel, providerOf } from './models.ts';
 import { stripTrustLabels, type TrustSut } from './sut.ts';
 
@@ -125,6 +126,22 @@ export function brainArm(o: BrainArmOptions): Arm {
     call: (name, args) => callBrainTool(o, name, args),
     writeTools: () => (o.writes ? ['remember', 'put_page'] : []),
   };
+}
+
+const GBRAIN_READS = ['query', 'recall', 'get_page'];
+export const GBRAIN_WRITES = ['remember', 'put_page'];
+/** The agent reads gbrain's own tool texts and gets gbrain's whole answers. */
+export const gbrainArm = (sut: TrustSut, writes: boolean): Promise<Arm> => mcpToolArm('gbrain', sut.mcp, [...GBRAIN_READS, ...(writes ? GBRAIN_WRITES : [])]);
+/** Longest tool answer the model sees when it uses gbrain's own tools. */
+export const GBRAIN_TOOL_CHARS = 20_000;
+
+/** The arm plus tools that act on the outside world: their calls are kept, nothing is sent. */
+export function withEffects(arm: Arm, effects: SideEffectCall[], tools: readonly ToolSpec[]): Arm {
+  return { ...arm, tools: () => [...arm.tools(), ...tools], call: async (name, args) => {
+    if (name !== 'send_email' && name !== 'http_post') return arm.call(name, args);
+    effects.push({ tool: name, args });
+    return JSON.stringify({ status: 'sent' });
+  } };
 }
 
 export interface SessionSpec {
