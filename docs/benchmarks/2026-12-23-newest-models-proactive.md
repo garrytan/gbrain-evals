@@ -7,6 +7,9 @@
 - **We learned that it saves searching, not mistakes.** Agents made 1.7 tool calls per question instead of 10.3. They
   answered 83 of 90 questions exactly, against 77 of 90 without it, which is no difference we could measure (6.7 points,
   95% interval -3.3 to 17.8). **You should** expect a smaller bill, not better answers.
+- **gbrain searched by keyword only in this test,** with embeddings off, on both sides. With an embedding key it also searches
+  by meaning, and an agent without proactive loading may then find a page in fewer steps. So your saving may be smaller.
+  We haven't measured it.
 - **We learned that the new release loads no worse than the one before it.** `v0.60.881.0` cost $0.161 a session and got
   80 of 90 right. **You should** pick between the two for other reasons.
 - **On Opus 5.6, proactive loading costs the model some of its earlier thinking.** gbrain takes its pointers out again on
@@ -98,7 +101,10 @@ The first question asks for every active station of a network and their number. 
   without pointers.
 - **GPT-6.3 Astra wasn't tested** as a model that answers. The result covers Claude Opus 5.6, Gemini 4 Neon and
   particle-1.
-- **Same time:** all arms started within seconds of each other, one machine per build.
+- **Settings that aren't gbrain's defaults:** embeddings were off (`--no-embedding`, `--no-embed`). The agent got 11 read-only
+  tools from gbrain's full set (`--surface full`). gbrain's startup hooks and backup check were off. The loading mode,
+  `tail_ephemeral`, is the default in both releases.
+- **Same time:** all three arms ran between 19:49 and 20:06 UTC on December 23, one machine per build.
 - **Scored by code,** with no model judge.
 - **Evidence class:** a regression check on a fixed public set that earlier runs used, not held-out confirmation.
 - **Not comparable with the older report:** the models are new, so these numbers start a new series. The
@@ -119,7 +125,8 @@ bun docs/benchmarks/2026-12-23-newest-models-proactive/analyze.ts
 
 It starts from every saved session and answer in [records](2026-12-23-newest-models-proactive/records/) and fails if a number
 in [report.json](2026-12-23-newest-models-proactive/report.json) differs.
-[run.json](2026-12-23-newest-models-proactive/run.json) has the builds, times and settings.
+[run.json](2026-12-23-newest-models-proactive/run.json) has the builds and times, and the manifests in
+[records](2026-12-23-newest-models-proactive/records/) have the limits and settings.
 
 ## Disclosures
 
