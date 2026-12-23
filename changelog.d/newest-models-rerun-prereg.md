@@ -1,0 +1,1 @@
+- Register a rerun of planted false claims and role-scoped permissions on the newest models (`claude-opus-5-6`, `particle-1`, `gemini-4-neon`), comparing the next gbrain release with the release before it and with plain Postgres ([preregistration](docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md)).
