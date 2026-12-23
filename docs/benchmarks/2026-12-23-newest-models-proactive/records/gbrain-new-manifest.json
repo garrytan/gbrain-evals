@@ -1,0 +1,36 @@
+{
+ "label": "gbrain-new",
+ "settings": [
+  "on",
+  "off"
+ ],
+ "models": [
+  "anthropic:claude-opus-5-6",
+  "particle:particle-1",
+  "gemini:gemini-4-neon"
+ ],
+ "repeats": 10,
+ "pilot": false,
+ "scripted": false,
+ "seed": 20261208,
+ "corpus_sha256": "7d2b9823e49b8fcfb40a29dde3908d77ff405072e13fceb4268fe48d8c04b444",
+ "product": {
+  "package": "gbrain",
+  "declared_pin": "github:garrytan/gbrain#d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+  "declared_sha": "d3c2ea076ef33c917593755e50dbc39cfc6e6eb2",
+  "version": "0.60.884.0",
+  "package_sha256": "5805a9b1f42444ad1fc4d79d7e3e3f29711879b969ec1e71360ac47d76926b2a",
+  "loaded_git_head": "8fca33937cf894baa07306f1b603ddaf092e744a"
+ },
+ "harness": {
+  "git_head": "86592ce62a3e7168807965cf2ed79e5c4e621649",
+  "sha256": "48ff507490978264ed723890bd6c282b92bfc4e1294e12324f7627c3d6f92661"
+ },
+ "preregistration": "docs/benchmarks/2026-12-23-newest-models-proactive-preregistration.md",
+ "max_turns": 12,
+ "max_output_tokens": {
+  "anthropic:claude-opus-5-6": 8192,
+  "particle:particle-1": 16000,
+  "gemini:gemini-4-neon": 32768
+ }
+}
