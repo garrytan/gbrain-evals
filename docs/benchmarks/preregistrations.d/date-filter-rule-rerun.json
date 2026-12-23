@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "experiments": [
+    {
+      "id": "date-filter-rule-rerun",
+      "preregistration": "docs/benchmarks/2026-12-23-date-filter-rule-preregistration.md",
+      "results": [
+        "docs/benchmarks/2026-12-23-date-filter-rule/**",
+        "docs/benchmarks/2026-12-23-date-filter-rule.md"
+      ],
+      "results_page": "docs/benchmarks/2026-12-23-date-filter-rule.md",
+      "registered": "2026-12-23",
+      "paid_tier": "under-500",
+      "decision": [
+        {
+          "if": "with the rule on, untrusted date-filtered searches have a pooled p50 whose whole 95% interval is below that of the same build without it, every cell is safe on recall and no cell regresses",
+          "then": "replace the date-filtered search figures in garrytan/gbrain's README with these numbers"
+        },
+        {
+          "if": "the pooled interval reaches 1, a cell loses recall or a cell regresses",
+          "then": "take the speedup out of the README and open a gbrain issue with the cells and plans that show why"
+        }
+      ],
+      "arms": [
+        "shipped",
+        "rule-removed"
+      ],
+      "models": [
+        {
+          "model": "bench:latent",
+          "role": "embedder"
+        }
+      ],
+      "pilots": [
+        {
+          "arm": "shipped",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the captured plans of date-filtered searches show enable_material off after each connection's first search",
+          "judge_passes": "no model judge: recall is scored against exact search, and gbrain's own exact search agrees with it on every checked query",
+          "units_supplied_at_rate": "every pilot cell finishes with 20 queries"
+        },
+        {
+          "arm": "rule-removed",
+          "max_budget_fraction": 0.1,
+          "part_under_test_ran": "the captured plans of date-filtered searches show enable_material on",
+          "judge_passes": "no model judge: recall is scored against exact search, and gbrain's own exact search agrees with it on every checked query",
+          "units_supplied_at_rate": "every pilot cell finishes with 20 queries"
+        }
+      ],
+      "judge_check": {
+        "model_judge": false,
+        "reason": "Latency is timed and recall is compared with exact search; no model runs at all."
+      },
+      "interim_look": {
+        "not_required": "no paid calls; the cells, queries and repeats are fixed"
+      }
+    }
+  ]
+}

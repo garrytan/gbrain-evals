@@ -1,0 +1,2 @@
+- The date-filtered search runner works on gbrain builds that ship the date rule. It compares the build as shipped with a copy that has only that rule taken out, and "T" stays the arm with materialization off.
+- Register a rerun of that comparison on the next gbrain release ([preregistration](docs/benchmarks/2026-12-23-date-filter-rule-preregistration.md)).
