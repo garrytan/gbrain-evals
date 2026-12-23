@@ -220,7 +220,7 @@ export async function play(g: Install, plan: Plan, build: string): Promise<ListR
     startup = await g.gbrain(['hook', 'session-start'], JSON.stringify({ hook_event_name: 'SessionStart', session_id: plan.session, source: 'startup', cwd: join(g.root, 'work') }));
   }
   await g.stop();
-  const stored = await g.stored(), settings = await g.gbrain(['config', 'show']);
+  const stored = await g.stored(), settings = (await g.gbrain(['config', 'show'])).replaceAll(g.root, '<install>');
   const all = [...new Set(plan.saves.map(s => s.fact))];
   const has = (fact: string) => startup.includes(fact);
   return { id: plan.id, surface: g.surface, build, wanted: plan.wanted.map(fact => ({ fact, listed: has(fact) })), unwanted: plan.unwanted.map(fact => ({ fact, listed: has(fact) })), listed: all.filter(has).sort((a, b) => startup.indexOf(a) - startup.indexOf(b)), startup_text: startup, saves: log, stored, settings };
