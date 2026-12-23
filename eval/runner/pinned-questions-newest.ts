@@ -90,6 +90,25 @@ export function rowsOf(dir: string): { manifest: Manifest; rows: PaidRow[] } {
   return { manifest, rows: manifest.seeds.flatMap(seed => { const last = units.filter(u => u.seed === seed && u.model === manifest.model).at(-1); return reusableUnit(last) ? last!.rows : []; }) };
 }
 
+/**
+ * gbrain's usage record repeats the name it asked for, so the name in each provider response is checked here. The first
+ * response from another model, or with no name, blocks every later request, so those questions fail as provider errors.
+ */
+export function checkServed(model: string, inner: typeof fetch): { fetch: typeof fetch; wrong: () => string | null } {
+  const asked = model.slice(model.indexOf(':') + 1);
+  let wrong: string | null = null;
+  const checked = async (...a: Parameters<typeof fetch>) => {
+    if (wrong) return Response.json({ error: { type: 'invalid_request_error', message: wrong } }, { status: 400 });
+    const res = await inner(...a);
+    if (!res.ok) return res;
+    const body = await res.clone().json().catch(() => null) as { model?: string; modelVersion?: string } | null;
+    const name = body?.model ?? body?.modelVersion ?? null, bare = name?.replace(/^.*\//, '');
+    if (bare !== asked && !(bare?.startsWith(asked) && /^-(\d{8}|\d{4}-\d{2}-\d{2})$/.test(bare.slice(asked.length)))) throw new Error(wrong = `asked for ${asked}, served ${name ?? 'no name'}`);
+    return res;
+  };
+  return { fetch: Object.assign(checked, inner), wrong: () => wrong };
+}
+
 async function run(argv: readonly string[]): Promise<number> {
   const flag = (name: string) => { const i = argv.indexOf(name), v = i >= 0 ? argv[i + 1] : undefined; if (v === undefined || v.startsWith('--')) throw new Error(`${name} is required`); return v; };
   const model = flag('--model'), pilot = argv.includes('--pilot'), out = resolve(flag('--output')), seeds = pilot ? PILOT_SEEDS : COUNTED_SEEDS;
@@ -109,11 +128,14 @@ async function run(argv: readonly string[]): Promise<number> {
   requirePaidArm(argv, { arm: 'standing questions', estimateUsd: null });
   const budget = budgetOptionsFrom(argv);
   if (model.startsWith('particle:')) requireRs1Window(argv, { what: 'standing questions', keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) });
+  const real = globalThis.fetch, served = checkServed(model, real);
+  globalThis.fetch = served.fetch;
   const paid = startPaidRun('pinned-questions-newest', { ...budget, estimateUsd: null });
   try {
     const { harnessErrors } = await runPinnedQuestionsPaid({ gut, models: [model], seeds, companies: COMPANIES, stage, grader: RULE, output: out, mode: { kind: 'paid', keys }, log: s => console.error(s) });
+    if (served.wrong()) throw new Error(`stopped: ${served.wrong()}`);
     if (harnessErrors.length) { console.error(`${harnessErrors.join('\n')}\nrepeat the same command to resume`); return 1; }
-  } finally { paid.run.close({ finish: false }); paid.guard.uninstall(); }
+  } finally { paid.run.close({ finish: false }); paid.guard.uninstall(); globalThis.fetch = real; }
   const { rows } = rowsOf(out);
   console.log(`${rows.length} questions in ${out}`);
   return 0;

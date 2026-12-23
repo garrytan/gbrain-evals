@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { generatePinnedQuestionsWorld, type PqCompany } from '../generators/pinned-questions-gen.ts';
-import { COUNTED_SEEDS, MODELS, gradeByRule, report } from './pinned-questions-newest.ts';
+import { COUNTED_SEEDS, MODELS, checkServed, gradeByRule, report } from './pinned-questions-newest.ts';
 import { noUsage, type PaidRow } from './pinned-questions-paid.ts';
 
 const worlds = new Map(COUNTED_SEEDS.map(seed => [seed, new Map(generatePinnedQuestionsWorld({ seed, companies: 24 }).companies.map(c => [c.slug, c]))]));
@@ -51,4 +51,17 @@ test('the report prices both calls, counts an undecided answer as a miss and mar
   expect({ complete: r.complete, questions: r.questions, correct: r.correct, undecided: r.undecided, first: r.first_correct, misses: r.misses.length }).toEqual({ complete: false, questions: 3, correct: 2, undecided: 1, first: 3, misses: 1 });
   expect(r.usd_per_correct).toBeCloseTo(3 * 2 * (1000 * 4 + 100 * 20) / 1e6 / 2, 10);
   expect(() => report([rows[0]!, rows[0]!], { model: MODELS[0], seeds: [31], companies: 24 })).toThrow('appears twice');
+});
+
+test('a response has to name the model asked for, and the first that does not blocks every later request', async () => {
+  let sent = 0;
+  const answering = (body: object) => checkServed('particle:particle-1', (async () => { sent++; return Response.json(body); }) as unknown as typeof fetch);
+  for (const body of [{ model: 'particle-ai/particle-1' }, { modelVersion: 'particle-1-20261201' }]) expect((await answering(body).fetch('https://x')).status).toBe(200);
+  for (const body of [{ model: 'particle-0' }, { model: 'particle-1-mini' }, {}]) {
+    const c = answering(body);
+    sent = 0;
+    await expect(c.fetch('https://x')).rejects.toThrow('asked for particle-1, served');
+    expect((await c.fetch('https://x')).status).toBe(400);
+    expect([sent, c.wrong()?.startsWith('asked for particle-1')]).toEqual([1, true]);
+  }
 });
