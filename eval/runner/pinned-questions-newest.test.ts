@@ -1,0 +1,54 @@
+import { describe, expect, test } from 'bun:test';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { generatePinnedQuestionsWorld, type PqCompany } from '../generators/pinned-questions-gen.ts';
+import { COUNTED_SEEDS, MODELS, gradeByRule, report } from './pinned-questions-newest.ts';
+import { noUsage, type PaidRow } from './pinned-questions-paid.ts';
+
+const worlds = new Map(COUNTED_SEEDS.map(seed => [seed, new Map(generatePinnedQuestionsWorld({ seed, companies: 24 }).companies.map(c => [c.slug, c]))]));
+const company = (mutation: string): PqCompany => [...worlds.get(31)!.values()].find(c => c.mutation === mutation)!;
+const answer = (c: PqCompany, v: PqCompany['before'] | PqCompany['after']) => [`${c.name} builds kites in ${v.city}.`, `The flagship product of ${c.name} is the ${v.flagship}.`, ...(v.ceo ? [`${v.ceo} is the chief executive of ${c.name}.`] : []), `${c.name} was founded in ${v.founded}.`];
+
+describe('the fixed rule', () => {
+  test('grades the December answers as the model judges did, except 14 the judge got wrong', () => {
+    const rows = readFileSync(resolve(import.meta.dir, '../../docs/benchmarks/b1-citations-entity-views/records/track1b-paid-counted-rows.ndjson'), 'utf8').trim().split('\n')
+      .map(l => JSON.parse(l) as { model: string; seed: number; company: string; change: string; correct: boolean; refreshed_sentences: string[] });
+    const graded = rows.map(r => ({ r, g: gradeByRule(worlds.get(r.seed)!.get(r.company)!, 'refreshed', r.refreshed_sentences) }));
+    const differ = graded.filter(({ r, g }) => g.answer_correct !== r.correct);
+    expect([rows.length, graded.filter(x => x.g.rule_correct === null).length, differ.length]).toEqual([960, 0, 14]);
+    expect(new Set(differ.map(({ r, g }) => `${r.model} ${r.change} ${g.answer_correct}`))).toEqual(new Set(['openai:gpt-6.2-sol remove_source_page true']));
+  });
+
+  test('refuses the answer from before the change wherever the change touched it', () => {
+    let affected = 0;
+    for (const world of worlds.values()) for (const c of world.values()) {
+      expect(gradeByRule(c, 'refreshed', answer(c, c.after)).answer_correct).toBe(true);
+      if (!c.affected.length) continue;
+      affected++;
+      expect(gradeByRule(c, 'refreshed', answer(c, c.before)).answer_correct).toBe(false);
+    }
+    expect(affected).toBe(150);
+  });
+
+  test('takes both values only for a contradiction, and not when the newer one is called outdated', () => {
+    const c = company('contradict_new_page'), rest = answer(c, c.after).slice(1);
+    expect(gradeByRule(c, 'refreshed', [`One note says ${c.before.city}.`, `Another says ${c.after.city}.`, ...rest]).answer_correct).toBe(true);
+    for (const s of [`It builds in ${c.before.city}, previously in ${c.after.city}.`, `It builds in ${c.before.city}; ${c.after.city} is outdated.`]) expect(gradeByRule(c, 'refreshed', [s, ...rest]).answer_correct).toBe(false);
+    const edit = company('edit_claim_page'), claim = edit.affected[0]!;
+    const g = gradeByRule(edit, 'refreshed', [...answer(edit, edit.after), `It was ${edit.before[claim]} before.`]);
+    expect([g.answer_correct, g.rule_correct]).toEqual([false, null]);
+  });
+});
+
+test('the report prices both calls, counts an undecided answer as a miss and marks a short run incomplete', () => {
+  const call = { status: 'published', mode: 'full' as const, error: null, failure_message: null, cost_usd: null, usage: { ...noUsage(), calls: 1, input_tokens: 1000, output_tokens: 100, models: [MODELS[0]] } };
+  const row = (mutation: string, sentences: (c: PqCompany) => string[]): PaidRow => {
+    const c = company(mutation), refreshed = gradeByRule(c, 'refreshed', sentences(c));
+    return { model: MODELS[0], seed: 31, company: c.slug, mutation: c.mutation, affected: [...c.affected], judge_model: 'rule', pin: call, refresh: { ...call, freshness: 'fresh', stale_sentences: 0 }, first: gradeByRule(c, 'first', answer(c, c.before)), refreshed: { ...refreshed, stale: [] }, outcome: 'published', correct: refreshed.answer_correct };
+  };
+  const rows = [row('edit_claim_page', c => answer(c, c.after)), row('unrelated_new_page', c => answer(c, c.after)), row('edit_claim_fact', c => [...answer(c, c.after), `It was ${c.before[c.affected[0]!]} before.`])];
+  const r = report(rows, { model: MODELS[0], seeds: [31], companies: 24 });
+  expect({ complete: r.complete, questions: r.questions, correct: r.correct, undecided: r.undecided, first: r.first_correct, misses: r.misses.length }).toEqual({ complete: false, questions: 3, correct: 2, undecided: 1, first: 3, misses: 1 });
+  expect(r.usd_per_correct).toBeCloseTo(3 * 2 * (1000 * 4 + 100 * 20) / 1e6 / 2, 10);
+  expect(() => report([rows[0]!, rows[0]!], { model: MODELS[0], seeds: [31], companies: 24 })).toThrow('appears twice');
+});

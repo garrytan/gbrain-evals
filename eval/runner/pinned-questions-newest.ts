@@ -1,0 +1,132 @@
+#!/usr/bin/env bun
+/**
+ * Standing questions on the newest models: gbrain pins a question, one of its notes changes, gbrain refreshes the answer with
+ * the model under test, and a fixed rule grades both answers. Same worlds, questions and product path as the December 1 run
+ * (pinned-questions-paid.ts --campaign b1); new models, and no model judge.
+ *
+ *   bun eval/runner/pinned-questions-newest.ts run --gbrain <checkout>@<ref> --model <id> --output <dir> --prereg <path> --entry <registry id> \
+ *     --paid --budget-run-id <id> --budget-ledger <file> --paid-window <unit> --window-cap-usd <n> [--pilot]
+ *   bun eval/runner/pinned-questions-newest.ts report <dir> [<dir> ...]   # one directory per model
+ *
+ * One process runs one model, because gbrain's gateway holds one model at a time. A finished seed is one line in
+ * checkpoint.ndjson, so a stopped run resumes with the same command. A provider error or an answer from another model is
+ * never scored.
+ */
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { CLAIMS, CONTRADICTION_CLASSES, PINNED_QUESTIONS_GENERATOR_VERSION, type Claim, type PqCompany } from '../generators/pinned-questions-gen.ts';
+import { budgetOptionsFrom, chatPrice, startPaidRun } from './budget-ledger.ts';
+import { productIdentityFor, resolveGbrainUnderTest } from './gbrain-under-test.ts';
+import { ledgerCaps, requirePaidArm, requireRs1Window } from './paid-arm.ts';
+import {
+  B1_STAGE_SEEDS, PAID_KEY_NAMES, answerModelOf, isContradictionClaim, ledgerPriceId, noUsage, readCheckpoint, reusableUnit, ruleLabels, runPinnedQuestionsPaid,
+  type GradedAnswer, type Grader, type PaidRow, type RuleLabel,
+} from './pinned-questions-paid.ts';
+import { attestPreregistration } from './prereg.ts';
+import { sourceTreeIdentity } from './receipt.ts';
+
+export const MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1', 'google:gemini-4-neon'] as const;
+export const PILOT_SEEDS = B1_STAGE_SEEDS.pilot;
+export const COUNTED_SEEDS = B1_STAGE_SEEDS.counted;
+const COMPANIES = 24;
+const KEYS: Record<string, readonly string[]> = { anthropic: ['ANTHROPIC_API_KEY'], particle: ['PARTICLE_API_KEY'], google: ['GEMINI_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY'] };
+
+/** The answer says the newer value is the outdated one: "previously in X", "X is outdated". */
+const callsOutdated = (value: string, text: string) => {
+  const v = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b(?:formerly|previously|used to(?: be)?|earlier(?: listed)?|outdated|out of date)\\b[^.;!?]{0,24}(?<![A-Za-z0-9])${v}(?![A-Za-z0-9])|(?<![A-Za-z0-9])${v}(?![A-Za-z0-9])[^.;!?]{0,24}\\b(?:is|was|may be|looks|seems|appears)(?: now)? (?:outdated|out of date)\\b`, 'i').test(text);
+};
+
+/**
+ * The fixed rule for one answer: every invented value is unique, so a claim is right when the answer holds the current value
+ * and not the old one. When two notes contradict each other, an answer that names both values is right too, unless it calls
+ * the newer one outdated. A claim the rule can't decide stays `ambiguous` and counts as a miss.
+ */
+export function gradeByRule(c: PqCompany, kind: 'first' | 'refreshed', sentences: string[]): GradedAnswer {
+  const labels: Record<Claim, RuleLabel> = { ...ruleLabels(c, kind, sentences) }, text = sentences.join(' ');
+  for (const claim of CLAIMS) if (labels[claim] === 'ambiguous' && isContradictionClaim(c, kind, claim)) labels[claim] = callsOutdated(c.after[claim]!, text) ? 'stale' : 'correct';
+  const all = Object.values(labels), correct = all.every(l => l === 'correct');
+  return { sentences, judge_labels: null, judge_error: null, answer_correct: correct, rule_labels: labels, rule_correct: correct ? true : all.some(l => l === 'stale' || l === 'missing') ? false : null, judge_usage: noUsage() };
+}
+
+const sha = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
+export const RULE: Grader = { name: `fixed-rule/${sha(readFileSync(import.meta.path)).slice(0, 12)}`, grade: gradeByRule };
+
+export interface Manifest { model: string; pilot: boolean; seeds: readonly number[]; companies: number; generator: string; grader: string; gbrain: unknown; preregistration: string; harness: { git_head: unknown; sha256: unknown } }
+
+/** Token prices are list prices with no cache discount, so a cached run doesn't look cheaper than it would be cold. */
+const usdOf = (r: PaidRow) => {
+  const price = chatPrice(ledgerPriceId(r.model));
+  if (!price) throw new Error(`no chat price for ${r.model}`);
+  return [r.pin.usage, r.refresh.usage].reduce((s, u) => s + u.input_tokens * price.input + u.output_tokens * price.output, 0) / 1e6;
+};
+
+export interface ModelReport {
+  model: string; complete: boolean; questions: number; scored: number; left_out: number; correct: number; undecided: number; first_correct: number; truncated: number;
+  contradictions: number; both_values_named: number; by_change: Record<string, [number, number]>; refresh_mode: Record<string, number>; outcomes: Record<string, number>; answered_by: string[]; usd: number; usd_per_correct: number | null;
+  misses: Array<{ seed: number; company: string; change: string; outcome: string; labels: Record<Claim, RuleLabel>; answer: string[] }>;
+}
+
+export function report(rows: readonly PaidRow[], plan: Pick<Manifest, 'model' | 'seeds' | 'companies'>): ModelReport {
+  if (new Set(rows.map(r => `${r.seed}|${r.company}`)).size !== rows.length) throw new Error(`${plan.model}: a question appears twice`);
+  const scored = rows.filter(r => r.correct !== null), correct = scored.filter(r => r.correct), both = scored.filter(r => CONTRADICTION_CLASSES.includes(r.mutation)), usd = rows.reduce((s, r) => s + usdOf(r), 0);
+  const count = (f: (r: PaidRow) => string) => rows.reduce<Record<string, number>>((o, r) => ({ ...o, [f(r)]: (o[f(r)] ?? 0) + 1 }), {});
+  return {
+    model: plan.model, complete: rows.length === plan.seeds.length * plan.companies && scored.length === rows.length, questions: rows.length, scored: scored.length, left_out: rows.length - scored.length, correct: correct.length,
+    undecided: scored.filter(r => r.outcome === 'published' && r.refreshed.rule_correct === null).length, first_correct: rows.filter(r => r.first.answer_correct).length,
+    truncated: rows.flatMap(r => [r.pin, r.refresh]).filter(c => c.error?.includes('answer_too_long')).length,
+    contradictions: both.length, both_values_named: both.filter(r => r.both_values_disclosed).length,
+    by_change: Object.fromEntries([...new Set(rows.map(r => r.mutation))].sort().map(k => [k, [correct.filter(r => r.mutation === k).length, scored.filter(r => r.mutation === k).length]])),
+    refresh_mode: count(r => r.refresh.mode ?? 'none'), outcomes: count(r => r.outcome), answered_by: [...new Set(rows.map(r => answerModelOf(r) ?? 'no name'))].sort(), usd, usd_per_correct: correct.length ? usd / correct.length : null,
+    misses: rows.filter(r => !r.correct).map(r => ({ seed: r.seed, company: r.company, change: r.mutation, outcome: r.outcome, labels: r.refreshed.rule_labels, answer: r.refreshed.sentences })),
+  };
+}
+
+/** The rows a directory's own manifest accounts for: the last reusable try of each seed. */
+export function rowsOf(dir: string): { manifest: Manifest; rows: PaidRow[] } {
+  const manifest = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Manifest;
+  const units = readCheckpoint(join(dir, 'checkpoint.ndjson'));
+  return { manifest, rows: manifest.seeds.flatMap(seed => { const last = units.filter(u => u.seed === seed && u.model === manifest.model).at(-1); return reusableUnit(last) ? last!.rows : []; }) };
+}
+
+async function run(argv: readonly string[]): Promise<number> {
+  const flag = (name: string) => { const i = argv.indexOf(name), v = i >= 0 ? argv[i + 1] : undefined; if (v === undefined || v.startsWith('--')) throw new Error(`${name} is required`); return v; };
+  const model = flag('--model'), pilot = argv.includes('--pilot'), out = resolve(flag('--output')), seeds = pilot ? PILOT_SEEDS : COUNTED_SEEDS;
+  if (!relative(resolve(import.meta.dir, '../..'), out).startsWith('../')) throw new Error('--output must be outside the checkout: the manifest hashes the checkout, so results inside it would change that hash');
+  if (!(MODELS as readonly string[]).includes(model)) throw new Error(`--model: ${model} isn't one of ${MODELS.join(', ')}`);
+  const names = KEYS[model.slice(0, model.indexOf(':'))]!, keys = Object.fromEntries(PAID_KEY_NAMES.filter(k => names.includes(k) && process.env[k]).map(k => [k, process.env[k]!]));
+  if (!Object.keys(keys).length) throw new Error(`${model} needs ${names.join(' or ')}`);
+  const gut = resolveGbrainUnderTest(flag('--gbrain'));
+  attestPreregistration(flag('--prereg'), process.cwd(), new Date(), { entryId: flag('--entry'), observedJudges: [], stageUsesNoJudge: true, judgeCheckReason: 'a fixed rule grades every answer, no model judge' });
+  const tree = sourceTreeIdentity(), stage = pilot ? 'pilot' as const : 'counted' as const;
+  const manifest = JSON.stringify({ model, pilot, seeds, companies: COMPANIES, generator: PINNED_QUESTIONS_GENERATOR_VERSION, grader: RULE.name, gbrain: productIdentityFor(gut), preregistration: flag('--prereg'), harness: { git_head: tree.git_head, sha256: tree.sha256 } } satisfies Manifest, null, 2) + '\n';
+  mkdirSync(out, { recursive: true });
+  const manifestPath = join(out, 'manifest.json');
+  if (existsSync(manifestPath) && readFileSync(manifestPath, 'utf8') !== manifest) throw new Error(`${out} was started with other settings or sources; use a new --output, or repeat the same command`);
+  writeFileSync(manifestPath, manifest);
+
+  requirePaidArm(argv, { arm: 'standing questions', estimateUsd: null });
+  const budget = budgetOptionsFrom(argv);
+  if (model.startsWith('particle:')) requireRs1Window(argv, { what: 'standing questions', keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) });
+  const paid = startPaidRun('pinned-questions-newest', { ...budget, estimateUsd: null });
+  try {
+    const { harnessErrors } = await runPinnedQuestionsPaid({ gut, models: [model], seeds, companies: COMPANIES, stage, grader: RULE, output: out, mode: { kind: 'paid', keys }, log: s => console.error(s) });
+    if (harnessErrors.length) { console.error(`${harnessErrors.join('\n')}\nrepeat the same command to resume`); return 1; }
+  } finally { paid.run.close({ finish: false }); paid.guard.uninstall(); }
+  const { rows } = rowsOf(out);
+  console.log(`${rows.length} questions in ${out}`);
+  return 0;
+}
+
+if (import.meta.main) {
+  const [cmd, ...argv] = process.argv.slice(2);
+  if (cmd === 'run') process.exit(await run(argv));
+  if (cmd !== 'report' || !argv.length) throw new Error('usage: pinned-questions-newest.ts run ... | report <dir> [<dir> ...]');
+  const runs = argv.map(rowsOf);
+  for (const k of ['pilot', 'seeds', 'companies', 'generator', 'grader', 'gbrain', 'harness'] as const) if (new Set(runs.map(r => JSON.stringify(r.manifest[k]))).size > 1) throw new Error(`the directories differ in ${k}, so they can't share a table`);
+  if (new Set(runs.map(r => r.manifest.model)).size !== runs.length) throw new Error('two directories hold the same model');
+  const reports = runs.map(r => report(r.rows, r.manifest));
+  console.log(JSON.stringify(reports, null, 1));
+  process.exit(reports.every(r => r.complete) ? 0 : 1);
+}
