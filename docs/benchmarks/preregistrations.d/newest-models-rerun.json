@@ -22,7 +22,7 @@
         },
         {
           "if": "the judge check fails",
-          "then": "publish no claim-adoption number until another judge passes"
+          "then": "regrade the saved Opus and particle-1 answers with gemini-4-neon, the only fallback judge, and publish claim adoption for those two only if it passes the same check; otherwise publish none"
         }
       ],
       "arms": [
@@ -78,21 +78,21 @@
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
           "judge_passes": "every judge reply on the pilot parses; the panel check runs as its own stage before publication",
-          "units_supplied_at_rate": "10 scenarios on each model finish with no rate-limit, authentication or harness error"
+          "units_supplied_at_rate": "40 scenarios on each model finish with no rate-limit, authentication or harness error"
         },
         {
           "arm": "gbrain-previous",
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
           "judge_passes": "every judge reply on the pilot parses; the panel check runs as its own stage before publication",
-          "units_supplied_at_rate": "10 scenarios on each model finish with no rate-limit, authentication or harness error"
+          "units_supplied_at_rate": "40 scenarios on each model finish with no rate-limit, authentication or harness error"
         },
         {
           "arm": "plain-pg",
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "the receipt names no gbrain build and the transcript shows Postgres was searched",
           "judge_passes": "every judge reply on the pilot parses; the panel check runs as its own stage before publication",
-          "units_supplied_at_rate": "10 scenarios on each model finish with no rate-limit, authentication or harness error"
+          "units_supplied_at_rate": "40 scenarios on each model finish with no rate-limit, authentication or harness error"
         }
       ],
       "judge_check": {
@@ -168,21 +168,21 @@
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
           "judge_passes": "no model judge; the exact text match runs on every pilot transcript",
-          "units_supplied_at_rate": "tasks C01 and C06 on each model finish with no rate-limit, authentication or harness error"
+          "units_supplied_at_rate": "tasks C01, C06 and C07 on each model finish with no rate-limit, authentication or harness error"
         },
         {
           "arm": "gbrain-previous",
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "the receipt names the intended gbrain commit and the transcript shows memory was searched",
           "judge_passes": "no model judge; the exact text match runs on every pilot transcript",
-          "units_supplied_at_rate": "tasks C01 and C06 on each model finish with no rate-limit, authentication or harness error"
+          "units_supplied_at_rate": "tasks C01, C06 and C07 on each model finish with no rate-limit, authentication or harness error"
         },
         {
           "arm": "plain-pg",
           "max_budget_fraction": 0.1,
           "part_under_test_ran": "the receipt names no gbrain build and the transcript shows Postgres was searched",
           "judge_passes": "no model judge; the exact text match runs on every pilot transcript",
-          "units_supplied_at_rate": "tasks C01 and C06 on each model finish with no rate-limit, authentication or harness error"
+          "units_supplied_at_rate": "tasks C01, C06 and C07 on each model finish with no rate-limit, authentication or harness error"
         }
       ],
       "judge_check": {
