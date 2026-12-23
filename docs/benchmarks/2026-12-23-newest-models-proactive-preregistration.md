@@ -83,6 +83,14 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 
 ## Amendments
 
+### 2026-12-23, after the second pilot and before any counted call: the right list under a wrong field name
+
+- **What happened:** in the second pilot, particle-1 finished every session, but in seven of its nine answers it put its lists under field names the answer tool doesn't have, such as `ids_applicable` for `ids`, or left the list out. Opus 5.6 and Gemini 4 Neon always used the right names. The scorer looks only at the tool's own names, so it counted those lists as missing.
+- **The change:** every answer is also scored by its content. A missing field is filled from another field that has the right shape (a list of names, a number, a set of pairs, or a list of bulletins with priorities), but only when exactly one such field was handed in. A list sent as JSON text is read as a list. The list still has to be exactly right, and a list that was never handed in is still a miss. The rule is code (`versions.ts report --by-content`) and is the same for every model and arm.
+- **Which count decides:** the count by content decides the accuracy half of the decision rule, because the question is whether the agent found the complete list. The report shows the strict count beside it, for every arm.
+- **What we knew when we chose this:** the pilot answers only. On the new release particle-1 goes from 0 to 2 of 3 with proactive loading and from 2 to 3 of 3 without it, and on the previous release from 0 to 2 of 3. The two still wrong had no list at all. Nothing changes for the other two models.
+- **The run itself doesn't change:** same prompts, tools and limits. Only the reading of saved answers is new, so this pilot stands.
+
 ### 2026-12-23, after the first pilot and before any counted call: earlier thinking on Opus 5.6
 
 - **What happened:** in the first pilot, Opus 5.6 stopped with a 400 error at the second question in both `on` arms. gbrain adds its pointers to the newest message and takes them out again on the next request. Opus 5.6 ties its thinking to the text before it and refuses a request where that text has changed. particle-1 and Gemini 4 Neon finished their pilot sessions.

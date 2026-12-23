@@ -49,6 +49,7 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 |---|---|---|---|---|
 | **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.3% with plain Postgres (76/300), -20.3 pp [-29.0 to -12.7]. No measurable difference from `v0.60.881.0` (7.0%) | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 35/100, `$0.0013` vs `$0.0015` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
+| **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The list still misses 5 of 10 older notes | Same 20/40 vs 0/40 on each model. Opus 5.6 `$0.0210` vs `$0.0496`, Neon `$0.0222` vs `$0.0506`, `particle-1` `$0.0004` vs `$0.0010` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
 
 ### On earlier models, until each is rerun
 
@@ -163,6 +164,10 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 See [docs/disclosures.md](docs/disclosures.md) for the full list of relationships.
 
 ## Changelog
+
+### 2026-12-23: Startup memory on the newest models
+
+Added [startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) to the table of newest-model results.
 
 ### 2026-12-23: Planted false claims on the newest models
 

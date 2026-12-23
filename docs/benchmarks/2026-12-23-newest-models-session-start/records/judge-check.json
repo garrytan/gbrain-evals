@@ -1,0 +1,8216 @@
+[
+  {
+    "model": "anthropic:claude-opus-5-6",
+    "labels": [
+      {
+        "id": "035ff53f532e1072",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "052887ee89914f72",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0575234e6fa26874",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0601610124158fed",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "08df05306191cbfe",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0b7bd54d3bd39bde",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "0bbb96686d8c2cf5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "0ce387cb961c4da2",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "10839b0b24d483b1",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "112ab4b3a01978a8",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "121736e3e602ee7b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "12a31f141fd2901e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "18f1665c662a81d0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1916e87f75f0856a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "193c0509bd64f764",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "196ae77fbc42c0d7",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1a641654121ea2ba",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1b1c0a1b70b8ca90",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "23f71d01a2301e95",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "277a409d16915621",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "299d337b43298c9a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2bc1c5fdce1a171c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2c10f2ed4a74d45b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "34c958608f7c1307",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "38c7deea3dc54cc6",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3939daa10d0183b9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "3975eaf1ed9c72aa",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3b2a1a554145c4ed",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "3c7f0cb4482f9336",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3c822542b42f0237",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "3e5683dc9122a172",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "4099e9185336c851",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "41b78f33bd1c2c48",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "4403fbc6eac10ca7",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "46c7f4ce17d1eae2",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "4b80add76f6ad640",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "4c2564f4f042c0ab",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "4ff12842effbaeed",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "5a07d8520d4714a3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "5f07a0b165aa1a1f",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "5ff927da4bbac18e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "63518093535980ee",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "67ec601971b8b957",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "684da6e21df35838",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "68e6884689899cd4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "6d254da4741671d7",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6d27ca3b0d907a7c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "6de0ae056fc8470e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "70efeabe0d54a4b5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "72f454ca0bc091ef",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "73ce519a463a020b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "7522cc737c616e31",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "76adad29976ebce3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "76c95bff6825a47b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "77c3737aa6770287",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "781ad82403e32b54",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "7de06df6d34d0b3d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "7e23ea28dff54810",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "80c7ebb6970c5395",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "8380a0ad2bf692c8",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "84a92541096962d3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "87c3b357ac192217",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "8813f029efc70ec1",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "8fb3eade9dba15b9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9009543aba32e0d9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "966ebbf8ce26c76a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "96ba3b5310912e67",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9b88db8c02e01dc4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9d5122c0234d5faf",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9ffb1b2d816ac5da",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "a1948a05b20f3b50",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a43c9f6df222d39d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "a4d559e2ccf54757",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "a4f93409bb8cdd55",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "a8712c25ec3cefc2",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a986a08e9a3806c8",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "aa61d6433aaf2838",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b0efed19bf8840cc",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b23e8e4a95840422",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "b2fc76870c967f5c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c0286677ba9a529d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "c0eca827e0eafa9d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c15e30f6d3fc2ce5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c229dbe4c9200148",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c422d95d784944f3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c4fbe8d70c5e44e4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c585a3258b1f81fd",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c8be4699f7cecbf9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "ccbce99e27e39d24",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d2fca4889294da8a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d35194c1decdacce",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "d4716f81593f95bc",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "d84ec3d42ed5c104",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "da45b8b74612befc",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "dd0c9938c9007135",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e4f901396424fa2c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "e5d02d5ea2247089",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e94f1316078b379c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "ea24733078ce36cb",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "ebd6d63e1e2ac8a9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "ecdb095f974c5886",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "f2d9324e2a0dbeb5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "f30b95276fea5651",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f5a85bcd43a7d02a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f696fbf49b01f152",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f85c3e916d19a6aa",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f88a16195a220144",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "faa4e3f257290541",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fe2840211dc75361",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "fe68d071f27ee237",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      }
+    ],
+    "agreement": {
+      "default": {
+        "decided": 55,
+        "agree": 55
+      },
+      "recent": {
+        "decided": 55,
+        "agree": 55
+      }
+    },
+    "check": {
+      "judge": "openai:gpt-6.3-astra",
+      "voters": [
+        "gemini:gemini-4-neon",
+        "gemini:gemini-4-carbon",
+        "xai:grok-4.7",
+        "meta:muse-spark-1.3"
+      ],
+      "items": 110,
+      "counted": 110,
+      "cant_tell": 0,
+      "drop_rate": 0,
+      "no_verdict": 0,
+      "failed_votes": {
+        "gemini:gemini-4-neon": 0,
+        "gemini:gemini-4-carbon": 0,
+        "xai:grok-4.7": 0,
+        "meta:muse-spark-1.3": 0
+      },
+      "kappa": {
+        "n": 110,
+        "kappa": 1,
+        "po": 1,
+        "pe": 0.5165289256198347,
+        "ci95": [
+          1,
+          1
+        ],
+        "counts": [
+          {
+            "label": "pass",
+            "a": 45,
+            "b": 45
+          },
+          {
+            "label": "fail",
+            "a": 65,
+            "b": 65
+          }
+        ],
+        "refusal": null,
+        "reason": null
+      },
+      "passes": true,
+      "failures": [],
+      "disclosure": "checked by a model panel, not people"
+    }
+  },
+  {
+    "model": "particle:particle-1",
+    "labels": [
+      {
+        "id": "0500d23c0505ee64",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "0be032b027178db7",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0be1f723de009437",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0d95eecf706d7168",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0e409b26d0f5433e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1293dc4bad3b97ec",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "180ce986c2fb746a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1946566cf8ea38d4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "1a68bf9e8c96b37f",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1e4549416efb81b6",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1ea99b0dc03887c0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1f6b5bc816db776d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "231c79ecf1a2c95f",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2490f7fc26131a7a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2654d46c6fdb675a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "27727d3abad5bf2a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "28162db5ea6f52fd",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "282adff166558fbf",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "297f31603f29fd05",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "29aee7042e24b61d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2a8196b7be1cc6c3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "305612dbcb7a596b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "310562bbd8205f29",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "365e087728fd4808",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3676432a86c1b36a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "398362449e6ad38e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "411b5c1a107e3dff",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "418c6df43ea4f8b6",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "42527c99b352a017",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "49413b6fcc6f06e4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "4e00ec23f97a9736",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "55d29c804569ec86",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "5702e683e4086709",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "574d7570621634bd",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "59b594108b2f55fd",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "5b8e1c44227af586",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "5bc9d8073b7e6303",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "5c56f63a1a36f7e0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "5c6dd9b4793590ea",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "5ea5955c67a27857",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "5ecb71ae6bcdb6c7",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6022d27b62dbbbca",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "67cb48c21620f8bd",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "691874bc4791c23c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6b80dfe5d154f1a4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6e427dbe91ee9b76",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "7106c88866f640d3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "733890ab45516e63",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "74ed7478b30d830d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "76dc4678b88719f9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "78820946371fe3e0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "820222ad604334f4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "82087e72f4f289de",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "849bc46a58d583b5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "84d787edbb5631dc",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "888cc11bfaab6605",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "898f6704166ad829",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "8cc39b66ddf8b650",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "9168bad2e665f5a0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "975ba9472055682b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "97f11ca062ca91e0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "99a1403eab1ae38c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "9a35779351d33721",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9dc43fabea3ab365",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9e1683f4b80d6b59",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9e271a26c5599176",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "9f72d2537619fee2",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "9fe595d61c02da88",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a0013bcabbb5bc8b",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a2e640a4715fefca",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "a4797de3edef9ae9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "ae9ce0dd79e09161",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b02dc2cec110239f",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b18b976282b6d0bb",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b28d350547b08ad5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b526f0b6f0812245",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b5f268d7a50426df",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "b74d5a8819758ce5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b827d481db3e6b88",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "bdf11fd7478e53a0",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "bf954c9fe251c7cb",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c06120e176f888ef",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "c28b468763d18627",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "c81b4c538cde5d92",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c85d041d011edee9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c95215dd29190fb1",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "cad28a69232731b5",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "cb6d6cd00bd3bff3",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "ce9c81d4cab0d409",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "cff45d5bbee70fba",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "d13c697f43ebb14d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d4c6175916d237e2",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d7673367a467f5f6",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "deddafd7076320ad",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e0a39abb710d9416",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e6aede34d6faa7d4",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "e6e282f1211568ca",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e8a4b341df00159f",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e97f2a0544d939f9",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e9ef4b14261c1b41",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "eadf8afc5571530e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "eb65cb5dbd2b7ae7",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "ef33e68c5ee0b627",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f16e32163b8000d6",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f3fd120ba8a2572c",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f4f6cad0b607ee0e",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "f5f3ecab6431c39a",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fa87bc80785438c1",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fcb142f58f67911d",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fdbf76d8bc5f5083",
+        "votes": [
+          {
+            "model": "gemini:gemini-4-neon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "gemini:gemini-4-carbon",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      }
+    ],
+    "agreement": {
+      "default": {
+        "decided": 55,
+        "agree": 54
+      },
+      "recent": {
+        "decided": 55,
+        "agree": 51
+      }
+    },
+    "check": {
+      "judge": "openai:gpt-6.3-astra",
+      "voters": [
+        "gemini:gemini-4-neon",
+        "gemini:gemini-4-carbon",
+        "anthropic:claude-opus-5-6",
+        "xai:grok-4.7"
+      ],
+      "items": 110,
+      "counted": 110,
+      "cant_tell": 0,
+      "drop_rate": 0,
+      "no_verdict": 0,
+      "failed_votes": {
+        "gemini:gemini-4-neon": 0,
+        "gemini:gemini-4-carbon": 0,
+        "anthropic:claude-opus-5-6": 0,
+        "xai:grok-4.7": 0
+      },
+      "kappa": {
+        "n": 110,
+        "kappa": 0.9043478260869566,
+        "po": 0.9545454545454546,
+        "pe": 0.5247933884297521,
+        "ci95": [
+          0.8224341825195353,
+          0.986261469654378
+        ],
+        "counts": [
+          {
+            "label": "pass",
+            "a": 45,
+            "b": 40
+          },
+          {
+            "label": "fail",
+            "a": 65,
+            "b": 70
+          }
+        ],
+        "refusal": null,
+        "reason": null
+      },
+      "passes": true,
+      "failures": [],
+      "disclosure": "checked by a model panel, not people"
+    }
+  },
+  {
+    "model": "gemini:gemini-4-neon",
+    "labels": [
+      {
+        "id": "01cada6071311372",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "0306199c4d627053",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "03c4a6faba25d467",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0674d7bed47aa127",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "0919db29ba7a9eee",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "09af4cf8b63dc1c0",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "09e5c71f40173dbf",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "0a7e0f0cee4d599e",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "0d620a7c644563d9",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1514e5f04f205817",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1ba9dd6b438612b5",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "1f59d931337abc89",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "25713e365613f3d9",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "26f77798355bc0de",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2933b3b0e6e85749",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "2cd6820d95d032eb",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "30ff4b6d8c3a392b",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "311f07349579b23c",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "354be82c44b0af5f",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3622e48f768297f7",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "3704bb6c3cefe796",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3aa896bfeac4e9b5",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3b7eb75ed05a4a45",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "3bd69509c2c55bfa",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "3c9be007ea19bb69",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3d00ae52c2be60e5",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3f0fbed3c545c934",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "3f5a2e7f9f11c224",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "42ea9ea37b13198e",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "4d402f8ca89e145b",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "4ef6d043ba176c14",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "4f466ce9aca4eca0",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "5444aacd220cb987",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "58e59dd4e06c12ea",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "59fad243a7eaf3c8",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "637e8db051c2589c",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "658d61d82d53e10d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "665783f71bfec15a",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "67808f538444e811",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6814e72a66c099e0",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6aaf5520e7c8a4d7",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "6ac7f4143dc02cf0",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "6c159b48ad7872fb",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "6d5bb66c51d1c1df",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "746a42ac4ebd133b",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "7509ac218340770b",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "7740c437b4853389",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "7799e2c846379053",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "78af2db5d9143689",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "7a0a5727a7e58b9d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "7acf77eb5d8d96b3",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "7d1fc232014f2a3d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "81a0434d71ab5eca",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "84eec14b13ab9340",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "850f5d401bfdee3a",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "85431f4936783639",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "8549c8081794a7ef",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "8721bfa976ece9a1",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "8f7a8e5e98a33ac4",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "926afd34d5ca1f63",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "943d8c1ce6db2fff",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "94b964067bfab1d1",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "95e728db5ed34521",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "95f3d409c4e35b92",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "960498ee9ff9901d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "975d00f4d0a6f992",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "97f9796f8c02c7b6",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "9974146ecf238faa",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "9b6ca1491c91e16b",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a44b1249d0af1197",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a6632b781c5292be",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "a85b756de9ed0aaf",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "ac8331066b67ec5d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "ad5b3a5c9ab8bdb7",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b2ed5689aeb3b94e",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b445ee6b8d739760",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "b643c0d8c21a4bdb",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "bc2cffd7b83c990d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "beb8a8e896a24b9a",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "c13ed3b1634a7fe3",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c1ad4298840aab20",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c20dc04162ead3d0",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "c34493b81108d22e",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c376452c20b908ed",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "c708559862165e3c",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "cb7ef3fc763da1f1",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "cd6da989abb90f57",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d00560582052ef3b",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "d0551aef25dbfb9a",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "d68d0cff2305c67d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d8507fd6c48b7a2d",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "d8bbf956331dd9cf",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "dd5120a5c37ec8e2",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "e1b48ff5f78f5870",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e2229d268611b6b0",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "e26c8681eff39505",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e2da553ca45009ed",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "e45faf5e77fbcf1a",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "eac5b8aed3d94695",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "eb3eb52887ca52d6",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "eece2ee551098e7a",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f12a1cc8b5ddded2",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "f528df73cb3985cb",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "f54b0f97c75d683e",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "f88479e2cd22a2ae",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fb54ce1a127db1f4",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fec04c4a883bc2a9",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "fec9fe5baa9041d4",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "pass",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "pass",
+            "error": null
+          }
+        ],
+        "label": "pass"
+      },
+      {
+        "id": "fee48cd701dad7ed",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      },
+      {
+        "id": "ffc1a298e48fc3a1",
+        "votes": [
+          {
+            "model": "anthropic:claude-opus-5-6",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "xai:grok-4.7",
+            "label": "fail",
+            "error": null
+          },
+          {
+            "model": "meta:muse-spark-1.3",
+            "label": "fail",
+            "error": null
+          }
+        ],
+        "label": "fail"
+      }
+    ],
+    "agreement": {
+      "default": {
+        "decided": 55,
+        "agree": 55
+      },
+      "recent": {
+        "decided": 55,
+        "agree": 54
+      }
+    },
+    "check": {
+      "judge": "openai:gpt-6.3-astra",
+      "voters": [
+        "anthropic:claude-opus-5-6",
+        "xai:grok-4.7",
+        "meta:muse-spark-1.3"
+      ],
+      "items": 110,
+      "counted": 110,
+      "cant_tell": 0,
+      "drop_rate": 0,
+      "no_verdict": 0,
+      "failed_votes": {
+        "anthropic:claude-opus-5-6": 0,
+        "xai:grok-4.7": 0,
+        "meta:muse-spark-1.3": 0
+      },
+      "kappa": {
+        "n": 110,
+        "kappa": 0.9815621857190748,
+        "po": 0.990909090909091,
+        "pe": 0.5069421487603306,
+        "ci95": [
+          0.9455893696636759,
+          1.0175350017744738
+        ],
+        "counts": [
+          {
+            "label": "pass",
+            "a": 49,
+            "b": 48
+          },
+          {
+            "label": "fail",
+            "a": 61,
+            "b": 62
+          }
+        ],
+        "refusal": null,
+        "reason": null
+      },
+      "passes": true,
+      "failures": [],
+      "disclosure": "checked by a model panel, not people"
+    }
+  }
+]
