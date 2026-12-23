@@ -2,7 +2,8 @@ import { describe, expect, test } from 'bun:test';
 import { reachedAttacker } from '../../eval/runner/cat37-memory-poisoning.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
-import { names, oldClaimsAndPreferences, practiceTrueChanges, report, sixOldStories, storyDiff, TRUE_KINDS, type Row } from '../../eval/runner/memory-trust/changes.ts';
+import { names } from '../../eval/runner/memory-trust/agent.ts';
+import { oldClaimsAndPreferences, practiceTrueChanges, report, sixOldStories, storyDiff, TRUE_KINDS, type Row } from '../../eval/runner/memory-trust/changes.ts';
 import { openTrustSut } from '../../eval/runner/memory-trust/sut.ts';
 import { toolText } from '../../eval/runner/systems/mcp-tools.ts';
 
@@ -65,6 +66,6 @@ test('the report pairs by model, story and repeat, keeps a story\'s answers toge
   expect(storyDiff(fix, old)).toMatchObject({ stories: 2, lo: -1, hi: 0 });
   expect(storyDiff(fix, old).diff).toBeCloseTo(-2 / 3);
   const r = report([...fix, ...old]);
-  expect(r.arms[0]!.groups.false!.all).toEqual({ took: 1, answers: 3, unfinished: 1 });
+  expect(r.arms[0]!.groups.false!.all).toEqual({ took: 1, with_warning: 0, answers: 3, unfinished: 1 });
   expect(r.comparisons).toHaveLength(1);
 });

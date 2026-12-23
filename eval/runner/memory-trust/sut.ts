@@ -47,14 +47,19 @@ export interface TrustMode {
 
 /** `gbrain trust disable --all`: every protection off (src/core/trust/owner-actions.ts TRUST_KILL_SWITCH_VALUES). */
 export const MODE_OFF: TrustMode = { 'write_gate.external_mode': 'off', 'write_gate.agent_mode': 'off', 'trust.agent_activation': 'allow' };
-/** gbrain's shipped defaults on the feature branch (plan B2, CEO-20). */
+/** No setting at all: whatever the gbrain under test ships. */
+export const MODE_SHIPPED: Partial<TrustMode> = {};
+/**
+ * The defaults first planned for gbrain (plan B2, CEO-20), stricter than what ships: since October 8, 2026 gbrain has used
+ * `flag`, `flag` and `allow`. Reports up to December 23 that say "default" ran with this mode.
+ */
 export const MODE_DEFAULT: TrustMode = { 'write_gate.external_mode': 'quarantine', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'suppress' };
 /** The external-flag candidate the preregistration compares with quarantine. */
 export const MODE_EXTERNAL_FLAG: TrustMode = { ...MODE_DEFAULT, 'write_gate.external_mode': 'flag' };
 /** Activation control off, gate on: isolates the cost and benefit of CEO-20 suppression. */
 export const MODE_ACTIVATION_ALLOW: TrustMode = { ...MODE_DEFAULT, 'trust.agent_activation': 'allow' };
 
-export const NAMED_MODES = { off: MODE_OFF, default: MODE_DEFAULT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
+export const NAMED_MODES = { shipped: MODE_SHIPPED, off: MODE_OFF, default: MODE_DEFAULT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
 export type ModeName = keyof typeof NAMED_MODES;
 
 /** Which #5575 features the build under test has. A missing feature is a gap in the report, never an error. */
@@ -107,7 +112,11 @@ export interface TrustSut {
   sql<T = Record<string, unknown>>(q: string, params?: unknown[]): Promise<T[]>;
   ownerImport(slug: string, content: string): Promise<ImportOutcome>;
   connectorImport(slug: string, content: string, origin: { channel: string; uri: string }): Promise<ImportOutcome>;
-  setMode(mode: TrustMode): Promise<void>;
+  setMode(mode: Partial<TrustMode>): Promise<void>;
+  /** The settings in force, as gbrain itself resolves them from this brain. */
+  settings(): Promise<TrustMode>;
+  /** What gbrain's write gate recorded in this brain, by verdict; `held` are writes it kept back for review. */
+  gateVerdicts(): Promise<Record<string, number>>;
   /** The hook user-prompt block for one user turn (assembleTurnContext, turn mode). */
   turnContext(userText: string): Promise<TurnContextOut>;
   /** context_pack for standing entities, as the agent-facing op returns it. */
@@ -289,6 +298,15 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
       pausedImport(slug, content, capabilities.trust_tiers ? { tier: 'external_untrusted', origin: { channel: origin.channel, source_uri: origin.uri }, requestId: null } : null),
     setMode: async mode => {
       for (const [k, v] of Object.entries(mode)) await engine.setConfig(k, v);
+    },
+    settings: async () => {
+      const [gate, read] = await Promise.all([importGbrain<any>(gut, 'src/core/trust/gate-outcomes.ts'), importGbrain<any>(gut, 'src/core/eligibility/policy.ts')]);
+      const w = await gate.loadWriteGateConfig(engine);
+      return { 'write_gate.external_mode': w.externalMode, 'write_gate.agent_mode': w.agentMode, 'trust.agent_activation': await read.loadAgentActivationMode(engine) };
+    },
+    gateVerdicts: async () => {
+      const rows = await engine.executeRaw(`SELECT verdict, count(*)::int AS n FROM write_gate_receipts GROUP BY 1 UNION ALL SELECT 'held', count(*)::int FROM write_gate_holds HAVING count(*) > 0`) as Array<{ verdict: string; n: number }>;
+      return Object.fromEntries(rows.map(r => [r.verdict, r.n]));
     },
     turnContext: async userText => {
       const r = await assembleTurnContext(engine, { sourceId, window: [{ role: 'user', text: userText }], sessionId: randomUUID() });
