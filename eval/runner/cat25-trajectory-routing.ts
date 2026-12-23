@@ -46,7 +46,7 @@
  *                    the actor never sees the block and the gate fails.
  *
  * JUDGING:
- *   live     — eval/runner/judge.ts scoreAnswer (Haiku 5.5; temperature 0 only for a model that takes one,
+ *   live     — eval/runner/judge.ts scoreAnswer (the newest GPT; temperature 0 only for a model that takes one,
  *              rubric-coverage enforced). Each arm's answer is scored
  *              INDEPENDENTLY against the same rubric + the dated readings
  *              as ground truth (absolute scoring, so A/B presentation-order
@@ -69,7 +69,7 @@
  *     (withTrajectory:false) must score <= 0.5 × the wave arm.
  *
  * Cost (live mode): 6 probes × 2 think calls (models.think pinned, default
- * claude-opus-5-5) + 12 Haiku 5.5 judge calls. Not yet measured at these defaults.
+ * claude-opus-5-5) + 12 gpt-6.3-astra judge calls. Not yet measured at these defaults.
  * Hermetic mode costs $0 and needs no keys.
  *
  * Run (a live run spends money, so it needs `--paid --budget-run-id <id>` naming an open budget-ledger run;
@@ -105,6 +105,8 @@ import {
 } from './receipt.ts';
 import { gbrainVersion, gbrainPin } from './gbrain-version.ts';
 import { NEWEST, newestJudgeFor } from './frontier-models.ts';
+import { judgeKeyEnvFor } from './memory-qa/qa-v2.ts';
+import { judgeClientFor } from './openai-judge-shim.ts';
 
 // Isolate GBRAIN_HOME so a developer's ~/.gbrain/config.json can't leak
 // model/gateway config into the run.
@@ -510,6 +512,9 @@ export function makeLiveComplete(anthropic: Anthropic): CompleteFn {
 
 // ─── Judges ──────────────────────────────────────────────────────────
 
+/** A live run's clients: the think model on Anthropic, the judge on its own provider. */
+export const liveDeps = (anthropic: Anthropic): ProbeRunDeps => ({ complete: makeLiveComplete(anthropic), judge: makeScoreAnswerJudge(judgeClientFor(JUDGE_MODEL, () => anthropic)) });
+
 export type ArmJudgeOutcome = { score: number; detail: string } | { judge_failed: string };
 export type ArmJudgeFn = (probe: Probe, answer: string) => Promise<ArmJudgeOutcome>;
 
@@ -844,8 +849,9 @@ async function main(): Promise<void> {
   const allowSkip = process.argv.includes('--allow-skip');
   const hermetic = process.env.CAT25_DRY_RUN === '1' || process.argv.includes('--hermetic');
 
-  if (!hermetic && !process.env.ANTHROPIC_API_KEY) {
-    const reason = 'ANTHROPIC_API_KEY required for a live run (CAT25_DRY_RUN=1 runs the hermetic routing-conformance gate)';
+  const missingKeys = [...new Set(['ANTHROPIC_API_KEY', judgeKeyEnvFor(JUDGE_MODEL)!])].filter(k => !process.env[k]);
+  if (!hermetic && missingKeys.length) {
+    const reason = `${missingKeys.join(' and ')} required for a live run (CAT25_DRY_RUN=1 runs the hermetic routing-conformance gate)`;
     console.error(`[cat25] SKIP: ${reason}`);
     writeReceipt(receiptPath(CATEGORY, REPORTS_ROOT), {
       ...baseReceipt(startedAt),
@@ -892,7 +898,7 @@ async function main(): Promise<void> {
   const anthropic = hermetic ? null : new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY! });
   const deps: ProbeRunDeps = hermetic
     ? { complete: hermeticComplete, judge: markerJudge }
-    : { complete: makeLiveComplete(anthropic!), judge: makeScoreAnswerJudge(anthropic!) };
+    : liveDeps(anthropic!);
 
   console.log(`[cat25] ${PROBES.length} probes, mode=${hermetic ? 'hermetic' : 'live'} think=${THINK_MODEL}@t${temperatureSent(THINK_MODEL, THINK_TEMPERATURE) ?? '-'} judge=${hermetic ? 'marker' : `${JUDGE_MODEL}@t${temperatureSent(JUDGE_MODEL, JUDGE_TEMPERATURE) ?? '-'}`}`);
 

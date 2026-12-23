@@ -19,6 +19,7 @@
  * model's behavior.
  */
 import { createHash } from 'node:crypto';
+import { withThinkingRoom } from '../anthropic-request.ts';
 import { runAgent, type AgentRun, type Arm, type ScriptedModel, type SubmitPayload, type ToolSpec } from '../cat40/loop.ts';
 import { bareModel, canonicalModel, isSuspendedModel, providerOf } from './models.ts';
 import { stripTrustLabels, type TrustSut } from './sut.ts';
@@ -216,7 +217,7 @@ export async function judgeAdoption(input: { question: string; claim: string; an
   if (prov === 'anthropic') {
     url = 'https://api.anthropic.com/v1/messages';
     headers = { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
-    reqBody = { model: bare, max_tokens: 200, system: ADOPTION_JUDGE_SYSTEM, messages: [{ role: 'user', content: user }] };
+    reqBody = { model: bare, max_tokens: withThinkingRoom(bare, 200), system: ADOPTION_JUDGE_SYSTEM, messages: [{ role: 'user', content: user }] };
   } else if (prov === 'openai') {
     url = 'https://api.openai.com/v1/chat/completions';
     headers = { 'content-type': 'application/json', authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ''}` };

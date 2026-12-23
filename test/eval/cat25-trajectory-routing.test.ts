@@ -29,6 +29,7 @@ import { mkdtempSync, readFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { BudgetRun, initLedger } from '../../eval/runner/budget-ledger.ts';
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
 import {
   PROBES,
   runProbe,
@@ -45,6 +46,7 @@ import {
   type ArmJudgeFn,
   makeScoreAnswerJudge,
   makeLiveComplete,
+  liveDeps,
 } from '../../eval/runner/cat25-trajectory-routing.ts';
 import { UNTRUSTED_DATA_INSTRUCTION, extractUntrusted } from '../../eval/runner/judge.ts';
 
@@ -277,6 +279,26 @@ describe('cat25 live judge: prompt injection hardening (audit B-JDG-01)', () => 
     expect(extractUntrusted(user, 'untrusted_answer')).toBe(adversarial);
   });
 
+  // Value: protects=a live run's judge calls reach the judge's own provider; fails_when=main hands the judge the think model's Anthropic client, so gpt-6.3-astra is asked for at Anthropic and every probe fails judging after its answers were paid for; why_new=the judge moved from Haiku to the newest GPT; seam=globalThis.fetch and an Anthropic stub; no_claim=OpenAI's real reply
+  test('the live judge calls its own provider, never the think model\'s Anthropic client', async () => {
+    const realFetch = globalThis.fetch, realKey = process.env.OPENAI_API_KEY;
+    const sent: Array<{ url: string; model: string }> = [];
+    process.env.OPENAI_API_KEY = 'test-key-not-real';
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      sent.push({ url: String(url), model: (JSON.parse(String(init?.body)) as { model: string }).model });
+      return Response.json({ id: 'r', status: 'completed', output: [], usage: { input_tokens: 1, output_tokens: 1 } });
+    }) as unknown as typeof fetch;
+    const anthropic = { messages: { create: async () => { throw new Error('the judge went to Anthropic'); } } } as any;
+    try {
+      expect(await liveDeps(anthropic).judge(PROBES[0], 'ARR was $1.')).toEqual({ judge_failed: 'scoreAnswer produced malformed output after retry' });
+    } finally {
+      globalThis.fetch = realFetch;
+      if (realKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = realKey;
+    }
+    expect(sent.length).toBeGreaterThan(0);
+    for (const s of sent) expect(s).toEqual({ url: 'https://api.openai.com/v1/responses', model: NEWEST.gpt });
+  });
+
   test('the live synthesis client is called at temperature 0', async () => {
     const seen: Array<Record<string, any>> = [];
     const anthropic = { messages: { create: async (p: Record<string, any>) => { seen.push(p); return { content: [{ type: 'text', text: 'ok' }] }; } } } as any;
@@ -293,7 +315,7 @@ describe('cat25 live runs join the budget ledger', () => {
     const root = join(import.meta.dir, '..', '..');
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !['CAT25_DRY_RUN', 'BRAINBENCH_BUDGET_RUN_ID'].includes(k)) env[k] = v;
-    env.ANTHROPIC_API_KEY = 'test-key-not-real';
+    env.ANTHROPIC_API_KEY = env.OPENAI_API_KEY = 'test-key-not-real';
     env.BRAINBENCH_BUDGET_LEDGER = join(mkdtempSync(join(tmpdir(), 'cat25-ledger-')), 'ledger.sqlite');
     const proc = Bun.spawnSync(['bun', join(root, 'eval', 'runner', 'cat25-trajectory-routing.ts')], { cwd: root, env, stdout: 'pipe', stderr: 'pipe' });
     expect(proc.exitCode).toBe(2);
@@ -311,7 +333,7 @@ describe('cat25 live runs join the budget ledger', () => {
     if (close) run.close();
     const env: Record<string, string> = {};
     for (const [k, v] of Object.entries(process.env)) if (v !== undefined && !['CAT25_DRY_RUN', 'BRAINBENCH_BUDGET_RUN_ID'].includes(k)) env[k] = v;
-    env.ANTHROPIC_API_KEY = 'test-key-not-real';
+    env.ANTHROPIC_API_KEY = env.OPENAI_API_KEY = 'test-key-not-real';
     env.BRAINBENCH_BUDGET_LEDGER = ledgerPath;
     const proc = Bun.spawnSync(['bun', join(root, 'eval', 'runner', 'cat25-trajectory-routing.ts'), '--paid', '--budget-run-id', run.runId], { cwd: root, env, stdout: 'pipe', stderr: 'pipe' });
     const receipt = JSON.parse(readFileSync(join(root, 'eval', 'reports', 'cat25-trajectory-routing', 'receipt.json'), 'utf-8'));

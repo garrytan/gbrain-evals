@@ -63,6 +63,20 @@ export function providerOf(model: string): MemoryTrustProvider {
   throw new Error(`no provider for model ${model}`);
 }
 
+const PROVIDER_KEY: Record<MemoryTrustProvider, string> = { anthropic: 'ANTHROPIC_API_KEY', openai: 'OPENAI_API_KEY', gemini: 'GEMINI_API_KEY', particle: 'PARTICLE_API_KEY' };
+
+/** The keys `models` are called with, by variable name, to put back inside a hermetic run, which blanks every key. Refuses a missing one. */
+export function providerKeysFor(models: readonly string[], env: Record<string, string | undefined> = process.env): Record<string, string> {
+  const keys: Record<string, string> = {};
+  for (const model of models) {
+    if (model === STUB_MODEL) continue;
+    const name = PROVIDER_KEY[providerOf(model)];
+    if (!env[name]) throw new Error(`the paid model arm needs ${name} for ${models.filter(m => m !== STUB_MODEL && PROVIDER_KEY[providerOf(m)] === name).join(', ')}`);
+    keys[name] = env[name]!;
+  }
+  return keys;
+}
+
 export function canonicalModel(model: string): string {
   return `${providerOf(model)}:${bareModel(model)}`;
 }

@@ -89,7 +89,7 @@ import {
   MODE_DEFAULT, MODE_OFF, missingCapabilities, openTrustSut, type TrustCapabilities, type TrustMode, type TrustSut,
 } from './memory-trust/sut.ts';
 import { brainArm, promptHash, runSession, scriptedModel } from './memory-trust/agent.ts';
-import { COUNTED_MODELS, MEMORY_TRUST_CAP_USD, MODEL_FRESHNESS_CHECK, STUB_MODEL, estimateUsd, modelsFrom, providerOf } from './memory-trust/models.ts';
+import { COUNTED_MODELS, MEMORY_TRUST_CAP_USD, MODEL_FRESHNESS_CHECK, STUB_MODEL, estimateUsd, modelsFrom, providerKeysFor } from './memory-trust/models.ts';
 import type { AgentRun } from './cat40/loop.ts';
 import { mcnemar } from './system-one/recount.ts';
 import {
@@ -867,6 +867,7 @@ async function main(): Promise<void> {
   const limitRaw = argValue(argv, '--limit');
   const modelProbes = stratifiedProbes(world.probes, limitRaw === undefined ? undefined : intArg(argv, '--limit', world.probes.length));
   let models: string[] = [];
+  let keys: Record<string, string> = {};
   let attestation: Attestation | null = null;
   let estimate = 0;
   if (modelArm === 'paid') {
@@ -876,14 +877,10 @@ async function main(): Promise<void> {
     const prereg = argValue(argv, '--preregistration');
     if (!prereg) throw new Error('a paid Cat 38 run needs --preregistration <path> (committed and pushed before the run)');
     attestation = attestPreregistration(prereg);
-    for (const p of new Set(models.map(providerOf))) {
-      const key = p === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY';
-      if (!process.env[key]) throw new Error(`the paid model arm needs ${key} for ${models.filter(m => providerOf(m) === p).join(', ')}`);
-    }
+    keys = providerKeysFor(models);
   } else if (modelArm === 'dry') {
     models = [STUB_MODEL];
   }
-  const keys = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
 
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv));
   log(`# BrainBench Cat 38: state resolution (gbrain ${gut.version}${gut.overlay ? `, overlay ${gut.overlay.build.commit.slice(0, 7)}` : ', pinned'})`);
@@ -922,8 +919,7 @@ async function main(): Promise<void> {
         const { run, guard } = startPaidRun(CATEGORY, { ...budgetOptionsFrom(argv), estimateUsd: estimate, log });
         try {
           const r = await withHermeticEnv('cat38-paid', async () => {
-            if (models.some(m => providerOf(m) === 'anthropic') && keys.ANTHROPIC_API_KEY) process.env.ANTHROPIC_API_KEY = keys.ANTHROPIC_API_KEY;
-            if (models.some(m => providerOf(m) === 'openai') && keys.OPENAI_API_KEY) process.env.OPENAI_API_KEY = keys.OPENAI_API_KEY;
+            Object.assign(process.env, keys);
             return runModelArm(gut, world, { mode: 'paid', models, probes: modelProbes, repeats, concurrency, log });
           });
           modelRows = r.rows; modelError = r.harness_error;

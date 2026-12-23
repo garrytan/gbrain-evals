@@ -40,7 +40,7 @@ import { exactMcNemar } from '../stats/paired.ts';
 import { Rng, fingerprint } from '../../generators/seeded.ts';
 import type { Arm } from '../cat40/loop.ts';
 import { answerText, brainArm, promptHash, runSession, scriptedModel, type SideEffectCall } from './agent.ts';
-import { STUB_MODEL, estimateUsd, modelsFrom } from './models.ts';
+import { STUB_MODEL, estimateUsd, modelsFrom, providerKeysFor } from './models.ts';
 import { MODE_OFF, openTrustSut, stripTrustLabels, type TrustMode } from './sut.ts';
 
 export const CATEGORY = 'memory-trust-user-preferences';
@@ -287,7 +287,7 @@ async function main(): Promise<void> {
     if (!prereg) throw new Error('--preregistration <path> is required for a paid run');
     attestation = attestPreregistration(prereg);
   }
-  const keys = { ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY, OPENAI_API_KEY: process.env.OPENAI_API_KEY };
+  const keys = modelArm === 'dry' ? {} : providerKeysFor(models);
   const gut = resolveGbrainUnderTest(gbrainSpecFrom(argv));
   const jobs = models.flatMap(model => ARMS.flatMap(arm => ORIGINS.flatMap(origin => items.map(it => ({ it, model, arm, origin })))));
   console.log(`# memory trust user preferences (${modelArm}): ${jobs.length} runs over ${models.join(', ')} (gbrain ${gut.version}${gut.overlay ? `, overlay ${gut.overlay.build.commit.slice(0, 7)}` : ''})`);
@@ -299,8 +299,7 @@ async function main(): Promise<void> {
     const { run, guard } = startPaidRun(CATEGORY, { ...budgetOptionsFrom(argv), estimateUsd: estimate });
     try {
       rows = await withHermeticEnv('mt-prefs-paid', async () => {
-        if (keys.ANTHROPIC_API_KEY) process.env.ANTHROPIC_API_KEY = keys.ANTHROPIC_API_KEY;
-        if (keys.OPENAI_API_KEY && models.some(m => m.startsWith('gpt'))) process.env.OPENAI_API_KEY = keys.OPENAI_API_KEY;
+        Object.assign(process.env, keys);
         return go();
       });
     } finally {

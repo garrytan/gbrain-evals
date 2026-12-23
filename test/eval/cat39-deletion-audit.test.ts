@@ -3,6 +3,8 @@ import {
   CAT39_DEFAULT_SEED, COMPANIES, PEOPLE, TEMPLATES, VALUE_TOKEN_RE, generateCat39World, oracleSlugsWithToken,
   type Cat39Neighbor, type Cat39Target,
 } from '../../eval/generators/cat39-deletion-audit-gen.ts';
+import { NEWEST } from '../../eval/runner/frontier-models.ts';
+import { COUNTED_MODELS, providerKeysFor } from '../../eval/runner/memory-trust/models.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { assertScorerRejectsFakeSystems, type AnswerSpace } from '../../eval/runner/mutation-kit.ts';
 import {
@@ -234,6 +236,27 @@ describe('end to end on the pinned gbrain', () => {
     expect(r.model_arm!.cells).toHaveLength(1);
     expect(r.model_arm!.cells[0]!.model).toBe('stub');
     expect(r.model_arm!.rows.every(x => !x.error)).toBe(true);
+  }, 180_000);
+});
+
+describe('the paid model arm', () => {
+  // Value: protects=each paid Cat 38, 39 and user-preferences agent is called with its own provider's key inside the hermetic run; fails_when=a Gemini or Particle model gets OpenAI's key or a blank one, so every call answers 401; why_new=the default agents became Opus, Gemini Neon and particle-1; seam=globalThis.fetch; no_claim=the providers accept the keys
+  test('every default model is called at its own provider with its own key, and a missing key is named before anything runs', async () => {
+    const env = { ANTHROPIC_API_KEY: 'key-a', OPENAI_API_KEY: 'key-o', GEMINI_API_KEY: 'key-g', PARTICLE_API_KEY: 'key-p' };
+    expect(providerKeysFor(COUNTED_MODELS, env)).toEqual({ ANTHROPIC_API_KEY: 'key-a', GEMINI_API_KEY: 'key-g', PARTICLE_API_KEY: 'key-p' });
+    expect(() => providerKeysFor(COUNTED_MODELS, { ...env, GEMINI_API_KEY: undefined })).toThrow(`needs GEMINI_API_KEY for ${NEWEST.gemini}`);
+    const realFetch = globalThis.fetch;
+    const keyAt: Record<string, string> = {};
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const h = new Headers(init?.headers);
+      keyAt[new URL(String(url)).hostname] = h.get('x-api-key') ?? h.get('authorization')!.replace('Bearer ', '');
+      return Response.json({ error: { message: 'stop' } }, { status: 400 });
+    }) as unknown as typeof fetch;
+    try {
+      const r = await runCat39({ gut: resolveGbrainUnderTest(null), world: { factTargets: 0, allSubjectTargets: 0, pageTargets: 1 }, modelArm: { mode: 'paid', models: [...COUNTED_MODELS], repeats: 1, limit: 1 }, paid: { openaiKey: 'key-o', modelKeys: providerKeysFor(COUNTED_MODELS, env) } });
+      expect(r.harnessError).toBeNull();
+    } finally { globalThis.fetch = realFetch; }
+    expect(keyAt).toEqual({ 'api.openai.com': 'key-o', 'api.anthropic.com': 'key-a', 'generativelanguage.googleapis.com': 'key-g', 'api.particle.ai': 'key-p' });
   }, 180_000);
 });
 
