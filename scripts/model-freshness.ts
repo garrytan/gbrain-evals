@@ -3,6 +3,10 @@
  * Model freshness and price check, run by hand before a paid run (needs provider keys; not in CI).
  *
  *   bun scripts/model-freshness.ts [--models a,b,c]
+ *   bun scripts/model-freshness.ts --new     (the nightly check: names new models and always exits 0)
+ *
+ * `--new` reads OpenAI's, Anthropic's and Google's lists and prints one line for each model that is newer than what we
+ * use and not in our list, whatever its name (`newModels`). A list it can't read gets a note, and the others still count.
  *
  * Reads OpenAI's, Anthropic's and Particle's model lists (free metadata endpoints), finds the newest model of each
  * family the eval rules name (Opus, Sonnet and GPT for counted runs; Fable, which runs only in smoke tests; Particle),
@@ -29,7 +33,7 @@
  */
 import { createHash } from 'node:crypto';
 import { chatPrice } from '../eval/runner/budget-ledger.ts';
-import { NEWEST_ID } from '../eval/runner/frontier-models.ts';
+import { NEWEST, NEWEST_ID } from '../eval/runner/frontier-models.ts';
 import { assertMetered, compatBaseUrl, compatRequest } from '../eval/runner/providers/openai-compatible.ts';
 
 /** What a new run calls: the newest-models list without Haiku and Fable, which no counted run needs. */
@@ -84,6 +88,58 @@ export function newestByFamily(models: ListedModel[]): Record<Family, string | n
     if (!cur || cmp(c.version, cur.version) > 0 || (cmp(c.version, cur.version) === 0 && m.created > cur.created)) best[c.family] = { id: m.id, version: c.version, created: m.created };
   }
   return { opus: best.opus?.id ?? null, sonnet: best.sonnet?.id ?? null, fable: best.fable?.id ?? null, gpt: best.gpt?.id ?? null, gemini: best.gemini?.id ?? null, particle: best.particle?.id ?? null };
+}
+
+/** Names of small tiers and of models that aren't general text models, which never fill a seat in our list. */
+const OTHER_KIND = /(^|-)(mini|nano|luna|terra|flash|lite|healthcare|live|realtime|audio|tts|transcribe|translate|whisper|image|embedding|moderation|search-api|robotics|computer-use|deep-research|lyria|genie|gemma|veo|imagen|antigravity|aqa|latest)(-|$)/;
+/** Google models we have seen and don't use. Google's list carries no dates, so a name that isn't here counts as new. Add one here to stop its line. */
+const SEEN_NOT_USED = ['gemini-4-argon', 'gemini-4-hydrogen', 'gemini-4-helium', 'gemini-helium', 'gemini-decision-1', 'gemini-decision-2'];
+
+/**
+ * Listed models that are newer than what we use and not in our list, as provider-prefixed ids. A model of a family we
+ * know (`claude-opus-5-7`, `gpt-6.3-vega`) is compared by version; a gpt or gemini at our own version under another name
+ * counts as newer, because that is how a new top model has arrived before. A Claude family we don't know always counts,
+ * and any other name counts unless the provider dates it before the model we use.
+ */
+export function newModels(listed: ListedModel[], ours: readonly string[] = Object.values(NEWEST)): string[] {
+  const version = (id: string) => {
+    const hit = /^(claude-[a-z]+|gpt|gemini)-(\d+)(?:[.-](\d{1,2})(?!\d))?/.exec(id);
+    return hit ? { family: hit[1]!, version: [Number(hit[2]), Number(hit[3] ?? 0)] } : null;
+  };
+  const isNew = (m: ListedModel, id: string) => {
+    if (m.provider === 'particle' || ours.includes(id) || SEEN_NOT_USED.includes(id) || OTHER_KIND.test(id)) return false;
+    const v = version(id);
+    const used = ours.map(version).filter(o => o && o.family === v?.family).map(o => o!.version);
+    if (v && used.length) return used.every(u => cmp(v.version, u) >= 0);
+    if (m.provider === 'anthropic') return true;
+    const usedDates = listed.filter(x => x.provider === m.provider && ours.includes(x.id)).map(x => x.created);
+    return !m.created || !usedDates.length || m.created >= Math.max(...usedDates);
+  };
+  return [...new Set(listed.flatMap(m => {
+    const id = m.id.replace(/-(\d{4}-\d{2}-\d{2}|\d{8})$/, '');
+    return isNew(m, id) ? [`${m.provider}:${id}`] : [];
+  }))];
+}
+
+/** The `--new` report as Markdown list lines: a line per new model, a note per list that couldn't be read. */
+export async function newModelLines(env: Record<string, string | undefined> = process.env, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+  const lists: Array<[string, () => Promise<ListedModel[]>]> = [
+    ['OpenAI', () => listOpenAIModels(env, fetchImpl)],
+    ['Anthropic', () => listAnthropicModels(env, fetchImpl)],
+    ['Google', async () => { const g = await listGeminiModels(env, fetchImpl); if ('skipped' in g) throw new Error(g.skipped); return g.models; }],
+  ];
+  const lines: string[] = [];
+  const read: string[] = [];
+  for (const [name, list] of lists) {
+    try {
+      const models = await list();
+      if (!models.length) throw new Error('the list came back empty');
+      read.push(name);
+      for (const id of newModels(models)) lines.push(`- **${id}** is newer than what we use and not in our list.`);
+    } catch (e) { lines.push(`- Note: ${name}'s model list could not be read (${(e as Error).message}).`); }
+  }
+  if (read.length && !lines.some(l => l.startsWith('- **'))) lines.unshift(`- No new models from ${read.join(', ')}.`);
+  return lines;
 }
 
 /** Gemini's /v1beta/openai/models answer as listed models, stripping any leading `models/` namespace. */
@@ -211,25 +267,30 @@ export async function listGeminiModels(env: Record<string, string | undefined> =
   }
 }
 
-async function listModels(): Promise<ListedModel[]> {
-  const out: ListedModel[] = [];
-  const oa = await fetch('https://api.openai.com/v1/models', { headers: { Authorization: `Bearer ${process.env.OPENAI_API_KEY ?? ''}` } });
-  if (!oa.ok) throw new Error(`OpenAI model list: HTTP ${oa.status}`);
-  for (const m of ((await oa.json()) as { data: Array<{ id: string; created: number }> }).data) out.push({ provider: 'openai', id: m.id, created: m.created });
-  const an = await fetch('https://api.anthropic.com/v1/models?limit=1000', { headers: { 'x-api-key': process.env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' } });
-  if (!an.ok) throw new Error(`Anthropic model list: HTTP ${an.status}`);
-  for (const m of ((await an.json()) as { data: Array<{ id: string; created_at: string }> }).data) out.push({ provider: 'anthropic', id: m.id, created: Date.parse(m.created_at) / 1000 });
-  return out;
+async function listOpenAIModels(env: Record<string, string | undefined> = process.env, fetchImpl: typeof fetch = fetch): Promise<ListedModel[]> {
+  const res = await fetchImpl('https://api.openai.com/v1/models', { headers: { Authorization: `Bearer ${env.OPENAI_API_KEY ?? ''}` }, signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`OpenAI model list: HTTP ${res.status}`);
+  return ((await res.json()) as { data: Array<{ id: string; created: number }> }).data.map(m => ({ provider: 'openai', id: m.id, created: m.created }));
+}
+
+async function listAnthropicModels(env: Record<string, string | undefined> = process.env, fetchImpl: typeof fetch = fetch): Promise<ListedModel[]> {
+  const res = await fetchImpl('https://api.anthropic.com/v1/models?limit=1000', { headers: { 'x-api-key': env.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' }, signal: AbortSignal.timeout(30_000) });
+  if (!res.ok) throw new Error(`Anthropic model list: HTTP ${res.status}`);
+  return ((await res.json()) as { data: Array<{ id: string; created_at: string }> }).data.map(m => ({ provider: 'anthropic', id: m.id, created: Date.parse(m.created_at) / 1000 }));
 }
 
 if (import.meta.main) {
+  if (process.argv.includes('--new')) {
+    console.log((await newModelLines()).join('\n'));
+    process.exit(0);
+  }
   const flag = process.argv.indexOf('--models');
   const called = flag > 0 ? process.argv[flag + 1]!.split(',') : ROUND_MODELS;
   let listed: ListedModel[];
   let particle: Awaited<ReturnType<typeof listParticleModels>>;
   let gemini: Awaited<ReturnType<typeof listGeminiModels>>;
   try {
-    listed = await listModels();
+    listed = [...await listOpenAIModels(), ...await listAnthropicModels()];
     particle = await listParticleModels(process.env, fetch, { required: called.some(c => c.startsWith('particle:')) });
     gemini = await listGeminiModels(process.env, fetch, { required: called.some(c => c.startsWith('gemini:')) });
   } catch (e) {
