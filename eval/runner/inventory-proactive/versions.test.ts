@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { join } from 'node:path';
+import { runAgent } from '../cat40/loop.ts';
 import type { SessionScoreSummary } from './scorer.ts';
 import { pairedDiff, report, servedAsAsked, type RunManifest, type SessionRow, type Setting } from './versions.ts';
 
@@ -9,6 +10,23 @@ function row(label: string, setting: Setting, repeat: number, exact: number, hop
   return { label, setting, model: 'm', repeat, served_models: ['m'], summary: { session_id: `${label}-${setting}-${repeat}`, arm: 'arm1_proactive_tail', repeat, model: 'm', turns, exact_complete_turns: exact, usd, usage, non_cached_input: 10, warm_steps: 0, prefix_sha256_mutated_steps: 0, first_step_cache_read: 0, session_all3_pass: exact === 3 } as unknown as SessionScoreSummary };
 }
 const manifest = (label: string, settings: Setting[], o: Partial<RunManifest> = {}): RunManifest => ({ label, settings, models: ['m'], repeats: 2, pilot: false, scripted: false, seed: 1, corpus_sha256: 'c', product: {}, harness: { git_head: 'h', sha256: 's' }, preregistration: 'p', max_turns: 12, max_output_tokens: { m: 1 }, ...o });
+
+test('Opus 5.6 is asked to drop earlier thinking instead of refusing, and other calls are unchanged', async () => {
+  const arm = { name: 'none', systemHint: () => '', tools: () => [], call: async () => '', writeTools: () => [] };
+  const run = async (dropStaleThinking?: boolean) => {
+    const sent: Array<{ beta: string | null; thinking: unknown }> = [];
+    const fetchImpl = (async (_url: unknown, init: RequestInit) => {
+      sent.push({ beta: new Headers(init.headers).get('anthropic-beta'), thinking: JSON.parse(String(init.body)).thinking });
+      return Response.json({ model: 'claude-opus-5-6', content: [{ type: 'tool_use', id: 't', name: 'submit_answer', input: {} }], usage: { input_tokens: 1, output_tokens: 1 }, input_transformations: [{ type: 'thinking_dropped', path: 'messages.1.content.0', reason: 'prefix_binding_mismatch' }] });
+    }) as unknown as typeof fetch;
+    return { run: await runAgent({ model: 'claude-opus-5-6', system: 's', user: 'u', arm, maxTurns: 1, fetchImpl, env: { ANTHROPIC_API_KEY: 'none' }, ...(dropStaleThinking ? { dropStaleThinking } : {}) }), sent };
+  };
+  const on = await run(true), off = await run();
+  expect(on.sent).toEqual([{ beta: 'thinking-binding-controls-2026-08-01', thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } } }]);
+  expect(on.run.dropped_thinking).toBe(1);
+  expect(off.sent).toEqual([{ beta: null, thinking: undefined }]);
+  expect(off.run.dropped_thinking).toBeUndefined();
+});
 
 describe('proactive loading across releases', () => {
   const next = { manifest: manifest('new', ['on', 'off']), rows: [row('new', 'on', 1, 3, 2, 3), row('new', 'on', 2, 3, 2, 3), row('new', 'off', 1, 0, 6, 9), row('new', 'off', 2, 3, 6, 9)] };

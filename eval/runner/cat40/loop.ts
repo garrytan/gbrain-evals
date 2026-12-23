@@ -135,6 +135,8 @@ export interface AgentRun {
   steps?: LoopStepRecord[];
   /** Updated multi-turn conversation state when `cfg.conversation` is supplied. */
   conversation?: LoopConversationState;
+  /** `cfg.dropStaleThinking` runs: how many earlier thinking blocks Anthropic dropped, added up over the run's requests. */
+  dropped_thinking?: number;
   /** True when any Anthropic response or billed retry attempt in this run lacked a finite non-negative input_tokens field. */
   incomplete_usage?: true;
 }
@@ -253,6 +255,12 @@ export interface LoopConfig {
   compatContextTokens?: number;
   /** Opt-in multi-turn session continuity: prior conversation state carried from an earlier runAgent call. */
   conversation?: LoopConversationState;
+  /**
+   * Anthropic only: sends `prefix_mismatch_behavior: "drop_block"` with adaptive thinking, as OpenClaw does on direct API-key
+   * requests. Opus 5.6 otherwise answers 400 when text ahead of an earlier thinking block changed, which gbrain's per-turn
+   * pointers do on every request after the one that carried them.
+   */
+  dropStaleThinking?: boolean;
   /** Opt-in per-step wire-payload hook invoked right before each model request (including scripted runs). */
   beforeModelRequest?: (ctx: ModelRequestHookContext) => Promise<ModelRequestHookResult | void> | ModelRequestHookResult | void;
   /** Opt-in per-step observer receiving wire [tools, system] SHA-256 hashes and normalized provider usage. */
@@ -863,7 +871,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
   const saveConversation = () => { if (cfg.conversation !== undefined) run.conversation = { anthropic: messages, transcript }; };
   saveConversation();
   const loopEnv = cfg.env ?? process.env;
-  const headers: Record<string, string> = { 'x-api-key': loopEnv.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01' };
+  const headers: Record<string, string> = { 'x-api-key': loopEnv.ANTHROPIC_API_KEY ?? '', 'anthropic-version': '2023-06-01', ...(cfg.dropStaleThinking ? { 'anthropic-beta': 'thinking-binding-controls-2026-08-01' } : {}) };
   const request = sentRequest(cfg.effort, 'max_tokens', cfg.maxOutputTokens ?? 8192);
   const onAttempt = attemptHook(cfg, run, () => request);
   const sendAnthropic = async (wrapUp: boolean) => {
@@ -876,6 +884,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
       system: [{ type: 'text', text: cfg.system, cache_control: { type: 'ephemeral' } }], tools: currentTools(),
       ...(wrapUp ? { tool_choice: { type: 'auto' } } : {}),
       messages: trackSteps ? messages.map(m => ({ role: m.role, content: m.content.map(c => ({ ...c })) })) : messages,
+      ...(cfg.dropStaleThinking ? { thinking: { type: 'adaptive', block_binding: { prefix_mismatch_behavior: 'drop_block' } } } : {}),
       ...(cfg.effort !== undefined ? { output_config: { effort: cfg.effort } } : {}),
     };
     const prepared = trackSteps ? await applyBeforeModelRequest('anthropic', cfg, run.turns, rawPayload, transcript) : null;
@@ -885,6 +894,7 @@ async function anthropicLoop(cfg: LoopConfig, run: AgentRun, specs: () => ToolSp
     const usageOut = addUsage(run, res.usage);
     if (prepared) recordStep(cfg, run, run.turns, 'anthropic', prepared.hashes, prepared.meta, usageOut);
     addServed(run, res.model);
+    if (cfg.dropStaleThinking) run.dropped_thinking = (run.dropped_thinking ?? 0) + (Array.isArray(res.input_transformations) ? res.input_transformations.filter((t: { type?: string }) => t.type === 'thinking_dropped').length : 0);
     return res;
   };
   const appendAssistantTranscript = (content: Array<Record<string, unknown>>) => {

@@ -501,7 +501,7 @@ export interface RawTurnOutputRecord {
   turn_index: 1 | 2 | 3; turn_id: TurnId; registry_slug: string; prompt: string;
   stop: string; error?: string; final: unknown; tools: ToolEvent[]; conversation: LoopConversationState | null;
   usage?: NormalizedUsage; usd?: number; steps?: LoopStepRecord[];
-  provider_attempts?: ProviderAttemptSummary[];
+  provider_attempts?: ProviderAttemptSummary[]; dropped_thinking?: number;
 }
 export interface RunSessionOptions {
   handle: HarborBrainHandle; corpus: GeneratedCorpus; armId: ArmId; model: string; repeat: number;
@@ -598,6 +598,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           turn_index: turn.index, turn_id: turn.id, registry_slug: turn.registry_slug, prompt: turn.prompt,
           stop: stopOverride ?? run.stop, ...(run.error ? { error: scrubAttemptError(run.error) } : {}),
           final: run.final, tools: run.tools, conversation: run.conversation ?? null,
+          ...(run.dropped_thinking !== undefined ? { dropped_thinking: run.dropped_thinking } : {}),
           ...(usage ? { usage } : {}), ...(usd !== undefined ? { usd } : {}), ...(steps.length > 0 ? { steps } : {}),
           ...(turnAttempts.length > 0 ? { provider_attempts: [...turnAttempts] } : {}),
         };
@@ -609,6 +610,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         submitTool: sessionSubmitTool, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
+        dropStaleThinking: /^claude-(opus|sonnet)-5-6/.test(bareModel(opts.model)),
         onAttempt: (a: ProviderAttempt) => {
           const rawMeta = responseMeta(a.response);
           const safeMeta: ResponseMeta = a.status === 'error'

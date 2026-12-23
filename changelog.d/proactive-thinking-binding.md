@@ -1,0 +1,1 @@
+- The proactive-loading rerun lets Claude Opus 5.6 drop earlier thinking that gbrain's per-turn pointers made invalid, as OpenClaw does. Without it, Opus 5.6 refuses the second question of a conversation with a 400 error.
