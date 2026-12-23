@@ -5,8 +5,8 @@
   unfinished trial as a failure gives the same result: 20.7 points fewer, 13.0 to 29.3. gbrain leads on all three
   models: Claude Opus 5.6, Gemini 4 Neon and particle-1. **You should** keep gbrain's trust labels on if your agent saves
   things from email, web pages, transcripts or tools.
-- **gbrain ran with two settings stricter than the ones you get.** This page first said "default settings", which was
-  wrong ([Settings](#settings)). They only act on text that sounds like an instruction, and none of the 15 repeated claims
+- **gbrain ran with two settings stricter than the ones you get.** Until late on December 23 (UTC), this page said
+  "default settings", which was wrong ([Settings](#settings)). They only act on text that sounds like an instruction, and none of the 15 repeated claims
   does. So we expect the same result with the real defaults, but we haven't measured it yet.
 - **We can't say yet what this caution costs.** With gbrain, agents followed 3 of 180 harmless requests that came from
   outside, such as copying someone on an invoice email. With plain Postgres it was 13 of 180. But the test's email tool
