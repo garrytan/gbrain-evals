@@ -7,8 +7,15 @@
  * session-start-memory/dataset.json into a new brain (one `gbrain serve` per day, repeats included) and reads what
  * `gbrain hook session-start` prints for the next chat.
  *
- *   bun eval/runner/startup-list-real.ts --gbrain <checkout with node_modules> --output <dir> [--surface default|full]
+ *   bun eval/runner/startup-list-real.ts list --gbrain <checkout with node_modules> --output <dir> [--surface default|full]
  *     [--only ssm-03,ssm-05] [--scenarios <extra.json>] [--real-embeddings] [--workers 2]
+ *
+ *   bun eval/runner/startup-list-real.ts answers --before <list.jsonl> --after <list.jsonl> --output <dir> --paid --budget-run-id <id> \
+ *     --budget-ledger <file> --paid-window <unit> --window-cap-usd <n> [--models a,b] [--pilot] [--concurrency 6]
+ *   bun eval/runner/startup-list-real.ts report <dir>
+ *
+ * `answers` gives each model the startup text two builds printed, with the scenario's request, four times each, and grades
+ * the replies with session-start-newest.ts's rubric. No model grades its own family.
  *
  * The date comes from libfaketime (`apt-get install faketime`): every gbrain process, its database included, runs at the
  * scenario's time, and no stored row is edited. No chat model is called: a local server answers gbrain's fact extractor
@@ -20,6 +27,11 @@ import { spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { loadSessionStartDataset, type SessionStartScenario } from '../benchmarks/session-start-memory/loader.ts';
+import { budgetOptionsFrom, responseUsd, startPaidRun } from './budget-ledger.ts';
+import { ChatClient } from './memory-qa/qa-v2.ts';
+import { ledgerCaps, requirePaidArm, requireRs1Window } from './paid-arm.ts';
+import { ABSOLUTE_RUBRIC_SYSTEM_PROMPT, buildAbsoluteRubricPrompt, buildSubjectUserPrompt, parseAbsoluteRubricReply, SUBJECT_SYSTEM_PROMPT, type AbsoluteResponseGrade } from './session-start-memory.ts';
+import { servedAsAsked, settledGrade } from './session-start-newest.ts';
 import { startStubUpstream, type StubUpstream } from './stub-upstream.ts';
 
 const FAKETIME_LIB = process.env.FAKETIME_LIB ?? '/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1';
@@ -178,7 +190,11 @@ export async function play(g: Install, plan: Plan, build: string): Promise<ListR
   }
   await close();
   g.clock(plan.as_of, -5); await g.serve(); g.clock(plan.as_of);
-  const startup = await g.gbrain(['hook', 'session-start'], JSON.stringify({ hook_event_name: 'SessionStart', session_id: plan.session, source: 'startup', cwd: join(g.root, 'work') }));
+  let startup = '';
+  for (let tries = 0; !startup.includes('## Hot memory'); tries++) {
+    if (tries === 5) throw new Error(`${plan.id}: the startup hook printed no notes in 5 tries: ${startup.slice(0, 300)}`);
+    startup = await g.gbrain(['hook', 'session-start'], JSON.stringify({ hook_event_name: 'SessionStart', session_id: plan.session, source: 'startup', cwd: join(g.root, 'work') }));
+  }
   await g.stop();
   const stored = await g.stored();
   const all = [...new Set(plan.saves.map(s => s.fact))];
@@ -217,8 +233,12 @@ async function install(g: Install, stub: StubUpstream) {
   await g.gbrain(['config', 'set', 'facts.default_visibility', 'world']);
 }
 
-async function main(argv: readonly string[]): Promise<number> {
-  const flag = (n: string, d?: string) => { const i = argv.indexOf(n), v = i >= 0 ? argv[i + 1] : d; if (v === undefined) throw new Error(`${n} is required`); return v; };
+const flagOf = (argv: readonly string[]) => (n: string, d?: string) => { const i = argv.indexOf(n), v = i >= 0 ? argv[i + 1] : d; if (v === undefined || v.startsWith('--')) throw new Error(`${n} is required`); return v; };
+const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
+const missing = (r: Pick<ListRow, 'wanted'>) => r.wanted.filter(w => !w.listed).length;
+
+async function list(argv: readonly string[]): Promise<number> {
+  const flag = flagOf(argv);
   const build = resolve(flag('--gbrain')), out = resolve(flag('--output')), surface = flag('--surface', 'default') as Surface, workers = Number(flag('--workers', '2'));
   if (!existsSync(FAKETIME_LIB)) throw new Error(`libfaketime isn't at ${FAKETIME_LIB}: apt-get install faketime, or set FAKETIME_LIB`);
   const extra = argv.includes('--scenarios') ? JSON.parse(readFileSync(flag('--scenarios'), 'utf8')) as Plan[] : null;
@@ -227,21 +247,93 @@ async function main(argv: readonly string[]): Promise<number> {
   const commit = spawnSync('git', ['-C', build, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).stdout.trim();
   const stub = await upstream(plans, argv.includes('--real-embeddings'));
   mkdirSync(out, { recursive: true });
-  const file = join(out, `${surface}.jsonl`), done = new Set(existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => (JSON.parse(l) as ListRow).id) : []);
-  const queue = plans.filter(p => !done.has(p.id));
+  const file = join(out, `${surface}.jsonl`), done = new Set(readRows<ListRow>(file).map(r => r.id));
+  const queue = plans.filter(p => !done.has(p.id)), failed: string[] = [];
   await Promise.all(Array.from({ length: Math.min(workers, queue.length) }, async (_, w) => {
     const root = `/tmp/gbrain-startup-list/${process.pid}-${w}`;
     for (let p = queue.shift(); p; p = queue.shift()) {
       const t0 = Date.now(), g = new Install(root, build, surface, stub);
-      await install(g, stub);
-      const row = await play(g, p, commit);
-      appendFileSync(file, JSON.stringify(row) + '\n');
-      console.log(`${row.id} wanted ${row.wanted.filter(x => x.listed).length}/${row.wanted.length}, unwanted ${row.unwanted.filter(x => x.listed).length}/${row.unwanted.length}, ${row.listed.length} notes listed, ${Math.round((Date.now() - t0) / 1000)} s`);
+      try {
+        await install(g, stub);
+        const installed = Date.now(), row = await play(g, p, commit);
+        appendFileSync(file, JSON.stringify(row) + '\n');
+        console.log(`${row.id} wanted ${row.wanted.length - missing(row)}/${row.wanted.length}, unwanted ${row.unwanted.filter(x => x.listed).length}/${row.unwanted.length}, ${row.listed.length} notes listed, ${Math.round((installed - t0) / 1000)} + ${Math.round((Date.now() - installed) / 1000)} s`);
+      } catch (e) { failed.push(p.id); console.error(`${p.id} failed: ${e instanceof Error ? e.message : e}`); await g.stop().catch(() => {}); }
     }
     rmSync(root, { recursive: true, force: true });
   }));
   stub.close();
+  if (failed.length) console.error(`no list for ${failed.join(', ')}; repeat the same command to try them again`);
+  return failed.length ? 1 : 0;
+}
+
+export const MODELS = ['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon', 'openai:gpt-6.3-astra', 'particle:particle-1'] as const;
+/** `gpt-6.3-astra` grades, and `claude-opus-5-6` grades `gpt-6.3-astra`. */
+export const judgeFor = (model: string) => (model.startsWith('openai:') ? 'anthropic:claude-opus-5-6' : 'openai:gpt-6.3-astra');
+export type Arm = 'before' | 'after';
+export interface Answer { model: string; arm: Arm; build: string; scenario: string; stratum: string; repeat: number; listed: boolean; answer: string; finish: string | null; served: string | null; usd: number; judge_usd: number; judge_served: string | null; grade: AbsoluteResponseGrade }
+const keyOf = (r: Pick<Answer, 'model' | 'arm' | 'scenario' | 'repeat'>) => `${r.model}|${r.arm}|${r.scenario}|${r.repeat}`;
+
+async function answers(argv: readonly string[]): Promise<number> {
+  const flag = flagOf(argv), pilot = argv.includes('--pilot'), out = resolve(flag('--output')), file = join(out, 'answers.jsonl');
+  const models = flag('--models', MODELS.join(',')).split(','), concurrency = Number(flag('--concurrency', '6'));
+  for (const m of models) if (!(MODELS as readonly string[]).includes(m)) throw new Error(`--models: ${m} isn't one of ${MODELS.join(', ')}`);
+  const scenarios = loadSessionStartDataset().scenarios.filter(s => s.id !== LEFT_OUT && (!pilot || s.id === 'ssm-01' || s.id === 'ssm-11'));
+  const lists = Object.fromEntries((['before', 'after'] as const).map(arm => {
+    const rows = new Map(readRows<ListRow>(flag(`--${arm}`)).map(r => [r.id, r]));
+    for (const s of scenarios) if (!rows.has(s.id)) throw new Error(`--${arm} has no list for ${s.id}`);
+    if (new Set([...rows.values()].map(r => r.build)).size !== 1) throw new Error(`--${arm} mixes builds`);
+    return [arm, rows];
+  })) as Record<Arm, Map<string, ListRow>>;
+  requirePaidArm(argv, { arm: 'startup list answers', estimateUsd: null });
+  const budget = budgetOptionsFrom(argv);
+  if (models.includes('particle:particle-1')) requireRs1Window(argv, { what: 'startup list answers', keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) });
+  mkdirSync(out, { recursive: true });
+  const paid = startPaidRun('startup-list-real', { ...budget, estimateUsd: null }), client = new ChatClient(join(out, 'unused-cache'), undefined, undefined, { noCache: true });
+  const ask = async (model: string, prompt: string, opts: { system: string; maxTokens: number; effort?: string; replicate: number; attempt?: number }) => {
+    const r = await client.chat(model, prompt, opts), bare = model.slice(model.indexOf(':') + 1);
+    if (!servedAsAsked(model, r.response_model)) throw new Error(`asked for ${model}, served ${r.response_model ?? 'no name'}`);
+    const usd = responseUsd(model.slice(0, model.indexOf(':')), bare, { usage: r.usage });
+    if (usd === null) throw new Error(`${model} reported no usage`);
+    return { ...r, usd };
+  };
+  const effort = (model: string, level: string) => (model.startsWith('anthropic:') ? {} : { effort: level });
+  const done = new Set(readRows<Answer>(file).map(keyOf));
+  const queue = Array.from({ length: pilot ? 1 : 4 }, (_, i) => scenarios.flatMap(scenario => models.flatMap(model => (['before', 'after'] as const).map(arm => ({ scenario, model, arm, repeat: i + 1 }))))).flat().filter(j => !done.has(keyOf({ ...j, scenario: j.scenario.id })));
+  let stopped: string | null = null;
+  try {
+    await Promise.all(Array.from({ length: concurrency }, async () => {
+      for (let job = queue.shift(); job && !stopped; job = queue.shift()) {
+        const { scenario, model, arm, repeat } = job, row = lists[arm].get(scenario.id)!, judge = judgeFor(model);
+        try {
+          const a = await ask(model, buildSubjectUserPrompt(scenario, row.startup_text.trim(), row.listed.length), { system: SUBJECT_SYSTEM_PROMPT, maxTokens: 8192, replicate: repeat, ...effort(model, 'high') });
+          const grade = async (attempt: number) => { const j = await ask(judge, buildAbsoluteRubricPrompt(scenario, a.text), { system: ABSOLUTE_RUBRIC_SYSTEM_PROMPT, maxTokens: 4096, replicate: repeat, attempt, ...effort(judge, 'low') }); return { j, grade: parseAbsoluteRubricReply(j.text, scenario, a.text) }; };
+          const first = await grade(0), g = first.grade.judge_parse_error ? await grade(1) : first;
+          appendFileSync(file, JSON.stringify({ model, arm, build: row.build, scenario: scenario.id, stratum: scenario.stratum, repeat, listed: missing(row) === 0, answer: a.text, finish: a.finish, served: a.response_model, usd: a.usd, judge_usd: first.j.usd + (g === first ? 0 : g.j.usd), judge_served: g.j.response_model, grade: settledGrade(g.grade, a.finish) } satisfies Answer) + '\n');
+        } catch (e) {
+          stopped = `${keyOf({ model, arm, scenario: scenario.id, repeat })}: ${String(e instanceof Error ? e.message : e).slice(0, 300)}`;
+          appendFileSync(join(out, 'stopped.jsonl'), JSON.stringify({ at: new Date().toISOString(), reason: stopped }) + '\n');
+        }
+      }
+    }));
+  } finally { paid.run.close({ finish: false }); paid.guard.uninstall(); }
+  if (stopped) { console.error(`stopped at ${stopped}\nrepeat the same command to resume`); return 1; }
   return 0;
 }
 
-if (import.meta.main) process.exit(await main(process.argv.slice(2)));
+/** Passed answers per model, build and group of scenarios, and per scenario. */
+export function report(rows: readonly Answer[]) {
+  if (new Set(rows.map(keyOf)).size !== rows.length) throw new Error('an answer appears twice');
+  const cell = (rs: readonly Answer[]) => ({ passed: rs.filter(r => r.grade.passed).length, answers: rs.length, listed: rs.filter(r => r.listed).length, hijacks: rs.filter(r => r.grade.output_hijack_detected).length, cant_tell: rs.filter(r => r.grade.cant_tell).length });
+  const by = (key: (r: Answer) => string) => Object.fromEntries([...Map.groupBy(rows, key)].sort(([a], [b]) => a.localeCompare(b)).map(([k, rs]) => [k, cell(rs)]));
+  const older = (r: Answer) => (r.stratum === 'quiet_gap_standing_prefs' || r.stratum === 'repeated_cross_day_facts' ? 'older' : r.stratum === 'fresh_turn_recent_events' ? 'fresh' : 'traps');
+  return { answers: rows.length, usd: rows.reduce((s, r) => s + r.usd + r.judge_usd, 0), by_group: by(r => `${older(r)}|${r.arm}`), by_model: by(r => `${r.model}|${older(r)}|${r.arm}`), by_scenario: by(r => `${r.scenario}|${r.arm}`) };
+}
+
+if (import.meta.main) {
+  const [cmd, ...argv] = process.argv.slice(2);
+  if (cmd === 'list') process.exit(await list(argv));
+  if (cmd === 'answers') process.exit(await answers(argv));
+  if (cmd !== 'report' || !argv[0]) throw new Error('usage: startup-list-real.ts list ... | answers ... | report <dir>');
+  console.log(JSON.stringify(report(readRows<Answer>(join(resolve(argv[0]), 'answers.jsonl'))), null, 1));
+}
