@@ -1,0 +1,1 @@
+- Publish startup memory on the newest models ([report](docs/benchmarks/2026-12-23-newest-models-session-start.md)): with gbrain `v0.60.884.0`, answers follow a preference older than a day in 60 of 120 cases, and in 0 of 120 with a 24-hour list.
