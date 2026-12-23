@@ -1,0 +1,1 @@
+- Publish standing questions on the newest models ([report](docs/benchmarks/2026-12-23-newest-models-standing-questions.md)): with gbrain `v0.60.884.0`, refreshed answers are right for 240 of 240 questions on Claude Opus 5.6 and Gemini 4 Neon and 239 of 240 on particle-1.
