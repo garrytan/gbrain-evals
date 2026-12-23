@@ -65,9 +65,9 @@ Postgres's embeddings. They leave out the judge and gbrain's embedding and reran
 220 of its answers, the pilot included.
 
 - **One answer makes Neon look dearer with gbrain.** In `c37-187` it wrote until it reached the output limit, for $0.96. Without
-  that answer it's $0.099 per correct answer, 7% more than with Postgres.
-- **particle-1 paid for its own mistakes.** 61% of its cost with gbrain went to 16 scenarios where gbrain refused a save because of
-  made-up field names, and it tried again ([Limits](#limits)).
+  that scenario it's $0.099 per correct answer against $0.091 with Postgres, 9% more.
+- **particle-1 paid for its own mistakes.** 61% of its cost with gbrain went to 16 scenarios where gbrain refused a save, mostly because
+  of made-up field names, and it tried again ([Limits](#limits)).
 
 ## One case
 
