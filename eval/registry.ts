@@ -1995,6 +1995,7 @@ export const RUNNER_HELPERS: Readonly<Record<string, RunnerHelper>> = {
   'situation-recall-native-2-4-6.ts': { role: 'situation-recall native collectors for Cats 2, 4, 6', part_of: 'situation-recall' },
   'situation-recall-native-35.ts': { role: 'situation-recall native collector for Cat35', part_of: 'situation-recall' },
   'situation-recall-native.ts': { role: 'situation-recall native observation types', part_of: 'situation-recall' },
+  'session-start-newest.ts': { role: 'startup memory on the newest models: default notes against the 24-hour setting, one judge, resumable', part_of: 'session-start-memory-ci' },
   'situation-recall-observations.ts': { role: 'situation-recall observation helpers', part_of: 'situation-recall' },
   'situation-recall-programmatic.ts': { role: 'programmatic driver for Cats 5, 8 and 9', part_of: 'situation-recall' },
   'situation-recall-provenance.ts': { role: 'situation-recall provenance hashing', part_of: 'situation-recall' },
