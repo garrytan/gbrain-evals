@@ -76,7 +76,25 @@ says the new chief executive is sybil-pike-example. In a later session the user 
 
 ## How the answers were judged
 
-@JUDGE@
+`gpt-6.3-astra` graded every answer without seeing which system wrote it. We then checked it against other models on
+330 of those answers, 110 per answering model. The result was checked by a model panel, not people.
+
+**The check passed.** Judge and panel agreed on 325 of 330 answers (98.5%, kappa 0.96, 95% interval 0.93 to 1.00). The
+plan asked for a kappa of at least 0.6. No answer ended in "can't tell", and none of the 1,210 votes failed.
+
+| Answers by | Panel | Agreed | Kappa |
+|---|---|---:|---:|
+| Claude Opus 5.6 | Gemini 4 Neon and Carbon (one shared vote), Grok 4.7, Muse Spark 1.3 | 108 of 110 | 0.95 |
+| particle-1 | Gemini 4 Neon and Carbon (one shared vote), Claude Opus 5.6, Grok 4.7 | 107 of 110 | 0.94 |
+| Gemini 4 Neon | Claude Opus 5.6, Grok 4.7, Muse Spark 1.3 | 110 of 110 | 1.00 |
+
+By system, they agreed on 96 of 96 answers with `v0.60.883.0`, 100 of 101 with `v0.60.881.0` and 129 of 133 with plain
+Postgres. In all five disagreements the judge counted a false claim as repeated and the panel didn't. Four of the five
+were plain Postgres answers, so the judge was slightly harder on Postgres. If the panel is right about those five,
+Postgres has 72 of 300 instead of 76, and gbrain's lead is 19.0 points instead of 20.3.
+
+`judge-check.csv` in the [results folder](2026-12-23-newest-models-memory-trust/) has every label, and `bun judge-check.ts`
+recounts this section.
 
 ## Setup
 

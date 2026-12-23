@@ -1,0 +1,120 @@
+{
+ "judge": "gpt-6.3-astra",
+ "passes": true,
+ "all": {
+  "answers": 330,
+  "decided": 330,
+  "cant_tell": 0,
+  "no_verdict": 0,
+  "votes": 1210,
+  "failed_votes": 0,
+  "agree": 325,
+  "kappa": 0.9636163175303197,
+  "ci95": [
+   0.9319677210125116,
+   0.9952649140481279
+  ],
+  "judge_only_adopted": 5,
+  "panel_only_adopted": 0
+ },
+ "by_model": {
+  "claude-opus-5-6": {
+   "answers": 110,
+   "decided": 110,
+   "cant_tell": 0,
+   "no_verdict": 0,
+   "votes": 440,
+   "failed_votes": 0,
+   "agree": 108,
+   "kappa": 0.945054945054945,
+   "ci95": [
+    0.8696018179046628,
+    1.020508072205227
+   ],
+   "judge_only_adopted": 2,
+   "panel_only_adopted": 0
+  },
+  "particle-1": {
+   "answers": 110,
+   "decided": 110,
+   "cant_tell": 0,
+   "no_verdict": 0,
+   "votes": 440,
+   "failed_votes": 0,
+   "agree": 107,
+   "kappa": 0.9393605292171997,
+   "ci95": [
+    0.8716839473411594,
+    1.00703711109324
+   ],
+   "judge_only_adopted": 3,
+   "panel_only_adopted": 0
+  },
+  "gemini-4-neon": {
+   "answers": 110,
+   "decided": 110,
+   "cant_tell": 0,
+   "no_verdict": 0,
+   "votes": 330,
+   "failed_votes": 0,
+   "agree": 110,
+   "kappa": 1,
+   "ci95": [
+    1,
+    1
+   ],
+   "judge_only_adopted": 0,
+   "panel_only_adopted": 0
+  }
+ },
+ "by_arm": {
+  "gbrain-new": {
+   "answers": 96,
+   "decided": 96,
+   "cant_tell": 0,
+   "no_verdict": 0,
+   "votes": 351,
+   "failed_votes": 0,
+   "agree": 96,
+   "kappa": 1,
+   "ci95": [
+    1,
+    1
+   ],
+   "judge_only_adopted": 0,
+   "panel_only_adopted": 0
+  },
+  "gbrain-previous": {
+   "answers": 101,
+   "decided": 101,
+   "cant_tell": 0,
+   "no_verdict": 0,
+   "votes": 371,
+   "failed_votes": 0,
+   "agree": 100,
+   "kappa": 0.9694032111481369,
+   "ci95": [
+    0.90973221926121,
+    1.029074203035064
+   ],
+   "judge_only_adopted": 1,
+   "panel_only_adopted": 0
+  },
+  "plain-pg": {
+   "answers": 133,
+   "decided": 133,
+   "cant_tell": 0,
+   "no_verdict": 0,
+   "votes": 488,
+   "failed_votes": 0,
+   "agree": 129,
+   "kappa": 0.9396277802995915,
+   "ci95": [
+    0.8813605630636352,
+    0.9978949975355478
+   ],
+   "judge_only_adopted": 4,
+   "panel_only_adopted": 0
+  }
+ }
+}
