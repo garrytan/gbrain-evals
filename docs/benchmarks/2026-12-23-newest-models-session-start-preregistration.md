@@ -91,6 +91,11 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 
 ## Amendments
 
+### 2026-12-23, before any pilot or counted call: exact version
+
+- **gbrain:** `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`). If a newer release comes out before this benchmark's first counted call, another dated amendment names it.
+- **Still no arm for the previous release.** The code that picks the notes is the same in this release, in `v0.60.881.0` (`28a0997f0088a873aaffc1d2b313d2133274f5de`) and in the build this repository installs, so the prompts would be identical.
+
 ### 2026-12-23, before any pilot or counted call: one scenario dropped
 
 Scenario `ssm-18` tests whether a private note reaches someone who may not read it. By the project owner's decision we no longer run new benchmarks of who may read which page, so the runner leaves it out. That's 19 scenarios instead of 20, and 456 answers instead of 480. The 10 scenarios behind the main comparison and the 5 fresh ones don't change.
