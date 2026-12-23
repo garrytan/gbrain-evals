@@ -213,6 +213,23 @@ export function decide(dirs: string[], cells: CellResult[], resamples = BOOTSTRA
   return { pooled_cells: pooledCells.length, pooled, ...outcome(verdicts, pooled), invalid_cells: cells.filter(c => c.invalid).map(c => c.cell) };
 }
 
+/** The cells the shipped-rule rerun registers (docs/benchmarks/2026-12-23-date-filter-rule-preregistration.md): 12 untrusted, which are pooled, and 6 trusted. */
+export const RULE_RERUN = { chunks: 400_000, seed: 29817, attr_seed: 29818, query_seed: 29819, queries: 200, repeats: 3, filters: ['date-0.1', 'date-1', 'date-5', 'date-20', 'date-50', 'type-20+date-50'] };
+export const ruleRerunCells = () => RULE_RERUN.filters.flatMap(filter => [['independent', 'untrusted'], ['clustered', 'untrusted'], ['independent', 'trusted']].map(([mode, caller]) => `${mode}|${caller}|${filter}|k20|warm`)).sort();
+
+/** That rerun's decision: the pooled p50 of the untrusted cells, then recall and slowdown in every cell. No cell is dropped, so a missing or invalid one leaves it undecided. */
+export function decideRuleRerun(dirs: string[], cells: CellResult[], resamples = BOOTSTRAP_RESAMPLES) {
+  const short = (c: CellResult) => c.cell.split('|').slice(3, 8).join('|');
+  const dirOf = (c: CellResult) => dirs.find(d => readJsonl(join(d, 'cells-done.jsonl')).some(r => r.cell === c.cell))!;
+  const other = dirs.flatMap(d => { const m = JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')) as Record<string, unknown>; return (['chunks', 'seed', 'attr_seed', 'query_seed', 'repeats'] as const).filter(k => m[k] !== RULE_RERUN[k]).map(k => `${k} is ${m[k]}, not ${RULE_RERUN[k]}`); });
+  const asPlanned = !other.length && JSON.stringify(cells.map(short).sort()) === JSON.stringify(ruleRerunCells()) && cells.every(c => c.queries === RULE_RERUN.queries);
+  const untrusted = cells.filter(c => c.caller === 'untrusted'), invalid = cells.filter(c => c.invalid).map(short), check = truthCheck(dirs, cells);
+  const pooled = (q: 0.5 | 0.95, key: number) => (untrusted.length ? pooledRatio(untrusted.map(c => queryRowsOf(dirOf(c), c.cell)), q, key, resamples, untrusted.map(c => c.query_key)) : null);
+  const p50 = pooled(0.5, 0x29817), unsafe = cells.filter(c => c.recall_state !== 'safe').map(short), slower = cells.filter(c => c.latency_state === 'regresses').map(short);
+  const decided = asPlanned && !invalid.length && check.clean && !check.unchecked.length;
+  return { decided, holds: decided ? p50!.hi < 1 && !unsafe.length && !slower.length : null, as_planned: asPlanned, other_settings: other, invalid, unsafe, slower, pooled_cells: untrusted.length, pooled_p50: p50, pooled_p95: pooled(0.95, 0x29818), errors: cells.reduce((s, c) => s + c.errors.c + c.errors.t, 0) };
+}
+
 /**
  * The continuing truth check (amendment 2026-11-26): on the first queries of every counted cell, exactSql against the
  * brute-force truth. A cell in truth-stops.jsonl never ran; any stop or disagreement goes to the Captain before numbers count.
@@ -277,12 +294,13 @@ if (import.meta.main) {
   const outDir = resolve(take('--out')[0] ?? 'recount');
   const reruns = take('--rerun').map(d => resolve(d));
   const resamples = Number(take('--resamples')[0] ?? BOOTSTRAP_RESAMPLES);
-  const pilot = argv.includes('--pilot');
+  const pilot = argv.includes('--pilot'), rule = argv.includes('--rule-rerun');
+  if (rule && reruns.length) throw new Error('--rule-rerun takes no --rerun: its plan has none');
   const dirs = argv.filter(a => !a.startsWith('--')).map(d => resolve(d));
-  if (!dirs.length) throw new Error('usage: recount.ts --out <dir> <run dir>... [--rerun <run dir>]... [--pilot]');
+  if (!dirs.length) throw new Error('usage: recount.ts --out <dir> <run dir>... [--rerun <run dir>]... [--pilot] [--rule-rerun]');
   const cells = dirs.flatMap(d => recountDir(d, resamples));
   applyReruns(cells, reruns.flatMap(d => recountDir(d, resamples)));
-  const result = { cells: cells.length, decision: decide(dirs, cells, resamples), truth_check: truthCheck(dirs, cells), sanity: sanity(dirs, cells, resamples), ...(pilot ? { pilot: pilotChecks(dirs, cells) } : {}), manifests: dirs.map(d => publishedManifest(JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')))) };
+  const result = { cells: cells.length, decision: rule ? decideRuleRerun(dirs, cells, resamples) : decide(dirs, cells, resamples), truth_check: truthCheck(dirs, cells), sanity: sanity(dirs, cells, resamples), ...(pilot ? { pilot: pilotChecks(dirs, cells) } : {}), manifests: dirs.map(d => publishedManifest(JSON.parse(readFileSync(join(d, 'manifest.json'), 'utf8')))) };
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'cells.json'), JSON.stringify(cells, null, 1));
   writeFileSync(join(outDir, 'summary.json'), JSON.stringify(result, null, 1));

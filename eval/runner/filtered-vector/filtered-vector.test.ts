@@ -6,7 +6,7 @@ import { afterDateFor, attributeRanks, dateFor, filters, pageAttributes, SHARES 
 import { attemptKind, boostedSlug, firstSentence, queryPlan } from './harness.ts';
 import { ARM_PATCHES, RULE_REMOVED_PATCHES, applyPatch, buildTreatment, patchesFor } from './patch-arm.ts';
 import { MACHINE_LOCAL_PATH } from '../receipt.ts';
-import { applyReruns, decide, publishedManifest, recountDir, truthCheck, type CellResult } from './recount.ts';
+import { applyReruns, decide, decideRuleRerun, RULE_RERUN, ruleRerunCells, publishedManifest, recountDir, truthCheck, type CellResult } from './recount.ts';
 import { latencyState, outcome, recallAt, recallState, type CellVerdict } from './stats.ts';
 import { flipsUnderRule } from './tables.ts';
 import { specSha } from '../gbrain-pin.ts';
@@ -187,6 +187,40 @@ describe('recount', () => {
     applyReruns(again, recountDir(fixture(lossy), 400));
     expect(again[0]!.final_recall).toBe('loss');
   });
+});
+
+describe('the shipped-rule rerun', () => {
+  const pages = Array.from({ length: 20 }, (_, i) => i + 1);
+  function run(shipped: (cell: string, q: number) => { ms: number; pages: number[]; error?: string }, o: { cells?: string[]; manifest?: object } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), 'fv-rule-')), planned = (o.cells ?? ruleRerunCells()).map(c => ({ c, cell: `x|latent|400000|${c}|qs29819` }));
+    const w = (f: string, rows: unknown[]) => writeFileSync(join(dir, f), rows.map(x => JSON.stringify(x)).join('\n') + '\n');
+    const queries = Array.from({ length: 200 }, (_, q) => q);
+    w('cells.jsonl', planned.map(({ c, cell }) => { const [mode, caller, filter] = c.split('|'); return { cell, label: 'x', engine: 'postgres', corpus: 'latent', chunks: 400_000, mode, caller, filter, kind: 'date', affected: true, limit: 20, cache: 'warm', queries: 200, query_set: 'independent', query_seed: 29819 }; }));
+    w('cells-done.jsonl', planned.map(({ cell }) => ({ cell })));
+    w('oracle-check.jsonl', planned.map(({ cell }) => ({ cell, ok: true })));
+    w('exact.jsonl', planned.flatMap(({ cell }) => queries.map(q => ({ cell, q, pages, inside: null }))));
+    w('searches.jsonl', planned.flatMap(({ c, cell }) => queries.flatMap(q => [{ arm: 'C', ms: 100 + (q % 7), pages }, { arm: 'T', ...shipped(c, q) }].map(x => ({ cell, q, rep: 0, attempts: ['joined'], joined: true, incomplete: false, ...x })))));
+    w('plans.jsonl', []);
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ ...RULE_RERUN, ...o.manifest }));
+    return decideRuleRerun([dir], recountDir(dir, 50), 50);
+  }
+  test('holds when the 12 untrusted cells are faster and all 18 are safe', () => {
+    const d = run((c, q) => ({ ms: c.includes('|untrusted|') ? 20 + (q % 5) : 100 + (q % 7), pages }));
+    expect(d).toMatchObject({ decided: true, holds: true, pooled_cells: 12, unsafe: [], slower: [], errors: 0 });
+    expect(d.pooled_p50!.est).toBeCloseTo(0.21, 1);
+  }, 60_000);
+  test('fails on a pooled tie, on one cell that loses recall and on one that slows down, trusted cells included', () => {
+    const fast = { ms: 20, pages }, trusted = 'independent|trusted|date-5|k20|warm';
+    expect(run((_, q) => ({ ms: 100 + (q % 7), pages })).holds).toBe(false);
+    expect(run(c => (c === trusted ? { ms: 20, pages: [1, 2, 3] } : fast))).toMatchObject({ holds: false, unsafe: [trusted] });
+    expect(run(c => (c === trusted ? { ms: 300, pages } : fast))).toMatchObject({ holds: false, slower: [trusted] });
+  }, 60_000);
+  test('stays undecided when a cell is missing or invalid, or the brain is another one', () => {
+    const fast = { ms: 20, pages };
+    expect(run(() => fast, { cells: ruleRerunCells().slice(1) })).toMatchObject({ decided: false, holds: null });
+    expect(run(() => fast, { manifest: { seed: 9817 } })).toMatchObject({ decided: false, holds: null, other_settings: ['seed is 9817, not 29817'] });
+    expect(run((c, q) => (c === ruleRerunCells()[0] && q < 5 ? { ms: 1, pages: [], error: 'x' } : fast))).toMatchObject({ decided: false, holds: null, invalid: [ruleRerunCells()[0]], errors: 5 });
+  }, 60_000);
 });
 
 describe('truth check', () => {

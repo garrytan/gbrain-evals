@@ -24,7 +24,7 @@ Regression check on a generated brain with new random seeds. The generator is th
 - **Brain:** gbrain's own latent generator, 400,000 chunks with 1,024 dimensions, 10% of pages private. Seeds 29817 (brain), 29818 (dates and types) and 29819 (queries).
 - **Why 400,000 and not 375,000:** the rule reads Postgres's own estimate of the number of chunks. At exactly 375,000 the estimate can land just below the threshold and leave the rule off.
 - **Database:** PostgreSQL 17 with pgvector 0.8.7, `pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd`, on a machine of its own.
-- **Runner:** `eval/runner/filtered-vector/run.ts`, counted by `recount.ts`.
+- **Runner:** `eval/runner/filtered-vector/run.ts`, counted by `recount.ts --rule-rerun`, which applies the decision rule below and leaves it undecided if a planned cell is missing.
 
 ## Arms
 
@@ -42,7 +42,7 @@ Both arms search the same database with the same query vectors, in alternating o
 - **Repeats:** 200 queries per cell. Each runs once untimed per arm, then three times timed.
 - **Primary:** the pooled p50 time of the 12 untrusted cells, `shipped` divided by `rule-removed`. It's a geometric mean over cells with a 95% bootstrap interval over queries.
 - **Also reported:** p95, each cell on its own, the trusted cells, and recall of the true top 20 pages against an exact search.
-- **Failures:** a search that errors stops the run, and its cell is measured again from the start when it resumes. A search that runs out of gbrain's 8-second limit is kept, with whatever it returned.
+- **Failures:** a search that errors stays in the data as one that found nothing, and errors are reported. If more than 1% of an arm's searches in a cell error, that cell is invalid and the rule isn't decided. A search that runs out of gbrain's 8-second limit is kept, with whatever it returned.
 
 ## Decision rule
 
