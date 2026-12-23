@@ -83,6 +83,13 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 
 ## Amendments
 
+### 2026-12-23, after the first pilot and before any counted call: earlier thinking on Opus 5.6
+
+- **What happened:** in the first pilot, Opus 5.6 stopped with a 400 error at the second question in both `on` arms. gbrain adds its pointers to the newest message and takes them out again on the next request. Opus 5.6 ties its thinking to the text before it and refuses a request where that text has changed. particle-1 and Gemini 4 Neon finished their pilot sessions.
+- **The change:** every Opus 5.6 request, in all three arms, now asks Anthropic to drop such earlier thinking instead of refusing (`prefix_mismatch_behavior: "drop_block"`, with adaptive thinking, which is already the default). OpenClaw, the agent host gbrain's proactive loading is built for, sends the same setting when it uses an Anthropic API key.
+- **Why it's fair:** the arms get identical settings. Losing earlier thinking is part of what proactive loading costs on this model, so it shows up in the arms that have it. We report how many thinking blocks were dropped in each arm.
+- **The first pilot's sessions aren't counted,** and every arm runs its pilot again.
+
 ### 2026-12-23, later that day, before any pilot or counted call: newer release
 
 - **gbrain is now `v0.60.884.0` (`8fca33937cf894baa07306f1b603ddaf092e744a`).** It came out before this benchmark's first call and replaces `v0.60.883.0`, named below. The previous release stays `v0.60.881.0`.
