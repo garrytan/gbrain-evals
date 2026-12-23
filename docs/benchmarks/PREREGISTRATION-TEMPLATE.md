@@ -101,7 +101,7 @@ Add the entry as `docs/benchmarks/preregistrations.d/<id>.json`. CI checks each 
 }
 ```
 
-`models` lists every model the campaign runs, with one role each: `under-test`, `judge`, `simulator`, `extractor`, `embedder`, `bridge`, `protocol-fixed` or `system-internal`. An entry registered on or after 2026-11-21 needs it, and CI and `attestPreregistration` refuse gpt-4o and gpt-4o-mini listed in every role but `system-internal`, which covers only a compared system's shipped default and names that system ([CLAUDE.md, "Choose models"](../../CLAUDE.md#choose-models)).
+`models` lists every model the campaign runs, with one role each: `under-test`, `judge`, `simulator`, `extractor`, `embedder`, `bridge`, `second-reader`, `protocol-fixed` or `system-internal`. A `second-reader` rereads graded answers for a count shown beside the main one and never sets the score; a model that does is a `judge`. An entry registered on or after 2026-11-21 needs it, and CI and `attestPreregistration` refuse gpt-4o and gpt-4o-mini listed in every role but `system-internal`, which covers only a compared system's shipped default and names that system ([CLAUDE.md, "Choose models"](../../CLAUDE.md#choose-models)).
 
 Judges must come from a different provider family than every model they grade (for example, never a Google judge on `gemini:gemini-4-neon`; use `gpt-6.3-astra` or `claude-opus-5-6`, and R138 blind 3-family panels exclude the judge's family and keep Google voters off `gemini-4-neon` sensitivity checks). With no model judge, `judge_check` is `{ "model_judge": false, "reason": "<why>" }`. Under `under-500`, `interim_look` may be `{ "not_required": "<reason>" }`.
 

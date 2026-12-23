@@ -91,6 +91,10 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 
 ## Amendments
 
+### 2026-12-23, later that day, before any pilot or counted call: newer release
+
+- **gbrain is now `v0.60.884.0` (`8fca33937cf894baa07306f1b603ddaf092e744a`).** It came out before this benchmark's first call and replaces `v0.60.883.0`, named below. The code that picks the notes is the same as in `v0.60.883.0`.
+
 ### 2026-12-23, before any pilot or counted call: exact version
 
 - **gbrain:** `v0.60.883.0` (`d3c2ea076ef33c917593755e50dbc39cfc6e6eb2`). If a newer release comes out before this benchmark's first counted call, another dated amendment names it.

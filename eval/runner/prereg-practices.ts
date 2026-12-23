@@ -25,7 +25,7 @@ export const GRANDFATHERED_PATH = 'docs/benchmarks/preregistrations-grandfathere
 export const TEMPLATE_PATH = 'docs/benchmarks/PREREGISTRATION-TEMPLATE.md';
 export const PAID_TIERS = ['quick-look', 'under-500', 'over-500'] as const;
 export const INTERIM_BOUNDS = ['obrien-fleming', 'futility-only'] as const;
-export const MODEL_ROLES = ['under-test', 'judge', 'simulator', 'extractor', 'embedder', 'bridge', 'protocol-fixed', 'system-internal'] as const;
+export const MODEL_ROLES = ['under-test', 'judge', 'simulator', 'extractor', 'embedder', 'bridge', 'second-reader', 'protocol-fixed', 'system-internal'] as const;
 export const SETTLED_CALL = /^\s*(?:[-*]\s+)?(?:\*\*)?Settled call:(?:\*\*)?[ \t]*(.*)$/m;
 
 const MODEL_FAMILIES: Array<[RegExp, string]> = [

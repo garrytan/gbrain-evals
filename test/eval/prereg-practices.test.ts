@@ -238,7 +238,7 @@ describe('gpt-4o suspension', () => {
   });
 
   test('refuses gpt-4o and gpt-4o-mini in every role we choose, with or without provider prefix or snapshot date', () => {
-    const roles = ['under-test', 'judge', 'simulator', 'extractor', 'embedder', 'bridge', 'protocol-fixed'];
+    const roles = ['under-test', 'judge', 'simulator', 'extractor', 'embedder', 'bridge', 'second-reader', 'protocol-fixed'];
     for (const role of roles) {
       for (const model of ['gpt-4o', 'openai:gpt-4o-2024-08-06', 'gpt-4o-mini', 'openai/gpt-4o-mini-2024-07-18', 'openrouter:openai/gpt-4o', 'gpt-4o:free', 'openai/gpt-4o:extended', 'ft:gpt-4o-mini-2024-07-18:org::abc', 'chatgpt-4o-latest']) {
         expect([role, model, suspended(e => { e.models = [opus, { model, role }]; })]).toEqual([role, model, [
@@ -268,7 +268,7 @@ describe('gpt-4o suspension', () => {
 
   test('refuses an unknown role and leaves gpt-4.1-mini and frontier GPT models alone', () => {
     expect(suspended(e => { e.models = [{ model: 'gpt-6.2-sol', role: 'reader' }]; })).toEqual([
-      'models[0].role must be one of under-test, judge, simulator, extractor, embedder, bridge, protocol-fixed, system-internal',
+      'models[0].role must be one of under-test, judge, simulator, extractor, embedder, bridge, second-reader, protocol-fixed, system-internal',
     ]);
     expect(suspended(e => { e.models = [opus, { model: 'gpt-6.2-sol', role: 'under-test' }, { model: 'openai:gpt-4.1-mini', role: 'bridge' }]; })).toEqual([]);
   });

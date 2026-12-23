@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { generatePinnedQuestionsWorld, type PqCompany } from '../generators/pinned-questions-gen.ts';
-import { COUNTED_SEEDS, MODELS, checkServed, gradeByRule, report } from './pinned-questions-newest.ts';
+import { COUNTED_SEEDS, MODELS, afterReading, checkServed, drawReadings, gradeByRule, parseReading, report } from './pinned-questions-newest.ts';
 import { noUsage, type PaidRow } from './pinned-questions-paid.ts';
 
 const worlds = new Map<number, Map<string, PqCompany>>(COUNTED_SEEDS.map(seed => [seed, new Map(generatePinnedQuestionsWorld({ seed, companies: 24 }).companies.map(c => [c.slug, c]))]));
@@ -67,4 +67,22 @@ test('a response has to name the model asked for, and the first that does not bl
     expect((await c.fetch('https://x')).status).toBe(400);
     expect([sent, c.wrong()?.startsWith('asked for particle-1')]).toEqual([1, true]);
   }
+});
+
+test('the second reading takes only doubtful contradiction answers, hides model and grade, and can change the grade both ways', () => {
+  const c = company('contradict_new_page'), call = { status: 'published', mode: 'full' as const, error: null, failure_message: null, cost_usd: null, usage: noUsage() };
+  const row = (first: string, of = c): PaidRow => {
+    const refreshed = gradeByRule(of, 'refreshed', [first, ...answer(of, of.after).slice(1)]);
+    return { model: MODELS[0], seed: 31, company: of.slug, mutation: of.mutation, affected: [...of.affected], judge_model: 'rule', pin: call, refresh: { ...call, freshness: 'fresh', stale_sentences: 0 }, first: gradeByRule(of, 'first', answer(of, of.before)), refreshed: { ...refreshed, stale: [] }, outcome: 'published', correct: refreshed.answer_correct };
+  };
+  const both = `It builds in ${c.after.city}, earlier than its move from ${c.before.city}.`, plain = `One note says ${c.before.city}, another ${c.after.city}.`;
+  const edited = company('edit_claim_page');
+  const [reading, ...more] = drawReadings([row(both), row(plain), row(`Previously ${edited.before.city}.`, edited)]);
+  expect(more).toEqual([]);
+  expect({ both: reading!.both_values, rule: reading!.rule_correct, others: reading!.other_claims_right }).toEqual({ both: true, rule: true, others: true });
+  for (const part of [c.question, `Older value: ${c.before.city}`, `Newer value: ${c.after.city}`, both]) expect(reading!.prompt).toContain(part);
+  for (const hidden of [MODELS[0], 'claude', 'rule', 'grade']) expect(reading!.prompt.toLowerCase()).not.toContain(hidden);
+  expect([afterReading(reading!, true), afterReading({ ...reading!, rule_correct: false }, false), afterReading({ ...reading!, rule_correct: false, both_values: false }, false)]).toEqual([false, true, false]);
+  expect(parseReading('Sure: {"newer_called_outdated": false, "quote": ""}')).toEqual({ newer_called_outdated: false, quote: '' });
+  expect(() => parseReading('{"newer_called_outdated": "no"}')).toThrow('unreadable reply');
 });

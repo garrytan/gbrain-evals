@@ -38,6 +38,10 @@
         {
           "model": "gemini:gemini-4-neon",
           "role": "under-test"
+        },
+        {
+          "model": "openai:gpt-6.3-astra",
+          "role": "second-reader"
         }
       ],
       "pilots": [
