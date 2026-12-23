@@ -329,7 +329,7 @@ export function judgeModelProblem(model: string): string | null {
 }
 
 export interface DefaultModelException {
-  kind: 'dated-study' | 'product-default-mirror' | 'pinned-harness' | 'waits-for-gbrain';
+  kind: 'dated-study' | 'product-default-mirror' | 'pinned-harness' | 'weak-on-purpose';
   reason: string;
 }
 
@@ -338,11 +338,11 @@ const dated = (reason: string): DefaultModelException => ({ kind: 'dated-study',
 /**
  * The defaults that aren't the newest model on purpose, keyed by the names test/eval/model-defaults.test.ts gives them:
  * a finished or preregistered study keeps the models it ran so its results can be recounted, a product-default mirror
- * follows gbrain's own default, a pinned outside harness fixes its model, and a judge that gbrain itself calls waits for
- * gbrain's support for the new Claude models. A new run of a dated study registers the newest models first.
+ * follows gbrain's own default, a pinned outside harness fixes its model, and an eval that measures room to improve starts
+ * from a weaker model. A new run of a dated study registers the newest models first.
  */
 export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelException>> = {
-  'Cats 30-33 SkillOpt': { kind: 'waits-for-gbrain', reason: 'deprecated categories whose target is deliberately a weak model; every call goes through gbrain, which cannot turn thinking off for claude-opus-5-6 or claude-sonnet-5-6 until garrytan/gbrain#13105 lands' },
+  'Cats 30-33 SkillOpt weak target and B-pre optimizer': { kind: 'weak-on-purpose', reason: 'deprecated categories whose target is the newest Haiku, so an optimized skill has room to improve; the B-pre validity run also optimizes with it' },
   'N2 contradiction judge': { kind: 'product-default-mirror', reason: "measures gbrain's contradiction judge with the model gbrain picks by default (TIER_DEFAULTS.utility); it moves when gbrain's default moves" },
   'N7 open-loop extractor': { kind: 'product-default-mirror', reason: "measures gbrain's default chat model (the gateway default); it moves when gbrain's default moves" },
   'harness dev lane BEAM judge': { kind: 'pinned-harness', reason: "moves before the next BEAM run; until then the pinned agent-memory harness fixes BEAM's rubric judge to gemini-3.5-flash, and harness-cell.ts refuses a BEAM cell whose spec names another judge" },
@@ -354,7 +354,7 @@ export const DEFAULT_MODEL_EXCEPTIONS: Readonly<Record<string, DefaultModelExcep
   'external-ideas wave A decision model': dated('docs/benchmarks/2026-10-21-external-ideas-wave-a-preregistration.md'),
   'facts-absorb gate baseline': dated("the preregistered baseline is gbrain's shipped facts extraction model (docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md)"),
   'facts-absorb gate candidate arms': dated('cheap extraction models are what this gate compares (docs/benchmarks/2026-10-08-facts-extraction-model/PREREGISTRATION.md)'),
-  'evidence-delivery E1 readers': dated('evidence-delivery E1 decision manifest, finished'),
+  'evidence-delivery E1 readers': dated('docs/benchmarks/2026-09-30-evidence-delivery/decision-manifest.json, finished: it fixes the readers, both judges and the gbrain commit, so a new run needs its own registered manifest'),
   'budgeted-delivery E2 frontier readers': dated('docs/benchmarks/2026-10-09-gbrain-budgeted-delivery-e2-preregistration.md: $0 readings over published cells'),
   'T0 counted readers': dated('docs/benchmarks/2026-10-08-program-primary-preregistration.md: the paired recount reads these; a run without --readers uses the newest models'),
   'memory-trust October judge and utility-guard readers': dated('docs/benchmarks/2026-10-07-memory-trust-preregistration.md: utility-guard pairs each reader with its published rows, and the October panel check reads its judge'),

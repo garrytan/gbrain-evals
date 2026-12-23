@@ -171,14 +171,14 @@ describe('quote-fenced chat text (gbrain v0.60.507.0 and later): the connector h
     const e = await brain(6, 12);
     const raw = await conn.operations.find(o => o.name === 'query')!.handler(ctx(e), wireRequest('frozen-chunk', Q, { limit: 10 })) as DeliveredRow[];
     expect(raw.length).toBeGreaterThan(0);
-    expect(raw.every(r => r.quoted === 'transcript' && r.chunk_text.startsWith('[quoted conversation excerpt from '))).toBe(true);
+    expect(raw.every(r => r.quoted === 'transcript' && /^(?:\[observed (?:\d{4}-\d\d-\d\d|unknown)\]\n)?\[quoted conversation excerpt from /.test(r.chunk_text))).toBe(true);
     const c = new GbrainQueryConnector(conn, e);
     const f = await c.freeze(Q, 10);
     const texts = await stored(e, f.rows.map(r => r.chunk_id));
     expect(f.rows.map(r => r.chunk_text)).toEqual(f.rows.map(r => texts.get(r.chunk_id)!));
     const d = await c.deliver(f.rows, 'auto', 3000);
     expect(d.record.quoted_blocks).toBe(d.record.blocks);
-    expect(d.blocks.some(b => b.text.includes('[quoted conversation excerpt'))).toBe(false);
+    expect(d.blocks.some(b => b.text.includes('[quoted conversation excerpt') || b.text.includes('[observed '))).toBe(false);
     const live = await c.live('live-parity', Q, 10, 3000);
     expect(live.record.quoted_blocks).toBe(live.record.blocks);
     expect(live.record.evidence_sha256).toBe(d.record.evidence_sha256);
@@ -224,7 +224,7 @@ describe('GbrainQuerySystem', () => {
   const question = { text: 'Lisbon violin harbor', query_time: '2023-12-01T00:00:00' };
 
   test('the held gbrain defaults are written to the brain, a caller setting overrides one, and the capability record lists them', async () => {
-    expect(HELD_GBRAIN_DEFAULTS).toEqual({ 'search.query_facts_block': 'false', 'search.saved_facts_supersede': 'false', 'search.remote_page_cap': '0' });
+    expect(HELD_GBRAIN_DEFAULTS).toEqual({ 'search.query_facts_block': 'false', 'search.saved_facts_supersede': 'false', 'search.remote_page_cap': '0', 'search.evidence_date_header': 'false' });
     const sys = new GbrainQuerySystem(mods, conn, { 'search.remote_page_cap': '3' }, identity, { frozenFrom: null, rerankExpected: false });
     await sys.reset('ns-a');
     expect(await sys.brain.getConfig('search.query_facts_block')).toBe('false');

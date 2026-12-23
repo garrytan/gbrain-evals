@@ -187,9 +187,9 @@ with the old one's.
   covers benchmarks with an official judge too. No model judges its own family, `particle-1` never judges a counted
   cell, and a blind panel leaves out the judge's family and keeps Google voters off `gemini-4-neon`.
 - **These keep another model:** a finished or running study and its published rows, gbrain's own default and a compared
-  system's own default (tested as shipped), a pinned outside harness, a cheaper model that is what the eval measures,
-  and the judges gbrain itself calls until garrytan/gbrain#13105 lands. `DEFAULT_MODEL_EXCEPTIONS` in
-  `eval/runner/model-defaults.ts` lists them with reasons; a default missing from it that falls behind the list warns.
+  system's own default (tested as shipped), a pinned outside harness, and a cheaper model that is what the eval
+  measures. `DEFAULT_MODEL_EXCEPTIONS` in `eval/runner/model-defaults.ts` lists them with reasons; a default missing
+  from it that falls behind the list warns.
 - **Never in a new run:** `gpt-4o`, `gpt-4o-mini` and `gpt-5.4-mini`, whose calls are refused, and `gpt-6.2-sol`. Fable
   runs only in small smoke tests. Sonnet and Haiku are under test only when the run asks about that tier.
 - **List every model with its role** in the registry entry's `models`
@@ -228,6 +228,11 @@ Maintain the dated source list in [comparison-systems.md](docs/comparison-system
 When a claim changes, keep the old result identifiable and explain the new evidence. Keep changelog dates, attribution, audit identifiers and unfinished work intact while making their descriptions easier to read.
 
 ## Changelog
+
+### 2026-12-23: Judges that gbrain calls use the newest models too
+
+"Choose models" no longer excuses the judges gbrain itself calls: gbrain v0.60.883.0, now pinned, works with Opus 5.6
+and Sonnet 5.6 in every call. Cats 30 to 33 moved with it.
 
 ### 2026-12-23: Shorter rules for private experiments, reviews and merging
 

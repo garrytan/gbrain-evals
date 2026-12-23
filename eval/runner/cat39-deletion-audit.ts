@@ -202,6 +202,11 @@ export function classifyHits(target: Pick<Cat39Target, 'remain_slugs'>, purge: P
   });
 }
 
+/** The inventory's swept tables this brain has. One it lacks (chunk_fts is Postgres-only) can hold no copy, so no receipt has to name it. */
+export function sweptTablesHere(inventory: ReadonlyArray<{ table: string; class: string }>, existing: ReadonlySet<string>): string[] {
+  return inventory.filter(e => e.class === 'swept' && existing.has(e.table)).map(e => e.table).sort();
+}
+
 /** Swept stores the receipt names (stores, residuals, removed counts, aliases), and those it misses. */
 export function receiptCoverage(receipt: PurgeReceiptView, sweptStores: readonly string[]): { covered: string[]; missing: string[] } {
   const names = new Set([...receipt.stores.map(s => s.store), ...receipt.residuals.map(s => s.store), ...Object.keys(receipt.removed),
@@ -510,7 +515,8 @@ async function runHermetic(opts: Cat39RunOptions): Promise<Cat39RunResult> {
     const { serializePageToMarkdown } = await importGbrain<any>(opts.gut, 'src/core/markdown.ts');
     if (caps.deletion_inventory) {
       const inv = await importGbrain<any>(opts.gut, 'src/core/deletion-inventory.ts');
-      const tables = (inv.DELETION_INVENTORY as Array<{ table: string; class: string }>).filter(e => e.class === 'swept').map(e => e.table).sort();
+      const existing = new Set((await sut.sql<{ table_name: string }>(`SELECT table_name FROM information_schema.tables WHERE table_schema='public'`)).map(r => r.table_name));
+      const tables = sweptTablesHere(inv.DELETION_INVENTORY, existing);
       const disk = ((inv.ON_DISK_STORES ?? []) as Array<{ store: string; status: string }>).filter(s => s.status === 'swept').map(s => s.store);
       result.inventory = { swept_tables: tables, swept_stores: [...tables, ...disk], source: 'gbrain deletion-inventory.ts' };
     }

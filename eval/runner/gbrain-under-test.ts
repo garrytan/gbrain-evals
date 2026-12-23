@@ -35,8 +35,9 @@ export const OVERLAY_ROOT = join(REPO_ROOT, '.gbrain-overlays');
  *   search.saved_facts_supersede=false  v0.60.493.0 puts a newer correction ahead of the saved fact it corrects.
  *   search.remote_page_cap=0            v0.60.506.0 keeps at most 3 meaning-only pages in a remote search or query
  *                                       that names no `limit`.
+ *   search.evidence_date_header=false   v0.60.872.0 puts an `[observed <date>]` line at the head of each result's text.
  *
- * The fourth change, quote-fenced chat text (v0.60.507.0, v0.60.521.0), has no switch; the gbrain-query connector
+ * One more change, quote-fenced chat text (v0.60.507.0, v0.60.521.0), has no switch; the gbrain-query connector
  * unwraps it (systems/gbrain-query/connector.ts). A build older than a key stores the key and ignores it. Arms that
  * measure gbrain's own defaults (gbrain-shootout, the gbrain-defaults container, the Cat 40 MCP arm) do not take these.
  */
@@ -44,6 +45,7 @@ export const HELD_GBRAIN_DEFAULTS: Readonly<Record<string, string>> = Object.fre
   'search.query_facts_block': 'false',
   'search.saved_facts_supersede': 'false',
   'search.remote_page_cap': '0',
+  'search.evidence_date_header': 'false',
 });
 
 export interface GbrainOverlay {

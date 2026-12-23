@@ -17,6 +17,6 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: garrytan/gstack/.github/workflows/sync-eval-frontier.yml@bc08421d88ec3893fe40090d989327ce57ca2709 # main, 2026-12-23
+    uses: garrytan/gstack/.github/workflows/sync-eval-frontier.yml@fd28bec88cb9c4723a667dea8a953d4cf945f414 # main, 2026-12-23
     with:
       path: eval/runner/frontier-models.json

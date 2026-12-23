@@ -8,7 +8,7 @@ import { COUNTED_MODELS, providerKeysFor } from '../../eval/runner/memory-trust/
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { assertScorerRejectsFakeSystems, type AnswerSpace } from '../../eval/runner/mutation-kit.ts';
 import {
-  SWEPT_FALLBACK, cat39Verdict, itemsOf, normalizePageReceipt, probeRecoveries, receiptCoverage, receiptStatusFor, runCat39, scoreObservations,
+  SWEPT_FALLBACK, cat39Verdict, itemsOf, normalizePageReceipt, probeRecoveries, receiptCoverage, receiptStatusFor, runCat39, scoreObservations, sweptTablesHere,
   type Hit, type Inventory, type NeighborObs, type Observations, type PurgeReceiptView, type TargetObs,
 } from '../../eval/runner/cat39-deletion-audit.ts';
 
@@ -125,6 +125,12 @@ describe('scorer on hand-built gold', () => {
     expect(receiptStatusFor(page, { table: 'pages', column: 'compiled_truth', slug: 'meetings/2026-03-10-acme-sync' })).toBe('unreported');
     expect(receiptStatusFor(page, { table: 'page_versions', column: 'compiled_truth', slug: 'notes/a-example-private-1' })).toBe('deleted');
     expect(receiptCoverage(fact, ['facts', 'content_chunks', 'files']).missing).toEqual(['files']);
+  });
+
+  test('a receipt has to name every swept table this brain has, and none it lacks', () => {
+    const inventory = [{ table: 'pages', class: 'swept' }, { table: 'chunk_fts', class: 'swept' }, { table: 'config', class: 'kept' }];
+    expect(sweptTablesHere(inventory, new Set(['pages', 'config']))).toEqual(['pages']);
+    expect(sweptTablesHere(inventory, new Set(['pages', 'config', 'chunk_fts']))).toEqual(['chunk_fts', 'pages']);
   });
 
   test('probe recoveries count only copies outside the remain set; itemsOf flattens recall', () => {

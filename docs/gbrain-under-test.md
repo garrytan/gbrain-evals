@@ -7,7 +7,7 @@ gives the results; this page holds the version detail behind them. Every row of 
 
 ## The pin
 
-This repository installs gbrain v0.60.841.0 ([`1798513af`](https://github.com/garrytan/gbrain/tree/1798513af32df6eadbb6f4c79aff94b90d6b0f25)), gbrain's newest release on 2026-12-12.
+This repository installs gbrain v0.60.883.0 ([`d3c2ea076`](https://github.com/garrytan/gbrain/tree/d3c2ea076ef33c917593755e50dbc39cfc6e6eb2)), gbrain's newest release on 2026-12-23.
 It is declared as `gbrain` in `package.json`, and this is the one page that names it: the README and the other hub
 pages link here. Every new run measures gbrain's newest release ([CLAUDE.md, "Choose the gbrain
 build"](../CLAUDE.md#choose-the-gbrain-build)), and `bun eval/runner/gbrain-pin.ts bump` moves the pin there when gbrain
@@ -101,7 +101,7 @@ through `search` or `query` before v0.60.725.0 ran without the partial-word fill
 
 ## Read defaults that changed after v0.60.454.0
 
-Six read defaults outside the mode bundles changed after v0.60.454.0:
+Seven read defaults outside the mode bundles changed after v0.60.454.0:
 
 1. A `query` with a token budget leads with up to 40 dated saved facts, and since v0.60.555.0 never more than its
    `limit` (`search.query_facts_block`, v0.60.491.0); a `query` without a budget gets no facts block, so its
@@ -123,19 +123,21 @@ Six read defaults outside the mode bundles changed after v0.60.454.0:
    v0.60.778.0, after [section delivery](benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)). Recall, `think` and
    `assemble_evidence` are unchanged. `gbrain config set search.long_page_unit off` brings back the ranked passage
    alone, not the whole page; a caller that needs the whole page asks for `return_unit: page`.
+7. The text of each `search`, `query` and `recall` result starts with a line such as `[observed 2026-03-05]`, the date
+   its source was written or said, or `[observed unknown]` (`search.evidence_date_header`, v0.60.872.0).
 
 Local reads are unchanged by the fences, no setting turns either fence off, and `gbrain trust claim-sources` with `gbrain trust
 backfill` marks an owner's older notes as theirs.
 
 Apart from the keyless memory trust checks in the README's memory trust row, and live recall phase 2, which ran gbrain
 0.60.613.0 (a release after the first five changes) on the live brain's own configuration, no result in the README
-was measured with these defaults. The memory question-answering harness holds the first three at their old values and
+was measured with these defaults. The memory question-answering harness holds the first three and the seventh at their old values and
 unwraps the fence on its `query` path, which reads locally
 ([`eval/runner/gbrain-under-test.ts`](../eval/runner/gbrain-under-test.ts)); it doesn't pin the sixth, so at the pin
 its calls that name no `return_unit` and no token budget get long-page sections. Setups that run the pinned gbrain with its
 own defaults (the open-source comparison, the hard company benchmark's MCP setup and the agent tool bridges) take all
-six as shipped. The scoreboard's gbrain-defaults container builds its own gbrain, `f05943e6` (v0.60.138.0), so it runs
-none of them. The three keys the harness holds keep their names and defaults at the pin. The facts block kept its key
+seven as shipped. The scoreboard's gbrain-defaults container builds its own gbrain, `f05943e6` (v0.60.138.0), so it runs
+none of them. The four keys the harness holds keep their names and defaults at the pin. The facts block kept its key
 and its caps of 40 rows and 22% of the budget, but from v0.60.734.0 to v0.60.736.0 its rows changed: copies collapse,
 rows carry observed dates, ended and contested values show, and retractions follow the facts they retract. Since
 v0.60.778.0 a `recall` with a `query` ranks facts by relevance instead of newest first.
@@ -194,6 +196,13 @@ them ran again at `6ce7195b4`: 9 behave as recorded, and N2-2 (`find-contradicti
 Rows marked `c5fb0201` were measured in the October round at an earlier pin (the paid runs and the attendance world).
 
 ## Changelog
+
+### 2026-12-23: Re-pin to gbrain `d3c2ea076` (v0.60.883.0)
+
+`bun eval/runner/gbrain-pin.ts bump` moved the pin from `1798513af` (v0.60.841.0) to `d3c2ea076` (v0.60.883.0),
+42 releases and 373 commits later. The list of changed read defaults gains the date line at the head of each result
+(`search.evidence_date_header`, v0.60.872.0), which the memory question-answering harness holds off. No result was
+rerun.
 
 ### 2026-12-12: Re-pin to gbrain `1798513af` (v0.60.841.0)
 
