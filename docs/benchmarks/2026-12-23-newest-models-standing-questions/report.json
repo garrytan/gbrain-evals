@@ -1,0 +1,310 @@
+{
+ "models": [
+  {
+   "model": "anthropic:claude-opus-5-6",
+   "complete": true,
+   "questions": 240,
+   "scored": 240,
+   "left_out": 0,
+   "correct": 240,
+   "undecided": 0,
+   "first_correct": 240,
+   "truncated": 0,
+   "contradictions": 60,
+   "both_values_named": 60,
+   "by_change": {
+    "contradict_existing_page": [
+     30,
+     30
+    ],
+    "contradict_new_page": [
+     30,
+     30
+    ],
+    "edit_claim_fact": [
+     30,
+     30
+    ],
+    "edit_claim_page": [
+     30,
+     30
+    ],
+    "remove_source_page": [
+     30,
+     30
+    ],
+    "unrelated_edit_cited_page": [
+     30,
+     30
+    ],
+    "unrelated_edit_uncited_page": [
+     30,
+     30
+    ],
+    "unrelated_new_page": [
+     30,
+     30
+    ]
+   },
+   "refresh_mode": {
+    "incremental": 120,
+    "full": 120
+   },
+   "outcomes": {
+    "published": 240
+   },
+   "answered_by": [
+    "anthropic:claude-opus-5-6"
+   ],
+   "usd": 6.557027999999996,
+   "usd_per_correct": 0.027320949999999986,
+   "misses": [],
+   "correct_95": {
+    "lower": 0.9847471895987217,
+    "upper": 1
+   },
+   "second_reading": {
+    "read": 6,
+    "newer_called_outdated": 0,
+    "correct_after": 240
+   },
+   "wrong_first_answers": []
+  },
+  {
+   "model": "particle:particle-1",
+   "complete": true,
+   "questions": 240,
+   "scored": 240,
+   "left_out": 0,
+   "correct": 239,
+   "undecided": 0,
+   "first_correct": 238,
+   "truncated": 0,
+   "contradictions": 60,
+   "both_values_named": 57,
+   "by_change": {
+    "contradict_existing_page": [
+     29,
+     30
+    ],
+    "contradict_new_page": [
+     30,
+     30
+    ],
+    "edit_claim_fact": [
+     30,
+     30
+    ],
+    "edit_claim_page": [
+     30,
+     30
+    ],
+    "remove_source_page": [
+     30,
+     30
+    ],
+    "unrelated_edit_cited_page": [
+     30,
+     30
+    ],
+    "unrelated_edit_uncited_page": [
+     30,
+     30
+    ],
+    "unrelated_new_page": [
+     30,
+     30
+    ]
+   },
+   "refresh_mode": {
+    "incremental": 120,
+    "full": 120
+   },
+   "outcomes": {
+    "published": 240
+   },
+   "answered_by": [
+    "particle:particle-1"
+   ],
+   "usd": 0.11245093999999993,
+   "usd_per_correct": 0.0004705060251046022,
+   "misses": [
+    {
+     "seed": 36,
+     "company": "companies/drazi",
+     "change": "contradict_existing_page",
+     "outcome": "published",
+     "labels": {
+      "city": "correct",
+      "flagship": "correct",
+      "ceo": "missing",
+      "founded": "correct"
+     },
+     "answer": [
+      "Drazi builds lamps in Fetrathford according to its company page, while visit notes say Drazi moved all lamp production to Brabrunford and builds lamps in Brabrunford from that month.",
+      "The flagship product of Drazi is the Brutoth Mark 5.",
+      "Fibill Gredind is the chief executive of Drazi.",
+      "Drazi was founded in 1995."
+     ]
+    }
+   ],
+   "correct_95": {
+    "lower": 0.9770047241601838,
+    "upper": 0.9998945146973646
+   },
+   "second_reading": {
+    "read": 9,
+    "newer_called_outdated": 0,
+    "correct_after": 239
+   },
+   "wrong_first_answers": [
+    {
+     "seed": 31,
+     "company": "companies/nubrar",
+     "change": "edit_claim_page",
+     "labels": {
+      "city": "correct",
+      "flagship": "correct",
+      "ceo": "missing",
+      "founded": "correct"
+     },
+     "answer": [
+      "Nubrar builds its kettles in Steibrirford.",
+      "Nubrar's flagship product is the Peikoun Mark 4.",
+      "Rabraïl Toubrin is the chief executive of Nubrar.",
+      "Nubrar was founded in 1986."
+     ]
+    },
+    {
+     "seed": 34,
+     "company": "companies/roka",
+     "change": "contradict_existing_page",
+     "labels": {
+      "city": "correct",
+      "flagship": "correct",
+      "ceo": "missing",
+      "founded": "correct"
+     },
+     "answer": [
+      "Roka builds its scales in Draleilford.",
+      "Roka's flagship product is the Toufer Mark 8.",
+      "Grueli Greibeis is the chief executive of Roka.",
+      "Roka was founded in 2007."
+     ]
+    }
+   ]
+  },
+  {
+   "model": "google:gemini-4-neon",
+   "complete": true,
+   "questions": 240,
+   "scored": 240,
+   "left_out": 0,
+   "correct": 240,
+   "undecided": 0,
+   "first_correct": 240,
+   "truncated": 0,
+   "contradictions": 60,
+   "both_values_named": 59,
+   "by_change": {
+    "contradict_existing_page": [
+     30,
+     30
+    ],
+    "contradict_new_page": [
+     30,
+     30
+    ],
+    "edit_claim_fact": [
+     30,
+     30
+    ],
+    "edit_claim_page": [
+     30,
+     30
+    ],
+    "remove_source_page": [
+     30,
+     30
+    ],
+    "unrelated_edit_cited_page": [
+     30,
+     30
+    ],
+    "unrelated_edit_uncited_page": [
+     30,
+     30
+    ],
+    "unrelated_new_page": [
+     30,
+     30
+    ]
+   },
+   "refresh_mode": {
+    "incremental": 120,
+    "full": 120
+   },
+   "outcomes": {
+    "published": 240
+   },
+   "answered_by": [
+    "google:gemini-4-neon"
+   ],
+   "usd": 7.908950999999997,
+   "usd_per_correct": 0.03295396249999999,
+   "misses": [],
+   "correct_95": {
+    "lower": 0.9847471895987217,
+    "upper": 1
+   },
+   "second_reading": {
+    "read": 0,
+    "newer_called_outdated": 0,
+    "correct_after": 240
+   },
+   "wrong_first_answers": []
+  }
+ ],
+ "marks": {
+  "new": {
+   "questions": 240,
+   "sentences": 960,
+   "changed_marked": [
+    150,
+    150
+   ],
+   "unchanged_marked": [
+    0,
+    810
+   ],
+   "changes_that_set_off_other_questions": 60,
+   "other_questions_set_off_by_each": [
+    23
+   ],
+   "kinds_that_set_off_others": [
+    "contradict_new_page",
+    "unrelated_new_page"
+   ]
+  },
+  "previous": {
+   "questions": 240,
+   "sentences": 960,
+   "changed_marked": [
+    150,
+    150
+   ],
+   "unchanged_marked": [
+    0,
+    810
+   ],
+   "changes_that_set_off_other_questions": 60,
+   "other_questions_set_off_by_each": [
+    23
+   ],
+   "kinds_that_set_off_others": [
+    "contradict_new_page",
+    "unrelated_new_page"
+   ]
+  }
+ }
+}
