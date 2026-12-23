@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterDateFor, attributeRanks, dateFor, filters, pageAttributes, SHARES } from './attributes.ts';
 import { attemptKind, boostedSlug, firstSentence, queryPlan } from './harness.ts';
-import { ARM_PATCHES, applyPatch } from './patch-arm.ts';
+import { ARM_PATCHES, RULE_REMOVED_PATCHES, applyPatch, buildTreatment, patchesFor } from './patch-arm.ts';
 import { MACHINE_LOCAL_PATH } from '../receipt.ts';
 import { applyReruns, decide, publishedManifest, recountDir, truthCheck, type CellResult } from './recount.ts';
 import { latencyState, outcome, recallAt, recallState, type CellVerdict } from './stats.ts';
@@ -24,6 +24,17 @@ describe('arm patch', () => {
       expect(after.includes(patch.to)).toBe(true);
       expect(after.includes(patch.from)).toBe(false);
     }
+  });
+  test('a build that ships the date rule gets an arm without it, and an older one the November change', () => {
+    expect(patchesFor(GBRAIN)).toBe(RULE_REMOVED_PATCHES);
+    const [{ file, from, to }] = RULE_REMOVED_PATCHES, dir = mkdtempSync(join(tmpdir(), 'fv-arm-')), control = join(dir, 'control');
+    expect(applyPatch(readFileSync(join(GBRAIN, file), 'utf8'), RULE_REMOVED_PATCHES[0])).toContain(`${to} };`);
+    mkdirSync(join(control, 'src/core/search'), { recursive: true });
+    writeFileSync(join(control, 'src/core/postgres-engine.ts'), '');
+    expect(patchesFor(control)).toBe(ARM_PATCHES);
+    writeFileSync(join(control, file), `return { ${from} };`);
+    expect(buildTreatment(control, join(dir, 'treatment')).map(a => a.file)).toEqual([file]);
+    expect(readFileSync(join(dir, 'treatment', file), 'utf8')).toBe(`return { ${to} };`);
   });
   test('a missing or repeated predicate is refused', () => {
     const p = { file: 'x.ts', from: 'aa', to: 'bb' };

@@ -20,6 +20,9 @@
  * reads D/pages.tsv, D/chunks.txt and D/vectors.f32 (embed-wiki.ts); query vectors it lacks are embedded with voyage-4
  * through the budget ledger (--budget-usd), and cached in D.
  *
+ * On a gbrain build that ships the date rule, --treatment gets the copy without it and becomes arm C, so T is still the
+ * arm with materialization off. The rule needs an estimate of at least 375,000 chunks, so load 400,000.
+ *
  *   bun eval/runner/filtered-vector/run.ts --control ~/gbrain --treatment ~/gbrain-material-off \
  *     --pg-url postgresql://postgres:postgres@127.0.0.1:5434/postgres --pg-container fv-pg --label pg17-v087 \
  *     --chunks 15000 --queries 20 --out eval/reports/filtered-vector/pilot [--oracle-check]
@@ -37,7 +40,7 @@ import {
   ATTRIBUTES, CALLERS, callerOpts, callerSees, filters, hash32, lshProjections, MODES, pageAttributes, rng, SOURCES, attributeRanks,
   type Attribute, type Caller, type FilterSpec, type Mode, type PageAttributes,
 } from './attributes.ts';
-import { buildTreatment, sha256 } from './patch-arm.ts';
+import { buildTreatment, patchesFor, RULE_REMOVED_PATCHES, sha256 } from './patch-arm.ts';
 import { requireEmptyFolder, requireSameRun, RunLog } from './run-files.ts';
 import { attemptKind, boostedSlug, firstSentence, queryPlan, type AttemptKind } from './harness.ts';
 
@@ -101,8 +104,11 @@ const stage = runLog.stage.bind(runLog);
 // ---------------------------------------------------------------------------
 
 if (!existsSync(join(TREATMENT, 'src/core/postgres-engine.ts')) || has('rebuild-treatment')) buildTreatment(CONTROL, TREATMENT);
-const armFiles = ['src/core/postgres-engine.ts', 'src/core/pglite-engine.ts'].map(file => ({
-  file, control_sha256: sha256(readFileSync(join(CONTROL, file), 'utf8')), treatment_sha256: sha256(readFileSync(join(TREATMENT, file), 'utf8')),
+const ARM_FILES = patchesFor(CONTROL);
+/** T is always the arm with materialization off: the patched copy of an older build, or gbrain as it ships once it has the date rule. */
+const trees = ARM_FILES === RULE_REMOVED_PATCHES ? { C: TREATMENT, T: CONTROL } : { C: CONTROL, T: TREATMENT };
+const armFiles = ARM_FILES.map(({ file }) => ({
+  file, control_sha256: sha256(readFileSync(join(trees.C, file), 'utf8')), treatment_sha256: sha256(readFileSync(join(trees.T, file), 'utf8')),
 }));
 if (armFiles.some(f => f.control_sha256 === f.treatment_sha256)) throw new Error('the treatment tree is not patched; rerun with --rebuild-treatment');
 
@@ -110,7 +116,6 @@ const MODEL = CORPUS === 'wiki' ? 'voyage:voyage-4' : 'bench:latent';
 const column = { name: 'embedding', type: 'vector' as const, dimensions: DIMS, embeddingModel: MODEL };
 const ARMS = ['C', 'T'] as const;
 type Arm = (typeof ARMS)[number];
-const trees: Record<Arm, string> = { C: CONTROL, T: TREATMENT };
 const mods: Record<Arm, { Engine: Any }> = {} as Any;
 for (const arm of ARMS) {
   const engineMod = await import(join(trees[arm], ENGINE === 'pglite' ? 'src/core/pglite-engine.ts' : 'src/core/postgres-engine.ts'));

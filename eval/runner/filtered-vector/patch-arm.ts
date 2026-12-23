@@ -24,10 +24,25 @@ export const ARM_PATCHES = [
   },
 ] as const;
 
+/**
+ * For gbrain builds that ship the date rule (JOINED_STATEMENT_SETTINGS on date-filtered searches of large brains): the
+ * patched copy is the same build with that rule taken out, and run.ts makes it arm C.
+ */
+export const RULE_REMOVED_PATCHES = [
+  { file: 'src/core/search/vector-settings.ts', from: 'materialOff: joined || (joinedAnn && shape.dateFilterMaterialOff)', to: 'materialOff: joined' },
+] as const;
+
+type Patch = { file: string; from: string; to: string };
+/** The patches for the copy of this checkout: the rule taken out where the build has it, the November change where it doesn't. */
+export const patchesFor = (control: string): readonly Patch[] => {
+  const [rule] = RULE_REMOVED_PATCHES, file = join(control, rule.file);
+  return existsSync(file) && readFileSync(file, 'utf8').includes('dateFilterMaterialOff') ? RULE_REMOVED_PATCHES : ARM_PATCHES;
+};
+
 export const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
 /** Applies one replacement to a file's text; throws unless `from` occurs exactly once. */
-export function applyPatch(text: string, patch: { file: string; from: string; to: string }): string {
+export function applyPatch(text: string, patch: Patch): string {
   const first = text.indexOf(patch.from);
   if (first < 0) throw new Error(`${patch.file}: the shipped predicate was not found; the pin changed the code this arm patches`);
   if (text.indexOf(patch.from, first + 1) >= 0) throw new Error(`${patch.file}: the shipped predicate occurs more than once`);
@@ -50,7 +65,7 @@ export function buildTreatment(control: string, treatment: string): ArmRecord[] 
   if (existsSync(treatment) && readdirSync(treatment).length && !existsSync(join(treatment, TREATMENT_MARKER))) throw new Error(`${treatment} holds files patch-arm.ts didn't write; name a new folder, or delete this one yourself`);
   rmSync(treatment, { recursive: true, force: true });
   cpSync(control, treatment, { recursive: true, verbatimSymlinks: true });
-  const records = ARM_PATCHES.map(patch => {
+  const records = patchesFor(control).map(patch => {
     const before = readFileSync(join(control, patch.file), 'utf8');
     const after = applyPatch(before, patch);
     writeFileSync(join(treatment, patch.file), after);
