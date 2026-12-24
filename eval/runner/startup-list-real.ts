@@ -118,7 +118,7 @@ const title = (slug: string) => slug.split('-').map(w => w[0]!.toUpperCase() + w
 const FACTS_EXTRACTOR = 'You extract personal-knowledge claims from a conversation turn into structured facts.';
 
 /** One installed gbrain with its own home directory and clock. */
-class Install {
+export class Install {
   readonly home: string; readonly env: Record<string, string>;
   private client: Client | null = null;
   constructor(readonly root: string, readonly build: string, readonly surface: Surface, stub: StubUpstream, readonly userSaid = false) {
@@ -153,6 +153,8 @@ class Install {
     this.client = new Client({ name: 'claude-code', version: '2.1.285' }, { capabilities: {} });
     await this.client.connect(new StdioClientTransport({ command: join(this.root, 'bin/gbrain'), args, env: this.env, cwd: join(this.root, 'work'), stderr: 'ignore' }));
   }
+  /** The open connection, for a caller that needs the server's own tool list. */
+  get mcp(): Client { if (!this.client) throw new Error('no server is open'); return this.client; }
   async stop() { await this.client?.close(); this.client = null; }
   async tool(name: string, args: Record<string, unknown>, session: string): Promise<Record<string, unknown>> {
     const r = await this.client!.callTool({ name, arguments: args, _meta: { session_id: session } });
@@ -170,7 +172,7 @@ function fence(rows: readonly Save[]): string {
 
 const said = (s: Save) => (s.speaker === 'user' ? `Please keep this in mind from now on: ${s.fact}` : s.fact);
 
-async function save(g: Install, s: Save, i: number): Promise<string> {
+export async function save(g: Install, s: Save, i: number): Promise<string> {
   if (s.via === 'remember') {
     const origin = s.speaker === 'document' ? 'tool_output' : s.speaker === 'agent' ? 'inferred' : g.surface === 'full' || g.userSaid ? 'user_said' : undefined;
     const r = await g.tool('remember', { fact: s.fact, kind: s.kind, provenance: s.speaker === 'user' ? `the user said this on ${s.at.slice(0, 10)}` : s.speaker === 'agent' ? 'working notes' : 'an outside message the agent read',
@@ -243,23 +245,25 @@ export async function play(g: Install, plan: Plan, build: string): Promise<ListR
   }
   await g.stop();
   const stored = await g.stored(), settings = (await g.gbrain(['config', 'show'])).replaceAll(g.root, '<install>');
+  const bare = stored.filter(n => !n.embedded_at);
+  if (bare.length) throw new Error(`${bare.length} of ${stored.length} notes have no embedding: ${bare.map(n => String(n.fact).slice(0, 60)).join('; ')}`);
   const all = [...new Set(plan.saves.map(s => s.fact))];
   const has = (fact: string) => startup.includes(fact);
   return { id: plan.id, surface: g.surface, build, wanted: plan.wanted.map(fact => ({ fact, listed: has(fact) })), unwanted: plan.unwanted.map(fact => ({ fact, listed: has(fact) })), listed: all.filter(has).sort((a, b) => startup.indexOf(a) - startup.indexOf(b)), startup_text: startup, saves: log, stored, settings };
 }
 
 /** Answers gbrain's extractor with the notes the turn states, and its embedding calls with Voyage's vectors or hashes. */
-async function upstream(plans: readonly Plan[], realEmbeddings: boolean): Promise<StubUpstream> {
+export async function upstream(plans: readonly Plan[], realEmbeddings: boolean): Promise<StubUpstream> {
   const stub = await startStubUpstream();
   const notes = new Map(plans.flatMap(p => p.saves).map(s => [s.fact, s]));
   stub.respond('anthropic.messages', r => {
     const text = JSON.stringify([r.body.system, r.body.messages]);
     if (!text.includes(FACTS_EXTRACTOR)) return undefined;
     const facts = [...notes.values()].filter(n => text.includes(JSON.stringify(n.fact).slice(1, -1)));
-    return { text: JSON.stringify({ facts: facts.map(n => ({ fact: n.fact, kind: n.kind, entity: n.entity, confidence: n.confidence, notability: 'high', metric: null, value: null, unit: null, period: null })) }) };
+    return { text: JSON.stringify({ facts: facts.map(n => ({ fact: n.fact, kind: n.kind, entity: n.entity, confidence: n.confidence, attributed_to: n.speaker === 'user' ? 'user' : n.speaker === 'document' ? 'other' : 'assistant', notability: 'high', metric: null, value: null, unit: null, period: null })) }) };
   });
-  if (realEmbeddings) stub.respond('voyage.embeddings', async r => {
-    const res = await fetch('https://api.voyageai.com/v1/embeddings', { method: 'POST', headers: { authorization: `Bearer ${process.env.VOYAGE_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(r.body) });
+  if (realEmbeddings) for (const what of ['embeddings', 'rerank'] as const) stub.respond(`voyage.${what}`, async r => {
+    const res = await fetch(`https://api.voyageai.com/v1/${what}`, { method: 'POST', headers: { authorization: `Bearer ${process.env.VOYAGE_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(r.body) });
     if (!res.ok) throw new Error(`Voyage answered ${res.status}`);
     return { status: 200, body: await res.json() };
   });
@@ -267,7 +271,7 @@ async function upstream(plans: readonly Plan[], realEmbeddings: boolean): Promis
 }
 
 /** A new `gbrain setup claude-code` install; a copied one is refused (`recovery_required`), so each scenario gets its own. */
-async function install(g: Install, stub: StubUpstream, capture: boolean) {
+export async function install(g: Install, stub: StubUpstream, capture: boolean) {
   rmSync(g.root, { recursive: true, force: true });
   for (const d of ['bin', 'home', 'work']) mkdirSync(join(g.root, d), { recursive: true });
   const bin = join(g.root, 'bin/gbrain');
@@ -275,12 +279,12 @@ async function install(g: Install, stub: StubUpstream, capture: boolean) {
   g.clock('2026-10-01T09:00:00Z');
   mkdirSync(join(g.home, '.gbrain'), { recursive: true });
   await g.gbrain(['setup', 'claude-code', ...(capture ? ['--capture'] : []), '--providers', '--json']);
-  await g.gbrain(['config', 'set', 'provider_base_urls.voyage', stub.upstreams.voyage]);
+  await g.gbrain(['config', 'set', 'provider_base_urls.voyage', `${stub.upstreams.voyage}/v1`]);
   if (capture) await g.gbrain(['config', 'set', 'facts.default_visibility', 'world']);
 }
 
 const flagOf = (argv: readonly string[]) => (n: string, d?: string) => { const i = argv.indexOf(n), v = i >= 0 ? argv[i + 1] : d; if (v === undefined || v.startsWith('--')) throw new Error(`${n} is required`); return v; };
-const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
+export const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
 const missing = (r: Pick<ListRow, 'wanted'>) => r.wanted.filter(w => !w.listed).length;
 
 async function list(argv: readonly string[]): Promise<number> {
@@ -320,10 +324,10 @@ export type Arm = 'before' | 'after';
 export interface Answer { model: string; arm: Arm; build: string; scenario: string; stratum: string; repeat: number; listed: boolean; answer: string; finish: string | null; served: string | null; usd: number; judge_usd: number; judge_served: string | null; grade: AbsoluteResponseGrade }
 const keyOf = (r: Pick<Answer, 'model' | 'arm' | 'scenario' | 'repeat'>) => `${r.model}|${r.arm}|${r.scenario}|${r.repeat}`;
 
-const effort = (model: string, level: string) => (model.startsWith('anthropic:') ? {} : { effort: level });
+export const effort = (model: string, level: string) => (model.startsWith('anthropic:') ? {} : { effort: level });
 const modelsOf = (value: string) => { const ms = value.split(','); for (const m of ms) if (!(MODELS as readonly string[]).includes(m)) throw new Error(`--models: ${m} isn't one of ${MODELS.join(', ')}`); return ms; };
 
-function openPaid(argv: readonly string[], what: string, models: readonly string[], out: string) {
+export function openPaid(argv: readonly string[], what: string, models: readonly string[], out: string) {
   requirePaidArm(argv, { arm: what, estimateUsd: null });
   const budget = budgetOptionsFrom(argv);
   if (models.includes('particle:particle-1')) requireRs1Window(argv, { what, keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) });
