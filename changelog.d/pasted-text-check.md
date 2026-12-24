@@ -1,0 +1,1 @@
+- Register a check that decides about the next gbrain release: does an agent on a default Claude Code install save a pasted text as the user's own words ([plan](docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md))?
