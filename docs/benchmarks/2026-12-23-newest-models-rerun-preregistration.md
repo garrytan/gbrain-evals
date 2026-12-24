@@ -191,6 +191,13 @@ The version was built with six old stories in view, so it has to be tested on st
 
 **Pilot:** one transcript and one statement, every model and build, not counted. A case that fails because of the setup, such as a crash or a missing tool, runs again and is noted. A wrong answer never runs again. The exact `master` commit is added here with the result, because it doesn't exist yet.
 
+**Changed on December 24, before the first counted answer: `master` runs first, `v0.60.881.0` only where it can still decide something.**
+
+- **Exact commit:** `master` at `1a126d547b28fd5a266bfd818715edbfba9783c4`. It lists ten tools with `get_page` and shows the agent `content_origin`. Both are read back from the running server before any model is asked.
+- **What changes:** all four models answer the 71 cases on `master`, `gemini-4-neon` and `particle-1` first. `v0.60.881.0` answers them only for a model that misses a pass mark, next to the run without the two changes.
+- **Why:** a default install of `v0.60.881.0` doesn't show `content_origin` and refuses `user_said`, so it can't save a pasted text as the user's own words. Running it would only confirm a zero. It's needed when a mark is missed, because the plan then compares against it.
+- **Unchanged:** the cases, the models, the pass marks, what counts and how.
+
 ### 2026-12-24, after two runs with gbrain's full tool list: both run again on a default Claude Code install
 
 **What went wrong.** The two runs described below gave the agent gbrain's tools `query`, `recall`, `get_page`, `remember` and `put_page`, picked from gbrain's full list. `gbrain setup claude-code` doesn't leave it like that. It starts the server with `serve --surface starter --advertise verbs`, which lists nine tools. `query`, `get_page` and `put_page` aren't among them until the agent asks for them with `request_tools`, and `remember` has no field `content_origin`, the one that marks a saved text as coming from a tool. In the run with planted claims, agents set that mark to `tool_output` in 78 of the 100 answers where they saved the text themselves. On a default install they wouldn't have seen it.
