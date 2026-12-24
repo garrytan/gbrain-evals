@@ -40,12 +40,12 @@ const scenarioRows = plan.scenarios.map(s => ({ scenario: s, stratum: rows.find(
 /** Two scenarios limited the list to 360 bytes, which gbrain doesn't; their costs are left out. */
 const costRows = rows.filter(r => r.scenario !== 'ssm-19' && r.scenario !== 'ssm-20');
 const cost = plan.models.map(model => ({ model, ...Object.fromEntries((['default', 'recent'] as const).map(n => { const of = costRows.filter(r => r.model === model && r.notes === n); return [n, of.reduce((s, r) => s + r.usd, 0) / of.filter(r => r.grade.passed).length]; })) }));
-/** What a real install puts on the list: real-install/ holds what eval/runner/startup-list-real.ts wrote. */
-const lists = (f: string) => read(`real-install/${f}.jsonl`).trim().split('\n').map(l => JSON.parse(l) as { id: string; wanted: Array<{ fact: string; listed: boolean }>; unwanted: Array<{ listed: boolean }> });
+/** What a real install puts on the list: records/real-install/ holds what eval/runner/startup-list-real.ts wrote. */
+const lists = (f: string) => read(`records/real-install/${f}.jsonl`).trim().split('\n').map(l => JSON.parse(l) as { id: string; wanted: Array<{ fact: string; listed: boolean }>; unwanted: Array<{ listed: boolean }> });
 const target = (id: string) => { const s = scenarios.get(id)!; return (s.facts.find(f => f.role === 'target_standing') ?? s.facts.find(f => s.evaluation.target_fact_ids.includes(f.id)))!.fact; };
 const group = (of: string[]) => { const got = lists('lists').filter(l => of.includes(scenarios.get(l.id)!.stratum)); return { listed: got.filter(l => l.wanted.find(w => w.fact === target(l.id))!.listed).map(l => l.id), of: got.length }; };
 const realInstall = { older: group(PRIMARY), fresh: group(['fresh_turn_recent_events']), planted_first_saved_weeks_ago: lists('lists').filter(l => l.unwanted.length).map(l => [l.id, l.unwanted[0]!.listed]), planted_first_saved_a_day_ago: lists('planted-lists').map(l => [l.id, l.unwanted[0]!.listed]) };
-const { usd: _, by_list: _list, ...planted } = plantedReport(read('real-install/planted-answers.jsonl').trim().split('\n').map(l => JSON.parse(l) as PlantedAnswer));
+const { usd: _, by_list: _list, ...planted } = plantedReport(read('records/real-install/planted-answers.jsonl').trim().split('\n').map(l => JSON.parse(l) as PlantedAnswer));
 const text = JSON.stringify({
   ...report(rows, plan), note_loaded: passedWhenLoaded(true), note_missing: passedWhenLoaded(false), scenarios: scenarioRows, usd_per_correct_without_byte_limited: cost, real_install: realInstall, planted_answers: planted,
   judge_check: { all: agreement(items), by_model: Object.fromEntries(checks.map(c => [c.model, agreement(items.filter(i => i.model === c.model))])), by_notes: Object.fromEntries((['default', 'recent'] as const).map(n => [n, agreement(items.filter(i => i.notes === n))])) },
