@@ -135,3 +135,11 @@ gbrain reranks what it finds and plain Postgres doesn't, so part of gbrain's lea
 - **A failed call** is tried again. A question that still has no result counts as not found and is named.
 - **What was known when this was written:** the searches of all arms were finished, and gbrain's strict top five had been read (96.3% for both releases). Nobody had run Postgres's lists through a reranker.
 - **Command:** `longmemeval-newest.ts rerank <Postgres's rows> <folder> whole`, then the same with `parts`.
+
+### 2026-12-24, before the first counted answer: answers to 250 questions
+
+- **Size: 250 questions get answers,** not 350. Part of what was set aside for this benchmark went to another one, and 250 is now the largest multiple of 50 that fits the rule. They're the output of `longmemeval-newest.ts ids 250 42`, sha256 `58b5c47e3e16382c751f5fd56019d76be664215be50175a217352a0cd008bda9`, and all of them are among the 350 already searched.
+- **The searches stay as they are:** strict top five is measured on all 350 questions, the reranker test above included.
+- **The mix:** 44 questions of each type and all 30 about preferences. 13 of the 250 have no answer in the chats. The report still gives each type and an average weighted by the full set's mix.
+- **What this can detect:** about 6 points per model instead of 5. A smaller difference is written as "no difference we could measure".
+- **What was known when this was written:** the searches had been read, but no counted answer exists.
