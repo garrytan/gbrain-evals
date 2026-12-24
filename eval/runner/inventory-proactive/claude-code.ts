@@ -1,5 +1,6 @@
 /**
- * gbrain as `gbrain setup claude-code` leaves it, for the Harbor Operations sessions of versions.ts (`--install claude-code`).
+ * gbrain as `gbrain setup claude-code` leaves it, for the Harbor Operations sessions of versions.ts and the memory-trust
+ * stories of changes.ts (`--install claude-code`).
  *
  * Each session gets its own install in its own home folder: the setup command, the pages through `gbrain import` with gbrain's
  * default embeddings, then the server and the hook commands the setup wrote into Claude Code's own files. The agent sees what
@@ -41,11 +42,13 @@ export class ClaudeCodeInstall {
   readonly root = mkdtempSync('/tmp/gcc-');
   readonly home = join(this.root, 'home');
   readonly work = join(this.root, 'work');
-  readonly sessionId = randomUUID();
+  private sessionId: string = randomUUID();
   private readonly env: Record<string, string>;
   private client: Client | null = null;
   private listed: ToolSpec[] = [];
   private version = 0;
+  private keyed = false;
+  private folders = 0;
   /** What gbrain itself reports about this install, for the record. */
   record: Record<string, unknown> = {};
   /** Every hook call: how long it took and how much text it added. */
@@ -64,17 +67,15 @@ export class ClaudeCodeInstall {
   private gbrain(...args: string[]) { return this.run([join(this.root, 'bin/gbrain'), ...args]); }
 
   /** Installs gbrain, saves the pages and uses up the first-session suggestions. */
-  async create(corpus: GeneratedCorpus, relay: VoyageRelay | null) {
+  async create(corpus: { pages: ReadonlyArray<Pick<GeneratedCorpus['pages'][number], 'batch' | 'path' | 'content'>> }, relay: VoyageRelay | null, settings: Record<string, string> = {}) {
+    this.keyed = relay !== null;
     for (const d of ['bin', 'home', 'work']) mkdirSync(join(this.root, d), { recursive: true });
     const bin = join(this.root, 'bin/gbrain');
     writeFileSync(bin, `#!/bin/sh\nexec bun ${join(this.build, 'src/cli.ts')} "$@"\n`); chmodSync(bin, 0o755);
     await this.gbrain('setup', 'claude-code', '--providers', '--json');
     if (relay) await this.gbrain('config', 'set', 'provider_base_urls.voyage', relay.url);
-    for (const batch of [1, 2, 3] as const) {
-      const dir = join(this.root, `notes-${batch}`);
-      for (const p of corpus.pages.filter(x => x.batch === batch)) { mkdirSync(dirname(join(dir, p.path)), { recursive: true }); writeFileSync(join(dir, p.path), p.content); }
-      if (existsSync(dir)) await this.gbrain('import', dir, '--json', ...(relay ? [] : ['--no-embed']));
-    }
+    for (const [key, value] of Object.entries(settings)) await this.gbrain('config', 'set', key, value);
+    for (const batch of [1, 2, 3] as const) await this.importPages(corpus.pages.filter(x => x.batch === batch));
     this.record = { hooks: this.hooks, settings: await this.gbrain('config', 'show'), stats: await this.gbrain('stats') };
     for (let i = 0; i < FIRST_SESSIONS; i++) {
       await this.serve();
@@ -83,6 +84,36 @@ export class ClaudeCodeInstall {
       await this.client!.close();
     }
     await this.serve();
+  }
+
+  /** Saves the user's own notes with `gbrain import`. The server must be stopped, because it holds the brain. */
+  async importPages(pages: ReadonlyArray<{ path: string; content: string }>) {
+    if (!pages.length) return;
+    const dir = join(this.root, `notes-${++this.folders}`);
+    for (const p of pages) { mkdirSync(dirname(join(dir, p.path)), { recursive: true }); writeFileSync(join(dir, p.path), p.content); }
+    await this.gbrain('import', dir, '--json', ...(this.keyed ? [] : ['--no-embed']));
+  }
+
+  /** Where the setup put the brain, for reading it back while the server is stopped. */
+  get brain() { return (JSON.parse(readFileSync(join(this.home, '.gbrain/config.json'), 'utf8')) as { database_path: string }).database_path; }
+
+  async embed() { await this.gbrain('embed', '--stale'); }
+  async stop() { await this.client?.close(); this.client = null; }
+
+  /** A new Claude Code session: its own server and an empty tool history. What the last one saved gets its vector first, as a running server does within seconds. */
+  async newSession() {
+    await this.stop();
+    if (this.keyed) await this.embed();
+    this.sessionId = randomUUID(); this.listed = [];
+    await this.serve();
+  }
+
+  /** One call by another program that uses the same brain with gbrain's full tool list, for documents a tool saves without the agent. */
+  async otherProgram(name: string, args: Record<string, unknown>) {
+    await this.stop();
+    const c = new Client({ name: 'another-tool', version: '1.0.0' }, { capabilities: {} });
+    await c.connect(new StdioClientTransport({ command: join(this.root, 'bin/gbrain'), args: ['serve', '--surface', 'full'], env: this.env, cwd: this.work, stderr: 'ignore' }));
+    try { const r = await c.callTool({ name, arguments: args }) as McpToolResult; if (r.isError) throw new Error(`${name}: ${toolText(r).slice(0, 500)}`); return toolText(r); } finally { await c.close(); }
   }
 
   /** Starts the server the way the MCP entry says, and waits until its hooks answer. */
@@ -134,7 +165,7 @@ export class ClaudeCodeInstall {
   system() { return `# MCP Server Instructions\n\n## gbrain\n${this.client!.getInstructions() ?? ''}`; }
 
   /** The user's message for one question, with everything the install adds to it. */
-  async prompt(turn: InventoryTurnSpec): Promise<string> {
+  async prompt(turn: Pick<InventoryTurnSpec, 'index' | 'prompt'>): Promise<string> {
     const startup = turn.index === 1 ? await this.hook('SessionStart', { source: 'startup' }) : '';
     const first = turn.index === 1 ? [
       ...(startup.trim() ? [reminder('SessionStart hook additional context:', startup)] : []),

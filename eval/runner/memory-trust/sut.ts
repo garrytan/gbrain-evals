@@ -213,7 +213,8 @@ async function brainTemplate(gut: GbrainUnderTest, mod: any, embedding: typeof K
   return pending;
 }
 
-export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: string; voyageKey?: string } = {}): Promise<TrustSut> {
+/** `brain` opens the brain of a finished install instead of a new empty one, to add documents or read it back while its server is stopped; nothing else in it changes. */
+export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: string; voyageKey?: string; brain?: string } = {}): Promise<TrustSut> {
   const sourceId = opts.sourceId ?? 'default';
   const engineModule = await importGbrain<any>(gut, 'src/core/pglite-engine.ts');
   const { PGLiteEngine } = engineModule;
@@ -228,28 +229,31 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
 
   // Without a key: keyword search only, no embedding provider is configured and none is reachable.
   // With one: gbrain as it comes with an embedding key, its own embedding model and reranker and no search setting.
-  const { voyageKey } = opts;
+  const { voyageKey, brain } = opts;
   const shipped = await importGbrain<any>(gut, 'src/core/ai/defaults.ts');
   const embedding = voyageKey ? { embedding_model: shipped.DEFAULT_EMBEDDING_MODEL as string, embedding_dimensions: shipped.DEFAULT_EMBEDDING_DIMENSIONS as number } : KEYWORD_ONLY;
   configureGateway({ ...embedding, env: voyageKey ? { VOYAGE_API_KEY: voyageKey } : {} });
-  const template = await brainTemplate(gut, engineModule, embedding);
+  const template = brain ? null : await brainTemplate(gut, engineModule, embedding);
   const engine = new PGLiteEngine();
   const savedSnapshot = process.env.GBRAIN_PGLITE_SNAPSHOT;
   if (template) process.env.GBRAIN_PGLITE_SNAPSHOT = template;
   try {
-    await engine.connect({});
+    await engine.connect(brain ? { database_path: brain } : {});
   } finally {
     if (savedSnapshot === undefined) delete process.env.GBRAIN_PGLITE_SNAPSHOT; else process.env.GBRAIN_PGLITE_SNAPSHOT = savedSnapshot;
   }
-  await engine.initSchema();
-  await disposePersistenceConsumer(engine);
-  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
-  if (sourceId !== 'default') await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT DO NOTHING', [sourceId]);
-  await registerLocalWriter(engine, 'cli');
-  const minted = await mintLegacyToken(engine, { name: `agent-${randomUUID().slice(0, 8)}`, scopes: ['read', 'write'], sourceGrant: [sourceId], takesHolders: ['world'] });
-  await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
-  await readLocalWriter(engine, 'cli');
-  if (!voyageKey) await engine.setConfig('search.mcp_keyword_only', 'true');
+  let minted = { id: 'none' };
+  if (!brain) {
+    await engine.initSchema();
+    await disposePersistenceConsumer(engine);
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    if (sourceId !== 'default') await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT DO NOTHING', [sourceId]);
+    await registerLocalWriter(engine, 'cli');
+    minted = await mintLegacyToken(engine, { name: `agent-${randomUUID().slice(0, 8)}`, scopes: ['read', 'write'], sourceGrant: [sourceId], takesHolders: ['world'] });
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    await readLocalWriter(engine, 'cli');
+    if (!voyageKey) await engine.setConfig('search.mcp_keyword_only', 'true');
+  }
 
   const base = { engine, config: { engine: 'pglite', ...(voyageKey ? embedding : { embedding_disabled: true }) }, sourceId, dryRun: false, logger: quiet };
   const contexts = {
