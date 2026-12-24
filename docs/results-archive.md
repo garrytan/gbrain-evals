@@ -382,6 +382,15 @@ installs it.
 |---|---|---|---|---|
 | **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](#which-gbrain-tools-the-agent-saw)). | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings) |
 
+## Replaced by a run on the shipped build
+
+This row left the root README because it measured a patch on an older build. gbrain has shipped the rule since `v0.60.785.0`, and the
+[December 23 run](benchmarks/2026-12-23-date-filter-rule.md) measures it as shipped.
+
+| Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](benchmarks/2026-11-26-filtered-vector-material.md) |
+
 ## Not what a normal install does
 
 This row left the root README because it tested gbrain's context engine for OpenClaw, which runs only if you switch it on
@@ -821,6 +830,10 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-24: The November date-filter row
+
+Added the row that the root README showed before the [run on the shipped build](benchmarks/2026-12-23-date-filter-rule.md).
 
 ### 2026-12-24: The first planted-claims run on the newest models
 

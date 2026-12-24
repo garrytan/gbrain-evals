@@ -1,0 +1,158 @@
+{
+ "db": "fv_latent_400000_54e24915",
+ "status": {
+  "pgvector_version": "0.8.7",
+  "halfvec_supported": true,
+  "column_type": "vector",
+  "column_dims": 1024,
+  "embedded_chunks_estimate": 400388,
+  "table_bytes": 3482198016,
+  "row_security_active": false,
+  "shared_buffers_bytes": 16854810624,
+  "maintenance_work_mem_bytes": 67108864,
+  "max_parallel_maintenance_workers": 2,
+  "fp32_index": {
+   "name": "idx_chunks_embedding",
+   "valid": true,
+   "ready": true,
+   "bytes": 3276808192,
+   "def": "CREATE INDEX idx_chunks_embedding ON public.content_chunks USING hnsw (embedding vector_cosine_ops)"
+  },
+  "halfvec_index": null,
+  "halfvec_ready_for_search": false,
+  "upgrade_state": null,
+  "estimated_halfvec_bytes": 1638404096,
+  "estimated_peak_temp_bytes": 4915212288,
+  "auto_threshold_bytes": 8427405312,
+  "auto_eligible": false,
+  "auto_eligibility_reason": "below_size_threshold"
+ },
+ "verdict": {
+  "eligible": false,
+  "reason": "below_size_threshold",
+  "effective_fp32_bytes": 3276808192,
+  "threshold_bytes": 8427405312
+ },
+ "settings": [
+  {
+   "name": "application_name",
+   "setting": "gbrain cli:8064:c4161e1b",
+   "unit": null
+  },
+  {
+   "name": "client_encoding",
+   "setting": "UTF8",
+   "unit": null
+  },
+  {
+   "name": "DateStyle",
+   "setting": "ISO, MDY",
+   "unit": null
+  },
+  {
+   "name": "default_text_search_config",
+   "setting": "pg_catalog.english",
+   "unit": null
+  },
+  {
+   "name": "dynamic_shared_memory_type",
+   "setting": "posix",
+   "unit": null
+  },
+  {
+   "name": "effective_cache_size",
+   "setting": "6172416",
+   "unit": "8kB"
+  },
+  {
+   "name": "effective_io_concurrency",
+   "setting": "200",
+   "unit": null
+  },
+  {
+   "name": "idle_in_transaction_session_timeout",
+   "setting": "300000",
+   "unit": "ms"
+  },
+  {
+   "name": "jit",
+   "setting": "on",
+   "unit": null
+  },
+  {
+   "name": "lc_messages",
+   "setting": "en_US.utf8",
+   "unit": null
+  },
+  {
+   "name": "lc_monetary",
+   "setting": "en_US.utf8",
+   "unit": null
+  },
+  {
+   "name": "lc_numeric",
+   "setting": "en_US.utf8",
+   "unit": null
+  },
+  {
+   "name": "lc_time",
+   "setting": "en_US.utf8",
+   "unit": null
+  },
+  {
+   "name": "listen_addresses",
+   "setting": "*",
+   "unit": null
+  },
+  {
+   "name": "log_timezone",
+   "setting": "Etc/UTC",
+   "unit": null
+  },
+  {
+   "name": "max_connections",
+   "setting": "100",
+   "unit": null
+  },
+  {
+   "name": "max_parallel_workers_per_gather",
+   "setting": "2",
+   "unit": null
+  },
+  {
+   "name": "max_wal_size",
+   "setting": "1024",
+   "unit": "MB"
+  },
+  {
+   "name": "min_wal_size",
+   "setting": "80",
+   "unit": "MB"
+  },
+  {
+   "name": "random_page_cost",
+   "setting": "1.1",
+   "unit": null
+  },
+  {
+   "name": "shared_buffers",
+   "setting": "2057472",
+   "unit": "8kB"
+  },
+  {
+   "name": "statement_timeout",
+   "setting": "300000",
+   "unit": "ms"
+  },
+  {
+   "name": "TimeZone",
+   "setting": "Etc/UTC",
+   "unit": null
+  },
+  {
+   "name": "work_mem",
+   "setting": "4096",
+   "unit": "kB"
+  }
+ ]
+}

@@ -90,7 +90,9 @@ The search modes held the same values from v0.48.4.0 through v0.60.169.0. Since 
 - on Postgres brains of 375,000 chunks or more, a date-bounded vector search runs with materialization off
   (v0.60.785.0). [The measurement behind it](benchmarks/2026-11-26-filtered-vector-material.md) found most of
   untrusted callers' date-filtered searches there several times faster with no recall loss on pgvector 0.8.7, and all
-  of the true top 20 on its 1% date filters; it doesn't cover every filter, build or pgvector version.
+  of the true top 20 on its 1% date filters; it doesn't cover every filter, build or pgvector version. On
+  `v0.60.885.0` as it ships, most of those searches were [3 to 13 times faster](benchmarks/2026-12-23-date-filter-rule.md), again
+  with no recall loss.
 
 On 300 LongMemEval-S questions the reranker and expansion changes each kept retrieval within their preregistered
 margins ([reranker addendum](benchmarks/2026-10-13-rerank3-addendum-preregistration.md),
@@ -196,6 +198,10 @@ them ran again at `6ce7195b4`: 9 behave as recorded, and N2-2 (`find-contradicti
 Rows marked `c5fb0201` were measured in the October round at an earlier pin (the paid runs and the attendance world).
 
 ## Changelog
+
+### 2026-12-24: The date-filter rule measured as shipped
+
+The date-filter default now also links the [run on `v0.60.885.0`](benchmarks/2026-12-23-date-filter-rule.md).
 
 ### 2026-12-23: Re-pin to gbrain `d3c2ea076` (v0.60.883.0)
 

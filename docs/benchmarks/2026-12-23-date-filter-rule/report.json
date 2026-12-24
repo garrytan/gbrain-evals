@@ -1,0 +1,943 @@
+{
+ "decision": {
+  "decided": true,
+  "holds": true,
+  "as_planned": true,
+  "other_settings": [],
+  "invalid": [],
+  "unsafe": [],
+  "slower": [],
+  "pooled_cells": 12,
+  "errors": 0
+ },
+ "pooled_untrusted": {
+  "p50_ratio": {
+   "est": 0.2655,
+   "low": 0.2619,
+   "high": 0.2692
+  },
+  "p95_ratio": {
+   "est": 0.3014,
+   "low": 0.2523,
+   "high": 0.3291
+  }
+ },
+ "mean_recall_at_20": {
+  "untrusted": {
+   "rule_removed": 0.9316,
+   "shipped": 0.9824
+  },
+  "trusted": {
+   "rule_removed": 0.9821,
+   "shipped": 0.9821
+  }
+ },
+ "exact_search_check": {
+  "cells_checked": 18,
+  "cells": 18,
+  "disagreements": 0,
+  "stops": 0
+ },
+ "cells": [
+  {
+   "dates": "independent",
+   "caller": "untrusted",
+   "filter": "date-0.1",
+   "share_kept": 0.00095,
+   "eligible_pages": 50,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 64.9,
+    "shipped": 63.3,
+    "ratio": {
+     "est": 0.9753,
+     "low": 0.9724,
+     "high": 0.9802
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 95,
+    "shipped": 94.3,
+    "ratio": {
+     "est": 0.9921,
+     "low": 0.9869,
+     "high": 1.0012
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 1,
+    "shipped": 1,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 10,
+    "shipped": 2
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "untrusted",
+   "filter": "date-1",
+   "share_kept": 0.01001,
+   "eligible_pages": 522,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 440.2,
+    "shipped": 131,
+    "ratio": {
+     "est": 0.2977,
+     "low": 0.2895,
+     "high": 0.3134
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 570.3,
+    "shipped": 239,
+    "ratio": {
+     "est": 0.4191,
+     "low": 0.3479,
+     "high": 0.4401
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.6703,
+    "shipped": 1,
+    "difference": {
+     "est": 0.3297,
+     "low": 0.3038,
+     "high": 0.3548
+    }
+   },
+   "same_pages": 0.16,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 17,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "untrusted",
+   "filter": "date-5",
+   "share_kept": 0.04977,
+   "eligible_pages": 2553,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 396.6,
+    "shipped": 55,
+    "ratio": {
+     "est": 0.1386,
+     "low": 0.1352,
+     "high": 0.1414
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 659.7,
+    "shipped": 69.6,
+    "ratio": {
+     "est": 0.1055,
+     "low": 0.0964,
+     "high": 0.3216
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9917,
+    "shipped": 0.9917,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 18,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "untrusted",
+   "filter": "date-20",
+   "share_kept": 0.20192,
+   "eligible_pages": 10333,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 427.6,
+    "shipped": 34,
+    "ratio": {
+     "est": 0.0795,
+     "low": 0.0779,
+     "high": 0.0812
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 1573.7,
+    "shipped": 87.7,
+    "ratio": {
+     "est": 0.0557,
+     "low": 0.0532,
+     "high": 0.0586
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9463,
+    "shipped": 0.9463,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 14,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "untrusted",
+   "filter": "date-50",
+   "share_kept": 0.50135,
+   "eligible_pages": 25693,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 25.2,
+    "shipped": 25.4,
+    "ratio": {
+     "est": 1.0072,
+     "low": 0.9965,
+     "high": 1.0185
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 75.2,
+    "shipped": 77,
+    "ratio": {
+     "est": 1.0243,
+     "low": 1.0006,
+     "high": 1.0338
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9725,
+    "shipped": 0.9725,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 6,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "untrusted",
+   "filter": "type-20+date-50",
+   "share_kept": 0.10047,
+   "eligible_pages": 5160,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 347.6,
+    "shipped": 39.8,
+    "ratio": {
+     "est": 0.1145,
+     "low": 0.1119,
+     "high": 0.1169
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 1326.5,
+    "shipped": 530.7,
+    "ratio": {
+     "est": 0.4001,
+     "low": 0.0901,
+     "high": 0.411
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.982,
+    "shipped": 0.982,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 0.995,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 15,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "clustered",
+   "caller": "untrusted",
+   "filter": "date-0.1",
+   "share_kept": 0.001,
+   "eligible_pages": 51,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 85.9,
+    "shipped": 81.6,
+    "ratio": {
+     "est": 0.9495,
+     "low": 0.9079,
+     "high": 0.9826
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 100.4,
+    "shipped": 96.7,
+    "ratio": {
+     "est": 0.9626,
+     "low": 0.956,
+     "high": 0.966
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 1,
+    "shipped": 1,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 10,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "clustered",
+   "caller": "untrusted",
+   "filter": "date-1",
+   "share_kept": 0.00999,
+   "eligible_pages": 513,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 555.7,
+    "shipped": 140.4,
+    "ratio": {
+     "est": 0.2526,
+     "low": 0.2263,
+     "high": 0.2733
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 2430.5,
+    "shipped": 280.5,
+    "ratio": {
+     "est": 0.1154,
+     "low": 0.1082,
+     "high": 0.119
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.7275,
+    "shipped": 1,
+    "difference": {
+     "est": 0.2725,
+     "low": 0.238,
+     "high": 0.3073
+    }
+   },
+   "same_pages": 0.38,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 24,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "clustered",
+   "caller": "untrusted",
+   "filter": "date-5",
+   "share_kept": 0.05,
+   "eligible_pages": 2545,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 405.2,
+    "shipped": 52.2,
+    "ratio": {
+     "est": 0.1288,
+     "low": 0.1197,
+     "high": 0.1439
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 2166.4,
+    "shipped": 376.2,
+    "ratio": {
+     "est": 0.1736,
+     "low": 0.1424,
+     "high": 0.2103
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9715,
+    "shipped": 0.978,
+    "difference": {
+     "est": 0.0065,
+     "low": 0.0027,
+     "high": 0.011
+    }
+   },
+   "same_pages": 0.95,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 21,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "clustered",
+   "caller": "untrusted",
+   "filter": "date-20",
+   "share_kept": 0.2,
+   "eligible_pages": 10220,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 444.1,
+    "shipped": 36.7,
+    "ratio": {
+     "est": 0.0826,
+     "low": 0.0796,
+     "high": 0.085
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 1427.7,
+    "shipped": 87,
+    "ratio": {
+     "est": 0.0609,
+     "low": 0.0508,
+     "high": 0.0679
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9612,
+    "shipped": 0.9612,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 10,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "clustered",
+   "caller": "untrusted",
+   "filter": "date-50",
+   "share_kept": 0.5,
+   "eligible_pages": 25606,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 29.4,
+    "shipped": 29.5,
+    "ratio": {
+     "est": 1.0004,
+     "low": 0.988,
+     "high": 1.0137
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 80,
+    "shipped": 80,
+    "ratio": {
+     "est": 1.0002,
+     "low": 0.988,
+     "high": 1.0217
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9687,
+    "shipped": 0.9687,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 5,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "clustered",
+   "caller": "untrusted",
+   "filter": "type-20+date-50",
+   "share_kept": 0.07946,
+   "eligible_pages": 4058,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 331.8,
+    "shipped": 43.2,
+    "ratio": {
+     "est": 0.1303,
+     "low": 0.1249,
+     "high": 0.1345
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 893.8,
+    "shipped": 427,
+    "ratio": {
+     "est": 0.4777,
+     "low": 0.0858,
+     "high": 0.576
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9877,
+    "shipped": 0.988,
+    "difference": {
+     "est": 0.0003,
+     "low": 0,
+     "high": 0.0008
+    }
+   },
+   "same_pages": 0.995,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "improves",
+   "materialize_steps_in_plans": {
+    "rule_removed": 15,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "trusted",
+   "filter": "date-0.1",
+   "share_kept": 0.00095,
+   "eligible_pages": 54,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 42.2,
+    "shipped": 42.4,
+    "ratio": {
+     "est": 1.0051,
+     "low": 0.9975,
+     "high": 1.0127
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 51.1,
+    "shipped": 51.9,
+    "ratio": {
+     "est": 1.015,
+     "low": 0.9895,
+     "high": 1.0316
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 1,
+    "shipped": 1,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 0,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "trusted",
+   "filter": "date-1",
+   "share_kept": 0.01001,
+   "eligible_pages": 569,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 67.1,
+    "shipped": 65.1,
+    "ratio": {
+     "est": 0.9692,
+     "low": 0.9556,
+     "high": 0.9852
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 130,
+    "shipped": 126.8,
+    "ratio": {
+     "est": 0.9759,
+     "low": 0.9392,
+     "high": 1.0219
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 1,
+    "shipped": 1,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 0,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "trusted",
+   "filter": "date-5",
+   "share_kept": 0.04977,
+   "eligible_pages": 2829,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 44.5,
+    "shipped": 46,
+    "ratio": {
+     "est": 1.0346,
+     "low": 1.0144,
+     "high": 1.0529
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 61.2,
+    "shipped": 61.9,
+    "ratio": {
+     "est": 1.0113,
+     "low": 0.9334,
+     "high": 1.1265
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9937,
+    "shipped": 0.9937,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 5,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "trusted",
+   "filter": "date-20",
+   "share_kept": 0.20192,
+   "eligible_pages": 11478,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 23.9,
+    "shipped": 23.8,
+    "ratio": {
+     "est": 0.9983,
+     "low": 0.9853,
+     "high": 1.027
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 67.9,
+    "shipped": 68.7,
+    "ratio": {
+     "est": 1.012,
+     "low": 0.9906,
+     "high": 1.0329
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9487,
+    "shipped": 0.9487,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 7,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "trusted",
+   "filter": "date-50",
+   "share_kept": 0.50135,
+   "eligible_pages": 28499,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 15.1,
+    "shipped": 15,
+    "ratio": {
+     "est": 0.9918,
+     "low": 0.985,
+     "high": 1.0015
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 54.3,
+    "shipped": 54.5,
+    "ratio": {
+     "est": 1.0035,
+     "low": 0.9708,
+     "high": 1.017
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.9752,
+    "shipped": 0.9752,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 5,
+    "shipped": 0
+   }
+  },
+  {
+   "dates": "independent",
+   "caller": "trusted",
+   "filter": "type-20+date-50",
+   "share_kept": 0.10047,
+   "eligible_pages": 5711,
+   "queries": 200,
+   "p50_ms": {
+    "rule_removed": 31.5,
+    "shipped": 31.9,
+    "ratio": {
+     "est": 1.0117,
+     "low": 0.9957,
+     "high": 1.0288
+    }
+   },
+   "p95_ms": {
+    "rule_removed": 74.5,
+    "shipped": 72.5,
+    "ratio": {
+     "est": 0.9732,
+     "low": 0.9335,
+     "high": 1.0411
+    }
+   },
+   "recall_at_20": {
+    "rule_removed": 0.975,
+    "shipped": 0.975,
+    "difference": {
+     "est": 0,
+     "low": 0,
+     "high": 0
+    }
+   },
+   "same_pages": 1,
+   "errors": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "cut_off_at_time_limit": {
+    "rule_removed": 0,
+    "shipped": 0
+   },
+   "recall": "safe",
+   "speed": "neutral",
+   "materialize_steps_in_plans": {
+    "rule_removed": 6,
+    "shipped": 0
+   }
+  }
+ ]
+}

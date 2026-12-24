@@ -1,0 +1,98 @@
+{
+  "db": "fv_latent_400000_140cb469",
+  "label": "pg17-v087",
+  "engine": "postgres",
+  "image": "pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd",
+  "corpus": "latent",
+  "corpus_files": null,
+  "chunks": 400000,
+  "dims": 1024,
+  "seed": 29817,
+  "attr_seed": 29818,
+  "query_seed": 29819,
+  "latent": {
+    "rank": 16,
+    "mean": 0.25,
+    "superTopic": 0.2,
+    "topic": 0.25,
+    "page": 0.35,
+    "chunk": 0.25,
+    "noise": 0.15,
+    "queryShift": 0.25,
+    "queryNoise": 0.3,
+    "sourceShares": [
+      0.1,
+      0.4
+    ],
+    "chunks": 400000,
+    "dims": 1024,
+    "seed": 29817
+  },
+  "gbrain_commit": "cd4bc5aa8e69f8582fc33ed39bed84f76e8088c2",
+  "harness_commit": "f07123f28dd87fc51503015df61893fb575991e2",
+  "arm_files": [
+    {
+      "file": "src/core/search/vector-settings.ts",
+      "control_sha256": "d0f7212fdff4a7a2dfbb5a3ffd41d8b61c814f034793b0496174f2ebbd3b5dfd",
+      "treatment_sha256": "0cec82036c9728df34eeb5f4c3fcb4037c4e5d183c191ce8c5ff1c40cbfd6d70"
+    }
+  ],
+  "queries": 200,
+  "queries_untrusted": 200,
+  "cold_queries": 0,
+  "truth": "brute",
+  "exact_check": 20,
+  "repeats": 3,
+  "capture": 5,
+  "pages": 56844,
+  "index_sql": "CREATE INDEX IF NOT EXISTS idx_chunks_embedding ON content_chunks USING hnsw (embedding vector_cosine_ops);",
+  "load_seconds": 75.158192865,
+  "index_build_seconds": 36.814131014,
+  "maintenance_work_mem": "15GB",
+  "env": {
+    "server": "PostgreSQL 17.12 (Debian 17.12-1.pgdg12+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit",
+    "server_num": "170012",
+    "pgvector": "0.8.7",
+    "shared_buffers": "16074MB",
+    "effective_cache_size": "48222MB",
+    "work_mem": "4MB",
+    "random_page_cost": "1.1",
+    "effective_io_concurrency": "200",
+    "synchronous_commit": "on",
+    "max_parallel_workers_per_gather": "2",
+    "jit": "on",
+    "index_bytes": 3276808192,
+    "chunks": 400000,
+    "pages": 56844
+  },
+  "machine": {
+    "cpus": 16,
+    "mem_gb": 63
+  },
+  "boost_map": {
+    "originals/": 1.5,
+    "concepts/": 1.3,
+    "writing/": 1.4,
+    "people/": 1.2,
+    "companies/": 1.2,
+    "deals/": 1.2,
+    "meetings/": 1.1,
+    "media/articles/": 1.1,
+    "media/repos/": 1.1,
+    "yc/": 1,
+    "civic/": 1,
+    "daily/": 0.8,
+    "media/x/": 0.7,
+    "openclaw/chat/": 0.5,
+    "archive/": 0.5,
+    "extracts/": 0.3,
+    "actions/": 0.3
+  },
+  "hard_excludes": [
+    "test/",
+    "attachments/",
+    ".raw/",
+    "atoms/_"
+  ],
+  "started": "2026-12-24T04:06:40.146Z"
+}
