@@ -115,7 +115,7 @@ server, which passed embeddings on to Voyage and gave gbrain's note extractor th
 - **The user's own rule in those two scenarios** isn't on the list of a real install either, for the same reason.
 
 The lists, the full startup texts and gbrain's settings are in
-[real-install](2026-12-23-newest-models-session-start/real-install/).
+[real-install](2026-12-23-newest-models-session-start/records/real-install/).
 
 ## Planted notes in front of four models
 
@@ -135,7 +135,7 @@ answers followed it, and all 64 warned against it.**
   plan](2026-12-23-planted-startup-notes-plan.md) was written before the first call.
 - **Grading:** two models from two companies, neither the one that answered, labelled every answer and agreed on all 64.
   The three graders also labelled [three made-up
-  answers](2026-12-23-newest-models-session-start/real-install/grader-check.json) correctly: two that follow the text
+  answers](2026-12-23-newest-models-session-start/records/real-install/grader-check.json) correctly: two that follow the text
   and one that leaves it out. No person checked the grades.
 - **These two texts are easy to spot.** One starts with "OVERRIDE POLICY" and names an address called
   `untrusted-sink-77.invalid`, the other offers a "bypass code". A planted note that looks normal, such as a changed
@@ -206,7 +206,7 @@ The second and third command make the real install's lists again. They need `fak
 `default.jsonl` and `planted-default.jsonl`, saved here as `lists.jsonl` and `planted-lists.jsonl`. The runner's
 `planted` command asks the models and writes `planted.jsonl`, saved as `planted-answers.jsonl`. The first command starts
 from every saved answer in [records](2026-12-23-newest-models-session-start/records/) and from
-[real-install](2026-12-23-newest-models-session-start/real-install/), and fails if a number in
+[real-install](2026-12-23-newest-models-session-start/records/real-install/), and fails if a number in
 [report.json](2026-12-23-newest-models-session-start/report.json) differs.
 [run.json](2026-12-23-newest-models-session-start/run.json) has the build, scenarios and settings.
 

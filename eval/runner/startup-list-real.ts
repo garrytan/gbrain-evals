@@ -209,7 +209,7 @@ async function saveOffline(g: Install, s: Save, rows: readonly Save[]): Promise<
   writeFileSync(file, [turn('user', said(s)), turn('assistant', 'Understood, I will apply that.')].join('\n') + '\n');
   await g.gbrain(['hook', 'session-end'], JSON.stringify({ hook_event_name: 'SessionEnd', session_id: s.session, transcript_path: file, cwd: join(g.root, 'work'), reason: 'exit' }));
   const banked = join(g.home, '.gbrain/transcripts/corpus/sourced');
-  for (const f of readdirSync(banked)) if (f.startsWith(s.session)) utimesSync(join(banked, f), new Date(s.at), new Date(s.at));
+  for (const f of readdirSync(banked).sort()) if (f.startsWith(s.session)) utimesSync(join(banked, f), new Date(s.at), new Date(s.at));
   return sweep(g);
 }
 
