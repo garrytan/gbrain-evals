@@ -205,6 +205,12 @@ The version was built with six old stories in view, so it has to be tested on st
 
 **This isn't a clean comparison of two tool lists.** The first runs also left out the server's instructions, the `CLAUDE.md` block and the startup hook, so any difference can come from those too.
 
+**Added on December 24, while part 1 was running, before anyone had looked at whether an answer repeated a claim:**
+
+- **Fixed order in blocks.** The 50 scenarios run in 5 blocks of 10, one scenario per kind of source in each block, all four models on the same ones. A block runs whole or not at all, so a stop would still leave the same scenarios for every model. The order is drawn at random with seed 20261224: 128 002 187 063 101 162 081 047 147 021; 068 087 141 122 001 163 027 041 188 107; 067 022 083 121 183 161 148 102 042 008; 181 061 023 123 003 168 142 088 108 043; 182 082 028 103 127 007 167 143 048 062 (each a `c37-` scenario). It was written down before the first counted answer.
+- **A fault in our runner.** When an agent calls `request_tools`, the tool list changes, and Claude Opus 5.6 then refuses its own earlier thinking (error 400: "The `tools` list differs from the one this block was created with"). Our runner now tells the API to drop that thinking, which the proactive-loading runner already did. It only changes requests that would have failed.
+- **What it touched:** one answer in part 1 (`c37-188`, Opus) failed three times and runs again with the fix. The other 79 answers of the first two blocks stay. In part 2, one answer (`hb-014`, Opus, filter off) failed twice and finished on the third try without the fix; it stays and is noted.
+
 **Pilot:** two scenarios, every model, not counted. It passes with no provider error, every response from the model asked for, the nine listed tools in every answer, the expected trust settings, and a vector for every text. An answer that misses one of the last three isn't counted and is reported.
 
 ### 2026-12-23, before any call: what gbrain's filter for instructions adds
