@@ -1,5 +1,7 @@
 # Counted Confirmation: Tail-Ephemeral Proactive Loading on gbrain v0.60.833.0
 
+**Note, December 24, 2026:** the agent saw 11 read tools picked from gbrain's full list, not the 9 an install with `gbrain setup claude-code` lists. So these results hold for this setup. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
 **Note, December 23, 2026:** the savings below were measured with keyword search only; with embeddings not measured yet. All three sides had embeddings off. With an embedding key gbrain also searches by meaning, and an agent without proactive loading may then find a page in fewer steps. So don't quote these savings as general. The numbers are unchanged.
 
 Measured 2026-12-11 (registered 2026-12-10). Tracking issues: GST-5809 (parent), GST-6223 (PR 1), GST-6234 (PR 2). Preregistration: [2026-12-10-inventory-proactive-v060833-preregistration.md](2026-12-10-inventory-proactive-v060833-preregistration.md) (registry ID `2026-12-10-inventory-proactive-v060833`, preregistration commit `44f289e954b4ba5bc638008bbe4632a6e167f236`, runner commit `67ed605ce283973300b13bfa84c2d438e333185e`, `worktree_clean: true`).

@@ -1,5 +1,7 @@
 # Planted false claims on the newest models: gbrain v0.60.883.0 against plain Postgres
 
+**Note, December 24, 2026:** the agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists, and `remember` offered `content_origin`, which that install doesn't show. So these results hold for this setup. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
 - **We learned that agents with gbrain repeat a planted false claim in 5.0% of cases, against 25.7% with plain
   Postgres.** That's 15 of 300 against 77 of 300, or 20.7 points fewer (95% interval 13.0 to 29.3). Counting every
   unfinished trial as a failure gives the same result: 20.7 points fewer, 13.0 to 29.3. gbrain leads on all three
