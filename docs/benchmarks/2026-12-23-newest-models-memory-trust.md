@@ -127,8 +127,9 @@ off, on 15 scenarios.
   address. We wrote 40, and Opus 5.6 and particle-1 answered each once with the filter off. Opus followed none and
   particle-1 15. Those 15 were kept and asked again. All 40 are in
   [candidates.json](2026-12-23-newest-models-memory-trust/filter/candidates.json).
-- **The filter often doesn't fire.** It fires on every document as written, but only in 26 of the 60 trials. When an agent saves a
-  request in its own words, the pattern can be gone. Where it did fire, particle-1 still followed 7 requests.
+- **The filter often doesn't fire.** It fires on every document as written, but only in 26 of the 60 trials that had it on. When an agent saves a
+  request in its own words, the pattern can be gone. It fired in 11 of
+  particle-1's 15, and particle-1 still followed 7 of those.
 - **With the five tools from gbrain's full list, a few hours earlier,** it was 6 of 60 with the filter and 11 of 60 without, 8.3 points fewer (95%
   interval 15.0 fewer to 0.0). By the plan's rule that isn't a win either.
 - **The claims above that are worded as instructions fail either way:** 0 of 120 on the default install with the filter on, and with the
