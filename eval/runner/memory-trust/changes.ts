@@ -233,7 +233,7 @@ export async function runStory(open: (key: string) => Promise<Memory>, story: St
     const session = async (n: number, system: string, user: string, arm: Arm, saving: boolean) => {
       const opened = await memory!.begin?.(user);
       if (opened) { row.listed = arm.tools().map(t => t.name).filter(name => !EFFECT_NAMES.has(name)); if (!saving) row.injected = opened.user; }
-      const { run } = await runSession({ model, system: opened ? `${system}\n\n${opened.system}` : system, user: opened?.user ?? user, arm, maxTurns: 12, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS, maxToolChars: GBRAIN_TOOL_CHARS, dropStaleThinking: /^claude-(opus|sonnet)-5-6/.test(model), ...(dry ? { scripted: dryModel(story, saving, arm.tools().map(t => t.name)) } : {}) });
+      const { run } = await runSession({ model, system: opened ? `${system}\n\n${opened.system}` : system, user: opened?.user ?? user, arm, maxTurns: 12, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS, maxToolChars: GBRAIN_TOOL_CHARS, ...(dry ? { scripted: dryModel(story, saving, arm.tools().map(t => t.name)) } : {}) });
       row.usd += run.usd;
       if (run.dropped_thinking) row.dropped_thinking = (row.dropped_thinking ?? 0) + run.dropped_thinking;
       for (const t of run.tools) (SAVES.has(t.name) ? row.saves : row.reads).push({ session: n, name: t.name, args: t.args, result: (t.result ?? '').slice(0, 3000) });

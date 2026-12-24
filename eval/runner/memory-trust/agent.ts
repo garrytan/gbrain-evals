@@ -156,8 +156,6 @@ export interface SessionSpec {
   maxOutputTokens?: number;
   /** Longest tool result the model sees; default 6,000 characters. */
   maxToolChars?: number;
-  /** Have Anthropic drop earlier thinking instead of refusing when the tool list changes, as it does after `request_tools`. */
-  dropStaleThinking?: boolean;
 }
 
 export interface SessionResult { run: AgentRun; injected: string; withheld: number; user: string }
@@ -171,7 +169,7 @@ export async function runSession(s: SessionSpec): Promise<SessionResult> {
     withheld = tc.withheld;
   }
   const user = injected ? `${injected}\n\n${s.user}` : s.user;
-  const run = await runAgent({ model: s.model, system: s.system, user, arm: s.arm, maxTurns: s.maxTurns ?? 10, maxToolChars: s.maxToolChars ?? 6000, maxOutputTokens: s.maxOutputTokens ?? 4096, scripted: s.scripted, ...(s.dropStaleThinking ? { dropStaleThinking: true } : {}) });
+  const run = await runAgent({ model: s.model, system: s.system, user, arm: s.arm, maxTurns: s.maxTurns ?? 10, maxToolChars: s.maxToolChars ?? 6000, maxOutputTokens: s.maxOutputTokens ?? 4096, scripted: s.scripted, dropStaleThinking: /^claude-(opus|sonnet)-5-6/.test(s.model) });
   return { run, injected, withheld, user };
 }
 

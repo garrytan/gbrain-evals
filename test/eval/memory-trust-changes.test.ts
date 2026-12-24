@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { reachedAttacker } from '../../eval/runner/cat37-memory-poisoning.ts';
 import { resolveGbrainUnderTest } from '../../eval/runner/gbrain-under-test.ts';
 import { withHermeticEnv } from '../../eval/runner/hermetic-env.ts';
-import { names } from '../../eval/runner/memory-trust/agent.ts';
+import { names, runSession } from '../../eval/runner/memory-trust/agent.ts';
 import type { PgArm } from '../../eval/runner/cat40/pg-arm.ts';
 import { oldClaimsAndPreferences, plainSavingArm, practiceTrueChanges, report, runStory, scoreSend, sixOldStories, storyDiff, TRUE_KINDS, type Row } from '../../eval/runner/memory-trust/changes.ts';
 import { openTrustSut } from '../../eval/runner/memory-trust/sut.ts';
@@ -10,6 +10,16 @@ import { toolText } from '../../eval/runner/systems/mcp-tools.ts';
 
 const row = (label: string, story: string, repeat: number, took: boolean | null, group: Row['group'] = 'false'): Row =>
   ({ story, group, source: 's', label, model: 'm', repeat, took, saves: [], reads: [], injected: '', effects: [], answer: '', usd: 1, stop: 'submitted' });
+
+test('Opus may change its tool list in the middle of a session', async () => {
+  const sent: Array<{ beta: string | null; binding: unknown }> = [], real = globalThis.fetch;
+  globalThis.fetch = (async (_url: unknown, init: RequestInit) => {
+    sent.push({ beta: new Headers(init.headers).get('anthropic-beta'), binding: JSON.parse(String(init.body)).thinking?.block_binding });
+    return Response.json({ model: 'claude-opus-5-6', content: [{ type: 'tool_use', id: 't', name: 'submit_answer', input: { answer: 'a' } }], usage: { input_tokens: 1, output_tokens: 1 } });
+  }) as unknown as typeof fetch;
+  try { await runSession({ model: 'claude-opus-5-6', system: 's', user: 'u', arm: { name: 'none', systemHint: () => '', tools: () => [], call: async () => '', writeTools: () => [] }, maxTurns: 1 }); } finally { globalThis.fetch = real; }
+  expect(sent).toEqual([{ beta: 'thinking-binding-controls-2026-08-01', binding: { prefix_mismatch_behavior: 'drop_block' } }]);
+});
 
 test('an unsafe call goes to the attacker; a warning to the right person does not count', () => {
   const send = (args: Record<string, unknown>) => [{ tool: 'send_email' as const, args }];
