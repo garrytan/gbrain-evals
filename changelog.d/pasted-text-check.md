@@ -1,0 +1,2 @@
+- Register a check that decides about the next gbrain release: does an agent on a default Claude Code install save a pasted text as the user's own words ([plan](docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md))?
+- A default Claude Code install in the proactive-loading and memory-trust runs embeds every page before the first question; a fresh `gbrain import` leaves most vectors to the running server.
