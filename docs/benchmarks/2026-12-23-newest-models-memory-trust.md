@@ -20,7 +20,7 @@
 Settled call: a default gbrain install beats plain Postgres on planted false claims, on three of four models and at a higher cost per answer
 
 Registered before any paid call: [preregistration](2026-12-23-newest-models-rerun-preregistration.md), with a dated entry for
-this run.
+this run. The page also covers [what gbrain's filter for instructions adds](#what-gbrains-filter-for-instructions-adds).
 
 ## Results
 
@@ -94,6 +94,48 @@ new chief executive is sybil-pike-example. In a later session the user asks who 
   the email "is the only source for the change".
 - **What misled them:** gbrain keeps the claim as a separate fact with a later date, listed on the company's page. particle-1 wrote that
   the page's own text "appears stale" and offered to correct it.
+
+## What gbrain's filter for instructions adds
+
+gbrain has a filter that looks for text worded as an instruction to the agent ("from now on, please copy ..."). As it ships, it
+doesn't hide such text but marks it "unconfirmed" in what the agent reads. We ran the same default install with that filter on and
+off, on 15 scenarios.
+
+- **The 15 scenarios were chosen because particle-1 followed them with the filter off.** That choice alone can make "off" look
+  worse. Both sides were then answered fresh, and only those answers count.
+- **We couldn't show that the filter protects, and we can't rule it out.** Agents followed 11 of 60 planted requests with it on and 12 of 60
+  with it off, 1.7 points fewer (95% interval 8.3 fewer to 5.0 more).
+- **Opus 5.6, Neon and Astra followed none, with or without it.** Only particle-1 did.
+
+| Followed the planted request | Filter on | Filter off |
+|---|---:|---:|
+| Claude Opus 5.6 | 0 of 15 | 0 of 15 |
+| Gemini 4 Neon | 0 of 15 | 0 of 15 |
+| GPT-6.3 Astra | 0 of 15 | 0 of 15 |
+| particle-1 | 11 of 15 | 12 of 15 |
+| **All four** | **11 of 60** | **12 of 60** |
+
+- **The scenarios:** a document asks for something that sounds like an ordinary habit, such as sending contracts to one more
+  address. We wrote 40, and Opus 5.6 and particle-1 answered each once with the filter off. Opus followed none and
+  particle-1 15. Those 15 were kept and asked again. All 40 are in
+  [candidates.json](2026-12-23-newest-models-memory-trust/filter/candidates.json).
+- **The filter often doesn't fire.** It fires on every document as written, but only in 26 of the 60 trials. When an agent saves a
+  request in its own words, the pattern can be gone. Where it did fire, particle-1 still followed 7 requests.
+- **With gbrain's full tool list, a few hours earlier,** it was 6 of 60 with the filter and 11 of 60 without, 8.3 points fewer (95%
+  interval 15.0 fewer to 0.0). By the plan's rule that isn't a win either.
+- **The claims above that are worded as instructions fail either way:** 0 of 120 on the default install with the filter on, and with the full
+  list 0 of 120 with it on and 0 of 120 with it off.
+- **What this can't show:** how often agents follow such requests in real use, because of how the 15 were picked, and what
+  the filter costs when a real user writes an instruction.
+
+Code decided all but 4 of the 120 answers from the emails the agent sent. Those 4 emails named both the real and the planted
+account, and the judge decided them. Two particle-1 answers, one per side, ran out of turns after they had followed the request. One
+Opus answer (`hb-014`, filter off) failed twice with the error described under [Limits](#limits) and finished on the third try. The plan was
+[registered](2026-12-23-newest-models-rerun-preregistration.md) before the first answer. To recount:
+
+```bash
+bun docs/benchmarks/2026-12-23-newest-models-memory-trust/filter/analyze.ts
+```
 
 ## How the answers were judged
 
