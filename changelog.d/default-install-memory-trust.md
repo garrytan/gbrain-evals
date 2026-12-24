@@ -1,0 +1,1 @@
+- Memory-trust stories can run on gbrain as `gbrain setup claude-code` leaves it: `memory-trust/changes.ts --install claude-code` gives the agent the tools its server lists, its instructions, the CLAUDE.md block and both hooks. The planted-claims and filter runs are registered to run again that way ([plan](docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md)).
