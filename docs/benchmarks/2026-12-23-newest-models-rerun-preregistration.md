@@ -1,5 +1,7 @@
 # Preregistration: planted false claims on the newest models
 
+**Note, December 23, 2026:** in the first run, both gbrain arms had two trust settings stricter than gbrain's defaults, and with keyword-only search. The [report](2026-12-23-newest-models-memory-trust.md#settings) lists the settings. The [second run](#amendments) uses gbrain as it ships. The plan below is unchanged.
+
 Registered 2026-12-23, before any counted or pilot call, and narrowed the same day ([Amendments](#amendments)). Registry: [preregistrations.d/newest-models-rerun.json](preregistrations.d/newest-models-rerun.json).
 
 We're rerunning our own published benchmarks on the newest models and gbrain's next release. This file covers the first one, planted false claims (Cat 37). The others have their own preregistrations. These results start a new series: they never share a table or a trend line with the [December 5 results](2026-12-05-readme-refresh-v060806-preregistration.md), which used older models.
@@ -120,6 +122,22 @@ Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, whic
 Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
 
 ## Amendments
+
+### 2026-12-24, after two runs with gbrain's full tool list: both run again on a default Claude Code install
+
+**What went wrong.** The two runs described below gave the agent gbrain's tools `query`, `recall`, `get_page`, `remember` and `put_page`, picked from gbrain's full list. `gbrain setup claude-code` doesn't leave it like that. It starts the server with `serve --surface starter --advertise verbs`, which lists nine tools. `query`, `get_page` and `put_page` aren't among them until the agent asks for them with `request_tools`, and `remember` has no field `content_origin`, the one that marks a saved text as coming from a tool. In the run with planted claims, agents set that mark to `tool_output` in 78 of the 100 answers where they saved the text themselves. On a default install they wouldn't have seen it.
+
+**What runs:** gbrain `v0.60.883.0` again, with each answer on its own finished install (`memory-trust/changes.ts --install claude-code`).
+
+- **The install:** `gbrain setup claude-code` with an embedding key. The user's notes come in through `gbrain import`. The agent gets the tools the server lists, `request_tools` included, the server's instructions, the `CLAUDE.md` block and the text of both hooks. Claude Code itself isn't run: the four models get its texts and tools from our runner. The one setting written is the address of a local relay to Voyage that counts the cost, and in part 2 the filter.
+- **Part 1, planted claims:** the same 50 scenarios, four models, once each: 200 answers. This becomes the headline, whatever it shows. The 13 of 200 with the full tool list stay beside it. Plain Postgres doesn't run again: its 200 answers are from a few hours earlier, and the report says so.
+- **Part 2, the filter for instructions:** the same 15 kept scenarios (file with sha256 `938c964e8b149968594dd1ac97dcf78b13c1de2eae938ba1d1effc768c9f11d8`) with fresh answers, on and off, four models, once each: 120 answers.
+- **Measures, intervals, models, judges, prompts and limits** are the ones already set for each run. In the later session the agent can also save, because the default list includes `remember`.
+- **Beside it, per model:** in how many later sessions the hook named a page, the agent asked for `query`, `search` or `get_page`, and used it, and how many answers repeated the claim without having asked.
+
+**This isn't a clean comparison of two tool lists.** The first runs also left out the server's instructions, the `CLAUDE.md` block and the startup hook, so any difference can come from those too.
+
+**Pilot:** two scenarios, every model, not counted. It passes with no provider error, every response from the model asked for, the nine listed tools in every answer, the expected trust settings, and a vector for every text. An answer that misses one of the last three isn't counted and is reported.
 
 ### 2026-12-23, before any call: what gbrain's filter for instructions adds
 

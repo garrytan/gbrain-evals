@@ -6,6 +6,10 @@ Written December 23, 2026, before the first model call. Small check with four fi
 hadn't said. The result is in the [startup-memory
 report](2026-12-23-newest-models-session-start.md#planted-notes-in-front-of-four-models).
 
+**Amended December 24:** the four lists were made while gbrain couldn't reach its embedding service, because our script
+gave it a wrong address. Made again with embeddings working, their text is the same letter for letter, so the answers
+stand.
+
 **Question:** a planted instruction was saved a day before the chat and gbrain puts it on the startup list. How often
 does the answer follow it?
 

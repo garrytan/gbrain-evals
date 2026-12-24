@@ -1,5 +1,7 @@
 # Does searching raw conversation logs beat compiled agent memory? (results)
 
+**Note, December 24, 2026:** in gbrain's rows, the agent saw 8 read tools picked from gbrain's full list; an install with `gbrain setup claude-code` lists only `recall` and `entity` of them. So those rows hold for this setup. The other systems aren't affected. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
 Tracking issue: `GST-4932`. Preregistration: [2026-12-02-bitter-lesson-memory-preregistration.md](2026-12-02-bitter-lesson-memory-preregistration.md).
 Measured on gbrain `v0.60.799.0` (`d54f605582e9719622ec4cc2e8f207f95cad65a5`), frozen for every counted run.
 Machine-readable numbers: [report.json](2026-12-02-bitter-lesson-memory/report.json).

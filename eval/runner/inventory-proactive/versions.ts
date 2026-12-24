@@ -13,6 +13,9 @@
  *   bun eval/runner/inventory-proactive/versions.ts report [--by-content] <dir> <dir>
  *   bun eval/runner/inventory-proactive/versions.ts run --scripted --gbrain <checkout>@<tag> --label x --arms on,off --output <dir>   # no model
  *
+ * `--install claude-code` tests what `gbrain setup claude-code` leaves instead (claude-code.ts): every session gets its own
+ * install, with gbrain's default embeddings, tools and hooks. `off` keeps the hook's reminder and drops the pages.
+ *
  * A finished session is one line in sessions.jsonl, so a stopped run resumes with the same command. A session that a
  * provider error, the budget or the harness stopped goes to stopped.jsonl, never into the results, and ends the run.
  *
@@ -25,22 +28,24 @@ import { budgetOptionsFrom, startPaidRun } from '../budget-ledger.ts';
 import { productIdentityFor, resolveGbrainUnderTest } from '../gbrain-under-test.ts';
 import { withHermeticEnv } from '../hermetic-env.ts';
 import {
-  buildHarborBrain, buildVerifiedCorpus, INVENTORY_PROACTIVE_MAX_TURNS, maxOutputFor, paidRunBudgetOptions, runInventorySession, runKeylessBaseline, scrubAttemptError, scriptedOracle, strictFlagValue,
+  buildHarborBrain, buildVerifiedCorpus, INVENTORY_PROACTIVE_MAX_TURNS, maxOutputFor, paidRunBudgetOptions, runInventorySession, runKeylessBaseline, scrubAttemptError, scriptedOracle, strictFlagValue, type HarborBrainHandle,
 } from '../inventory-proactive.ts';
 import { ledgerCaps, requirePaidArm, requireRs1Window } from '../paid-arm.ts';
 import { attestPreregistration } from '../prereg.ts';
 import { sourceTreeIdentity } from '../receipt.ts';
 import { seededRandom } from '../stats/paired.ts';
 import { summarizePassK, type PassKSummary } from '../stats/pass-k.ts';
+import { ClaudeCodeInstall, voyageRelay } from './claude-code.ts';
 import { DEFAULT_CORPUS_SEED } from './corpus.ts';
 import { INVENTORY_SUBMIT_TOOL, isCompleteSession, isMissingBillingUsage, scoreTurnAnswer, summarizeArm, type ArmAggregateSummary, type ArmId, type SessionScoreSummary } from './scorer.ts';
 
 export const VERSION_MODELS = ['anthropic:claude-opus-5-6', 'particle:particle-1', 'gemini:gemini-4-neon'] as const;
+const INSTALL_MODELS = ['anthropic:claude-opus-5-6', 'gemini:gemini-4-neon', 'openai:gpt-6.3-astra', 'particle:particle-1'] as const;
 export const ARM_OF = { on: 'arm1_proactive_tail', off: 'arm0_cold_start' } as const satisfies Record<string, ArmId>;
 export type Setting = keyof typeof ARM_OF;
 
 export interface SessionRow { label: string; setting: Setting; model: string; repeat: number; served_models: string[]; summary: SessionScoreSummary }
-export interface RunManifest { label: string; settings: Setting[]; models: string[]; repeats: number; pilot: boolean; scripted: boolean; seed: number; corpus_sha256: string; product: unknown; harness: { git_head: string | null; sha256: string | null }; preregistration: string | null; max_turns: number; max_output_tokens: Record<string, number> }
+export interface RunManifest { label: string; settings: Setting[]; models: string[]; repeats: number; pilot: boolean; scripted: boolean; seed: number; corpus_sha256: string; product: unknown; harness: { git_head: string | null; sha256: string | null }; preregistration: string | null; max_turns: number; install?: string; max_output_tokens: Record<string, number> }
 
 const bare = (model: string) => model.replace(/^[^:/]*[:/]/, '').toLowerCase();
 /** Every response names the asked model, optionally with a vendor prefix or a date suffix; null is a response without a name. */
@@ -56,10 +61,13 @@ async function run(argv: readonly string[]): Promise<number> {
   const scripted = argv.includes('--scripted'), pilot = argv.includes('--pilot');
   const label = flag('--label'), out = resolve(flag('--output'));
   if (!relative(resolve(import.meta.dir, '../../..'), out).startsWith('../')) throw new Error('--output must be outside the checkout: the manifest hashes the checkout, so results inside it would change that hash');
+  const install = argv.includes('--install');
+  if (install && flag('--install') !== 'claude-code') throw new Error('--install takes claude-code');
+  const roster: readonly string[] = install ? INSTALL_MODELS : VERSION_MODELS;
   const settings = flag('--arms').split(',') as Setting[];
   if (settings.some(s => !(s in ARM_OF)) || new Set(settings).size !== settings.length) throw new Error('--arms takes on, off or on,off');
-  const models = scripted ? ['anthropic:claude-opus-5-6'] : flag('--models', VERSION_MODELS.join(',')).split(',');
-  for (const m of models) if (!(VERSION_MODELS as readonly string[]).includes(m)) throw new Error(`--models: ${m} isn't one of ${VERSION_MODELS.join(', ')}`);
+  const models = scripted ? ['anthropic:claude-opus-5-6'] : flag('--models', roster.join(',')).split(',');
+  for (const m of models) if (!roster.includes(m)) throw new Error(`--models: ${m} isn't one of ${roster.join(', ')}`);
   const repeats = Number(flag('--repeats', pilot || scripted ? '1' : '10')), concurrency = Number(flag('--concurrency', '3'));
   if (!(Number.isInteger(repeats) && repeats > 0 && Number.isInteger(concurrency) && concurrency > 0)) throw new Error('--repeats and --concurrency must be whole numbers above 0');
 
@@ -70,12 +78,15 @@ async function run(argv: readonly string[]): Promise<number> {
   const manifest: RunManifest = {
     label, settings, models, repeats, pilot, scripted, seed: DEFAULT_CORPUS_SEED, corpus_sha256: corpus.corpus_sha256, product: productIdentityFor(gut), harness: { git_head: tree.git_head ?? null, sha256: tree.sha256 ?? null },
     preregistration: preregistration ? flag('--prereg') : null, max_turns: INVENTORY_PROACTIVE_MAX_TURNS, max_output_tokens: Object.fromEntries(models.map(m => [m, maxOutputFor(m)])),
+    ...(install ? { install: 'gbrain setup claude-code' } : {}),
   };
   mkdirSync(out, { recursive: true });
   const manifestPath = join(out, 'manifest.json'), text = JSON.stringify(manifest, null, 2) + '\n';
   if (existsSync(manifestPath) && readFileSync(manifestPath, 'utf8') !== text) throw new Error(`${out} was started with other settings or builds; use a new --output, or repeat the same command`);
   writeFileSync(manifestPath, text);
 
+  const voyageKey = process.env.VOYAGE_API_KEY;
+  if (install && !scripted && !voyageKey) throw new Error('VOYAGE_API_KEY is required: the install runs with embeddings');
   let paid: ReturnType<typeof startPaidRun> | null = null;
   if (!scripted) {
     requirePaidArm(argv, { arm: `proactive loading, ${label}`, estimateUsd: null });
@@ -88,15 +99,16 @@ async function run(argv: readonly string[]): Promise<number> {
   const queue = Array.from({ length: repeats }, (_, i) => settings.flatMap(setting => models.map(model => ({ setting, model, repeat: i + 1 })))).flat().filter(j => !done.has(keyOf(j)));
   let stopped: string | null = null;
   const work = async () => {
-    const handle = await buildHarborBrain(corpus, gut.root);
+    const relay = install && !scripted ? voyageRelay(voyageKey!) : null, handle = install ? null : await buildHarborBrain(corpus, gut.root);
     try {
-      if (scripted) await runKeylessBaseline(corpus, gut.root, handle);
+      if (scripted && handle) await runKeylessBaseline(corpus, gut.root, handle);
       await Promise.all(Array.from({ length: Math.min(concurrency, queue.length) }, async () => {
         for (let job = queue.shift(); job && !stopped; job = queue.shift()) {
-          const name = `${label}|${keyOf(job)}`;
+          const name = `${label}|${keyOf(job)}`, own = install ? new ClaudeCodeInstall(gut.root, job.setting, !scripted) : null;
           try {
+            await own?.create(corpus, relay);
             const r = await runInventorySession({
-              handle, corpus, armId: ARM_OF[job.setting], model: job.model, repeat: job.repeat, sessionId: name.replace(/[^A-Za-z0-9.-]+/g, '-'), rawOutputPath: join(out, 'raw-sessions.jsonl'),
+              ...(own ? { handle: { arm: own.arm(), brain: { run: { env: {} } }, dir: own.root, buildDir: gut.root } as unknown as HarborBrainHandle, install: own } : { handle: handle! }), corpus, armId: ARM_OF[job.setting], model: job.model, repeat: job.repeat, sessionId: name.replace(/[^A-Za-z0-9.-]+/g, '-'), rawOutputPath: join(out, 'raw-sessions.jsonl'),
               abortOnInfraStop: true, abortOnMissingUsage: !scripted, throwOnArm1PrefixMutation: false, ...(scripted ? { scriptedByTurn: scriptedOracle } : {}),
             });
             const served = r.provider_attempts.filter(a => a.status === 'ok').map(a => a.response_model);
@@ -105,14 +117,15 @@ async function run(argv: readonly string[]): Promise<number> {
                 : !scripted && !servedAsAsked(job.model, served) ? `asked for ${job.model}, served ${[...new Set(served.map(s => s ?? 'no name'))].join(', ') || 'nothing'}` : null;
             if (problem) throw new Error(problem);
             appendFileSync(sessionsFile, JSON.stringify({ label, ...job, served_models: [...new Set(served)].filter(s => s !== null), summary: r.summary } satisfies SessionRow) + '\n');
+            if (own) appendFileSync(join(out, 'installs.jsonl'), JSON.stringify({ session_id: r.summary.session_id, ...own.record, pointers: r.proactive_turn_pointers }) + '\n');
             console.error(`${name}: ${r.summary.exact_complete_turns} of 3 exact`);
           } catch (e) {
             stopped = `${name}: ${scrubAttemptError(e instanceof Error ? e.message : String(e))}`;
             appendFileSync(join(out, 'stopped.jsonl'), JSON.stringify({ at: new Date().toISOString(), session: name, reason: stopped }) + '\n');
-          }
+          } finally { await own?.close(); }
         }
       }));
-    } finally { await handle.cleanup(); }
+    } finally { relay?.close(); await handle?.cleanup(); }
   };
   try { await (scripted ? withHermeticEnv('invp-versions', work) : work()); }
   finally { if (paid) { paid.run.close({ finish: false }); paid.guard.uninstall(); } }

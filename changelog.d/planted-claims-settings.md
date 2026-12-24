@@ -1,0 +1,3 @@
+- Memory-trust runs called "default" now use gbrain's real defaults (`flag`, `flag` and `allow`). The stricter settings they used before are called `strict`. The free planted-claims check runs on both, and a test compares "default" with the pinned gbrain.
+- Correct the pages that called the December planted-claims settings gbrain's defaults, and note the search setting: keyword only ([settings](docs/benchmarks/2026-12-23-newest-models-memory-trust.md#settings)).
+- Say beside every proactive-loading saving that it was measured with keyword search only; with embeddings not measured yet.

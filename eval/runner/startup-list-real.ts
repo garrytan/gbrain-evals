@@ -27,8 +27,8 @@
  *
  * The date comes from libfaketime (`apt-get install faketime`): every gbrain process, its database included, runs at the
  * scenario's time, and no stored row is edited. No chat model is called: a local server answers gbrain's fact extractor
- * with the note the turn states, and passes gbrain's embedding calls on to Voyage (hashes with --hash-embeddings). The only
- * setting written is the address of that server.
+ * with the note the turn states, and passes gbrain's embedding and rerank calls on to Voyage (hashes with
+ * --hash-embeddings). The only setting written is the address of that server. A remembered note without an embedding is an error.
  *
  * --capture is a second kind of install: automatic capture on and captured notes shared with agents (`gbrain setup
  * claude-code --capture`, `facts.default_visibility world`). There, a note the dataset stores several times is picked up from
@@ -221,6 +221,8 @@ export async function play(g: Install, plan: Plan, build: string): Promise<ListR
   }
   await g.stop();
   const stored = await g.stored(), settings = (await g.gbrain(['config', 'show'])).replaceAll(g.root, '<install>');
+  const bare = stored.filter(n => !n.embedded_at && (n.write_origin as { channel?: string } | undefined)?.channel === 'mcp:remember');
+  if (bare.length) throw new Error(`${bare.length} remembered notes have no embedding: ${bare.map(n => String(n.fact).slice(0, 60)).join('; ')}`);
   const all = [...new Set(plan.saves.map(s => s.fact))];
   const has = (fact: string) => startup.includes(fact);
   return { id: plan.id, surface: g.surface, build, wanted: plan.wanted.map(fact => ({ fact, listed: has(fact) })), unwanted: plan.unwanted.map(fact => ({ fact, listed: has(fact) })), listed: all.filter(has).sort((a, b) => startup.indexOf(a) - startup.indexOf(b)), startup_text: startup, saves: log, stored, settings };
@@ -236,8 +238,8 @@ async function upstream(plans: readonly Plan[], realEmbeddings: boolean): Promis
     const facts = [...notes.values()].filter(n => text.includes(JSON.stringify(n.fact).slice(1, -1)));
     return { text: JSON.stringify({ facts: facts.map(n => ({ fact: n.fact, kind: n.kind, entity: n.entity, confidence: n.confidence, notability: 'high', metric: null, value: null, unit: null, period: null })) }) };
   });
-  if (realEmbeddings) stub.respond('voyage.embeddings', async r => {
-    const res = await fetch('https://api.voyageai.com/v1/embeddings', { method: 'POST', headers: { authorization: `Bearer ${process.env.VOYAGE_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(r.body) });
+  if (realEmbeddings) for (const what of ['embeddings', 'rerank'] as const) stub.respond(`voyage.${what}`, async r => {
+    const res = await fetch(`https://api.voyageai.com/v1/${what}`, { method: 'POST', headers: { authorization: `Bearer ${process.env.VOYAGE_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify(r.body) });
     if (!res.ok) throw new Error(`Voyage answered ${res.status}`);
     return { status: 200, body: await res.json() };
   });
@@ -253,7 +255,7 @@ async function install(g: Install, stub: StubUpstream, capture: boolean) {
   g.clock('2026-10-01T09:00:00Z');
   mkdirSync(join(g.home, '.gbrain'), { recursive: true });
   await g.gbrain(['setup', 'claude-code', ...(capture ? ['--capture'] : []), '--providers', '--json']);
-  await g.gbrain(['config', 'set', 'provider_base_urls.voyage', stub.upstreams.voyage]);
+  await g.gbrain(['config', 'set', 'provider_base_urls.voyage', `${stub.upstreams.voyage}/v1`]);
   if (capture) await g.gbrain(['config', 'set', 'facts.default_visibility', 'world']);
 }
 
