@@ -57,7 +57,7 @@ Where an agent chose gbrain's tools itself, the row says which ones it saw. None
 |---|---|---|---|---|
 | **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
-| **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The list still misses 5 of 10 older notes | Same 20/40 vs 0/40 on each model. Opus 5.6 `$0.0210` vs `$0.0496`, Neon `$0.0222` vs `$0.0506`, `particle-1` `$0.0004` vs `$0.0010` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
+| **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The test data put 5 of the 10 older notes on the list; a real install lists 2, because a repeated preference stays one note with its first date | Same 20/40 vs 0/40 on each model. Cost per correct answer on 17 of the scenarios: Opus 5.6 `$0.0239` vs `$0.0448`, Neon `$0.0253` vs `$0.0453`, `particle-1` `$0.0004` vs `$0.0009` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
 | **Standing questions** (3 models, 240 questions each) | After a note changes, the pinned answer that gbrain refreshes is right for 150/150, 150/150 and 149/150 changed questions, and for 90/90 unchanged ones on each model. gbrain marks 150/150 sentences that stopped being true and 0/810 others, same as `v0.60.881.0`. Short notes, no outside baseline. gbrain searched by keyword only | First answer plus refresh, per correct answer: Opus 5.6 `$0.0273`, Neon `$0.0330`, `particle-1` `$0.0005` | `v0.60.884.0` (`8fca33937cf8`) | [Standing questions](docs/benchmarks/2026-12-23-newest-models-standing-questions.md) |
 
 ### On earlier models, until each is rerun
@@ -190,6 +190,13 @@ See [docs/disclosures.md](docs/disclosures.md) for the full list of relationship
 Every result here where an agent chose gbrain's tools itself now says which tools it saw. None of them used the list
 that `gbrain setup claude-code` installs. The numbers are unchanged. The
 [results archive](docs/results-archive.md#which-gbrain-tools-the-agent-saw) lists every setup.
+
+### 2026-12-23: Startup memory corrected
+
+A real install's startup list holds 2 of the 10 older preferences, not 5
+([count](docs/benchmarks/2026-12-23-newest-models-session-start.md#what-a-real-install-loads)). The test data had stored
+repeated notes as several notes, and gbrain keeps one with its first date. The measured answers are unchanged. The costs now
+leave out two scenarios whose tiny list limit made every 24-hour answer fail.
 
 ### 2026-12-23: Proactive loading out of the results table
 
