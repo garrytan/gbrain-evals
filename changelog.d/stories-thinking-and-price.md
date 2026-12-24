@@ -1,0 +1,1 @@
+- Memory-trust answers now record how many earlier thinking blocks Claude Opus 5.6 lost after asking gbrain for more tools. The test with 185 new stories runs 40% of every group first, and the price of that part decides how many more run ([plan](docs/benchmarks/2026-12-23-newest-models-rerun-preregistration.md)).

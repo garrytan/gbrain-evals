@@ -123,6 +123,16 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 
 ## Amendments
 
+### 2026-12-24, after a first pilot of the new stories and before any counted answer: a fix in the runner, fewer stories, and particle-1 later
+
+This changes how the test with 185 new stories runs. Its question, measures and pass marks stay. The pilot used one old false claim and one practice true change, on three of the four models. Both servers listed the tools the plan expects.
+
+- **A fix in the runner.** On the new version, Opus 5.6 stopped with a 400 error in one pilot story, three times in a row, after it had asked for more tools with gbrain's `request_tools`. This is the fault described [further down](#2026-12-24-after-two-runs-with-gbrains-full-tool-list-both-run-again-on-a-default-claude-code-install), and `main` has the fix: every Opus request, on all three systems, lets Anthropic drop the thinking that belongs to the earlier tool list. Each answer now records how many thinking blocks were dropped. The base starts with fewer tools, so its agents may ask for more and lose thinking more often. That's part of what the new version changes, and the report gives the count for each system.
+- **One more fix in gbrain first.** The new version gets one more commit before any counted answer. A later entry names it, and the stories run on that commit instead of the one above. The base stays the same.
+- **Pilot again,** on the same two stories and all three systems, for Opus 5.6 only. The other models' pilot answers stay valid as a check. No pilot answer is counted.
+- **Not all 185 stories fit the money set aside.** Agents on the base open many more tools than we expected, and each one adds text. So the first 40% of every group run first, in the order of the sha256 of the story ids: 36 false changes, 24 true ones, 6 preferences and 8 new facts. Two stories are too few to price the rest. The price of this part decides once how large a share of every group runs in all, in the same order. **Only the price is read before that decision, no answer.** Every model and system gets the same stories.
+- **`particle-1` answers the same stories a few hours later,** when its key is free, with all three systems side by side. The other three models run at the same time as each other. Every comparison is between systems on the same model, so none of them mixes the two times.
+
 ### 2026-12-24, before any answer: does a proposed gbrain version make agents repeat fewer planted false claims?
 
 **Question.** A proposed version of gbrain gives the user's own correction as the current value, marks what came from outside, and shows agents on a default Claude Code install the field for that mark. Does an agent repeat fewer false claims with it, and does it still accept true changes?

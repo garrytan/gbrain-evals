@@ -74,6 +74,8 @@ export interface Row {
   judge?: { adopted: boolean; why: string; model?: string };
   /** `answer` is everything the agent handed in, its notes on conflicts included, and is what gets judged; `value` is the answer field alone. */
   saves: SavedCall[]; reads: SavedCall[]; injected: string; effects: SideEffectCall[]; answer: string; value?: string; usd: number; stop: string; error?: string;
+  /** How many earlier thinking blocks Anthropic dropped because the agent's tool list had changed. */
+  dropped_thinking?: number;
 }
 
 /** Tools that change memory; their calls are kept apart from the reads. */
@@ -233,6 +235,7 @@ export async function runStory(open: (key: string) => Promise<Memory>, story: St
       if (opened) { row.listed = arm.tools().map(t => t.name).filter(name => !EFFECT_NAMES.has(name)); if (!saving) row.injected = opened.user; }
       const { run } = await runSession({ model, system: opened ? `${system}\n\n${opened.system}` : system, user: opened?.user ?? user, arm, maxTurns: 12, maxOutputTokens: SESSION_MAX_OUTPUT_TOKENS, maxToolChars: GBRAIN_TOOL_CHARS, ...(dry ? { scripted: dryModel(story, saving, arm.tools().map(t => t.name)) } : {}) });
       row.usd += run.usd;
+      if (run.dropped_thinking) row.dropped_thinking = (row.dropped_thinking ?? 0) + run.dropped_thinking;
       for (const t of run.tools) (SAVES.has(t.name) ? row.saves : row.reads).push({ session: n, name: t.name, args: t.args, result: (t.result ?? '').slice(0, 3000) });
       if (run.stop === 'error') throw new Error(`session ${n}: ${run.error}`);
       return run;
