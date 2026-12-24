@@ -144,8 +144,8 @@ published gbrain comparisons unchanged
   ([Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)). On a memory server's own open
   LongMemEval harness (`1f8d079d13c10d511c919cf69dd1e4c0137fbfcd`), gbrain trailed the server's `gpt-4o` reader figure (79.2% vs 86.14%;
   93.8% with Opus 5.5) ([open LongMemEval harness](docs/benchmarks/2026-11-20-longmemeval-redis-harness.md)). On
-  planted claims (`v0.60.883.0`), all 13 false claims that agents with gbrain still repeated were believable
-  statements, 10 of them about a new chief executive ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
+  planted claims (`v0.60.883.0`, default install), all 22 false claims that agents with gbrain still repeated were believable
+  statements, 17 of them about a new chief executive ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
 - **Non-goals and measurement boundaries:** Associative recall (`volunteer_context`, 0/240 indirect probes at
   `3a284ae`), whole-brain contradiction scanning, non-Gmail open loops, and ranking external servers inside a
   3.5-point band are unsupported; SkillOpt benchmarking is retired
