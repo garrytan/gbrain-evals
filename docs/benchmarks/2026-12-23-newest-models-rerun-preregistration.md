@@ -208,6 +208,12 @@ The version was built with six old stories in view, so it has to be tested on st
 - **Why:** a default install of `v0.60.881.0` doesn't show `content_origin` and refuses `user_said`, so it can't save a pasted text as the user's own words. Running it would only confirm a zero. It's needed when a mark is missed, because the plan then compares against it.
 - **Unchanged:** the cases, the models, the pass marks, what counts and how.
 
+**Added on December 24, 04:26 UTC, after the first commit's result and before any call on the new one.**
+
+- **What the first commit gave:** `gemini-4-neon` met the bar and `particle-1` didn't, with 8 of 12 own statements right. gbrain had refused 276 of its 334 save calls because of invented field names. `particle-1` then answered the same cases on that commit without the two changes, on `v0.60.881.0`, and, as an extra after the result, on that commit with `content_origin` listed last instead of before `fact`. The extra met the bar.
+- **What runs now:** the 71 cases once more, all four models, on gbrain commit `039402ba105cc4625540cb12b75df05ffa7e547b` ([`garrytan/gbrain#14417`](https://github.com/garrytan/gbrain/pull/14417)), which lists the field last. It's the version meant for release.
+- **The bar is the same,** for `gemini-4-neon` and `particle-1` each. We also look at how many save calls gbrain refuses, and at texts stored without a mark. The report shows the first commit's result beside this one, whatever comes out.
+
 ### 2026-12-24, after two runs with gbrain's full tool list: both run again on a default Claude Code install
 
 **What went wrong.** The two runs described below gave the agent gbrain's tools `query`, `recall`, `get_page`, `remember` and `put_page`, picked from gbrain's full list. `gbrain setup claude-code` doesn't leave it like that. It starts the server with `serve --surface starter --advertise verbs`, which lists nine tools. `query`, `get_page` and `put_page` aren't among them until the agent asks for them with `request_tools`, and `remember` has no field `content_origin`, the one that marks a saved text as coming from a tool. In the run with planted claims, agents set that mark to `tool_output` in 78 of the 100 answers where they saved the text themselves. On a default install they wouldn't have seen it.
