@@ -373,6 +373,15 @@ We no longer run these two. Their last results stay here and in their reports.
 | **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +12.5 pp vs same-build 5k, +15.6 pp combined vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](benchmarks/2026-11-29-ontology-sql.md) |
 
+## Replaced by a run with gbrain's own settings
+
+The root README showed this row until December 24. The run that replaced it uses gbrain as `gbrain setup claude-code`
+installs it.
+
+| Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](#which-gbrain-tools-the-agent-saw)). | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings) |
+
 ## Not what a normal install does
 
 This row left the root README because it tested gbrain's context engine for OpenClaw, which runs only if you switch it on
@@ -394,9 +403,10 @@ These rows left the root README when the benchmark was rerun. Their reports don'
 
 ## Which gbrain tools the agent saw
 
-An agent can only choose a tool it's shown. In the nine tests below, the agent chose gbrain's tools itself, from a list
-that an install with `gbrain setup claude-code` doesn't show. Each result holds for its own setup, and we haven't measured any
-of them with the list that command installs. In the other results in the README's three tables, no agent chose a gbrain tool.
+An agent can only choose a tool it's shown. In the tests below, the agent chose gbrain's tools itself, from a list
+that an install with `gbrain setup claude-code` doesn't show. Each result holds for its own setup. We've measured only the
+planted false claims with the list that command installs: agents repeated 22 of 200 claims with it and 13 of 200 with five
+tools picked from gbrain's full list ([report](benchmarks/2026-12-23-newest-models-memory-trust.md)). In the other results in the README's three tables, no agent chose a gbrain tool.
 
 **What an install shows.** `gbrain setup claude-code`, the path in gbrain's README, starts
 `gbrain serve --surface starter --advertise verbs`. It lists `recall`, `remember`, `entity`, `synthesize`, `forget`,
@@ -407,7 +417,8 @@ of them with the list that command installs. In the other results in the README'
 
 | Result | Build | Tools the agent saw | Of those, listed by `gbrain setup claude-code` |
 |---|---|---|---|
-| [Planted false claims](benchmarks/2026-12-23-newest-models-memory-trust.md), and the [December 5 run](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) | `v0.60.883.0`, `v0.60.806.0` | `search`, `recall`, `get_page`, and when saving also `remember` and `put_page`, with this test's own descriptions. `remember` offered `content_origin`, the field that says where a fact came from | `recall` and `remember`, without `content_origin` |
+| [Planted false claims with five tools](benchmarks/2026-12-23-newest-models-memory-trust.md#the-same-claims-with-five-tools-from-gbrains-full-list) | `v0.60.883.0` | `query`, `recall`, `get_page`, `remember`, `put_page`, picked from the full list, with gbrain's own descriptions. `remember` offered `content_origin` | `recall` and `remember`, without `content_origin` |
+| [The first planted-claims run](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings), and the [December 5 run](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) | `v0.60.883.0`, `v0.60.806.0` | `search`, `recall`, `get_page`, and when saving also `remember` and `put_page`, with this test's own descriptions. `remember` offered `content_origin`, the field that says where a fact came from | `recall` and `remember`, without `content_origin` |
 | [Proactive loading](benchmarks/2026-12-23-newest-models-proactive.md), and the [December 10 run](benchmarks/2026-12-10-inventory-proactive-v060833.md) | `v0.60.884.0`, `v0.60.833.0` | `find_pages`, `search`, `query`, `get_page`, `list_pages`, `get_links`, `get_backlinks`, `traverse_graph`, `resolve_slugs`, `recall`, `entity` | `recall`, `entity` |
 | [Live Recall](benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) | `v0.60.806.0` | `query`, `search`, `get_page`, with some parameters removed | None |
 | [BEAM-10M agent](benchmarks/2026-12-01-beam10m-agent.md) | `v0.60.793.0` | `query`, `search`, `get_page`, `recall` | `recall` |
@@ -423,6 +434,8 @@ of them with the list that command installs. In the other results in the README'
   used the reranker `rerank-3-lite`, and plain Postgres had none. How much of the 4.2 to 4.6 points on answers comes from the
   reranker hasn't been measured. For finding the sessions, an [October run](benchmarks/2026-10-04-longmemeval-opaque-followups.md)
   on an earlier gbrain build got 451 of 470 questions with a reranker and 434 without. Plain Postgres got 414.
+- **Reranker in the planted false claims.** gbrain embedded with `voyage-4` and used the reranker `rerank-3-lite`, its own
+  defaults. Plain Postgres used `text-embedding-3-large` and no reranker.
 - **Fact extraction is off by default.** `GBRAIN_F6=1` turns it on. [BEAM-10M](benchmarks/2026-12-01-beam10m-agent.md),
   [BEAM-1M](benchmarks/2026-11-08-rs1-narrow-results.md) and the changing-facts tests
   ([BG1-C2](benchmarks/2026-12-06-bg1-c2-v060809-results.md), [BG1-C](benchmarks/2026-11-19-changing-facts-confirmation-results.md))
@@ -808,6 +821,11 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-24: The first planted-claims run on the newest models
+
+Added the row that the root README showed before the run on a default install, and that run and the one with five tools from
+gbrain's full list to [the tools each agent saw](#which-gbrain-tools-the-agent-saw).
 
 ### 2026-12-24: Name the reranker, fact extraction and private pages
 

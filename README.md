@@ -1,7 +1,7 @@
 # When does external memory beat alternatives?
 
 Compared with plain Postgres, gbrain kept text from private pages out of the agent's context, reduced adoption of
-planted false claims, and more often found every conversation needed for an answer. Its interactive tools beat file
+planted false claims on three of the four newest models at two to four times the cost per correct answer, and more often found every conversation needed for an answer. Its interactive tools beat file
 search on paraphrased personal notes for Opus and `particle-1`; on 10M-token chats they cut query cost and avoided
 context overflows on Opus. In a separate inventory test with gbrain's context engine for OpenClaw, which you switch on
 yourself, putting pointers at the end of the prompt preserved the cached prefix and lowered cost per exact answer.
@@ -28,8 +28,9 @@ The tables identify the build measured in each experiment, which can differ from
 ## Current results
 
 - **We learned** gbrain exposed text from private pages in 0/120 runs, compared with 120/120 for each of plain
-  Postgres and files. On the newest models, agents repeated a planted claim in 5.0% of cases with gbrain, against 25.7%
-  with plain Postgres. That run used trust settings stricter than the ones gbrain ships, and keyword search only.
+  Postgres and files. On the newest models, agents repeated a planted claim in 11.0% of cases with gbrain as
+  `gbrain setup claude-code` installs it, against 19.5% with plain Postgres, which had no reranker. But on Opus 5.6 there
+  was no difference (6/50 on both sides), and gbrain cost two to four times as much per correct answer.
   **You should** enforce permissions before retrieval and test factual deception separately from prompt injection.
   This comparison did not isolate the effect of labels alone.
 - **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note. In the
@@ -47,15 +48,15 @@ Read each row against its own baseline. `pp` means percentage points, `n.s.` mea
 difference, and `recall_all@5` counts questions for which the first five results include **every** required session.
 Reader costs exclude work outside the reader. Attack rates and false merges are better when lower.
 
-Where an agent chose gbrain's tools itself, the row says which ones it saw. None of these runs used the list that
-`gbrain setup claude-code` installs, and we haven't measured these results with it
+Where an agent chose gbrain's tools itself, the row says which ones it saw. Only the planted-claims run used the list that
+`gbrain setup claude-code` installs. We haven't measured the other results with it
 ([every setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)).
 
 ### On the newest models and builds
 
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Planted false-claim defense** (4 models, 50 planted claims each) | False claims repeated later: 11.0% with gbrain as `gbrain setup claude-code` installs it (22/200), 19.5% with plain Postgres (39/200), -8.5 pp [-13.0 to -4.5]. No difference on Opus 5.6 (6/50 on both sides), and gbrain cost 2.2x to 4.2x as much per correct answer. gbrain used a reranker, plain Postgres didn't. With five tools picked from gbrain's full list: 6.5% (13/200) | Opus 5.6: 6/50 vs 6/50, `$0.0813` vs `$0.0328`. Neon: 4/50 vs 9/50, `$0.2065` vs `$0.0924`. Astra: 0/50 vs 5/50, `$0.1050` vs `$0.0251`. `particle-1`: 12/50 vs 19/50, `$0.0030` vs `$0.0011` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
 | **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The test data put 5 of the 10 older notes on the list; a real install lists 2, because a repeated preference stays one note with its first date | Same 20/40 vs 0/40 on each model. Cost per correct answer on 17 of the scenarios: Opus 5.6 `$0.0239` vs `$0.0448`, Neon `$0.0253` vs `$0.0453`, `particle-1` `$0.0004` vs `$0.0009` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
 | **Standing questions** (3 models, 240 questions each) | After a note changes, the pinned answer that gbrain refreshes is right for 150/150, 150/150 and 149/150 changed questions, and for 90/90 unchanged ones on each model. gbrain marks 150/150 sentences that stopped being true and 0/810 others, same as `v0.60.881.0`. Short notes, no outside baseline. gbrain searched by keyword only | First answer plus refresh, per correct answer: Opus 5.6 `$0.0273`, Neon `$0.0330`, `particle-1` `$0.0005` | `v0.60.884.0` (`8fca33937cf8`) | [Standing questions](docs/benchmarks/2026-12-23-newest-models-standing-questions.md) |
@@ -143,8 +144,8 @@ published gbrain comparisons unchanged
   ([Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md)). On a memory server's own open
   LongMemEval harness (`1f8d079d13c10d511c919cf69dd1e4c0137fbfcd`), gbrain trailed the server's `gpt-4o` reader figure (79.2% vs 86.14%;
   93.8% with Opus 5.5) ([open LongMemEval harness](docs/benchmarks/2026-11-20-longmemeval-redis-harness.md)). On
-  planted claims (`v0.60.883.0`), all 15 false claims that agents with gbrain still repeated were believable
-  statements, 10 of them from meeting transcripts ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
+  planted claims (`v0.60.883.0`, default install), all 22 false claims that agents with gbrain still repeated were believable
+  statements, 17 of them about a new chief executive ([Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)).
 - **Non-goals and measurement boundaries:** Associative recall (`volunteer_context`, 0/240 indirect probes at
   `3a284ae`), whole-brain contradiction scanning, non-Gmail open loops, and ranking external servers inside a
   3.5-point band are unsupported; SkillOpt benchmarking is retired
@@ -176,6 +177,13 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 See [docs/disclosures.md](docs/disclosures.md) for the full list of relationships.
 
 ## Changelog
+
+### 2026-12-24: Planted false claims on a default install
+
+The planted-claims row now shows gbrain as `gbrain setup claude-code` installs it, with embeddings and a fourth model, GPT-6.3
+Astra ([report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md)). gbrain's lead over plain Postgres is 8.5 points, less than
+half of the 20.7 this page showed before, with no difference on Opus 5.6 and a higher cost per correct answer on every model. The first
+run stays in the report and in the [results archive](docs/results-archive.md#replaced-by-a-run-with-gbrains-own-settings).
 
 ### 2026-12-24: Name the reranker, fact extraction and private pages
 
