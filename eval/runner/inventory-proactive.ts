@@ -283,7 +283,7 @@ const extractRefSlugs = (text: string) => [...new Set([...text.matchAll(/referen
 const bareModel = (model: string) => (model.includes(':') ? model.slice(model.indexOf(':') + 1) : model);
 export function maxOutputFor(model: string): number {
   const b = bareModel(model);
-  if (b.startsWith('gemini-4-neon')) return 32_768;
+  if (b.startsWith('gemini-4-neon') || b.startsWith('gpt-6.3-astra')) return 32_768;
   if (b.startsWith('particle-')) return 16_000;
   return 8_192;
 }
@@ -456,7 +456,7 @@ export async function verifySearchCeiling(arm: ToolsArm, corpus: GeneratedCorpus
 export function parseRegistryToSubmission(turn: InventoryTurnSpec, pageText: string): Record<string, unknown> {
   let body = pageText;
   try {
-    const j = JSON.parse(pageText) as Record<string, unknown>;
+    const j = JSON.parse(pageText.split('\n[gbrain notice ')[0]!) as Record<string, unknown>;
     if (typeof j.compiled_truth === 'string') body = j.compiled_truth;
     else if (typeof j.body === 'string') body = j.body;
     else if (typeof j.content === 'string') body = j.content;
@@ -513,6 +513,8 @@ export interface RunSessionOptions {
   scriptedByTurn?: (turn: InventoryTurnSpec) => ScriptedModel; plantArm1SystemMutation?: boolean;
   /** When false (counted mode), record an Arm 1 warm prefix mutation into step hashes instead of aborting as harness_error so the preregistered NO-GO verdict can publish. */
   throwOnArm1PrefixMutation?: boolean;
+  /** An installed gbrain that adds its own text to the system prompt and to each question, instead of the context engine. */
+  install?: { system(): string; prompt(turn: InventoryTurnSpec): Promise<string>; answered(run: AgentRun): void };
 }
 
 function extractRunUsage(run: AgentRun): { usage: NormalizedUsage; usd: number } {
@@ -559,14 +561,14 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
   const sessionId = opts.sessionId ?? `${opts.armId}-r${opts.repeat}`;
   const cacheScope = opts.cacheScope ?? randomUUID();
   // Opaque per-launch, per-session scope in both submit_answer (tools[last] Anthropic cache breakpoint) and system isolates provider prompt caches across arms, repeats, and launches without exposing the arm label.
-  const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession token: ${cacheScope}\n\n${opts.handle.arm.systemHint()}`;
+  const baseSystem = `${FROZEN_BASE_SYSTEM}\nSession token: ${cacheScope}\n\n${opts.install?.system() ?? opts.handle.arm.systemHint()}`;
   const sessionSubmitTool: ToolSpec = {
     ...INVENTORY_SUBMIT_TOOL,
     description: `${INVENTORY_SUBMIT_TOOL.description} [session:${cacheScope}]`,
   };
 
   const tailCoordinator = opts.armId === 'arm1_proactive_tail' ? new mods.TurnTailCoordinator({ initialMode: 'model_request' }) : undefined;
-  const contextEngine = opts.armId === 'arm0_cold_start' ? null : mods.createGBrainContextEngine({
+  const contextEngine = opts.armId === 'arm0_cold_start' || opts.install ? null : mods.createGBrainContextEngine({
     workspaceDir: opts.handle.dir,
     promptCacheMode: opts.armId === 'arm1_proactive_tail' ? 'tail_ephemeral' : 'legacy',
     ...(tailCoordinator ? { tailCoordinator } : {}),
@@ -587,7 +589,9 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
       const targetOpenedInPriorTurn = priorOpenedSlugs.has(normSlugLocal(turn.registry_slug));
       const turnId = `${sessionId}-turn-${turn.index}`;
       const firstStepRef: { slugs: string[] | null } = { slugs: null };
-      let pointerDelivered = false;
+      const user = opts.install ? await opts.install.prompt(turn) : turn.prompt;
+      if (opts.install) firstStepRef.slugs = extractRefSlugs(user.slice(user.indexOf(turn.prompt)));
+      let pointerDelivered = firstStepRef.slugs?.includes(turn.registry_slug) ?? false;
       let turnStep = 0;
       const turnAttempts: ProviderAttemptSummary[] = [];
       const persistRawTurn = (run: AgentRun, stopOverride?: string, usage?: NormalizedUsage, usd?: number) => {
@@ -606,7 +610,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
         appendFileSync(opts.rawOutputPath, `${JSON.stringify(rawTurn)}\n`);
       };
       const agentRun = await runAgent({
-        model: bareModel(opts.model), system: baseSystem, user: turn.prompt, arm: opts.handle.arm,
+        model: bareModel(opts.model), system: baseSystem, user, arm: opts.handle.arm,
         submitTool: sessionSubmitTool, maxTurns: opts.maxTurns ?? INVENTORY_PROACTIVE_MAX_TURNS,
         maxOutputTokens: maxOutputFor(opts.model), effort: opts.effort, promptCachePrefix: cacheScope,
         wrapUpTurn: true, classifyStops: true, conversation, fetchImpl: opts.fetchImpl,
@@ -695,6 +699,7 @@ export async function runInventorySession(opts: RunSessionOptions): Promise<Sess
           return { payload: appendSystemAddition(ctx.provider, ctx.payload, addition), meta: { pointer_slugs: emitted, system_addition_chars: addition.length } };
         },
       });
+      opts.install?.answered(agentRun);
       if (agentRun.conversation && !INFRA_STOPS.has(agentRun.stop) && agentRun.stop !== 'context_overflow') {
         conversation = agentRun.conversation;
         for (const ev of agentRun.tools) {

@@ -373,6 +373,15 @@ We no longer run these two. Their last results stay here and in their reports.
 | **Window-sized chats** (LoCoMo10, 200 Q, Step A + `12k`) | `gbrain_12k` +0.5 pp vs paste pooled (83.5% vs 83.0%, 95% CI -2.3 to +3.0, `p = 0.809`; multi-hop 81.3% vs 78.1%, +12.5 pp vs same-build 5k, +15.6 pp combined vs `v0.60.829.0` 5k; Neon 91.0% at `$0.0629` vs `$0.0647` paste); `gbrain_5k` -0.5 pp (82.5%; multi-hop -9.4 pp; Neon 89.0% at `$0.0415`) | `12k`: 91.5% (`$0.0888` / `$0.0894` vs `$0.0292` paste) / 68.0% (`$0.0063` / `$0.0071` vs `$0.0040`; -23.5 pp [-28.4 to -18.3]); `5k`: 90.0% (`$0.0491` / `$0.0497`) / 68.5% (`$0.0042` / `$0.0049`; -21.5 pp [-26.3 to -16.7]) | `v0.60.835.0` (`02007baa33ad`) | [LoCoMo10 Step A + `12k`](benchmarks/2026-12-11-locomo10-step-a-v060835.md) |
 | **Business SQL vs NVIDIA Auto-Ontology** (686 Q) | gbrain over exported schema pages beats NVIDIA Auto-Ontology by +6.7 pp on Opus (80.2% vs 73.5%), with no measurable difference vs a plain SQL agent (78.9%, +1.3 pp n.s.) | 80.2% / 55.2% (-24.9 pp [-28.4 to -21.4]); Opus called gbrain on 12/500 BIRD Q | `v0.60.787.0` (`3174db8e`) | [Ontology & SQL](benchmarks/2026-11-29-ontology-sql.md) |
 
+## Not what a normal install does
+
+This row left the root README because it tested gbrain's context engine for OpenClaw, which runs only if you switch it on
+yourself.
+
+| Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Proactive loading** (3 models, 90 sessions of 3 questions) | Cost per session `$0.163` with gbrain pointing to a page before the agent searches, `$0.423` without: 26.0 cents less [19.4 to 32.9]. Exact answers 83/90 vs 77/90, no measurable difference. `v0.60.881.0` costs the same (`$0.161`). gbrain searched by keyword only on both sides | Opus 5.6: 30/30 on both sides, `$0.0622` vs `$0.1676`. Neon: 30/30 on both sides, `$0.0981` vs `$0.2416`. `particle-1`: 23/30 vs 17/30, `$0.0034` vs `$0.0241` | `v0.60.884.0` (`8fca33937cf8`) | [Proactive loading](benchmarks/2026-12-23-newest-models-proactive.md) |
+
 ## Replaced by a run on newer models
 
 These rows left the root README when the benchmark was rerun. Their reports don't change.
@@ -757,6 +766,11 @@ Garry Tan runs Y Combinator.
 [Disclosures](disclosures.md) lists every relationship and where each line goes.
 
 ## Changelog
+
+### 2026-12-23: Proactive loading in OpenClaw
+
+Added the newest-model proactive-loading row from the root README. The context engine it tested doesn't run on a normal
+install.
 
 ### 2026-12-23: Archive the December 1 standing-question row
 
