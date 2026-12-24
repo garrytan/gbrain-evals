@@ -9,6 +9,10 @@
 - **We learned that it saves searching, not mistakes.** Agents made 1.7 tool calls per question instead of 10.3. They
   answered 83 of 90 questions exactly, against 77 of 90 without it, which is no difference we could measure (6.7 points,
   95% interval -3.3 to 17.8). **You should** expect a smaller bill, not better answers.
+- **This is gbrain's context engine for OpenClaw, and it only runs if you switch it on yourself.** `gbrain setup openclaw`
+  doesn't: you choose gbrain under `plugins.slots.contextEngine` and allow two hooks. Claude Code and Codex get gbrain's
+  pages through a hook instead, which this test didn't run. A
+  [run in Claude Code](2026-12-23-newest-models-proactive-claude-code-preregistration.md) is planned.
 - **gbrain searched by keyword only in this test,** with embeddings off, on both sides. With an embedding key it also searches
   by meaning, and an agent without proactive loading may then find a page in fewer steps. So your saving may be smaller.
   We haven't measured it.
@@ -19,7 +23,7 @@
   of refusing, in all arms, as OpenClaw does. It was dropped only with loading on: 60 blocks in 10 sessions. Opus still
   answered all 30 questions exactly and cost 63% less ([more](#dropped-thinking-on-opus-56)).
 
-Settled call: proactive loading stays on by default, because it still cuts the cost of a session on every one of the newest models
+Settled call: if you run gbrain's context engine in OpenClaw, leave proactive loading on, because it still cuts the cost of a session on every one of the newest models
 
 Registered before any paid call: [preregistration](2026-12-23-newest-models-proactive-preregistration.md).
 
