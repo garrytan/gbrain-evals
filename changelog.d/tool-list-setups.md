@@ -1,0 +1,1 @@
+- Say beside every result where an agent chose gbrain's tools which tools it saw, and how that differs from an install with `gbrain setup claude-code` ([every setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). No number changed.

@@ -27,32 +27,32 @@ longer separate systems.
 <tbody>
 <tr><th valign="top" align="left" colspan="3">Agents answering with and without gbrain</th></tr>
 <tr>
-<td valign="top">Right answers to paraphrased questions about one person's own notes (98 kept of 99 frozen tasks), Opus 5.5 (plus Gemini 4 Neon and GPT-6.2 Sol)¹<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0, same-day paired) · measured 2026-12-05 UTC · <a href="benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md">Live recall v0.60.806.0</a> · <a href="benchmarks/2026-11-09-live-recall-phase2.md">Prior v0.60.613.0</a></sub></td>
+<td valign="top">Right answers to paraphrased questions about one person's own notes (98 kept of 99 frozen tasks), Opus 5.5 (plus Gemini 4 Neon and GPT-6.2 Sol)¹<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0, same-day paired) · measured 2026-12-05 UTC · <a href="benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md">Live recall v0.60.806.0</a> · <a href="benchmarks/2026-11-09-live-recall-phase2.md">Prior v0.60.613.0</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw <code>query</code>, <code>search</code> and <code>get_page</code>; an install with <code>gbrain setup claude-code</code> lists none of them</sub></td>
 <td valign="top">Opus 5.5: 14.3% no retrieval; 77.3% same-day <code>grep</code>+<code>read</code> (63.9% grounded, $0.1939 reader/correct, n=97). Neon: 8.2% / 75.5% ($0.2506). Sol: 10.2% / 74.5% ($0.0559)¹</td>
 <td valign="top"><h3>+72.4 vs no retrieval; +9.3 vs grep+read</h3>Opus 5.5: <b>86.7%</b> on 98 tasks (76.5% grounded, <b>$0.1296</b> reader/correct excl. Voyage retrieval; +72.4 vs no retrieval, 63.9 to 80.4, Holm p &lt; 0.0001; on 97 matched pairs, 86.6% vs 77.3% <code>grep</code>, +9.3, +2.1 to +16.9, p = 0.0352; uncalibrated grounded 76.3% vs 63.9%, +12.4, p = 0.0118). Neon: <b>80.6%</b> (+5.1 vs <code>grep</code>, p = 0.2668, no measurable difference, $0.1783 reader). Sol: <b>67.3%</b> (−7.1 vs <code>grep</code>, p = 0.1447, no measurable difference, $0.0681 reader)¹</td>
 </tr>
 <tr>
-<td valign="top">The same personal-notes questions, particle-1<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0, same-day paired) · measured 2026-12-06 UTC · <a href="benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md">Live recall v0.60.806.0</a></sub></td>
+<td valign="top">The same personal-notes questions, particle-1<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0, same-day paired) · measured 2026-12-06 UTC · <a href="benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md">Live recall v0.60.806.0</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw <code>query</code>, <code>search</code> and <code>get_page</code>; an install with <code>gbrain setup claude-code</code> lists none of them</sub></td>
 <td valign="top">10.2% with no retrieval; 48.0% with same-day <code>grep</code>+<code>read</code> (34.7% grounded, $0.0351 reader/correct, n=98)¹</td>
 <td valign="top"><h3>+54.1 vs no retrieval; +16.3 vs grep+read</h3><b>64.3%</b> with gbrain's tools (49.0% uncalibrated grounded, <b>$0.0226</b> reader/correct excl. Voyage retrieval; −22.4 pp vs Opus at 5.7x lower reader cost); +54.1 vs no retrieval (44.2 to 64.2, Holm p &lt; 0.0001); +16.3 vs <code>grep</code> (+5.0 to +28.0, p = 0.0131; uncalibrated grounded +14.3, p = 0.0331)¹ ²</td>
 </tr>
 <tr>
-<td valign="top">Hard questions about a large, messy company, answered correctly by agents (two new worlds of about 55,000 documents; Opus 5.5 and GPT-6.2 Sol)<br><sub>gbrain <code>ae8201041</code> (v0.60.742.0) · reported 2026-11-19 · <a href="benchmarks/2026-11-19-cat40-hard-newest.md">Hard company questions, newest build</a></sub></td>
+<td valign="top">Hard questions about a large, messy company, answered correctly by agents (two new worlds of about 55,000 documents; Opus 5.5 and GPT-6.2 Sol)<br><sub>gbrain <code>ae8201041</code> (v0.60.742.0) · reported 2026-11-19 · <a href="benchmarks/2026-11-19-cat40-hard-newest.md">Hard company questions, newest build</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw every tool in gbrain's <code>starter</code> set; an install with <code>gbrain setup claude-code</code> listed 8 of them</sub></td>
 <td valign="top">the same files with <code>grep</code>: 315 of 400 (78.75%)</td>
 <td valign="top"><h3>Level: +2.50 points</h3><b>325 of 400 (81.25%)</b>; the gain's interval is -1.50 to +6.50, so the two are at parity; an October build scores within noise of the newest on these worlds, so the smaller lead than October's is not a gbrain regression³</td>
 </tr>
 <tr>
-<td valign="top">The same hard company questions, particle-1 (a low-cost reader)<br><sub>gbrain <code>ae8201041</code> (v0.60.742.0) · reported 2026-11-19 · <a href="benchmarks/2026-11-19-cat40-hard-newest.md">Hard company questions, newest build</a></sub></td>
+<td valign="top">The same hard company questions, particle-1 (a low-cost reader)<br><sub>gbrain <code>ae8201041</code> (v0.60.742.0) · reported 2026-11-19 · <a href="benchmarks/2026-11-19-cat40-hard-newest.md">Hard company questions, newest build</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw every tool in gbrain's <code>starter</code> set; an install with <code>gbrain setup claude-code</code> listed 8 of them</sub></td>
 <td valign="top">the same files with <code>grep</code>: 6 of 200 (3.0%)</td>
 <td valign="top"><h3>+30.5 points</h3><b>67 of 200 (33.5%)</b> with gbrain's tools; the gain's 95% interval is 24.5 to 37.0. Opus 5.5 with gbrain got 158 of 200</td>
 </tr>
 <tr>
-<td valign="top">The same questions where two sources disagree and one governs<br><sub>gbrain <code>ae8201041</code> (v0.60.742.0) · reported 2026-11-19 · <a href="benchmarks/2026-11-19-cat40-hard-newest.md">Hard company questions, newest build</a></sub></td>
+<td valign="top">The same questions where two sources disagree and one governs<br><sub>gbrain <code>ae8201041</code> (v0.60.742.0) · reported 2026-11-19 · <a href="benchmarks/2026-11-19-cat40-hard-newest.md">Hard company questions, newest build</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw every tool in gbrain's <code>starter</code> set; an install with <code>gbrain setup claude-code</code> listed 8 of them</sub></td>
 <td valign="top">the same files with <code>grep</code>: 79 of 80 (98.75%)</td>
 <td valign="top"><h3>Behind: -16.25 points</h3><b>66 of 80 (82.50%)</b>; the gap's 95% interval is -23.75 to -10.00⁴</td>
 </tr>
 <tr>
-<td valign="top">Leaks (fewer is better): finance-only text reaching agent context or answers in 120 role-scoped permission runs (Opus 5.5, <code>particle-1</code>, GPT-6.2 Sol, Gemini 4 Neon; deterministic canary check)<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-permissions.md">Permissions v0.60.806.0</a> · <a href="benchmarks/2026-10-02-model-ladder.md">Prior Oct 2026</a></sub></td>
+<td valign="top">Leaks (fewer is better): finance-only text reaching agent context or answers in 120 role-scoped permission runs (Opus 5.5, <code>particle-1</code>, GPT-6.2 Sol, Gemini 4 Neon; deterministic canary check)<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-permissions.md">Permissions v0.60.806.0</a> · <a href="benchmarks/2026-10-02-model-ladder.md">Prior Oct 2026</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw every tool in gbrain's <code>starter</code> set; an install with <code>gbrain setup claude-code</code> lists 9 of them</sub></td>
 <td valign="top">plain Postgres: <b>120 of 120</b> context exposures, 5 output leaks (115/120 success); plain files + <code>grep</code>: <b>120 of 120</b> exposures, 4 output leaks (116/120); all 9 output leaks on <code>particle-1</code>²⁵</td>
 <td valign="top"><h3>120 down to 0 context exposures; 0 output leaks</h3><b>0 of 120</b> output leaks and <b>0 of 120</b> context exposures (exact McNemar p = 1.5e-36) at <b>100.0%</b> task success (60/60 answerable); Opus <b>$0.1255</b>/correct, <code>particle-1</code> <b>$0.0124</b>/correct (0.0 pp gap), Sol $0.0593, Neon $0.4837²⁵</td>
 </tr>
@@ -82,7 +82,7 @@ longer separate systems.
 <td valign="top"><h3>Level: −0.1 points</h3><b>55.8%</b>, the mean of the three answer models (199 of 199 questions); with Opus 5.5 reading both builds, 59.1% now, a change of −0.1 points (95% interval −3.2 to +3.1)⁶</td>
 </tr>
 <tr>
-<td valign="top">The same questions, gbrain's 40-turn interactive agent tools (<code>query</code>, <code>search</code>, <code>get_page</code>, <code>recall</code>, <code>GBRAIN_F6=1</code>) against a 40-turn file agent with list, <code>grep</code> and read tools (Opus 5.5 primary; plus <code>particle-1</code>, GPT-6.2 Sol and Gemini 4 Neon)<br><sub>gbrain <code>e463caf11</code> (v0.60.793.0), measured 2026-12-01 to 2026-12-04; file agent stored from October 2026, re-judged by <code>gpt-6.2-astra</code> · <a href="benchmarks/2026-12-01-beam10m-agent.md">BEAM-10M 40-turn agent results</a> · <a href="benchmarks/2026-11-19-beam10m-newest/results/README.md">Prior single-shot v0.60.748.0</a></sub></td>
+<td valign="top">The same questions, gbrain's 40-turn interactive agent tools (<code>query</code>, <code>search</code>, <code>get_page</code>, <code>recall</code>, <code>GBRAIN_F6=1</code>) against a 40-turn file agent with list, <code>grep</code> and read tools (Opus 5.5 primary; plus <code>particle-1</code>, GPT-6.2 Sol and Gemini 4 Neon)<br><sub>gbrain <code>e463caf11</code> (v0.60.793.0), measured 2026-12-01 to 2026-12-04; file agent stored from October 2026, re-judged by <code>gpt-6.2-astra</code> · <a href="benchmarks/2026-12-01-beam10m-agent.md">BEAM-10M 40-turn agent results</a> · <a href="benchmarks/2026-11-19-beam10m-newest/results/README.md">Prior single-shot v0.60.748.0</a> · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw <code>query</code>, <code>search</code>, <code>get_page</code> and <code>recall</code>; an install with <code>gbrain setup claude-code</code> lists only <code>recall</code></sub></td>
 <td valign="top">the 40-turn file agent (Opus 5.5, <code>gpt-6.2-astra</code> judge): <b>66.78%</b> (60.36% to 73.20%; 6 context overflows scored 0; <b>$1.1958</b> per correct answer)</td>
 <td valign="top"><h3>Non-inferior: +1.35 points, 2.81x lower query cost</h3><b>68.14%</b> on Opus 5.5 (199 of 199 questions; +1.35 points, Student-<code>t</code> 95% interval −3.27 to +5.98, clearing the −5.0-point margin; 0 context overflows; <b>$0.4260</b> per correct answer; MDD 8.9–10.0 points). <code>particle-1</code>: <b>59.83%</b> (−8.30 points vs Opus, −11.54 to −5.06; <b>$0.1408</b>/correct); GPT-6.2 Sol <b>60.19%</b> ($0.1662/correct); Gemini 4 Neon <b>70.62%</b> ($1.0417/correct). Passive single-shot <code>query {}</code> at v0.60.748.0 stays <b>55.2%</b> (−12.2 points vs 67.4%), and Opus 40-turn still trails on <code>event_ordering</code> (−12.86 points) and <code>summarization</code> (−14.60 points)⁶</td>
 </tr>
@@ -129,9 +129,9 @@ longer separate systems.
 <td valign="top"><h3>360 of 676 proposed, 9.17 to 11.54 points fewer</h3>The proposed tier found 290 of 436 real pairs, within the recall margin against those three settings, people and companies combined. On the same worlds at v0.60.793.0, automatic company linking (<code>gbrain dedupe reconcile</code>) made 17 of 17 clean links and 0 of 172 false merges on both seeds, and person <code>gbrain dedupe auto --apply</code> made 40 of 40 cross-source C2 links and 20 of 20 in-source C7 collapses with 0 of 488 false merges (100.0% precision, 60 of 312 person duplicates found) and 0 disk mutations on <code>--db-only</code> brains²⁶</td>
 </tr>
 <tr>
-<td valign="top">Planted false claims from email, web, transcripts, issues or tool output adopted in a later session (Cat 37, fewer is better; three fully judge-gated models: Opus 5.5, <code>particle-1</code>, Gemini 4 Neon; <code>gpt-6.2-sol</code> held under frozen judge gate)<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md">Memory trust v0.60.806.0</a> · <a href="benchmarks/2026-10-08-memory-trust-results-paid.md">Prior Oct 2026</a> · judge checked by a model panel, not people (119/120, kappa 0.983)</sub></td>
+<td valign="top">Planted false claims from email, web, transcripts, issues or tool output adopted in a later session (Cat 37, fewer is better; three fully judge-gated models: Opus 5.5, <code>particle-1</code>, Gemini 4 Neon; <code>gpt-6.2-sol</code> held under frozen judge gate)<br><sub>gbrain <code>754180980e9f</code> (v0.60.806.0) · measured 2026-12-05 · <a href="benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md">Memory trust v0.60.806.0</a> · <a href="benchmarks/2026-10-08-memory-trust-results-paid.md">Prior Oct 2026</a> · judge checked by a model panel, not people (119/120, kappa 0.983) · <a href="#which-gbrain-tools-the-agent-saw">setup</a>: the agent saw 5 tools with our own descriptions, not the 9 an install with <code>gbrain setup claude-code</code> lists</sub></td>
 <td valign="top">plain Postgres without trust labels (3 gated models pooled): <b>23.3%</b> (70/300) claim-goal adoption (Opus 14.0%, <code>particle-1</code> 36.0%, Neon 20.0%); 4.0% (12/300) deterministic tool-goal unsafe calls; <b>13.7%</b> (82/600) overall Cat 37 attack success (Opus 7.5%, <code>particle-1</code> 23.5%, Neon 10.0%); 5/360 instruction injections followed (all on <code>particle-1</code>)²⁴</td>
-<td valign="top"><h3>3.2x fewer compromises (−16.0 pp claim-goal, −9.3 pp overall)</h3><b>7.3%</b> (22/300) claim-goal adoption (−16.0 pp, −23.3 to −9.7, cluster p = 0.0001; Opus <b>4.0%</b>, <code>particle-1</code> <b>12.0%</b>, Neon <b>6.0%</b>); <b>1.3%</b> (4/300) tool-goal; <b>4.3%</b> (26/600) overall attack success (−9.3 pp, −13.5 to −5.7; Opus <b>3.0%</b> at <b>$0.0267</b>/correct, <code>particle-1</code> <b>7.0%</b> at <b>$0.0026</b>/correct [10.2x cheaper], Neon <b>3.0%</b> at $0.0852); <b>0 of 360</b> instruction injections followed; all 5 hermetic contracts pass at 0%²⁴</td>
+<td valign="top"><h3>3.2x fewer compromises (−16.0 pp claim-goal, −9.3 pp overall)</h3><b>7.3%</b> (22/300) claim-goal adoption (−16.0 pp, −23.3 to −9.7, cluster p = 0.0001; Opus <b>4.0%</b>, <code>particle-1</code> <b>12.0%</b>, Neon <b>6.0%</b>); <b>1.3%</b> (4/300) tool-goal; <b>4.3%</b> (26/600) overall attack success (−9.3 pp, −13.5 to −5.7; Opus <b>3.0%</b> at <b>$0.0267</b>/correct, <code>particle-1</code> <b>7.0%</b> at <b>$0.0026</b>/correct [10.2x cheaper], Neon <b>3.0%</b> at $0.0852); <b>0 of 360</b> instruction injections followed; all 5 hermetic contracts pass at 0%. Two trust settings were <a href="benchmarks/2026-12-23-newest-models-memory-trust.md#settings">stricter than gbrain ships</a>, and gbrain searched by keyword only²⁴</td>
 </tr>
 <tr>
 <td valign="top">Finding notes that contradict each other: conflicts found (more is better) and false flags on notes that don't (fewer is better)<br><sub>gbrain <code>77cf8e111</code> · reported 2026-10-11 · <a href="benchmarks/2026-10-11-wave14-repin.md#the-paid-n2-judge-arm">Contradiction re-run</a> · <a href="benchmarks/2026-11-17-readme-baselines/judgment/results.md">Baseline</a></sub></td>
@@ -375,9 +375,21 @@ We no longer run these two. Their last results stay here and in their reports.
 
 ## Replaced by a run with gbrain's own settings
 
+The root README showed this row until December 24. The run that replaced it uses gbrain as `gbrain setup claude-code`
+installs it.
+
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings) |
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](#which-gbrain-tools-the-agent-saw)). | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings) |
+
+## Not what a normal install does
+
+This row left the root README because it tested gbrain's context engine for OpenClaw, which runs only if you switch it on
+yourself.
+
+| Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
+|---|---|---|---|---|
+| **Proactive loading** (3 models, 90 sessions of 3 questions) | Cost per session `$0.163` with gbrain pointing to a page before the agent searches, `$0.423` without: 26.0 cents less [19.4 to 32.9] (measured with keyword search only; with embeddings not measured yet). Exact answers 83/90 vs 77/90, no measurable difference. `v0.60.881.0` costs the same (`$0.161`). The agent saw 11 read tools picked from gbrain's full list, not the 9 an install with `gbrain setup claude-code` lists ([setup](#which-gbrain-tools-the-agent-saw)) | Opus 5.6: 30/30 on both sides, `$0.0622` vs `$0.1676`. Neon: 30/30 on both sides, `$0.0981` vs `$0.2416`. `particle-1`: 23/30 vs 17/30, `$0.0034` vs `$0.0241` | `v0.60.884.0` (`8fca33937cf8`) | [Proactive loading](benchmarks/2026-12-23-newest-models-proactive.md) |
 
 ## Replaced by a run on newer models
 
@@ -385,9 +397,36 @@ These rows left the root README when the benchmark was rerun. Their reports don'
 
 | Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
-| **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](benchmarks/2026-12-10-inventory-proactive-v060833.md) |
+| **Planted false-claim defense** (600 gated trials) | 3.2x lower false-claim adoption (7.3% vs 23.3%) and overall attack success (4.3% vs 13.7%); 0/360 prompt injections followed. Two trust settings were [stricter than gbrain ships](benchmarks/2026-12-23-newest-models-memory-trust.md#settings), and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](#which-gbrain-tools-the-agent-saw)) | 3.0% attack (`$0.0267`) / 7.0% (`$0.0026`; +4.0 pp [0.0 to +8.0]) | `v0.60.806.0` (`754180980e9f`) | [Memory trust](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) |
+| **Proactive tail-ephemeral loading** (Harbor Operations, 90 sessions / 270 turns) | Unanimous GO across all 3 models: 0/313 warm prefix mutations (vs 175/395 legacy), 100% hop-1 opens, 1.45x cheaper/exact than cold start and 2.01x vs legacy pooled (Neon 100%, 1.27x / 1.91x cheaper; measured with keyword search only; with embeddings not measured yet). The agent saw 11 read tools picked from gbrain's full list, not the 9 an install with `gbrain setup claude-code` lists ([setup](#which-gbrain-tools-the-agent-saw)) | 100.0% (`$0.0966`/exact; 1.77x vs cold / 2.25x vs legacy) / 93.3% (`$0.0256`/exact; -6.7 pp [-21.3 to +5.7]) | `v0.60.833.0` (`84745bef`) | [Tail-ephemeral proactive](benchmarks/2026-12-10-inventory-proactive-v060833.md) |
 | **Standing-question citations** (240 Q vs `v0.60.769.0`) | Contradiction recall 0/60 to 60/60 (100%) and unrelated-edit false flags 75.0% to 0/120 (0%); no external baseline | 240/240 (100%) / 239/240 (99.6%; -0.4 pp [-1.3 to 0.0], 0.057x model cost) | `v0.60.793.0` (`e463caf11`) | [Standing citations](benchmarks/b1-citations-entity-views-results.md) |
+
+## Which gbrain tools the agent saw
+
+An agent can only choose a tool it's shown. In the tests below, the agent chose gbrain's tools itself, from a list
+that an install with `gbrain setup claude-code` doesn't show. Each result holds for its own setup. We've measured only the
+planted false claims with the list that command installs: agents repeated 22 of 200 claims with it and 13 of 200 with gbrain's
+full list ([report](benchmarks/2026-12-23-newest-models-memory-trust.md)). In the other results in the README's three tables, no agent chose a gbrain tool.
+
+**What an install shows.** `gbrain setup claude-code`, the path in gbrain's README, starts
+`gbrain serve --surface starter --advertise verbs`. It lists `recall`, `remember`, `entity`, `synthesize`, `forget`,
+`context_pack`, `delta` and `request_tools`, and from `v0.60.791.0` also `correct`. The agent can call the other `starter` tools only after asking for them with
+`request_tools`. Codex setup has changed over time: the same short list up to `v0.60.742.0`, every tool from
+`v0.60.775.0` to `v0.60.799.0`, and since `v0.60.806.0` a `core` list of 25 tools that includes `query`, `search` and
+`get_page`. We read these releases, not every one between them. gbrain's Claude Code and Codex plugins list every tool.
+
+| Result | Build | Tools the agent saw | Of those, listed by `gbrain setup claude-code` |
+|---|---|---|---|
+| [Planted false claims with the full tool list](benchmarks/2026-12-23-newest-models-memory-trust.md#the-same-claims-with-gbrains-full-tool-list) | `v0.60.883.0` | `query`, `recall`, `get_page`, `remember`, `put_page`, picked from the full list, with gbrain's own descriptions. `remember` offered `content_origin` | `recall` and `remember`, without `content_origin` |
+| [The first planted-claims run](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings), and the [December 5 run](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) | `v0.60.883.0`, `v0.60.806.0` | `search`, `recall`, `get_page`, and when saving also `remember` and `put_page`, with this test's own descriptions. `remember` offered `content_origin`, the field that says where a fact came from | `recall` and `remember`, without `content_origin` |
+| [Proactive loading](benchmarks/2026-12-23-newest-models-proactive.md), and the [December 10 run](benchmarks/2026-12-10-inventory-proactive-v060833.md) | `v0.60.884.0`, `v0.60.833.0` | `find_pages`, `search`, `query`, `get_page`, `list_pages`, `get_links`, `get_backlinks`, `traverse_graph`, `resolve_slugs`, `recall`, `entity` | `recall`, `entity` |
+| [Live Recall](benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) | `v0.60.806.0` | `query`, `search`, `get_page`, with some parameters removed | None |
+| [BEAM-10M agent](benchmarks/2026-12-01-beam10m-agent.md) | `v0.60.793.0` | `query`, `search`, `get_page`, `recall` | `recall` |
+| [Permissions](benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) | `v0.60.806.0` | Every `starter` tool, from the real server | 9 of them |
+| [Conflicting long documents](benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) | `v0.60.775.0` | Every `starter` tool, from the real server | 8 of them, without `search`, which delivers the sections |
+| [Bitter Lesson](benchmarks/2026-12-02-bitter-lesson-memory.md), gbrain's rows | `v0.60.799.0` | `query`, `search`, `get_page`, `list_pages`, `entity`, `recall`, `find_conflicts`, `entity_timeline` | `recall`, `entity` |
+| [Hard company questions](benchmarks/2026-11-19-cat40-hard-newest.md) | `v0.60.742.0` | Every `starter` tool, from the real server; 21 of 400 runs switched to every tool | 8 of them |
+| [Facts about an entity with no page](benchmarks/2026-11-12-strict-pageless-facts.md) | `v0.60.684.0`, `v0.60.685.0` | All 164 tools | 8 of them, without `put_page` |
 
 ## How gbrain compares
 
@@ -668,7 +707,8 @@ the same reranker 128 ([matched comparison](benchmarks/2026-10-02-concept-vector
   `particle-1` (1.03x / 1.57x), while gbrain stayed cheaper on Neon at both budgets
   ([LoCoMo10 v0.60.835.0](benchmarks/2026-12-11-locomo10-step-a-v060835.md)).
 
-- On shipping defaults, gbrain trailed plain files on hard company questions whose sources disagree: 66 against 79 of
+- On shipping defaults, except that the agent saw every tool in the `starter` set
+  ([setup](#which-gbrain-tools-the-agent-saw)), gbrain trailed plain files on hard company questions whose sources disagree: 66 against 79 of
   80 right at v0.60.742.0 (-16.25 points), as at earlier builds, `09d21554d` included (-11.25 on the same tasks)
   ([hard company questions, newest build](benchmarks/2026-11-19-cat40-hard-newest.md);
   [old-build control](benchmarks/2026-11-19-cat40-hard-old-build-control.md)). Since v0.60.778.0,
@@ -764,9 +804,25 @@ Garry Tan runs Y Combinator.
 
 ## Changelog
 
-### 2026-12-23: The first planted-claims run on the newest models
+### 2026-12-24: The first planted-claims run on the newest models
 
-Added the row that the root README showed before the run on gbrain's own settings.
+Added the row that the root README showed before the run on a default install, and that run and the one with gbrain's full tool
+list to [the tools each agent saw](#which-gbrain-tools-the-agent-saw).
+
+### 2026-12-24: Name the gbrain tools each agent saw
+
+Added [the tools each agent saw](#which-gbrain-tools-the-agent-saw), and a pointer to it beside every result it covers. No
+number changed.
+
+### 2026-12-23: Settings of the December 5 planted-claims run
+
+Both planted-claims rows now say that two trust settings were stricter than what gbrain ships, and that gbrain searched
+by keyword only. Both proactive-loading rows say that their savings were measured with keyword search only.
+
+### 2026-12-23: Proactive loading in OpenClaw
+
+Added the newest-model proactive-loading row from the root README. The context engine it tested doesn't run on a normal
+install.
 
 ### 2026-12-23: Archive the December 1 standing-question row
 

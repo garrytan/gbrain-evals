@@ -1,0 +1,1 @@
+- Fix the test of false and true changes, which stopped loading when two pull requests landed together: it imported a judge function that the other one had replaced.
