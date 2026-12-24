@@ -76,6 +76,7 @@ export class ClaudeCodeInstall {
     if (relay) await this.gbrain('config', 'set', 'provider_base_urls.voyage', relay.url);
     for (const [key, value] of Object.entries(settings)) await this.gbrain('config', 'set', key, value);
     for (const batch of [1, 2, 3] as const) await this.importPages(corpus.pages.filter(x => x.batch === batch));
+    if (this.keyed) await this.embed(); // a large import leaves most vectors to the running server, which needs minutes for them
     this.record = { hooks: this.hooks, settings: await this.gbrain('config', 'show'), stats: await this.gbrain('stats') };
     for (let i = 0; i < FIRST_SESSIONS; i++) {
       await this.serve();

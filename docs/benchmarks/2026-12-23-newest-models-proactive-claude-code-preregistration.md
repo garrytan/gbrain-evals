@@ -98,3 +98,12 @@ gbrain is Garry Tan's own project.
 Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes particle-1.
 
 Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
+
+## Amendments
+
+### 2026-12-24, after the pilot, before any counted call: every page has its vectors when the test starts
+
+The pilot passed every check but one. Right after `gbrain import`, only 8 to 19 of the 328 pieces of text had a vector. gbrain's running server adds the rest within minutes, so the first question met a brain that was still catching up. An install that's a few days old doesn't look like that. The runner now runs `gbrain embed --stale` after the import, and each session's record shows how many pieces have a vector before the first question.
+
+- **Pilot again,** only for this check: `particle-1`, one session with each side. The first pilot's sessions aren't counted either.
+- **Everything else stays,** the 10 sessions per model and side included: the pilot's price allows them.
