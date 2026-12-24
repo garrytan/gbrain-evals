@@ -98,7 +98,7 @@ export class ClaudeCodeInstall {
   /** Where the setup put the brain, for reading it back while the server is stopped. */
   get brain() { return (JSON.parse(readFileSync(join(this.home, '.gbrain/config.json'), 'utf8')) as { database_path: string }).database_path; }
 
-  async embed() { await this.gbrain('embed', '--stale'); }
+  async embed() { await this.gbrain('embed', '--stale', '--yes', '--brain', 'host'); }
   async stop() { await this.client?.close(); this.client = null; }
 
   /** A new Claude Code session: its own server and an empty tool history. What the last one saved gets its vector first, as a running server does within seconds. */
