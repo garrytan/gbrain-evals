@@ -1,5 +1,7 @@
 # LongMemEval-S refresh on stable gbrain v0.60.806.0 (Row 2 results)
 
+**Note, December 24, 2026:** gbrain used a reranker (`rerank-3-lite`) and plain Postgres didn't. Both had the same embeddings. How much of the +4.2 to +4.6 points comes from the reranker hasn't been measured. For finding the sessions, an [October run](2026-10-04-longmemeval-opaque-followups.md) on an earlier gbrain build got 451 of 470 with a reranker and 434 without; plain Postgres got 414 here. The numbers are unchanged. [More](../results-archive.md#other-settings-behind-these-results).
+
 Tracking issues: `GST-5196` (under `GST-4916`). Preregistration: [2026-12-05-readme-refresh-v060806-preregistration.md](2026-12-05-readme-refresh-v060806-preregistration.md) (registry entry `readme-refresh-v060806-longmemeval` in [preregistrations.d/readme-refresh-v060806.json](preregistrations.d/readme-refresh-v060806.json), committed at `97c4997ba149`).
 Measured on promoted `stable` gbrain `v0.60.806.0` (`754180980e9f52ea57515e923d8985d6f5aa9bf4`), frozen for every counted run.
 Machine-readable artifacts: [report.json](2026-12-05-readme-refresh-v060806-longmemeval/report.json), [records/verdicts.jsonl](2026-12-05-readme-refresh-v060806-longmemeval/records/verdicts.jsonl), [records/panel1-votes.jsonl](2026-12-05-readme-refresh-v060806-longmemeval/records/panel1-votes.jsonl), and [records/panel2-votes.jsonl](2026-12-05-readme-refresh-v060806-longmemeval/records/panel2-votes.jsonl).

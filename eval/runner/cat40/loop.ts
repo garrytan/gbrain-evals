@@ -258,7 +258,7 @@ export interface LoopConfig {
   /**
    * Anthropic only: sends `prefix_mismatch_behavior: "drop_block"` with adaptive thinking, as OpenClaw does on direct API-key
    * requests. Opus 5.6 otherwise answers 400 when text ahead of an earlier thinking block changed, which gbrain's per-turn
-   * pointers do on every request after the one that carried them.
+   * pointers do on every request after the one that carried them, or when the tool list changed, as after `request_tools`.
    */
   dropStaleThinking?: boolean;
   /** Opt-in per-step wire-payload hook invoked right before each model request (including scripted runs). */

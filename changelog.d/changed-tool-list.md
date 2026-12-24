@@ -1,0 +1,1 @@
+- Memory-trust sessions on a default Claude Code install no longer stop when Claude Opus 5.6 asks gbrain for more tools: the runner tells the API to drop thinking that belongs to the earlier tool list, instead of failing with error 400.
