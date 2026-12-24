@@ -1,5 +1,7 @@
 # Planted false claims in agent memory (Cat 37): gbrain v0.60.806.0 vs plain Postgres
 
+**Note, December 24, 2026:** the agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists, and `remember` offered `content_origin`, which that install doesn't show. So these results hold for this setup. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
 **Correction, December 23, 2026:** this page calls gbrain's settings "default". They were stricter than what
 `v0.60.806.0` shipped, in two settings. The [December 23 report](2026-12-23-newest-models-memory-trust.md#settings) lists
 them and where they act. The numbers below are unchanged.
