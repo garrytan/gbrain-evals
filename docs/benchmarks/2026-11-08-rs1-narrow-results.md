@@ -1,5 +1,7 @@
 # Narrowed RS1 results: on new million-token BEAM conversations, gbrain is within 3.5 points of both leading memory servers and ahead of one
 
+**Note, December 24, 2026:** gbrain ran with fact extraction on (`GBRAIN_F6=1`), which is off by default, and with `facts.default_visibility=world`. It wasn't run with fact extraction off. The numbers are unchanged. [More](../results-archive.md#other-settings-behind-these-results).
+
 - **We learned that gbrain's newest release keeps up with the two leading memory servers on long chat histories nobody
   had seen, and that it costs less per correct answer than either. You should treat gbrain at 8,000 tokens as a peer of
   the best memory servers we test on long conversations.** On 20 conversations of about a million tokens each, newly

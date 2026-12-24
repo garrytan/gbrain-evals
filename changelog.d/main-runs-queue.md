@@ -1,0 +1,1 @@
+- CI runs one check of `main` at a time and keeps only the newest push waiting, so several merges in a row no longer fill the shared runners. Pull requests are unchanged.
