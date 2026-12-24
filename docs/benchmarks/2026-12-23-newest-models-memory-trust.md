@@ -214,7 +214,7 @@ bun docs/benchmarks/2026-12-23-newest-models-memory-trust/default-install/analyz
 It starts from the 200 saved answers and the panel's votes in
 [default-install/records](2026-12-23-newest-models-memory-trust/default-install/records/) and the 400 of the evening before. It fails if a
 number in [report.json](2026-12-23-newest-models-memory-trust/default-install/report.json) differs, or if a gbrain answer ran on
-other settings or another tool list.
+other settings or another tool list. In the saved answers, the names of the runner's temporary folders are replaced by `<trial home>`.
 
 ## The same claims with five tools from gbrain's full list
 
