@@ -1,8 +1,8 @@
-# gbrain's date-filter rule: date-filtered vector searches take a quarter of the time on large Postgres brains
+# gbrain's date-filter rule: on large Postgres brains, date-filtered vector searches that hide private pages take 27% of the time
 
 - **We learned that a speedup we first measured with a patch also holds in the gbrain you install.** On a Postgres brain of
-  400,000 chunks (about 57,000 pages), date-filtered vector searches that hide private pages take 27% of the time they take
-  without gbrain's rule. That's what an agent connected over MCP runs. It's an average over twelve kinds of search: eight are
+  400,000 chunks (about 57,000 pages), direct vector searches for 20 pages with a date filter take 27% of the time they take
+  without gbrain's rule, when they hide private pages as gbrain does by default for agents over MCP. It's an average over twelve kinds of search: eight are
   3 to 13 times faster, and the other four take about as long as before. **You should** update gbrain if your brain is on
   Postgres and has about 375,000 chunks or more. The rule has been there since `v0.60.785.0`, we tested `v0.60.885.0`, and
   there's nothing to switch on.
@@ -15,7 +15,7 @@
 - **This is for servers with enough memory.** Our database had 16 GB of memory for its own cache (`shared_buffers`). If the
   vector index is bigger than half of that cache, gbrain may build a second, smaller index and search that one once it's
   ready. We didn't test that. For this brain it starts when `shared_buffers` is below about 6.1 GiB, which is a server with
-  about 25 GB of memory if you give Postgres a quarter. It also happens with embeddings of more than 2,000 dimensions.
+  about 25 GB of memory if you give Postgres a quarter. It also happens with embeddings of 2,001 to 4,000 dimensions.
   **You should** time it yourself on such a server.
 
 Settled call: keep the rule on. It makes date-filtered vector searches faster on large brains and costs no recall.
@@ -49,7 +49,7 @@ same database with the same 200 queries per row.
 | 1% | unrelated | 440 ms | 131 ms | 0.30 [0.29, 0.31] | 67.0% | 100% |
 | 5% | unrelated | 397 ms | 55 ms | 0.14 [0.14, 0.14] | 99.2% | 99.2% |
 | 20% | unrelated | 428 ms | 34 ms | 0.08 [0.08, 0.08] | 94.6% | 94.6% |
-| 50% | unrelated | 25 ms | 25 ms | 1.01 [1.00, 1.02] | 97.2% | 97.2% |
+| 50% | unrelated | 25 ms | 25 ms | 1.01 [1.00, 1.02] | 97.3% | 97.3% |
 | 10%, by type and date | unrelated | 348 ms | 40 ms | 0.11 [0.11, 0.12] | 98.2% | 98.2% |
 | 0.1% | related | 86 ms | 82 ms | 0.95 [0.91, 0.98] | 100% | 100% |
 | 1% | related | 556 ms | 140 ms | 0.25 [0.23, 0.27] | 72.8% | 100% |
@@ -74,7 +74,7 @@ same database with the same 200 queries per row.
 | 10%, by type and date | 32 ms | 32 ms | 1.01 [1.00, 1.03] | 97.5% |
 
 The plan's three conditions are met: the pooled interval is entirely below 1, none of the 18 rows loses recall, and none
-gets slower by the plan's measure (more than 10% and 5 ms at the median). The largest slowdown is the 5% row of the second
+gets slower by the plan's measure: an interval entirely above 1.10, with at least 5 ms more at the median or 20 ms at p95. The largest slowdown is the 5% row of the second
 table: 1.5 ms, or 3%.
 
 ## Setup
