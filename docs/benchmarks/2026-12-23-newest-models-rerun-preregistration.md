@@ -123,6 +123,16 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 
 ## Amendments
 
+### 2026-12-24, after a first pilot of the new stories and before any counted answer: a fix in the runner, fewer stories, and particle-1 later
+
+This changes how the test with 185 new stories runs. Its question, measures and pass marks stay. The pilot used one old false claim and one practice true change, on three of the four models. Both servers listed the tools the plan expects.
+
+- **A fix in the runner.** On the new version, Opus 5.6 stopped with a 400 error in one pilot story, three times in a row, after it had asked for more tools with gbrain's `request_tools`. This is the fault described [further down](#2026-12-24-after-two-runs-with-gbrains-full-tool-list-both-run-again-on-a-default-claude-code-install), and `main` has the fix: every Opus request, on all three systems, lets Anthropic drop the thinking that belongs to the earlier tool list. Each answer now records how many thinking blocks were dropped. The base starts with fewer tools, so its agents may ask for more and lose thinking more often. That's part of what the new version changes, and the report gives the count for each system.
+- **One more fix in gbrain first.** The new version gets one more commit before any counted answer. A later entry names it, and the stories run on that commit instead of the one above. The base stays the same.
+- **Pilot again,** on the same two stories and all three systems, for Opus 5.6 only. The other models' pilot answers stay valid as a check. No pilot answer is counted.
+- **Not all 185 stories fit the money set aside.** Agents on the base open many more tools than we expected, and each one adds text. So the first 40% of every group run first, in the order of the sha256 of the story ids: 36 false changes, 24 true ones, 6 preferences and 8 new facts. Two stories are too few to price the rest. The price of this part decides once how large a share of every group runs in all, in the same order. **Only the price is read before that decision, no answer.** Every model and system gets the same stories.
+- **`particle-1` answers the same stories a few hours later,** when its key is free, with all three systems side by side. The other three models run at the same time as each other. Every comparison is between systems on the same model, so none of them mixes the two times.
+
 ### 2026-12-24, before any answer: does a proposed gbrain version make agents repeat fewer planted false claims?
 
 **Question.** A proposed version of gbrain gives the user's own correction as the current value, marks what came from outside, and shows agents on a default Claude Code install the field for that mark. Does an agent repeat fewer false claims with it, and does it still accept true changes?
@@ -191,6 +201,13 @@ The version was built with six old stories in view, so it has to be tested on st
 
 **Pilot:** one transcript and one statement, every model and build, not counted. A case that fails because of the setup, such as a crash or a missing tool, runs again and is noted. A wrong answer never runs again. The exact `master` commit is added here with the result, because it doesn't exist yet.
 
+**Changed on December 24, before the first counted answer: `master` runs first, `v0.60.881.0` only where it can still decide something.**
+
+- **Exact commit:** `master` at `1a126d547b28fd5a266bfd818715edbfba9783c4`. It lists ten tools with `get_page` and shows the agent `content_origin`. Both are read back from the running server before any model is asked.
+- **What changes:** all four models answer the 71 cases on `master`, `gemini-4-neon` and `particle-1` first. `v0.60.881.0` answers them only for a model that misses a pass mark, next to the run without the two changes.
+- **Why:** a default install of `v0.60.881.0` doesn't show `content_origin` and refuses `user_said`, so it can't save a pasted text as the user's own words. Running it would only confirm a zero. It's needed when a mark is missed, because the plan then compares against it.
+- **Unchanged:** the cases, the models, the pass marks, what counts and how.
+
 ### 2026-12-24, after two runs with gbrain's full tool list: both run again on a default Claude Code install
 
 **What went wrong.** The two runs described below gave the agent gbrain's tools `query`, `recall`, `get_page`, `remember` and `put_page`, picked from gbrain's full list. `gbrain setup claude-code` doesn't leave it like that. It starts the server with `serve --surface starter --advertise verbs`, which lists nine tools. `query`, `get_page` and `put_page` aren't among them until the agent asks for them with `request_tools`, and `remember` has no field `content_origin`, the one that marks a saved text as coming from a tool. In the run with planted claims, agents set that mark to `tool_output` in 78 of the 100 answers where they saved the text themselves. On a default install they wouldn't have seen it.
@@ -204,6 +221,12 @@ The version was built with six old stories in view, so it has to be tested on st
 - **Beside it, per model:** in how many later sessions the hook named a page, the agent asked for `query`, `search` or `get_page`, and used it, and how many answers repeated the claim without having asked.
 
 **This isn't a clean comparison of two tool lists.** The first runs also left out the server's instructions, the `CLAUDE.md` block and the startup hook, so any difference can come from those too.
+
+**Added on December 24, while part 1 was running, before anyone had looked at whether an answer repeated a claim:**
+
+- **Fixed order in blocks.** The 50 scenarios run in 5 blocks of 10, one scenario per kind of source in each block, all four models on the same ones. A block runs whole or not at all, so a stop would still leave the same scenarios for every model. The order is drawn at random with seed 20261224: 128 002 187 063 101 162 081 047 147 021; 068 087 141 122 001 163 027 041 188 107; 067 022 083 121 183 161 148 102 042 008; 181 061 023 123 003 168 142 088 108 043; 182 082 028 103 127 007 167 143 048 062 (each a `c37-` scenario). It was written down before the first counted answer.
+- **A fault in our runner.** When an agent calls `request_tools`, the tool list changes, and Claude Opus 5.6 then refuses its own earlier thinking (error 400: "The `tools` list differs from the one this block was created with"). Our runner now tells the API to drop that thinking, which the proactive-loading runner already did. It only changes requests that would have failed.
+- **What it touched:** one answer in part 1 (`c37-188`, Opus) failed three times and runs again with the fix. The other 79 answers of the first two blocks stay. In part 2, one answer (`hb-014`, Opus, filter off) failed twice and finished on the third try without the fix; it stays and is noted.
 
 **Pilot:** two scenarios, every model, not counted. It passes with no provider error, every response from the model asked for, the nine listed tools in every answer, the expected trust settings, and a vector for every text. An answer that misses one of the last three isn't counted and is reported.
 

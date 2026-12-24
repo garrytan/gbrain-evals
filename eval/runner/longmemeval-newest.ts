@@ -5,19 +5,20 @@
  *
  *   bun eval/runner/longmemeval-newest.ts ids <count> <seed> <file>          # question ids, drawn across all question types
  *   bun eval/runner/longmemeval-newest.ts lists <plain rows.ndjson> <dir>    # Postgres's top five as rows for run.ts --retrieved-from
+ *   bun eval/runner/longmemeval-newest.ts rerank <plain rows.ndjson> <dir> whole|parts --paid --budget-run-id <id> --budget-ledger <file>
  *   bun eval/runner/longmemeval-newest.ts report <run dir>
  *   bun eval/runner/longmemeval-newest.ts check <run dir> --paid --budget-run-id <id> --budget-ledger <file>
  *
  * A run directory holds ids.txt, search/{new,previous,plain}/, optionally search/{new,previous}-openai/ (the side result: gbrain on
- * Postgres's embedding model), and answers/{new,plain}/<model>/, each with rows.ndjson in it or in
+ * Postgres's embedding model) and search/plain-reranked{,-parts}/ (Postgres's lists after gbrain's reranker), and answers/{new,plain}/<model>/, each with rows.ndjson in it or in
  * shard-* folders. Both arms' models read whole sessions through the same prompt, with the same session and question dates, so
  * only the choice of sessions differs.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { budgetOptionsFrom, chatPrice, paidRequestGuardActive, startPaidRun } from './budget-ledger.ts';
-import { loadLmeS } from './memory-qa/corpus.ts';
+import { loadLmeS, type MemoryQuestion } from './memory-qa/corpus.ts';
 import { ChatClient, judgeResponse } from './memory-qa/qa-v2.ts';
 import { selectQuestions, type MemoryQaRow } from './memory-qa/run.ts';
 import { recallAllAtK, recallAnyAtK } from './metrics.ts';
@@ -31,6 +32,9 @@ export const MODELS = ['claude-opus-5-6', 'gemini-4-neon', 'gpt-6.3-astra', 'par
 export const ARMS = ['new', 'plain'] as const;
 export const SEARCHES = ['new', 'previous', 'plain'] as const;
 const SIDE = ['new-openai', 'previous-openai'] as const;
+/** Postgres's first RERANK.depth sessions, reordered by gbrain's default reranker at the depth of gbrain's default search mode. */
+export const RERANKED = ['plain-reranked', 'plain-reranked-parts'] as const;
+export const RERANK = { model: 'rerank-3-lite', depth: 25, part_chars: 2000 } as const;
 const JUDGES = { main: 'openai:gpt-6.3-astra', second: 'anthropic:claude-opus-5-6' } as const;
 const STATS = { seed: 42, draws: 10_000 };
 /** The shared sample both judges and the panel read: answers of the two models neither judge comes from. */
@@ -64,9 +68,9 @@ function readerUsd(r: MemoryQaRow): number {
 export function report(dir: string) {
   const ids = readFileSync(join(dir, 'ids.txt'), 'utf8').split('\n').filter(Boolean);
   const search = Object.fromEntries(SEARCHES.map(s => [s, new Map(rowsUnder(join(dir, 'search', s)).map(r => [r.id, r] as const))]));
-  for (const s of SIDE) search[s] = new Map(rowsUnder(join(dir, 'search', s)).map(r => [r.id, r] as const));
+  for (const s of [...SIDE, ...RERANKED]) search[s] = new Map(rowsUnder(join(dir, 'search', s)).map(r => [r.id, r] as const));
   const side = SIDE.some(s => search[s]!.size > 0);
-  const failedSearches = [...SEARCHES, ...(side ? SIDE : [])].flatMap(s => ids.filter(id => !search[s]!.get(id) || search[s]!.get(id)!.error).map(id => `${s}|${id}`));
+  const failedSearches = [...SEARCHES, ...(side ? SIDE : []), ...RERANKED.filter(s => search[s]!.size)].flatMap(s => ids.filter(id => !search[s]!.get(id) || search[s]!.get(id)!.error).map(id => `${s}|${id}`));
   const withGold = ids.filter(id => (search.new!.get(id)?.gold_count ?? 0) > 0 && !search.new!.get(id)!.abstention);
   const found = (s: string) => new Map(withGold.map(id => [id, search[s]!.get(id)?.recall_all_at_5 === 1] as const));
   const types = [...new Set(withGold.map(id => search.new!.get(id)!.category))].sort();
@@ -87,9 +91,84 @@ export function report(dir: string) {
     questions: ids.length, failed_searches: failedSearches,
     search: { new_against_plain: compare(withGold, found('new'), found('plain')), new_against_previous: compare(withGold, found('new'), found('previous')),
       same_embeddings: side ? { new_against_plain: compare(withGold, found('new-openai'), found('plain')), new_against_previous: compare(withGold, found('new-openai'), found('previous-openai')), own_against_same: compare(withGold, found('new'), found('new-openai')) } : null,
-      by_type: Object.fromEntries(types.map(t => { const of = withGold.filter(id => search.new!.get(id)!.category === t); return [t, { questions: of.length, ...Object.fromEntries(SEARCHES.map(s => [s, of.filter(id => found(s).get(id)).length])) }]; })) },
+      plain_with_reranker: Object.fromEntries(RERANKED.filter(s => search[s]!.size).map(s => [s, { new_against_it: compare(withGold, found('new'), found(s)), it_against_plain: compare(withGold, found(s), found('plain')) }])),
+      by_type: Object.fromEntries(types.map(t => { const of = withGold.filter(id => search.new!.get(id)!.category === t); return [t, { questions: of.length, ...Object.fromEntries([...SEARCHES, ...RERANKED.filter(s => search[s]!.size)].map(s => [s, of.filter(id => found(s).get(id)).length])) }]; })) },
     answers: cells.map((c, i) => ({ ...c, holm_p: p[i]! })),
   };
+}
+
+/** One question's search as a row run.ts reads with --retrieved-from. */
+const searchRow = (q: MemoryQuestion, retrieved: string[], extra: Record<string, unknown> = {}) => {
+  const gold = new Set(q.gold);
+  return JSON.stringify({ id: q.id, conversation: q.conversation, category: q.category, abstention: q.abstention, gold_count: q.gold.length, ...(gold.size ? { recall_all_at_5: recallAllAtK(retrieved, gold, 5), recall_any_at_5: recallAnyAtK(retrieved, gold, 5) } : {}), retrieved, error: null, ...extra });
+};
+
+interface PlainRow { question_id: string; question_top: Array<{ id: string; index: number }>; error?: string }
+const plainRows = (file: string) => [...new Map(readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as PlainRow).map(r => [r.question_id, r])).values()];
+
+/** A session's turns packed into passages of at most `max` characters; a longer turn is cut. */
+export function passages(turns: readonly string[], max: number = RERANK.part_chars): string[] {
+  const out: string[] = [];
+  for (const turn of turns) for (let i = 0; i < turn.length; i += max) {
+    const piece = turn.slice(i, i + max).toWellFormed(), last = out[out.length - 1];
+    if (last !== undefined && last.length + 1 + piece.length <= max) out[out.length - 1] = `${last}\n${piece}`;
+    else out.push(piece);
+  }
+  return out;
+}
+
+/** The first `depth` sessions by their best document's score, equal scores in Postgres's order, then the rest as they were. */
+export function reorder<T>(top: readonly T[], owner: readonly number[], scores: ReadonlyArray<{ index: number; relevance_score: number }>, depth: number = RERANK.depth): Array<{ item: T; score: number | null }> {
+  const head = top.slice(0, depth), best = head.map(() => -Infinity);
+  if (scores.length !== owner.length || new Set(scores.map(s => s.index)).size !== owner.length) throw new Error(`the reranker scored ${scores.length} of ${owner.length} documents`);
+  for (const s of scores) best[owner[s.index]!] = Math.max(best[owner[s.index]!]!, s.relevance_score);
+  return [...head.map((item, i) => ({ item, score: best[i]!, i })).sort((a, b) => b.score - a.score || a.i - b.i).map(({ item, score }) => ({ item, score })), ...top.slice(depth).map(item => ({ item, score: null }))];
+}
+
+async function voyageRerank(query: string, documents: string[]): Promise<{ data: Array<{ index: number; relevance_score: number }>; tokens: number; model: string }> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch('https://api.voyageai.com/v1/rerank', { method: 'POST', headers: { authorization: `Bearer ${process.env.VOYAGE_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ model: RERANK.model, query, documents }), signal: AbortSignal.timeout(300_000) });
+    if (res.ok) { const j = await res.json() as { data: Array<{ index: number; relevance_score: number }>; usage: { total_tokens: number }; model: string }; return { data: j.data, tokens: j.usage.total_tokens, model: j.model }; }
+    const text = (await res.text()).slice(0, 300);
+    if (attempt >= 5 || !(res.status === 429 || res.status >= 500)) throw new Error(`rerank HTTP ${res.status}: ${text}`);
+    await Bun.sleep(2000 * 2 ** attempt);
+  }
+}
+
+/** Plain Postgres's saved lists through gbrain's reranker: whole sessions as documents, or their passages with the best one counting. */
+async function rerank(file: string, dir: string, form: string, argv: readonly string[]): Promise<number> {
+  if (form !== 'whole' && form !== 'parts') throw new Error('rerank takes whole or parts');
+  const { questions, conversations } = loadLmeS(), byId = new Map(questions.map(q => [q.id, q])), convs = new Map(conversations.map(c => [c.id, c]));
+  const out = join(dir, 'rows.ndjson'), done = new Set(rowsUnder(dir).filter(r => !r.error).map(r => r.id));
+  const budget = budgetOptionsFrom(argv);
+  requirePaidArm(argv, { arm: 'LongMemEval-S Postgres reranker', estimateUsd: null, ledgerPath: budget.ledgerPath });
+  const paid = startPaidRun('longmemeval-newest-rerank', { ...budget, estimateUsd: null });
+  const limit = argv.includes('--limit') ? Number(argv[argv.indexOf('--limit') + 1]) : undefined;
+  mkdirSync(dir, { recursive: true });
+  let failed = 0;
+  try {
+    const queue = plainRows(file).filter(r => !done.has(r.question_id)).slice(0, limit);
+    await Promise.all(Array.from({ length: 6 }, async () => {
+      for (let r = queue.shift(); r; r = queue.shift()) {
+        const q = byId.get(r.question_id)!;
+        try {
+          if (r.error || !r.question_top.length) throw new Error(r.error ?? 'Postgres returned no list');
+          const sessions = r.question_top.slice(0, RERANK.depth).map(t => { const s = convs.get(q.conversation)!.sessions[t.index]!; if (s.id !== t.id) throw new Error(`${q.id}: session ${t.index} is ${s.id}, not ${t.id}`); return s.turns.map(x => `${x.speaker}: ${x.content}`); });
+          const documents = sessions.map(turns => (form === 'whole' ? [turns.join('\n').toWellFormed()] : passages(turns))), owner = documents.flatMap((d, i) => d.map(() => i));
+          const { data, tokens, model } = await voyageRerank(q.question, documents.flat());
+          const order = reorder(r.question_top, owner, data);
+          appendFileSync(out, searchRow(q, order.slice(0, 5).map(x => x.item.id), { rerank: { state: 'reranked', model, form, documents: owner.length, tokens, order: order.slice(0, RERANK.depth).map(x => ({ id: x.item.id, score: x.score })) } }) + '\n');
+        } catch (e) {
+          if (/budget/i.test(`${(e as Error).name} ${(e as Error).message}`)) throw e;
+          failed++;
+          appendFileSync(out, searchRow(q, [], { error: String((e as Error).message).slice(0, 500) }) + '\n');
+        }
+      }
+    }));
+  } finally { paid.run.close({ finish: false }); paid.guard.uninstall(); }
+  const rows = rowsUnder(dir);
+  console.log(`${rows.length} questions, ${failed} failed, ${rows.reduce((s, r) => s + ((r as unknown as { rerank?: { tokens: number } }).rerank?.tokens ?? 0), 0)} tokens`);
+  return failed ? 1 : 0;
 }
 
 export const CHECK_TASK: PanelTask = {
@@ -154,14 +233,11 @@ if (import.meta.main) {
   const [cmd, a, b, c] = process.argv.slice(2);
   if (cmd === 'ids' && c) writeFileSync(c, selectQuestions(loadLmeS().questions, Number(a), Number(b)).map(q => q.id).sort().join('\n') + '\n');
   else if (cmd === 'lists' && b) {
-    const { questions } = loadLmeS(), byId = new Map(questions.map(q => [q.id, q]));
-    const rows = readFileSync(a!, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as { question_id: string; question_top: Array<{ id: string }>; error?: string });
+    const byId = new Map(loadLmeS().questions.map(q => [q.id, q]));
     mkdirSync(b, { recursive: true });
-    writeFileSync(join(b, 'rows.ndjson'), [...new Map(rows.map(r => [r.question_id, r])).values()].map(r => {
-      const q = byId.get(r.question_id)!, retrieved = (r.question_top ?? []).map(x => x.id).slice(0, 5), gold = new Set(q.gold);
-      return JSON.stringify({ id: q.id, conversation: q.conversation, category: q.category, abstention: q.abstention, gold_count: q.gold.length, ...(gold.size ? { recall_all_at_5: recallAllAtK(retrieved, gold, 5), recall_any_at_5: recallAnyAtK(retrieved, gold, 5) } : {}), retrieved, error: r.error ?? null });
-    }).join('\n') + '\n');
-  } else if (cmd === 'report' && a) console.log(JSON.stringify(report(a), null, 2));
+    writeFileSync(join(b, 'rows.ndjson'), plainRows(a!).map(r => searchRow(byId.get(r.question_id)!, (r.question_top ?? []).map(x => x.id).slice(0, 5), { error: r.error ?? null })).join('\n') + '\n');
+  } else if (cmd === 'rerank' && a && b && c) process.exit(await rerank(a, b, c, process.argv.slice(6)));
+  else if (cmd === 'report' && a) console.log(JSON.stringify(report(a), null, 2));
   else if (cmd === 'check' && a) process.exit(await check(a, process.argv.slice(4)));
-  else throw new Error('usage: longmemeval-newest.ts ids <count> <seed> <file> | lists <rows> <dir> | report <dir> | check <dir> ...');
+  else throw new Error('usage: longmemeval-newest.ts ids <count> <seed> <file> | lists <rows> <dir> | rerank <rows> <dir> whole|parts ... | report <dir> | check <dir> ...');
 }

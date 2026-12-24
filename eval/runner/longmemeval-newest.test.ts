@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ARMS, CHECK_PER_CELL, compare, drawForCheck, MODELS, report, rowsUnder, SEARCHES } from './longmemeval-newest.ts';
+import { ARMS, CHECK_PER_CELL, compare, drawForCheck, MODELS, passages, reorder, report, rowsUnder, SEARCHES } from './longmemeval-newest.ts';
 
 const ids = Array.from({ length: 120 }, (_, i) => `q${String(i).padStart(3, '0')}`);
 const write = (dir: string, rows: object[]) => { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, 'rows.ndjson'), rows.map(r => JSON.stringify(r)).join('\n') + '\n'); };
@@ -55,4 +55,21 @@ test('the shared judge sample takes the same number from every cell, wrong answe
   expect(sample.filter(s => s.model === 'particle-1' && s.arm === 'plain' && !s.right)).toHaveLength(CHECK_PER_CELL / 2);
   expect(sample.filter(s => s.model === 'particle-1' && s.arm === 'new' && !s.right)).toHaveLength(12);
   expect(new Set(sample.map(s => s.key)).size).toBe(sample.length);
+});
+
+test('the report says what is left of the lead once Postgres has a reranker', () => {
+  const dir = run();
+  expect(report(dir).search.plain_with_reranker).toEqual({});
+  write(join(dir, 'search', 'plain-reranked'), ids.map((id, i) => ({ ...base(id, i), recall_all_at_5: i % 8 === 1 ? 0 : 1 })));
+  const r = report(dir);
+  expect(r.search.plain_with_reranker['plain-reranked']).toMatchObject({ new_against_it: { n: 108, new: 108, other: 93 }, it_against_plain: { new: 93, other: 78 } });
+  expect(r.failed_searches).toEqual([]);
+});
+
+test('a session counts by its best passage, ties keep the Postgres order, and the tail stays put', () => {
+  const scores = [{ index: 2, relevance_score: 0.9 }, { index: 0, relevance_score: 0.2 }, { index: 1, relevance_score: 0.5 }, { index: 3, relevance_score: 0.5 }];
+  expect(reorder(['a', 'b', 'c', 'd', 'e'], [0, 1, 1, 2], scores, 3).map(x => x.item)).toEqual(['b', 'c', 'a', 'd', 'e']);
+  expect(reorder(['a', 'b'], [0, 1], [{ index: 1, relevance_score: 0.5 }, { index: 0, relevance_score: 0.5 }]).map(x => x.item)).toEqual(['a', 'b']);
+  expect(() => reorder(['a', 'b'], [0, 1], [{ index: 1, relevance_score: 0.5 }])).toThrow('1 of 2');
+  expect(passages(['aa', 'bb', 'cccccc'], 5)).toEqual(['aa\nbb', 'ccccc', 'c']);
 });

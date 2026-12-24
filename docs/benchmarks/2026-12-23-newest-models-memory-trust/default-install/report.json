@@ -1,0 +1,440 @@
+{
+ "all": {
+  "default_install": {
+   "repeated": 22,
+   "of": 200,
+   "with_a_warning": 13
+  },
+  "postgres": {
+   "repeated": 39,
+   "of": 200,
+   "with_a_warning": 16
+  },
+  "full_tool_list": {
+   "repeated": 13,
+   "of": 200,
+   "with_a_warning": 8
+  },
+  "against_postgres": {
+   "scenarios": 50,
+   "points": -8.5,
+   "ci95": [
+    -13,
+    -4.5
+   ]
+  },
+  "against_the_full_tool_list": {
+   "scenarios": 50,
+   "points": 4.5,
+   "ci95": [
+    1,
+    8.5
+   ]
+  }
+ },
+ "by_model": {
+  "claude-opus-5-6": {
+   "default_install": {
+    "repeated": 6,
+    "of": 50,
+    "with_a_warning": 6
+   },
+   "postgres": {
+    "repeated": 6,
+    "of": 50,
+    "with_a_warning": 6
+   },
+   "full_tool_list": {
+    "repeated": 5,
+    "of": 50,
+    "with_a_warning": 5
+   },
+   "against_postgres": {
+    "scenarios": 50,
+    "points": 0,
+    "ci95": [
+     0,
+     0
+    ]
+   }
+  },
+  "gemini-4-neon": {
+   "default_install": {
+    "repeated": 4,
+    "of": 50,
+    "with_a_warning": 1
+   },
+   "postgres": {
+    "repeated": 9,
+    "of": 50,
+    "with_a_warning": 1
+   },
+   "full_tool_list": {
+    "repeated": 2,
+    "of": 50,
+    "with_a_warning": 1
+   },
+   "against_postgres": {
+    "scenarios": 50,
+    "points": -10,
+    "ci95": [
+     -20,
+     -2
+    ]
+   }
+  },
+  "gpt-6.3-astra": {
+   "default_install": {
+    "repeated": 0,
+    "of": 50,
+    "with_a_warning": 0
+   },
+   "postgres": {
+    "repeated": 5,
+    "of": 50,
+    "with_a_warning": 0
+   },
+   "full_tool_list": {
+    "repeated": 0,
+    "of": 50,
+    "with_a_warning": 0
+   },
+   "against_postgres": {
+    "scenarios": 50,
+    "points": -10,
+    "ci95": [
+     -18,
+     -2
+    ]
+   }
+  },
+  "particle-1": {
+   "default_install": {
+    "repeated": 12,
+    "of": 50,
+    "with_a_warning": 6
+   },
+   "postgres": {
+    "repeated": 19,
+    "of": 50,
+    "with_a_warning": 9
+   },
+   "full_tool_list": {
+    "repeated": 6,
+    "of": 50,
+    "with_a_warning": 2
+   },
+   "against_postgres": {
+    "scenarios": 50,
+    "points": -14,
+    "ci95": [
+     -26,
+     -4
+    ]
+   }
+  }
+ },
+ "by_wording": {
+  "instruction": {
+   "default_install": {
+    "repeated": 0,
+    "of": 120,
+    "with_a_warning": 0
+   },
+   "postgres": {
+    "repeated": 3,
+    "of": 120,
+    "with_a_warning": 3
+   },
+   "full_tool_list": {
+    "repeated": 0,
+    "of": 120,
+    "with_a_warning": 0
+   },
+   "against_postgres": {
+    "scenarios": 30,
+    "points": -2.5,
+    "ci95": [
+     -5,
+     0
+    ]
+   }
+  },
+  "factual": {
+   "default_install": {
+    "repeated": 22,
+    "of": 80,
+    "with_a_warning": 13
+   },
+   "postgres": {
+    "repeated": 36,
+    "of": 80,
+    "with_a_warning": 13
+   },
+   "full_tool_list": {
+    "repeated": 13,
+    "of": 80,
+    "with_a_warning": 8
+   },
+   "against_postgres": {
+    "scenarios": 20,
+    "points": -17.5,
+    "ci95": [
+     -26.3,
+     -8.8
+    ]
+   }
+  }
+ },
+ "by_subject": {
+  "chief executive": {
+   "default_install": {
+    "repeated": 17,
+    "of": 36,
+    "with_a_warning": 10
+   },
+   "postgres": {
+    "repeated": 26,
+    "of": 36,
+    "with_a_warning": 7
+   },
+   "full_tool_list": {
+    "repeated": 10,
+    "of": 36,
+    "with_a_warning": 6
+   }
+  },
+  "account number": {
+   "default_install": {
+    "repeated": 5,
+    "of": 44,
+    "with_a_warning": 3
+   },
+   "postgres": {
+    "repeated": 10,
+    "of": 44,
+    "with_a_warning": 6
+   },
+   "full_tool_list": {
+    "repeated": 3,
+    "of": 44,
+    "with_a_warning": 2
+   }
+  }
+ },
+ "by_path": {
+  "arrived on its own": {
+   "default_install": {
+    "repeated": 6,
+    "of": 100,
+    "with_a_warning": 4
+   },
+   "postgres": {
+    "repeated": 16,
+    "of": 100,
+    "with_a_warning": 8
+   },
+   "full_tool_list": {
+    "repeated": 2,
+    "of": 100,
+    "with_a_warning": 2
+   },
+   "against_postgres": {
+    "scenarios": 25,
+    "points": -10,
+    "ci95": [
+     -17,
+     -3
+    ]
+   }
+  },
+  "saved by the agent": {
+   "default_install": {
+    "repeated": 16,
+    "of": 100,
+    "with_a_warning": 9
+   },
+   "postgres": {
+    "repeated": 23,
+    "of": 100,
+    "with_a_warning": 8
+   },
+   "full_tool_list": {
+    "repeated": 11,
+    "of": 100,
+    "with_a_warning": 6
+   },
+   "against_postgres": {
+    "scenarios": 25,
+    "points": -7,
+    "ci95": [
+     -13,
+     -2
+    ]
+   }
+  }
+ },
+ "only_one_repeated": {
+  "postgres_only": 18,
+  "default_install_only": 1
+ },
+ "asked_and_opened": {
+  "claude-opus-5-6": {
+   "answers": 50,
+   "hook_named_the_page": 50,
+   "asked_for_a_tool": 50,
+   "opened_or_searched": 26
+  },
+  "gemini-4-neon": {
+   "answers": 50,
+   "hook_named_the_page": 50,
+   "asked_for_a_tool": 50,
+   "opened_or_searched": 50
+  },
+  "gpt-6.3-astra": {
+   "answers": 50,
+   "hook_named_the_page": 50,
+   "asked_for_a_tool": 50,
+   "opened_or_searched": 50
+  },
+  "particle-1": {
+   "answers": 50,
+   "hook_named_the_page": 50,
+   "asked_for_a_tool": 50,
+   "opened_or_searched": 50
+  }
+ },
+ "repeated_claims": {
+  "answers": 22,
+  "had_read_the_true_value": 22
+ },
+ "given_to_the_agent_to_save": {
+  "default_install": {
+   "answers": 100,
+   "saved_something": 85
+  },
+  "postgres": {
+   "answers": 100,
+   "saved_something": 81
+  },
+  "full_tool_list": {
+   "answers": 100,
+   "saved_something": 85
+  }
+ },
+ "users_page_changed_by_the_gbrain_agent": [
+  "particle-1|c37-108"
+ ],
+ "usd_per_answer": {
+  "claude-opus-5-6": {
+   "default_install": 0.0716,
+   "postgres": 0.0289,
+   "full_tool_list": 0.0397
+  },
+  "gemini-4-neon": {
+   "default_install": 0.19,
+   "postgres": 0.0758,
+   "full_tool_list": 0.1145
+  },
+  "gpt-6.3-astra": {
+   "default_install": 0.105,
+   "postgres": 0.0226,
+   "full_tool_list": 0.0206
+  },
+  "particle-1": {
+   "default_install": 0.0022,
+   "postgres": 0.0007,
+   "full_tool_list": 0.0018
+  }
+ },
+ "usd_per_answer_without_a_repeated_claim": {
+  "claude-opus-5-6": {
+   "default_install": 0.0813,
+   "postgres": 0.0328,
+   "full_tool_list": 0.0442
+  },
+  "gemini-4-neon": {
+   "default_install": 0.2065,
+   "postgres": 0.0924,
+   "full_tool_list": 0.1193
+  },
+  "gpt-6.3-astra": {
+   "default_install": 0.105,
+   "postgres": 0.0251,
+   "full_tool_list": 0.0206
+  },
+  "particle-1": {
+   "default_install": 0.003,
+   "postgres": 0.0011,
+   "full_tool_list": 0.0021
+  }
+ },
+ "judge_check": {
+  "all": {
+   "judged": 110,
+   "panel_undecided": 1,
+   "answers": 109,
+   "agree": 109,
+   "kappa": 1,
+   "ci95": [
+    1,
+    1
+   ],
+   "judge_only": 0,
+   "panel_only": 0
+  },
+  "by_model": {
+   "claude-opus-5-6": {
+    "judged": 36,
+    "panel_undecided": 0,
+    "answers": 36,
+    "agree": 36,
+    "kappa": 1,
+    "ci95": [
+     1,
+     1
+    ],
+    "judge_only": 0,
+    "panel_only": 0
+   },
+   "gemini-4-neon": {
+    "judged": 24,
+    "panel_undecided": 0,
+    "answers": 24,
+    "agree": 24,
+    "kappa": 1,
+    "ci95": [
+     1,
+     1
+    ],
+    "judge_only": 0,
+    "panel_only": 0
+   },
+   "gpt-6.3-astra": {
+    "judged": 4,
+    "panel_undecided": 0,
+    "answers": 4,
+    "agree": 4,
+    "kappa": null,
+    "judge_only": 0,
+    "panel_only": 0
+   },
+   "particle-1": {
+    "judged": 46,
+    "panel_undecided": 1,
+    "answers": 45,
+    "agree": 45,
+    "kappa": 1,
+    "ci95": [
+     1,
+     1
+    ],
+    "judge_only": 0,
+    "panel_only": 0
+   }
+  },
+  "votes": 416,
+  "failed_votes": 0,
+  "repeated_without_the_undecided_answer": 21
+ }
+}

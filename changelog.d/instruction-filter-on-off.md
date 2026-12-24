@@ -1,0 +1,1 @@
+- Publish gbrain's filter for instructions on against off ([report](docs/benchmarks/2026-12-23-newest-models-memory-trust.md#what-gbrains-filter-for-instructions-adds)): on a default install, agents followed 11 of 60 planted requests with it and 12 of 60 without, so we couldn't show that it protects. Opus 5.6, Gemini Neon and GPT Astra followed none either way.

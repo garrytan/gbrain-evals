@@ -84,6 +84,12 @@ gbrain is Garry Tan's own project.
 
 ## Amendments
 
+### 2026-12-24, before any pilot or counted search: newest release
+
+- **gbrain is now `v0.60.885.0` (`cd4bc5aa8e69f8582fc33ed39bed84f76e8088c2`),** the newest release today. It replaces `v0.60.884.0`, named below. No file of its search code differs between the two.
+- **Same brain, loaded afresh.** The pilot, the untrusted cells and the trusted cells each load the generated brain into a new database on the same machine, with the same seeds. After each load's searches, gbrain's own check of the index is read and saved. All three have to say that the full index stays in use.
+- **Memory:** a 64 GB machine shows Postgres slightly less than that, so half of `shared_buffers` is a little under 8 GB, not at least 8 GB as written below. The full index, about 3 GB, still fits well inside it.
+
 ### 2026-12-23, later that day, before any pilot or counted call: newer release
 
 - **gbrain is now `v0.60.884.0` (`8fca33937cf894baa07306f1b603ddaf092e744a`).** It came out before this benchmark's first call and replaces `v0.60.883.0`, named below. The date-filter rule and the vector search code are the same as in `v0.60.883.0`.
