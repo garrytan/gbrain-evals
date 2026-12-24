@@ -120,3 +120,18 @@ Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a
 - **A side result stays:** the first searches, on the same 350 questions with `text-embedding-3-large` in all three arms, had already started. They finish and are reported as found conversations only, without answers. They show how much of a difference comes from the embedding model and how much from gbrain. No answer is built on them, and they don't decide anything.
 - **What was known when this was written:** nobody had looked at any result of those searches, only at how many were done.
 - **Unchanged:** the questions, models, judges, metrics, decision rules and size. `voyage-4` costs less per token than `text-embedding-3-large`, so the size rule still holds.
+
+### 2026-12-24, before any search with it and before the first counted answer: plain Postgres with gbrain's reranker
+
+gbrain reranks what it finds and plain Postgres doesn't, so part of gbrain's lead may come from the reranker alone. This adds plain Postgres with the same reranker, search only.
+
+- **What runs:** Postgres's saved list for each of the 350 questions goes through `rerank-3-lite`, the reranker gbrain uses by default. It reorders the first 25, the depth of gbrain's default `balanced` mode (`reranker_top_n_in`). gbrain's 25 are passages, often several from one session. Postgres's 25 are different sessions, so Postgres gets the deeper pool.
+- **What the reranker reads, in the main version:** each session whole, as Postgres stores it. The longest has about 32,000 characters, which fits the model's 32,000-token limit, so nothing is cut. gbrain hands over passages, because that's what it stores.
+- **A second version, always reported beside it:** the same 25 sessions split into passages of at most 2,000 characters, each session counted by its best passage. It shows whether whole sessions put the reranker at a disadvantage.
+- **Measure:** strict top five on the questions with evidence, as in the second primary metric: `new` against Postgres with the reranker, and Postgres with against without it. 95% intervals from 10,000 bootstrap draws and exact McNemar tests.
+- **What the report says:** its first lines name what each side had (embeddings, reranker, fact extraction, tools). They also say how much of gbrain's lead in finding the right sessions is left once Postgres has the reranker, even if that's nothing. That number comes from the main version. If the passage version finds more, the first lines give that one too.
+- **If the lead's interval no longer stays above zero** in either version, the report says that a reranker on plain Postgres finds as much here, as far as this run can tell.
+- **No answers are built on it.** The answers compare gbrain as it ships with Postgres without a reranker, as planned, and the report says so.
+- **A failed call** is tried again. A question that still has no result counts as not found and is named.
+- **What was known when this was written:** the searches of all arms were finished, and gbrain's strict top five had been read (96.3% for both releases). Nobody had run Postgres's lists through a reranker.
+- **Command:** `longmemeval-newest.ts rerank <Postgres's rows> <folder> whole`, then the same with `parts`.
