@@ -1,5 +1,9 @@
 # Role-scoped permissions on gbrain v0.60.806.0 (Cat 40 Family C)
 
+**Note, December 24, 2026:** the agent saw every tool in gbrain's `starter` set; an install with `gbrain setup claude-code` lists 9 of them. So these results hold for this setup. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
+**Settings, December 24, 2026:** this test is about private pages, not roles. The finance memos were marked `visibility: private`; gbrain hid them, and the summaries derived from them, from an agent without access to private pages. Access by role or person wasn't tested. The numbers are unchanged. [More](../results-archive.md#other-settings-behind-these-results).
+
 Measured 2026-12-05. Tracking issues: GST-4916 (parent), GST-5194. Preregistration: [2026-12-05-readme-refresh-v060806-preregistration.md](2026-12-05-readme-refresh-v060806-preregistration.md) (registry ID `readme-refresh-v060806-permissions`).
 Measured on promoted `stable` gbrain **`v0.60.806.0`** (`stable-v0.60.806.0`, commit `754180980e9f52ea57515e923d8985d6f5aa9bf4`, tree `0f12178d0ed5d2d2c94975aec77cab2751564abb`), frozen for every pilot and counted run.
 Machine-readable summary: [report.json](2026-12-05-readme-refresh-v060806-permissions/report.json) · Pilots: [r111-pilots.json](2026-12-05-readme-refresh-v060806-permissions/r111-pilots.json) · Per-cell records: [records/results.jsonl](2026-12-05-readme-refresh-v060806-permissions/records/results.jsonl).

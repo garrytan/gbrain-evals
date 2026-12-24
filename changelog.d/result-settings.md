@@ -1,0 +1,1 @@
+- Say beside the LongMemEval-S lead that gbrain used a reranker and plain Postgres didn't, lead the Bitter Lesson loss with fact extraction off (gbrain's default), say where it was on, and rename "Role-scoped permissions" to "Private pages" ([settings](docs/results-archive.md#other-settings-behind-these-results)). No measured result changed.

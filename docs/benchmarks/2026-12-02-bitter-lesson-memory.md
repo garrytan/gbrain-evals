@@ -1,5 +1,9 @@
 # Does searching raw conversation logs beat compiled agent memory? (results)
 
+**Note, December 24, 2026:** in gbrain's rows, the agent saw 5 read tools with fact extraction off and 8 with it on; an install with `gbrain setup claude-code` lists only `entity` of the 5 and `recall` and `entity` of the 8. So those rows hold for this setup. The other systems aren't affected. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
+**Settings, December 24, 2026:** fact extraction is off by default, so `gbrain-raw`, 7.7 points behind plain hybrid search, is gbrain's default. `gbrain-f6`, 6.2 points behind, had it on, with `facts.default_visibility=world`. Both gbrain arms searched with embeddings and a reranker, as plain hybrid search did. The numbers are unchanged. [More](../results-archive.md#other-settings-behind-these-results).
+
 Tracking issue: `GST-4932`. Preregistration: [2026-12-02-bitter-lesson-memory-preregistration.md](2026-12-02-bitter-lesson-memory-preregistration.md).
 Measured on gbrain `v0.60.799.0` (`d54f605582e9719622ec4cc2e8f207f95cad65a5`), frozen for every counted run.
 Machine-readable numbers: [report.json](2026-12-02-bitter-lesson-memory/report.json).

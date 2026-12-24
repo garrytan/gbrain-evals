@@ -1,5 +1,7 @@
 # Delivering long documents by section wins back "sources disagree" questions for gbrain, on six unseen worlds
 
+**Note, December 24, 2026:** the agent saw every tool in gbrain's `starter` set; an install with `gbrain setup claude-code` listed 8 of them, without `search`, which delivers the sections. So these results hold for this setup. The numbers are unchanged. [Every setup](../results-archive.md#which-gbrain-tools-the-agent-saw).
+
 Measured 2026-11-26 on gbrain v0.60.775.0 ([`f832b4928`](https://github.com/garrytan/gbrain/commit/f832b4928844f149fb08657797eaa6fd9daebd5a)),
 preregistered in [the November 24 preregistration](2026-11-24-cat40-h4-fix-confirmation-preregistration.md), with its
 dated records and amendments. Both gbrain arms run the same release and the same prebuilt brains. The only difference

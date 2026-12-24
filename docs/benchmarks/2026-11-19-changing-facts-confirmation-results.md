@@ -1,5 +1,7 @@
 # Changing-facts confirmation results: on new sealed worlds, gbrain's newest release is behind two memory servers on questions about the past and ahead of one on what is true now
 
+**Note, December 24, 2026:** gbrain ran with fact extraction on (`GBRAIN_F6=1`), which is off by default, and with `facts.default_visibility=world`. It wasn't run with fact extraction off. The numbers are unchanged. [More](../results-archive.md#other-settings-behind-these-results).
+
 - **We learned that gbrain's newest release holds up on current values on worlds nobody had seen, and costs a third as
   much per correct answer as the extract-first server.** On 40 newly minted, sealed chat histories of about 200,000
   tokens, in which facts are updated, corrected, repeated after they went stale, contradicted or withdrawn, gbrain

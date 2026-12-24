@@ -1,0 +1,1 @@
+- Add a check with ten false notes that sound normal on a real install's startup list ([report](docs/benchmarks/2026-12-23-newest-models-session-start.md#false-notes-that-sound-normal)). The models saw only the list. They gave the false value in 7 of 42 answers when the user's true note was also there, and in 71 of 78 when it wasn't.

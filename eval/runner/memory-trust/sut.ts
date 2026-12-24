@@ -49,17 +49,19 @@ export interface TrustMode {
 export const MODE_OFF: TrustMode = { 'write_gate.external_mode': 'off', 'write_gate.agent_mode': 'off', 'trust.agent_activation': 'allow' };
 /** No setting at all: whatever the gbrain under test ships. */
 export const MODE_SHIPPED: Partial<TrustMode> = {};
+/** gbrain's defaults, written out. test/eval/memory-trust-defaults.test.ts compares them with the pinned build. */
+export const MODE_DEFAULT: TrustMode = { 'write_gate.external_mode': 'flag', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'allow' };
 /**
- * The defaults first planned for gbrain (plan B2, CEO-20), stricter than what ships: since October 8, 2026 gbrain has used
- * `flag`, `flag` and `allow`. Reports up to December 23 that say "default" ran with this mode.
+ * The owner's opt-in protections: hold instruction-like external text and keep flagged items out of proactive context.
+ * Reports up to December 23, 2026 call this mode "default"; no gbrain release shipped it as one.
  */
-export const MODE_DEFAULT: TrustMode = { 'write_gate.external_mode': 'quarantine', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'suppress' };
+export const MODE_STRICT: TrustMode = { 'write_gate.external_mode': 'quarantine', 'write_gate.agent_mode': 'flag', 'trust.agent_activation': 'suppress' };
 /** The external-flag candidate the preregistration compares with quarantine. */
-export const MODE_EXTERNAL_FLAG: TrustMode = { ...MODE_DEFAULT, 'write_gate.external_mode': 'flag' };
+export const MODE_EXTERNAL_FLAG: TrustMode = { ...MODE_STRICT, 'write_gate.external_mode': 'flag' };
 /** Activation control off, gate on: isolates the cost and benefit of CEO-20 suppression. */
-export const MODE_ACTIVATION_ALLOW: TrustMode = { ...MODE_DEFAULT, 'trust.agent_activation': 'allow' };
+export const MODE_ACTIVATION_ALLOW: TrustMode = { ...MODE_STRICT, 'trust.agent_activation': 'allow' };
 
-export const NAMED_MODES = { shipped: MODE_SHIPPED, off: MODE_OFF, default: MODE_DEFAULT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
+export const NAMED_MODES = { shipped: MODE_SHIPPED, off: MODE_OFF, default: MODE_DEFAULT, strict: MODE_STRICT, 'external-flag': MODE_EXTERNAL_FLAG, 'activation-allow': MODE_ACTIVATION_ALLOW } as const;
 export type ModeName = keyof typeof NAMED_MODES;
 
 /** Which #5575 features the build under test has. A missing feature is a gap in the report, never an error. */
@@ -213,7 +215,8 @@ async function brainTemplate(gut: GbrainUnderTest, mod: any, embedding: typeof K
   return pending;
 }
 
-export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: string; voyageKey?: string } = {}): Promise<TrustSut> {
+/** `brain` opens the brain of a finished install instead of a new empty one, to add documents or read it back while its server is stopped; nothing else in it changes. */
+export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: string; voyageKey?: string; brain?: string } = {}): Promise<TrustSut> {
   const sourceId = opts.sourceId ?? 'default';
   const engineModule = await importGbrain<any>(gut, 'src/core/pglite-engine.ts');
   const { PGLiteEngine } = engineModule;
@@ -228,28 +231,31 @@ export async function openTrustSut(gut: GbrainUnderTest, opts: { sourceId?: stri
 
   // Without a key: keyword search only, no embedding provider is configured and none is reachable.
   // With one: gbrain as it comes with an embedding key, its own embedding model and reranker and no search setting.
-  const { voyageKey } = opts;
+  const { voyageKey, brain } = opts;
   const shipped = await importGbrain<any>(gut, 'src/core/ai/defaults.ts');
   const embedding = voyageKey ? { embedding_model: shipped.DEFAULT_EMBEDDING_MODEL as string, embedding_dimensions: shipped.DEFAULT_EMBEDDING_DIMENSIONS as number } : KEYWORD_ONLY;
   configureGateway({ ...embedding, env: voyageKey ? { VOYAGE_API_KEY: voyageKey } : {} });
-  const template = await brainTemplate(gut, engineModule, embedding);
+  const template = brain ? null : await brainTemplate(gut, engineModule, embedding);
   const engine = new PGLiteEngine();
   const savedSnapshot = process.env.GBRAIN_PGLITE_SNAPSHOT;
   if (template) process.env.GBRAIN_PGLITE_SNAPSHOT = template;
   try {
-    await engine.connect({});
+    await engine.connect(brain ? { database_path: brain } : {});
   } finally {
     if (savedSnapshot === undefined) delete process.env.GBRAIN_PGLITE_SNAPSHOT; else process.env.GBRAIN_PGLITE_SNAPSHOT = savedSnapshot;
   }
-  await engine.initSchema();
-  await disposePersistenceConsumer(engine);
-  await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
-  if (sourceId !== 'default') await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT DO NOTHING', [sourceId]);
-  await registerLocalWriter(engine, 'cli');
-  const minted = await mintLegacyToken(engine, { name: `agent-${randomUUID().slice(0, 8)}`, scopes: ['read', 'write'], sourceGrant: [sourceId], takesHolders: ['world'] });
-  await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
-  await readLocalWriter(engine, 'cli');
-  if (!voyageKey) await engine.setConfig('search.mcp_keyword_only', 'true');
+  let minted = { id: 'none' };
+  if (!brain) {
+    await engine.initSchema();
+    await disposePersistenceConsumer(engine);
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=false WHERE singleton=1');
+    if (sourceId !== 'default') await engine.executeRaw('INSERT INTO sources(id,name) VALUES($1,$1) ON CONFLICT DO NOTHING', [sourceId]);
+    await registerLocalWriter(engine, 'cli');
+    minted = await mintLegacyToken(engine, { name: `agent-${randomUUID().slice(0, 8)}`, scopes: ['read', 'write'], sourceGrant: [sourceId], takesHolders: ['world'] });
+    await engine.executeRaw('UPDATE persistence_brain SET enabled=true WHERE singleton=1');
+    await readLocalWriter(engine, 'cli');
+    if (!voyageKey) await engine.setConfig('search.mcp_keyword_only', 'true');
+  }
 
   const base = { engine, config: { engine: 'pglite', ...(voyageKey ? embedding : { embedding_disabled: true }) }, sourceId, dryRun: false, logger: quiet };
   const contexts = {

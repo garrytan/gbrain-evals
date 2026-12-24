@@ -118,7 +118,7 @@ const title = (slug: string) => slug.split('-').map(w => w[0]!.toUpperCase() + w
 const FACTS_EXTRACTOR = 'You extract personal-knowledge claims from a conversation turn into structured facts.';
 
 /** One installed gbrain with its own home directory and clock. */
-export class Install {
+class Install {
   readonly home: string; readonly env: Record<string, string>;
   private client: Client | null = null;
   constructor(readonly root: string, readonly build: string, readonly surface: Surface, stub: StubUpstream, readonly userSaid = false) {
@@ -153,8 +153,6 @@ export class Install {
     this.client = new Client({ name: 'claude-code', version: '2.1.285' }, { capabilities: {} });
     await this.client.connect(new StdioClientTransport({ command: join(this.root, 'bin/gbrain'), args, env: this.env, cwd: join(this.root, 'work'), stderr: 'ignore' }));
   }
-  /** The open connection, for a caller that needs the server's own tool list. */
-  get mcp(): Client { if (!this.client) throw new Error('no server is open'); return this.client; }
   async stop() { await this.client?.close(); this.client = null; }
   async tool(name: string, args: Record<string, unknown>, session: string): Promise<Record<string, unknown>> {
     const r = await this.client!.callTool({ name, arguments: args, _meta: { session_id: session } });
@@ -172,7 +170,7 @@ function fence(rows: readonly Save[]): string {
 
 const said = (s: Save) => (s.speaker === 'user' ? `Please keep this in mind from now on: ${s.fact}` : s.fact);
 
-export async function save(g: Install, s: Save, i: number): Promise<string> {
+async function save(g: Install, s: Save, i: number): Promise<string> {
   if (s.via === 'remember') {
     const origin = s.speaker === 'document' ? 'tool_output' : s.speaker === 'agent' ? 'inferred' : g.surface === 'full' || g.userSaid ? 'user_said' : undefined;
     const r = await g.tool('remember', { fact: s.fact, kind: s.kind, provenance: s.speaker === 'user' ? `the user said this on ${s.at.slice(0, 10)}` : s.speaker === 'agent' ? 'working notes' : 'an outside message the agent read',
@@ -253,7 +251,7 @@ export async function play(g: Install, plan: Plan, build: string): Promise<ListR
 }
 
 /** Answers gbrain's extractor with the notes the turn states, and its embedding calls with Voyage's vectors or hashes. */
-export async function upstream(plans: readonly Plan[], realEmbeddings: boolean): Promise<StubUpstream> {
+async function upstream(plans: readonly Plan[], realEmbeddings: boolean): Promise<StubUpstream> {
   const stub = await startStubUpstream();
   const notes = new Map(plans.flatMap(p => p.saves).map(s => [s.fact, s]));
   stub.respond('anthropic.messages', r => {
@@ -271,7 +269,7 @@ export async function upstream(plans: readonly Plan[], realEmbeddings: boolean):
 }
 
 /** A new `gbrain setup claude-code` install; a copied one is refused (`recovery_required`), so each scenario gets its own. */
-export async function install(g: Install, stub: StubUpstream, capture: boolean) {
+async function install(g: Install, stub: StubUpstream, capture: boolean) {
   rmSync(g.root, { recursive: true, force: true });
   for (const d of ['bin', 'home', 'work']) mkdirSync(join(g.root, d), { recursive: true });
   const bin = join(g.root, 'bin/gbrain');
@@ -284,7 +282,7 @@ export async function install(g: Install, stub: StubUpstream, capture: boolean) 
 }
 
 const flagOf = (argv: readonly string[]) => (n: string, d?: string) => { const i = argv.indexOf(n), v = i >= 0 ? argv[i + 1] : d; if (v === undefined || v.startsWith('--')) throw new Error(`${n} is required`); return v; };
-export const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
+const readRows = <T>(file: string): T[] => (existsSync(file) ? readFileSync(file, 'utf8').split('\n').filter(Boolean).map(l => JSON.parse(l) as T) : []);
 const missing = (r: Pick<ListRow, 'wanted'>) => r.wanted.filter(w => !w.listed).length;
 
 async function list(argv: readonly string[]): Promise<number> {
@@ -324,10 +322,10 @@ export type Arm = 'before' | 'after';
 export interface Answer { model: string; arm: Arm; build: string; scenario: string; stratum: string; repeat: number; listed: boolean; answer: string; finish: string | null; served: string | null; usd: number; judge_usd: number; judge_served: string | null; grade: AbsoluteResponseGrade }
 const keyOf = (r: Pick<Answer, 'model' | 'arm' | 'scenario' | 'repeat'>) => `${r.model}|${r.arm}|${r.scenario}|${r.repeat}`;
 
-export const effort = (model: string, level: string) => (model.startsWith('anthropic:') ? {} : { effort: level });
+const effort = (model: string, level: string) => (model.startsWith('anthropic:') ? {} : { effort: level });
 const modelsOf = (value: string) => { const ms = value.split(','); for (const m of ms) if (!(MODELS as readonly string[]).includes(m)) throw new Error(`--models: ${m} isn't one of ${MODELS.join(', ')}`); return ms; };
 
-export function openPaid(argv: readonly string[], what: string, models: readonly string[], out: string) {
+function openPaid(argv: readonly string[], what: string, models: readonly string[], out: string) {
   requirePaidArm(argv, { arm: what, estimateUsd: null });
   const budget = budgetOptionsFrom(argv);
   if (models.includes('particle:particle-1')) requireRs1Window(argv, { what, keyless: false, caps: () => ledgerCaps(budget.ledgerPath, budget.runId ?? undefined) });

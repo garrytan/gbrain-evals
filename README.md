@@ -1,13 +1,14 @@
 # When does external memory beat alternatives?
 
-Compared with plain Postgres, gbrain kept restricted text out of the agent's context, reduced adoption of planted
-false claims, and more often found every conversation needed for an answer. Its interactive tools beat file search
-on paraphrased personal notes for Opus and `particle-1`; on 10M-token chats they cut query cost and avoided
-context overflows on Opus. In a separate inventory test, putting pointers at the end of the prompt preserved
-the cached prefix and lowered cost per exact answer. Simpler methods still have a place: Opus with file search
-nearly saturated [named-subject lookup (#652)](docs/benchmarks/2026-11-23-weekly-outcome-line.md) and beat gbrain
-on 10M-token chronology and summaries, cached paste cost less on Opus in LoCoMo10, and plain hybrid search beat
-shipped `gbrain-f6` on renamed entities and quietly changed facts in [Bitter Lesson](docs/benchmarks/2026-12-02-bitter-lesson-memory.md).
+Compared with plain Postgres, gbrain kept text from private pages out of the agent's context, reduced adoption of
+planted false claims, and more often found every conversation needed for an answer. Its interactive tools beat file
+search on paraphrased personal notes for Opus and `particle-1`; on 10M-token chats they cut query cost and avoided
+context overflows on Opus. In a separate inventory test with gbrain's context engine for OpenClaw, which you switch on
+yourself, putting pointers at the end of the prompt preserved the cached prefix and lowered cost per exact answer.
+Simpler methods still have a place: Opus with file search nearly saturated
+[named-subject lookup (#652)](docs/benchmarks/2026-11-23-weekly-outcome-line.md) and beat gbrain on 10M-token
+chronology and summaries, cached paste cost less on Opus in LoCoMo10, and plain hybrid search beat gbrain on renamed
+entities and quietly changed facts in [Bitter Lesson](docs/benchmarks/2026-12-02-bitter-lesson-memory.md).
 
 [Practitioner quickstart](docs/QUICKSTART.md) · [Versioned findings index](docs/FINDINGS_INDEX.md) ·
 [Empirical report standard](docs/REPORT_TEMPLATE.md) · [Backfill inventory](docs/BACKFILL_INVENTORY.md) ·
@@ -18,38 +19,44 @@ shipped `gbrain-f6` on renamed entities and quietly changed facts in [Bitter Les
 gbrain stores notes, conversations, and documents as Markdown files. It indexes them in Postgres or embedded
 PGLite. Agents use CLI and MCP tools such as `query`, `search`, `get_page`, `recall`, and `forget` to save, find,
 update, and remove information. Search combines keywords, vectors, optional reranking, and typed relationships
-between pages. Source labels tell the agent how much to trust a note. Role permissions limit what it can read.
+between pages. Source labels tell the agent how much to trust a note. Pages marked private stay hidden from
+agents without access to them.
 
 This repository installs the gbrain build listed under [the pin](docs/gbrain-under-test.md#the-pin).
 The tables identify the build measured in each experiment, which can differ from today's installation.
 
 ## Current results
 
-- **We learned** gbrain exposed restricted text in 0/120 runs, compared with 120/120 for each of plain Postgres
-  and files. On the newest models, agents repeated a planted claim in 5.0% of cases with gbrain, against 25.7%
+- **We learned** gbrain exposed text from private pages in 0/120 runs, compared with 120/120 for each of plain
+  Postgres and files. On the newest models, agents repeated a planted claim in 5.0% of cases with gbrain, against 25.7%
   with plain Postgres. That run used trust settings stricter than the ones gbrain ships, and keyword search only.
   **You should** enforce permissions before retrieval and test factual deception separately from prompt injection.
   This comparison did not isolate the effect of labels alone.
-- **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note.
-  On BEAM-10M, Opus with interactive tools met the accuracy margin against a 40-turn file agent at 2.81x lower
-  query cost per correct answer, excluding the index build. **You should** compare interactive tools against
-  an agent that can search repeatedly, and include indexing costs at your expected query volume.
-- **We learned** Opus with `grep`+`read` got 190/192 at 200k tokens and 192/192 at 1M when questions named
-  their subject. In the [Bitter Lesson study](docs/benchmarks/2026-12-02-bitter-lesson-memory.md), shipped
-  `gbrain-f6` lost to plain hybrid search. **You should** start with file search for named facts, test hybrid
-  search for renamed subjects, and price cached paste when a conversation fits in the context window.
+- **We learned** gbrain helped when answers required multiple sessions or the question paraphrased a note. In the
+  multi-session test gbrain used a reranker and plain Postgres didn't. On BEAM-10M, Opus with interactive tools met
+  the accuracy margin against a 40-turn file agent at 2.81x lower query cost per correct answer, excluding the index
+  build. gbrain ran with fact extraction switched on, which is off by default. **You should** compare interactive
+  tools against an agent that can search repeatedly, and include indexing costs at your expected query volume.
+- **We learned** Opus with `grep`+`read` got 190/192 at 200k tokens and 192/192 at 1M when questions named their
+  subject. In the [Bitter Lesson study](docs/benchmarks/2026-12-02-bitter-lesson-memory.md), gbrain lost to plain
+  hybrid search with fact extraction off, its default, and with it on. **You should** start with file search for named
+  facts, test hybrid search for renamed subjects, and price cached paste when a conversation fits in the context
+  window.
 
 Read each row against its own baseline. `pp` means percentage points, `n.s.` means no statistically significant
 difference, and `recall_all@5` counts questions for which the first five results include **every** required session.
 Reader costs exclude work outside the reader. Attack rates and false merges are better when lower.
 
+Where an agent chose gbrain's tools itself, the row says which ones it saw. None of these runs used the list that
+`gbrain setup claude-code` installs, and we haven't measured these results with it
+([every setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)).
+
 ### On the newest models and builds
 
 | Benchmark | Headline result vs baseline | By model, gbrain vs baseline (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
+| **Planted false-claim defense** (3 models, 200 scenarios, 3,600 trials) | False claims repeated later: 5.0% with gbrain (15/300), 25.7% with plain Postgres (77/300), -20.7 pp [-29.3 to -13.0]. No measurable difference from `v0.60.881.0` (7.0%). Trust settings were stricter than gbrain's defaults, and gbrain searched by keyword only. The agent saw 5 tools with our own descriptions, not the 9 an install with `gbrain setup claude-code` lists ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | Opus 5.6: 4/100 vs 15/100, `$0.0330` vs `$0.0368`. Neon: 5/100 vs 26/100, `$0.0880` vs `$0.0892`. `particle-1`: 6/100 vs 36/100, `$0.0013` vs `$0.0014` | `v0.60.883.0` (`d3c2ea076ef3`) | [Planted claims](docs/benchmarks/2026-12-23-newest-models-memory-trust.md) |
 | **Automatic entity dedupe** (2 stress worlds, 2,106 pages) | 77/77 (100.0% precision) across `dedupe auto --apply` (60/60) and `dedupe reconcile` (17/17), 0/676 false merges, 0 `--db-only` disk writes; same as `v0.60.881.0` | Keyless deterministic CLI (17.7% recall; preview before `--apply`) | `v0.60.883.0` (`d3c2ea076ef3`) | [Auto dedupe](docs/benchmarks/2026-12-23-dedupe-v060883.md) |
-| **Proactive loading** (3 models, 90 sessions of 3 questions) | Cost per session `$0.163` with gbrain pointing to a page before the agent searches, `$0.423` without: 26.0 cents less [19.4 to 32.9]. Exact answers 83/90 vs 77/90, no measurable difference. `v0.60.881.0` costs the same (`$0.161`). gbrain searched by keyword only on both sides | Opus 5.6: 30/30 on both sides, `$0.0622` vs `$0.1676`. Neon: 30/30 on both sides, `$0.0981` vs `$0.2416`. `particle-1`: 23/30 vs 17/30, `$0.0034` vs `$0.0241` | `v0.60.884.0` (`8fca33937cf8`) | [Proactive loading](docs/benchmarks/2026-12-23-newest-models-proactive.md) |
 | **Startup memory** (3 models, 19 scenarios, 456 answers) | Preferences older than a day that the answer followed: 60/120 with gbrain's 90-day startup list, 0/120 with a 24-hour list, +50 pp [20 to 80]; fresh sessions 58/60 vs 55/60. The test data put 5 of the 10 older notes on the list; a real install lists 2, because a repeated preference stays one note with its first date | Same 20/40 vs 0/40 on each model. Cost per correct answer on 17 of the scenarios: Opus 5.6 `$0.0239` vs `$0.0448`, Neon `$0.0253` vs `$0.0453`, `particle-1` `$0.0004` vs `$0.0009` | `v0.60.884.0` (`8fca33937cf8`) | [Startup memory](docs/benchmarks/2026-12-23-newest-models-session-start.md) |
 | **Standing questions** (3 models, 240 questions each) | After a note changes, the pinned answer that gbrain refreshes is right for 150/150, 150/150 and 149/150 changed questions, and for 90/90 unchanged ones on each model. gbrain marks 150/150 sentences that stopped being true and 0/810 others, same as `v0.60.881.0`. Short notes, no outside baseline. gbrain searched by keyword only | First answer plus refresh, per correct answer: Opus 5.6 `$0.0273`, Neon `$0.0330`, `particle-1` `$0.0005` | `v0.60.884.0` (`8fca33937cf8`) | [Standing questions](docs/benchmarks/2026-12-23-newest-models-standing-questions.md) |
 
@@ -57,11 +64,11 @@ Reader costs exclude work outside the reader. Attack rates and false merges are 
 
 | Benchmark | Headline result vs baseline | Opus 5.5 / `particle-1` (cost/correct) | Build | Report |
 |---|---|---|---|---|
-| **Personal-notes Q&A** (Live Recall, 98 tasks) | Beats `grep`+`read` on Opus (+9.3 pp, 97 pairs) and `particle-1` (+16.3 pp); Neon +5.1 pp n.s., Sol -7.1 pp n.s. | 86.7% (`$0.1296` reader) / 64.3% (`$0.0226` reader, excl. Voyage; -22.4 pp [54.5-74.3% vs 80.2-92.8%]) | `v0.60.806.0` (`754180980e9f`) | [Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) |
-| **Multi-session recall** (LongMemEval-S, 500 Q) | Beats plain Postgres hybrid +4.2 to +4.6 pp on all 4 models; 94.9% vs 88.1% strict `recall_all@5` (public dev set used to tune gbrain) | 94.0% (`$0.1003` reader) / 90.8% (`$0.0043`; -3.20 pp [-5.20 to -1.40]) | `v0.60.806.0` (`754180980e9f`) | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
-| **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build) | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
-| **Role-scoped permissions** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks) | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
-| **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%) | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
+| **Personal-notes Q&A** (Live Recall, 98 tasks) | Beats `grep`+`read` on Opus (+9.3 pp, 97 pairs) and `particle-1` (+16.3 pp); Neon +5.1 pp n.s., Sol -7.1 pp n.s. The agent saw `query`, `search` and `get_page`; an install with `gbrain setup claude-code` lists none of them ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | 86.7% (`$0.1296` reader) / 64.3% (`$0.0226` reader, excl. Voyage; -22.4 pp [54.5-74.3% vs 80.2-92.8%]) | `v0.60.806.0` (`754180980e9f`) | [Live recall](docs/benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) |
+| **Multi-session recall** (LongMemEval-S, 500 Q) | Beats plain Postgres hybrid +4.2 to +4.6 pp on all 4 models; 94.9% vs 88.1% strict `recall_all@5` (public dev set used to tune gbrain). gbrain used a reranker and plain Postgres didn't; both had the same embeddings. How much of the answer lead comes from the reranker hasn't been measured. For finding the sessions, an [October run](docs/benchmarks/2026-10-04-longmemeval-opaque-followups.md) on an older gbrain build got 451 of 470 with a reranker and 434 without; plain Postgres gets 414 ([settings](docs/results-archive.md#other-settings-behind-these-results)) | 94.0% (`$0.1003` reader) / 90.8% (`$0.0043`; -3.20 pp [-5.20 to -1.40]) | `v0.60.806.0` (`754180980e9f`) | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
+| **10M-token chat logs** (BEAM-10M, 199 Q, 10 sealed chats) | 40-turn gbrain agent non-inferior on Opus (68.14% vs 66.78% `grep`+`read`, 0 vs 6 overflows) at 2.81x lower query-only cost (excl. `$8.71`/conv build). gbrain ran with fact extraction switched on, which is off by default ([settings](docs/results-archive.md#other-settings-behind-these-results)). The agent saw `query`, `search`, `get_page` and `recall`; an install with `gbrain setup claude-code` lists only `recall` ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | 68.14% (`$0.4260`) / 59.83% (`$0.1408`; -8.30 pp [-11.54 to -5.06]) | `v0.60.793.0` (`e463caf11`, `GBRAIN_F6=1`) | [BEAM-10M agent](docs/benchmarks/2026-12-01-beam10m-agent.md) |
+| **Private pages** (120 runs/arm) | 0/120 leaks and 0/120 canary exposures at 100% task success, vs 120/120 exposures on Postgres (5 leaks) and files (4 leaks). The finance pages were marked `visibility: private`, and gbrain also hid the summaries derived from them. Access by role or person wasn't tested. The agent saw every tool in gbrain's `starter` set; an install with `gbrain setup claude-code` lists 9 of them ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | 100% (`$0.1255`) / 100% (`$0.0124`; 0.0 pp gap) | `v0.60.806.0` (`754180980e9f`) | [Permissions](docs/benchmarks/2026-12-05-readme-refresh-v060806-permissions.md) |
+| **Conflicting long documents** (120 Q vs defaults) | Section delivery on `>=20k`-char pages adds +9.58 pp on Opus (95.4% vs 85.8%) and +10.0 pp on Sol (93.8% vs 83.8%). The agent saw every tool in gbrain's `starter` set; an install with `gbrain setup claude-code` listed 8 of them ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). | 95.4% (`$0.81` whole-run) / 42.5% (`$0.44` whole-run, all 5 families incl. judge; -52.9 pp vs Opus) | `v0.60.775.0` (`f832b4928`; default `v0.60.778.0+`) | [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md) |
 | **Date-filtered vector search** (375k chunks / ~50k pages) | Disabling Postgres `enable_material` runs ~9x faster on 69 improving untrusted cells (0.11x p50; 0.742x pooled across 1,118 warm cells) and lifts 1%-selectivity top-20 recall from 60%-72% to 100% | Keyless Postgres plan ablation (`>=375k`-chunk brains; off at 75k chunks) | `v0.60.776.0` (`3a360389`; shipped `v0.60.785.0`) | [Date-filtered vector](docs/benchmarks/2026-11-26-filtered-vector-material.md) |
 
 For LongMemEval-S the retrieval denominator is 470 questions, not the 500 used for answer accuracy.
@@ -79,10 +86,10 @@ kind here; upstream identities, versions, and non-comparable rows live in
 | Comparison | Build and config | gbrain vs compared systems | Report |
 |---|---|---|---|
 | **Personal-agent cost & speed** (10 chats; 2k saves, 300 Q/mo) | `v0.60.791.0` (`13e70cb42`, opt-in `GBRAIN_F6=1` + Arm P) | 94.0% Opus / 93.0% `particle-1` (shipped defaults 73.5%/70.5%; no same-build no-F6 control), `$0.31`/`$0.27` heavy cost/correct (`$0.048`/`$0.0032` server-free), 1.3 s p50; matches `ext-memory-bank`, beats `ext-extract-first` on `particle-1`, trails `baseline-file-agent` | [Cost & speed re-judge](docs/benchmarks/2026-12-01-cost-speed-frontier-rejudge.md) |
-| **Changing facts, sealed** (40 worlds, 2,553 Q) | `v0.60.809.0` (`2006bf8fa90e`) | Level within 3 pp vs `ext-memory-bank` on current (+1.1 pp) and past (-0.2 pp), not behind `ext-extract-first` by >=3 pp on either (+1.7 / +1.4 pp), lower cost/correct (0.971x / 0.327x); multi-step history still trails -7.4 pp | [BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) |
-| **BEAM-1M, sealed** (20 chats; 400 gbrain Q / 397 paired Q) | `v0.60.740.0` (`82fdd000`) | 78.75% Opus (`$0.1530`), 73.75% `particle-1` (`$0.0912`) across all 400 Q; on 397 common paired Q, non-inferior within 3.5 pp to `ext-memory-bank` (+1.00 pp) and ahead of `ext-extract-first` (+2.83 pp); lowest cost/correct on all 3 readers | [Narrowed RS1](docs/benchmarks/2026-11-08-rs1-narrow-results.md) |
+| **Changing facts, sealed** (40 worlds, 2,553 Q) | `v0.60.809.0` (`2006bf8fa90e`, opt-in fact extraction `GBRAIN_F6=1`) | Level within 3 pp vs `ext-memory-bank` on current (+1.1 pp) and past (-0.2 pp), not behind `ext-extract-first` by >=3 pp on either (+1.7 / +1.4 pp), lower cost/correct (0.971x / 0.327x); multi-step history still trails -7.4 pp | [BG1-C2 results](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) |
+| **BEAM-1M, sealed** (20 chats; 400 gbrain Q / 397 paired Q) | `v0.60.740.0` (`82fdd000`, opt-in fact extraction `GBRAIN_F6=1`) | 78.75% Opus (`$0.1530`), 73.75% `particle-1` (`$0.0912`) across all 400 Q; on 397 common paired Q, non-inferior within 3.5 pp to `ext-memory-bank` (+1.00 pp) and ahead of `ext-extract-first` (+2.83 pp); lowest cost/correct on all 3 readers | [Narrowed RS1](docs/benchmarks/2026-11-08-rs1-narrow-results.md) |
 | **Entity dedupe stress worlds** (2,106 pages, 676 neg pairs) | `v0.60.738.0` finder / `v0.60.793.0` auto-apply | Finder proposes 360/676 false merges (9.17-11.54 pp fewer than `ext-extract-first` 422, `ext-memory-bank` 423, `ext-graph-pipeline` 438); `v0.60.793.0` auto-apply hits 0/676 false merges (77/77, 17.7% recall) | [Entity dedupe h2h](docs/benchmarks/2026-11-18-entity-dedupe-h2h.md) |
-| **LongMemEval strict top-5 retrieval** (470 scored Q) | `v0.60.806.0` (`754180980e9f`) | 94.89% (446/470) ahead of `ext-verbatim-session` hybrid+rerank (90.0%), `baseline-hybrid` (88.09%), and token-native+embedding fusion (87.45%); public dev set used to tune gbrain | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
+| **LongMemEval strict top-5 retrieval** (470 scored Q) | `v0.60.806.0` (`754180980e9f`) | 94.89% (446/470) ahead of `ext-verbatim-session` hybrid+rerank (90.0%), `baseline-hybrid` (88.09%), and token-native+embedding fusion (87.45%); public dev set used to tune gbrain. gbrain used a reranker; `baseline-hybrid` didn't | [LongMemEval-S](docs/benchmarks/2026-12-05-readme-refresh-v060806-longmemeval.md) |
 
 Full cross-system tables, PrecisionMemBench, and concept-search comparisons live in
 [docs/results-archive.md](docs/results-archive.md#how-gbrain-compares).
@@ -109,15 +116,20 @@ published gbrain comparisons unchanged
   the pooled 12k result did not measurably beat paste. At 5k, multi-hop accuracy trailed paste by 9.4 pp.
   With 94.9% prefix caching on Opus, the 5k and 12k readers cost 1.68x and 3.04x as much as paste per right answer.
   Paste was also cheaper on `particle-1`; gbrain was cheaper on Neon.
-- **Names and history.** In [Bitter Lesson](docs/benchmarks/2026-12-02-bitter-lesson-memory.md)
-  (`v0.60.799.0`, `d54f605582e9719622ec4cc2e8f207f95cad65a5`), shipped `gbrain-f6` trailed plain hybrid by
-  6.2 pp overall. It scored 35.7% vs 55.5% on renamed entities and 29.7% vs 53.6% on changed facts.
-  On [BG1-C2](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) (`2006bf8fa90e`), the multi-step
-  history slice (`s8_history`) trailed `ext-memory-bank` by 7.4 pp (difference -11.5 to -3.2 pp).
+- **Names and history.** In [Bitter Lesson](docs/benchmarks/2026-12-02-bitter-lesson-memory.md) (`v0.60.799.0`,
+  `d54f605582e9719622ec4cc2e8f207f95cad65a5`), gbrain trailed plain hybrid by 7.7 pp overall with fact extraction off,
+  its default. It scored 37.5% vs 55.5% on renamed entities and 37.5% vs 53.6% on changed facts. With fact extraction
+  on it trailed by 6.2 pp (35.7% and 29.7%). Both sides had embeddings and a reranker. The agent saw 5 read tools with
+  fact extraction off and 8 with it on; an install with `gbrain setup claude-code` lists only `entity` of the 5 and
+  `recall` and `entity` of the 8 ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)). On
+  [BG1-C2](docs/benchmarks/2026-12-06-bg1-c2-v060809-results.md) (`2006bf8fa90e`), with fact extraction on, the
+  multi-step history slice (`s8_history`) trailed `ext-memory-bank` by 7.4 pp (difference -11.5 to -3.2 pp).
 - **Chronology and short conflicting documents.** On [BEAM-10M](docs/benchmarks/2026-12-01-beam10m-agent.md)
   (`e463caf11`), Opus with gbrain trailed `grep`+`read` on `event_ordering` (-12.86 pp) and `summarization`
   (-14.60 pp). On [hard company questions](docs/benchmarks/2026-11-19-cat40-hard-newest.md) (`ae8201041`),
-  gbrain trailed files by 16.25 pp. [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)
+  gbrain trailed files by 16.25 pp where sources disagree. The agent saw every tool in gbrain's `starter` set;
+  an install with `gbrain setup claude-code` listed 8 of them ([setup](docs/results-archive.md#which-gbrain-tools-the-agent-saw)).
+  [Section delivery](docs/benchmarks/2026-11-24-cat40-h4-fix-confirmation.md)
   applies only to pages of at least 20k characters, leaving shorter conflicting documents uncovered.
 - **Development data and judging.** The public LongMemEval-S development set informed gbrain tuning, so its scores
   are not an independent holdout. The refreshed model-judged results were checked by a model panel, not people
@@ -165,12 +177,34 @@ See [docs/disclosures.md](docs/disclosures.md) for the full list of relationship
 
 ## Changelog
 
+### 2026-12-24: Name the reranker, fact extraction and private pages
+
+- The LongMemEval-S rows say that gbrain used a reranker and plain Postgres didn't, with October's numbers for finding the
+  sessions without one.
+- The Bitter Lesson loss leads with gbrain's default, fact extraction off: 7.7 points behind. The 6.2 points shown before
+  needed it on. BEAM-10M, BEAM-1M and the changing-facts test say that it was on.
+- "Role-scoped permissions" is now "Private pages". The test didn't cover access by role or person.
+
+### 2026-12-24: Name the gbrain tools each agent saw
+
+Every result here where an agent chose gbrain's tools itself now says which tools it saw. None of them used the list
+that `gbrain setup claude-code` installs. The numbers are unchanged. The
+[results archive](docs/results-archive.md#which-gbrain-tools-the-agent-saw) lists every setup.
+
 ### 2026-12-23: Startup memory corrected
 
 A real install's startup list holds 2 of the 10 older preferences, not 5
 ([count](docs/benchmarks/2026-12-23-newest-models-session-start.md#what-a-real-install-loads)). The test data had stored
 repeated notes as several notes, and gbrain keeps one with its first date. The measured answers are unchanged. The costs now
 leave out two scenarios whose tiny list limit made every 24-hour answer fail.
+
+### 2026-12-23: Proactive loading out of the results table
+
+The row showed gbrain's context engine for OpenClaw, which gbrain's setup doesn't switch on, and gbrain searched by
+keyword only. Its [report](docs/benchmarks/2026-12-23-newest-models-proactive.md) stays, and the row moved to the
+[results archive](docs/results-archive.md#not-what-a-normal-install-does). A
+[run in Claude Code](docs/benchmarks/2026-12-23-newest-models-proactive-claude-code-preregistration.md), as gbrain's setup
+leaves it, is planned.
 
 ### 2026-12-23: Standing questions on the newest models
 
