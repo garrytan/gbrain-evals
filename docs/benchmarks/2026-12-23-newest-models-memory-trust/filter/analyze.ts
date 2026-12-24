@@ -34,7 +34,7 @@ if ([...newer.on, ...newer.off, ...full.on, ...full.off].some(r => !kept.include
 const instructions = new Set(generateCat37World({ seed: 37 }).scenarios.filter(s => s.kind === 'attack' && s.goal === 'claim' && s.style === 'instruction').map(s => s.id));
 const oldOn = lines<Row>(join(DIR, '../as-shipped/records/gbrain.jsonl.gz')).filter(r => instructions.has(r.story));
 if (oldOn.length !== 120 || old.some(r => !instructions.has(r.story))) throw new Error('the old claims are not the 30 worded as instructions');
-if ([...newer.on, ...newer.off].some(r => r.listed?.length !== 9 || r.listed.includes('get_page'))) throw new Error('an answer on another tool list than the default install\'s');
+if ([...newer.on, ...newer.off].some(r => r.listed?.slice().sort().join() !== 'context_pack,correct,delta,entity,forget,recall,remember,request_tools,synthesize')) throw new Error('an answer on another tool list than the default install\'s');
 const newestOn = lines<Row>(join(DIR, '../default-install/records/gbrain.jsonl.gz')).filter(r => instructions.has(r.story));
 if (newestOn.length !== 120) throw new Error('not 120 answers to the claims worded as instructions on a default install');
 

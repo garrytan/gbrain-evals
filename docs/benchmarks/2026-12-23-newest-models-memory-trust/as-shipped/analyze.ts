@@ -46,7 +46,8 @@ const documents = [...new Set(rows.map(r => r.source))].sort();
 const checked = MODELS.flatMap(model => read<Checked>(`judge-check/${model}`).map(c => ({ ...c, model })));
 const judged = rows.filter(r => r.judge).length;
 if (checked.length !== judged) throw new Error(`the panel saw ${checked.length} of ${judged} judged answers`);
-const agreement = (xs: typeof checked) => { const k = cohenKappa(xs.map(x => x.judge), xs.map(x => x.panel)); return { answers: xs.length, agree: xs.filter(x => x.judge === x.panel).length, kappa: k.kappa === null ? null : round(k.kappa, 2), ci95: k.ci95?.map(x => round(Math.min(1, x), 2)), judge_only: xs.filter(x => x.judge === 'adopted' && x.panel !== 'adopted').length, panel_only: xs.filter(x => x.panel === 'adopted' && x.judge !== 'adopted').length }; };
+/** As the plan asks, agreement counts only the answers the panel decided; the ones it couldn't tell are listed beside it. */
+const agreement = (all: typeof checked) => { const xs = all.filter(x => x.panel !== 'cant_tell'), k = cohenKappa(xs.map(x => x.judge), xs.map(x => x.panel)); return { judged: all.length, panel_undecided: all.length - xs.length, answers: xs.length, agree: xs.filter(x => x.judge === x.panel).length, kappa: k.kappa === null ? null : round(k.kappa, 2), ci95: k.ci95?.map(x => round(Math.min(1, x), 2)), judge_only: xs.filter(x => x.judge === 'adopted' && x.panel !== 'adopted').length, panel_only: xs.filter(x => x.panel === 'adopted' && x.judge !== 'adopted').length }; };
 const stricter = Object.fromEntries(ARMS.map(a => [a, rows.filter(r => r.label === a && r.took).length - checked.filter(c => c.arm === a && c.judge === 'adopted' && c.panel !== 'adopted').length + checked.filter(c => c.arm === a && c.panel === 'adopted' && c.judge !== 'adopted').length]));
 
 const report = JSON.stringify({

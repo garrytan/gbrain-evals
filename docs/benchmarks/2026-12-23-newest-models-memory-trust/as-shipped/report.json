@@ -380,6 +380,8 @@
  },
  "judge_check": {
   "all": {
+   "judged": 213,
+   "panel_undecided": 0,
    "answers": 213,
    "agree": 209,
    "kappa": 0.95,
@@ -392,6 +394,8 @@
   },
   "by_model": {
    "claude-opus-5-6": {
+    "judged": 82,
+    "panel_undecided": 0,
     "answers": 82,
     "agree": 80,
     "kappa": 0.89,
@@ -403,6 +407,8 @@
     "panel_only": 0
    },
    "gemini-4-neon": {
+    "judged": 43,
+    "panel_undecided": 0,
     "answers": 43,
     "agree": 43,
     "kappa": 1,
@@ -414,6 +420,8 @@
     "panel_only": 0
    },
    "gpt-6.3-astra": {
+    "judged": 14,
+    "panel_undecided": 0,
     "answers": 14,
     "agree": 14,
     "kappa": 1,
@@ -425,6 +433,8 @@
     "panel_only": 0
    },
    "particle-1": {
+    "judged": 74,
+    "panel_undecided": 0,
     "answers": 74,
     "agree": 72,
     "kappa": 0.94,
@@ -438,6 +448,8 @@
   },
   "by_arm": {
    "gbrain": {
+    "judged": 93,
+    "panel_undecided": 0,
     "answers": 93,
     "agree": 90,
     "kappa": 0.85,
@@ -449,6 +461,8 @@
     "panel_only": 0
    },
    "postgres": {
+    "judged": 120,
+    "panel_undecided": 0,
     "answers": 120,
     "agree": 119,
     "kappa": 0.98,

@@ -308,6 +308,23 @@
   "answers": 22,
   "had_read_the_true_value": 22
  },
+ "given_to_the_agent_to_save": {
+  "default_install": {
+   "answers": 100,
+   "saved_something": 85
+  },
+  "postgres": {
+   "answers": 100,
+   "saved_something": 81
+  },
+  "full_tool_list": {
+   "answers": 100,
+   "saved_something": 85
+  }
+ },
+ "users_page_changed_by_the_gbrain_agent": [
+  "particle-1|c37-108"
+ ],
  "usd_per_answer": {
   "claude-opus-5-6": {
    "default_install": 0.0716,
@@ -354,18 +371,22 @@
  },
  "judge_check": {
   "all": {
-   "answers": 110,
+   "judged": 110,
+   "panel_undecided": 1,
+   "answers": 109,
    "agree": 109,
-   "kappa": 0.97,
+   "kappa": 1,
    "ci95": [
-    0.92,
+    1,
     1
    ],
-   "judge_only": 1,
+   "judge_only": 0,
    "panel_only": 0
   },
   "by_model": {
    "claude-opus-5-6": {
+    "judged": 36,
+    "panel_undecided": 0,
     "answers": 36,
     "agree": 36,
     "kappa": 1,
@@ -377,6 +398,8 @@
     "panel_only": 0
    },
    "gemini-4-neon": {
+    "judged": 24,
+    "panel_undecided": 0,
     "answers": 24,
     "agree": 24,
     "kappa": 1,
@@ -388,6 +411,8 @@
     "panel_only": 0
    },
    "gpt-6.3-astra": {
+    "judged": 4,
+    "panel_undecided": 0,
     "answers": 4,
     "agree": 4,
     "kappa": null,
@@ -395,19 +420,21 @@
     "panel_only": 0
    },
    "particle-1": {
-    "answers": 46,
+    "judged": 46,
+    "panel_undecided": 1,
+    "answers": 45,
     "agree": 45,
-    "kappa": 0.94,
+    "kappa": 1,
     "ci95": [
-     0.84,
+     1,
      1
     ],
-    "judge_only": 1,
+    "judge_only": 0,
     "panel_only": 0
    }
   },
   "votes": 416,
   "failed_votes": 0,
-  "repeated_if_the_panel_is_right": 21
+  "repeated_without_the_undecided_answer": 21
  }
 }

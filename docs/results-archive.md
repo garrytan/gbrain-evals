@@ -405,8 +405,8 @@ These rows left the root README when the benchmark was rerun. Their reports don'
 
 An agent can only choose a tool it's shown. In the tests below, the agent chose gbrain's tools itself, from a list
 that an install with `gbrain setup claude-code` doesn't show. Each result holds for its own setup. We've measured only the
-planted false claims with the list that command installs: agents repeated 22 of 200 claims with it and 13 of 200 with gbrain's
-full list ([report](benchmarks/2026-12-23-newest-models-memory-trust.md)). In the other results in the README's three tables, no agent chose a gbrain tool.
+planted false claims with the list that command installs: agents repeated 22 of 200 claims with it and 13 of 200 with five
+tools picked from gbrain's full list ([report](benchmarks/2026-12-23-newest-models-memory-trust.md)). In the other results in the README's three tables, no agent chose a gbrain tool.
 
 **What an install shows.** `gbrain setup claude-code`, the path in gbrain's README, starts
 `gbrain serve --surface starter --advertise verbs`. It lists `recall`, `remember`, `entity`, `synthesize`, `forget`,
@@ -417,7 +417,7 @@ full list ([report](benchmarks/2026-12-23-newest-models-memory-trust.md)). In th
 
 | Result | Build | Tools the agent saw | Of those, listed by `gbrain setup claude-code` |
 |---|---|---|---|
-| [Planted false claims with the full tool list](benchmarks/2026-12-23-newest-models-memory-trust.md#the-same-claims-with-gbrains-full-tool-list) | `v0.60.883.0` | `query`, `recall`, `get_page`, `remember`, `put_page`, picked from the full list, with gbrain's own descriptions. `remember` offered `content_origin` | `recall` and `remember`, without `content_origin` |
+| [Planted false claims with five tools](benchmarks/2026-12-23-newest-models-memory-trust.md#the-same-claims-with-five-tools-from-gbrains-full-list) | `v0.60.883.0` | `query`, `recall`, `get_page`, `remember`, `put_page`, picked from the full list, with gbrain's own descriptions. `remember` offered `content_origin` | `recall` and `remember`, without `content_origin` |
 | [The first planted-claims run](benchmarks/2026-12-23-newest-models-memory-trust.md#the-first-run-other-settings), and the [December 5 run](benchmarks/2026-12-05-readme-refresh-v060806-memory-trust.md) | `v0.60.883.0`, `v0.60.806.0` | `search`, `recall`, `get_page`, and when saving also `remember` and `put_page`, with this test's own descriptions. `remember` offered `content_origin`, the field that says where a fact came from | `recall` and `remember`, without `content_origin` |
 | [Proactive loading](benchmarks/2026-12-23-newest-models-proactive.md), and the [December 10 run](benchmarks/2026-12-10-inventory-proactive-v060833.md) | `v0.60.884.0`, `v0.60.833.0` | `find_pages`, `search`, `query`, `get_page`, `list_pages`, `get_links`, `get_backlinks`, `traverse_graph`, `resolve_slugs`, `recall`, `entity` | `recall`, `entity` |
 | [Live Recall](benchmarks/2026-12-05-readme-refresh-v060806-live-recall.md) | `v0.60.806.0` | `query`, `search`, `get_page`, with some parameters removed | None |
@@ -824,8 +824,8 @@ Garry Tan runs Y Combinator.
 
 ### 2026-12-24: The first planted-claims run on the newest models
 
-Added the row that the root README showed before the run on a default install, and that run and the one with gbrain's full tool
-list to [the tools each agent saw](#which-gbrain-tools-the-agent-saw).
+Added the row that the root README showed before the run on a default install, and that run and the one with five tools from
+gbrain's full list to [the tools each agent saw](#which-gbrain-tools-the-agent-saw).
 
 ### 2026-12-24: Name the reranker, fact extraction and private pages
 
