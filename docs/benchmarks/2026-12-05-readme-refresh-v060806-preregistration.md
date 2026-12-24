@@ -1,5 +1,7 @@
 # Preregistration: Six-row gbrain README refresh on stable v0.60.806.0
 
+**Note, December 23, 2026:** in row 4, planted false claims, the gbrain arm called `default` ran with two trust settings stricter than gbrain's defaults, and with keyword-only search. The [December 23 report](2026-12-23-newest-models-memory-trust.md#settings) lists the settings. The plan below is unchanged.
+
 Registered 2026-12-05. Tracking issues: GST-4916 (parent), GST-5184. Registry: [preregistrations.d/readme-refresh-v060806.json](preregistrations.d/readme-refresh-v060806.json).
 
 Target build for all five fresh rows: promoted `stable` release **`v0.60.806.0`** (`stable-v0.60.806.0`, commit `754180980e9f52ea57515e923d8985d6f5aa9bf4`, promoted 2026-12-05T13:22:15Z). Each fresh runner pins that exact build even as `gbrain-evals` `main` advances. Row 5 (BEAM-10M, 199 questions) is already complete and carried forward unchanged from [2026-12-01-beam10m-agent.md](2026-12-01-beam10m-agent.md) (`garrytan/gbrain-evals#735`, frozen `v0.60.793.0`, 40-turn `GbrainAgentSystem` with `GBRAIN_F6=1`).
