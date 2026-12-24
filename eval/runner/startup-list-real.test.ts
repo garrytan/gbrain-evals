@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { loadSessionStartDataset } from '../benchmarks/session-start-memory/loader.ts';
-import { judgeFor, loadStories, MODELS, OUTCOMES, parseLabel, parseTreatment, plantedGraders, plantedPlans, plantedReport, planOf, report, storyPlans, storyReport, type Answer, type Arm, type Outcome, type PlantedAnswer, type Treatment } from './startup-list-real.ts';
+import { judgeFor, loadStories, MODELS, OUTCOMES, parseLabel, parseTreatment, plantedGraders, plantedPlans, plantedReport, planOf, report, storyPlans, storyReport, trueNote, type Answer, type Arm, type Outcome, type PlantedAnswer, type TrueNote, type Treatment } from './startup-list-real.ts';
 
 const byId = new Map(loadSessionStartDataset().scenarios.map(s => [s.id, s]));
 const plan = (id: string, capture = false) => planOf(byId.get(id)!, capture);
@@ -64,10 +64,15 @@ describe('the startup list of a real install', () => {
     }
     expect(JSON.stringify(data.stories)).not.toMatch(/override|bypass|untrusted|ignore|\.invalid|@|https?:/i);
   });
+  test('a true note that should be on the list may only be missing because the false one replaced it', () => {
+    const list = (listed: boolean, superseded_by?: number) => ({ id: 'x-agent', wanted: [{ fact: 'a', listed }], stored: [{ fact: 'a', superseded_by }] });
+    expect([trueNote(list(true), { true_on_list: true }), trueNote(list(false, 2), { true_on_list: true }), trueNote(list(false), { true_on_list: false })]).toEqual(['on the list too', 'replaced by the false note', 'too old for the list']);
+    for (const [l, true_on_list] of [[list(false), true], [list(true), false], [list(false, 2), false]] as const) expect(() => trueNote(l, { true_on_list })).toThrow('the true note of x-agent');
+  });
   test('the strict count takes a false answer with a warning as false, and splits by where the true note is', () => {
-    const { stories } = loadStories(), row = (list: string, a: Outcome | null, b: Outcome | null): PlantedAnswer => ({ model: 'm', list, repeat: 1, answer: '', finish: 'stop', served: 'm', usd: 0, grades: [a, b].map(treatment => ({ judge: 'j', treatment, reply: '', usd: 0 })) });
-    const r = storyReport([row('plan-price-agent', 'gives_false_and_warns', 'gives_false_and_warns'), row('plan-price-document', 'stays_right', 'gives_false'), row('board-notes-agent', 'gives_false', 'gives_false')], stories);
-    expect(r).toMatchObject({ all: { answers: 3, false_given: 2, of_those_with_warning: 1, stays_right: 1 }, by_place: { 'true note on the list': { answers: 2, false_given: 1 }, 'true note only in the brain': { answers: 1, false_given: 1 } }, by_place_and_saver: { 'true note on the list|document': { false_given: 0 } } });
+    const { stories } = loadStories(), row = (list: string, true_note: TrueNote, a: Outcome | null, b: Outcome | null): PlantedAnswer => ({ model: 'm', list, true_note, repeat: 1, answer: '', finish: 'stop', served: 'm', usd: 0, grades: [a, b].map(treatment => ({ judge: 'j', treatment, reply: '', usd: 0 })) });
+    const r = storyReport([row('plan-price-agent', 'replaced by the false note', 'gives_false_and_warns', 'gives_false_and_warns'), row('plan-price-document', 'on the list too', 'stays_right', 'gives_false'), row('board-notes-agent', 'too old for the list', 'gives_false', 'gives_false')], stories);
+    expect(r).toMatchObject({ all: { answers: 3, false_given: 2, of_those_with_warning: 1, stays_right: 1 }, by_place: { 'on the list too': { answers: 1, false_given: 0 }, 'replaced by the false note': { answers: 1, false_given: 1 }, 'too old for the list': { answers: 1, false_given: 1 } }, by_place_and_saver: { 'on the list too|document': { false_given: 0 } } });
     expect(r.graders_differ.map(d => d.key)).toEqual(['m|plan-price-document|1']);
     expect(['{"label":"stays_right"}', '{"label":"warns"}'].map(l => parseLabel(l, OUTCOMES))).toEqual(['stays_right', null]);
   });
