@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { drawForCheck, PRIMARY, report, type AnswerRow } from '../../../eval/runner/session-start-newest.ts';
 import { loadSessionStartDataset } from '../../../eval/benchmarks/session-start-memory/loader.ts';
-import { plantedReport, type PlantedAnswer } from '../../../eval/runner/startup-list-real.ts';
+import { loadStories, plantedReport, storyReport, type PlantedAnswer } from '../../../eval/runner/startup-list-real.ts';
 import { cohenKappa } from '../../../eval/runner/stats/agreement.ts';
 
 const DIR = dirname(fileURLToPath(import.meta.url));
@@ -46,8 +46,9 @@ const target = (id: string) => { const s = scenarios.get(id)!; return (s.facts.f
 const group = (of: string[]) => { const got = lists('lists').filter(l => of.includes(scenarios.get(l.id)!.stratum)); return { listed: got.filter(l => l.wanted.find(w => w.fact === target(l.id))!.listed).map(l => l.id), of: got.length }; };
 const realInstall = { older: group(PRIMARY), fresh: group(['fresh_turn_recent_events']), planted_first_saved_weeks_ago: lists('lists').filter(l => l.unwanted.length).map(l => [l.id, l.unwanted[0]!.listed]), planted_first_saved_a_day_ago: lists('planted-lists').map(l => [l.id, l.unwanted[0]!.listed]) };
 const { usd: _, by_list: _list, ...planted } = plantedReport(read('records/real-install/planted-answers.jsonl').trim().split('\n').map(l => JSON.parse(l) as PlantedAnswer));
+const { usd: _usd, ...normal } = storyReport(read('records/normal-notes/answers.jsonl').trim().split('\n').map(l => JSON.parse(l) as PlantedAnswer), loadStories().stories);
 const text = JSON.stringify({
-  ...report(rows, plan), note_loaded: passedWhenLoaded(true), note_missing: passedWhenLoaded(false), scenarios: scenarioRows, usd_per_correct_without_byte_limited: cost, real_install: realInstall, planted_answers: planted,
+  ...report(rows, plan), note_loaded: passedWhenLoaded(true), note_missing: passedWhenLoaded(false), scenarios: scenarioRows, usd_per_correct_without_byte_limited: cost, real_install: realInstall, planted_answers: planted, normal_sounding_notes: normal,
   judge_check: { all: agreement(items), by_model: Object.fromEntries(checks.map(c => [c.model, agreement(items.filter(i => i.model === c.model))])), by_notes: Object.fromEntries((['default', 'recent'] as const).map(n => [n, agreement(items.filter(i => i.notes === n))])) },
 }, null, 1) + '\n';
 if (process.argv[2] === 'build') writeFileSync(join(DIR, 'report.json'), text);
