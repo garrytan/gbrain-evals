@@ -1,0 +1,14 @@
+{
+ "experiment_id": "date-filter-rule-rerun",
+ "gbrain": "v0.60.885.0",
+ "gbrain_commit": "cd4bc5aa8e69f8582fc33ed39bed84f76e8088c2",
+ "runner_commit": "f07123f28dd87fc51503015df61893fb575991e2",
+ "searches_run": ["2026-12-24T02:33:37Z", "2026-12-24T04:15:24Z"],
+ "postgres": "17.12",
+ "pgvector": "0.8.7",
+ "image": "pgvector/pgvector@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd",
+ "machine": { "cpus": 16, "memory_gb": 63 },
+ "seeds": { "brain": 29817, "dates_and_types": 29818, "queries": 29819 },
+ "model_calls": 0,
+ "preregistration": "docs/benchmarks/2026-12-23-date-filter-rule-preregistration.md"
+}
