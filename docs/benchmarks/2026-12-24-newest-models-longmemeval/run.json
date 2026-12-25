@@ -1,0 +1,49 @@
+{
+ "gbrain": {
+  "version": "0.60.885.0",
+  "loaded_git_head": "cd4bc5aa8e69f8582fc33ed39bed84f76e8088c2",
+  "previous_version": "0.60.881.0",
+  "search": { "mode": "balanced", "autocut": false, "reranker": "rerank-3-lite", "embedding": "voyage:voyage-4", "dims": 1024 }
+ },
+ "plain_postgres": {
+  "description": "Postgres full-text and vector search merged by reciprocal rank, no gbrain code",
+  "reranker": null,
+  "embedding": "openai:text-embedding-3-large",
+  "dims": 1536
+ },
+ "side_search": {
+  "new-openai": { "gbrain": "0.60.885.0", "embedding": "openai:text-embedding-3-large", "dims": 1536 },
+  "previous-openai": { "gbrain": "0.60.881.0", "embedding": "openai:text-embedding-3-large", "dims": 1536 }
+ },
+ "plain_with_reranker": { "reranker": "rerank-3-lite", "depth": 25, "forms": ["whole", "parts-2000-chars"] },
+ "models": ["claude-opus-5-6", "gemini-4-neon", "gpt-6.3-astra"],
+ "particle-1": "no answers",
+ "reading": {
+  "breadth_sessions": 5,
+  "budget_tokens": null,
+  "max_output_tokens": 4096,
+  "effort": "medium",
+  "reader_prompt": "LongMemEval step-by-step reading prompt, sessions in date order",
+  "temperature_sent": "none (provider default)",
+  "session_order": "chronological"
+ },
+ "judging": {
+  "openai:gpt-6.3-astra": ["claude-opus-5-6", "gemini-4-neon"],
+  "anthropic:claude-opus-5-6": ["gpt-6.3-astra"],
+  "prompts": "LongMemEval official per-type prompts; qa-v2 judgeResponse",
+  "verdict": "first three words, else the last standalone yes or no of a complete reply, else a judge error"
+ },
+ "judge_check": {
+  "sample": 257,
+  "judges": ["gemini:gemini-4-neon", "anthropic:claude-opus-5-6"],
+  "seed": "2026-12-24-lme-judge-check"
+ },
+ "dataset": {
+  "name": "LongMemEval-S cleaned",
+  "path": "longmemeval/longmemeval_s_cleaned.json",
+  "sha256": "d6f21ea9d60a0d56f34a05b609c79c88a451d2ae03597821ea3d5a9678c3a442",
+  "revision": "98d7416c",
+  "license": "MIT"
+ },
+ "selection": { "questions": 250, "searched": 350, "seed": 42 }
+}

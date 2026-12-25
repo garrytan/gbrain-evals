@@ -1,0 +1,570 @@
+{
+ "answers": {
+  "questions": 250,
+  "models": [
+   {
+    "model": "claude-opus-5-6",
+    "gbrain": 244,
+    "postgres": 229,
+    "gbrain_wrong": 6,
+    "postgres_wrong": 21,
+    "points": 6,
+    "ci95": [
+     2.8,
+     9.6
+    ],
+    "only_gbrain": 17,
+    "only_postgres": 2,
+    "p": 0.000728607177734375,
+    "holm_p": 0.0029144287109375
+   },
+   {
+    "model": "gemini-4-neon",
+    "gbrain": 236,
+    "postgres": 223,
+    "gbrain_wrong": 14,
+    "postgres_wrong": 27,
+    "points": 5.2,
+    "ci95": [
+     1.6,
+     9.2
+    ],
+    "only_gbrain": 18,
+    "only_postgres": 5,
+    "p": 0.010622024536132812,
+    "holm_p": 0.021592140197753906
+   },
+   {
+    "model": "gpt-6.3-astra",
+    "gbrain": 237,
+    "postgres": 224,
+    "gbrain_wrong": 13,
+    "postgres_wrong": 26,
+    "points": 5.2,
+    "ci95": [
+     1.6,
+     8.8
+    ],
+    "only_gbrain": 17,
+    "only_postgres": 4,
+    "p": 0.007197380065917969,
+    "holm_p": 0.021592140197753906
+   }
+  ],
+  "pooled": {
+   "gbrain": 717,
+   "postgres": 676,
+   "of": 750,
+   "gbrain_pct": 95.6,
+   "postgres_pct": 90.1
+  },
+  "abstention": {
+   "questions": 13,
+   "right": {
+    "claude-opus-5-6": {
+     "gbrain": 13,
+     "postgres": 13
+    },
+    "gemini-4-neon": {
+     "gbrain": 13,
+     "postgres": 13
+    },
+    "gpt-6.3-astra": {
+     "gbrain": 11,
+     "postgres": 12
+    }
+   }
+  },
+  "by_type": {
+   "knowledge-update": {
+    "questions": 44,
+    "claude-opus-5-6|gbrain": 43,
+    "claude-opus-5-6|postgres": 43,
+    "gemini-4-neon|gbrain": 43,
+    "gemini-4-neon|postgres": 43,
+    "gpt-6.3-astra|gbrain": 42,
+    "gpt-6.3-astra|postgres": 43
+   },
+   "multi-session": {
+    "questions": 44,
+    "claude-opus-5-6|gbrain": 42,
+    "claude-opus-5-6|postgres": 37,
+    "gemini-4-neon|gbrain": 38,
+    "gemini-4-neon|postgres": 34,
+    "gpt-6.3-astra|gbrain": 39,
+    "gpt-6.3-astra|postgres": 35
+   },
+   "single-session-assistant": {
+    "questions": 44,
+    "claude-opus-5-6|gbrain": 44,
+    "claude-opus-5-6|postgres": 44,
+    "gemini-4-neon|gbrain": 44,
+    "gemini-4-neon|postgres": 44,
+    "gpt-6.3-astra|gbrain": 44,
+    "gpt-6.3-astra|postgres": 44
+   },
+   "single-session-preference": {
+    "questions": 30,
+    "claude-opus-5-6|gbrain": 29,
+    "claude-opus-5-6|postgres": 26,
+    "gemini-4-neon|gbrain": 27,
+    "gemini-4-neon|postgres": 25,
+    "gpt-6.3-astra|gbrain": 29,
+    "gpt-6.3-astra|postgres": 25
+   },
+   "single-session-user": {
+    "questions": 44,
+    "claude-opus-5-6|gbrain": 44,
+    "claude-opus-5-6|postgres": 41,
+    "gemini-4-neon|gbrain": 43,
+    "gemini-4-neon|postgres": 40,
+    "gpt-6.3-astra|gbrain": 44,
+    "gpt-6.3-astra|postgres": 41
+   },
+   "temporal-reasoning": {
+    "questions": 44,
+    "claude-opus-5-6|gbrain": 42,
+    "claude-opus-5-6|postgres": 38,
+    "gemini-4-neon|gbrain": 41,
+    "gemini-4-neon|postgres": 37,
+    "gpt-6.3-astra|gbrain": 39,
+    "gpt-6.3-astra|postgres": 36
+   }
+  },
+  "mix_weighted": {
+   "gbrain": {
+    "claude-opus-5-6": 97,
+    "gemini-4-neon": 93.3,
+    "gpt-6.3-astra": 93
+   },
+   "postgres": {
+    "claude-opus-5-6": 90,
+    "gemini-4-neon": 87.1,
+    "gpt-6.3-astra": 87.4
+   }
+  },
+  "both_found_all": {
+   "questions": 209,
+   "right": {
+    "claude-opus-5-6": {
+     "gbrain": 207,
+     "postgres": 208
+    },
+    "gemini-4-neon": {
+     "gbrain": 202,
+     "postgres": 205
+    },
+    "gpt-6.3-astra": {
+     "gbrain": 206,
+     "postgres": 207
+    }
+   }
+  },
+  "wrong_by_question": {
+   "answers": 107,
+   "questions": 37,
+   "by_answers_on_question": {
+    "1": 7,
+    "2": 5,
+    "3": 17,
+    "4": 4,
+    "5": 1,
+    "6": 3
+   }
+  }
+ },
+ "search_250": {
+  "questions_with_evidence": 237,
+  "new": 228,
+  "previous": 228,
+  "plain": 210,
+  "plain_reranked": 233,
+  "plain_reranked_parts": 231,
+  "new_openai": 228,
+  "previous_openai": 228,
+  "new_vs_plain": {
+   "n": 237,
+   "mine": 228,
+   "other": 210,
+   "points": 7.6,
+   "ci95": [
+    4.2,
+    11.4
+   ],
+   "only_mine": 19,
+   "only_other": 1,
+   "p": 0.0000400543212890625
+  },
+  "new_vs_previous": {
+   "n": 237,
+   "mine": 228,
+   "other": 228,
+   "points": 0,
+   "ci95": [
+    0,
+    0
+   ],
+   "only_mine": 0,
+   "only_other": 0,
+   "p": 1
+  },
+  "plain_reranked_vs_plain": {
+   "n": 237,
+   "mine": 233,
+   "other": 210,
+   "points": 9.7,
+   "ci95": [
+    6.3,
+    13.5
+   ],
+   "only_mine": 23,
+   "only_other": 0,
+   "p": 2.384185791015625e-7
+  },
+  "new_vs_plain_reranked": {
+   "n": 237,
+   "mine": 228,
+   "other": 233,
+   "points": -2.1,
+   "ci95": [
+    -4.6,
+    0
+   ],
+   "only_mine": 1,
+   "only_other": 6,
+   "p": 0.125
+  },
+  "plain_reranked_parts_vs_plain": {
+   "n": 237,
+   "mine": 231,
+   "other": 210,
+   "points": 8.9,
+   "ci95": [
+    5.5,
+    12.7
+   ],
+   "only_mine": 21,
+   "only_other": 0,
+   "p": 9.5367431640625e-7
+  },
+  "new_vs_plain_reranked_parts": {
+   "n": 237,
+   "mine": 228,
+   "other": 231,
+   "points": -1.3,
+   "ci95": [
+    -3.4,
+    0.8
+   ],
+   "only_mine": 2,
+   "only_other": 5,
+   "p": 0.453125
+  }
+ },
+ "search_350": {
+  "questions_with_evidence": 327,
+  "new": 315,
+  "previous": 315,
+  "plain": 290,
+  "plain_reranked": 322,
+  "plain_reranked_parts": 320,
+  "new_openai": 315,
+  "previous_openai": 314,
+  "new_vs_plain": {
+   "n": 327,
+   "mine": 315,
+   "other": 290,
+   "points": 7.6,
+   "ci95": [
+    4.6,
+    10.7
+   ],
+   "only_mine": 27,
+   "only_other": 2,
+   "p": 0.0000016242265701293945
+  },
+  "new_vs_previous": {
+   "n": 327,
+   "mine": 315,
+   "other": 315,
+   "points": 0,
+   "ci95": [
+    0,
+    0
+   ],
+   "only_mine": 0,
+   "only_other": 0,
+   "p": 1
+  },
+  "plain_reranked_vs_plain": {
+   "n": 327,
+   "mine": 322,
+   "other": 290,
+   "points": 9.8,
+   "ci95": [
+    6.7,
+    13.1
+   ],
+   "only_mine": 32,
+   "only_other": 0,
+   "p": 4.656612873077393e-10
+  },
+  "new_vs_plain_reranked": {
+   "n": 327,
+   "mine": 315,
+   "other": 322,
+   "points": -2.1,
+   "ci95": [
+    -4,
+    -0.3
+   ],
+   "only_mine": 1,
+   "only_other": 8,
+   "p": 0.0390625
+  },
+  "plain_reranked_parts_vs_plain": {
+   "n": 327,
+   "mine": 320,
+   "other": 290,
+   "points": 9.2,
+   "ci95": [
+    6.1,
+    12.5
+   ],
+   "only_mine": 30,
+   "only_other": 0,
+   "p": 1.862645149230957e-9
+  },
+  "new_vs_plain_reranked_parts": {
+   "n": 327,
+   "mine": 315,
+   "other": 320,
+   "points": -1.5,
+   "ci95": [
+    -3.4,
+    0.3
+   ],
+   "only_mine": 2,
+   "only_other": 7,
+   "p": 0.1796875
+  }
+ },
+ "search_by_type": {
+  "knowledge-update": {
+   "questions": 41,
+   "new": 40,
+   "previous": 40,
+   "plain": 40,
+   "plain-reranked": 41,
+   "plain-reranked-parts": 41
+  },
+  "multi-session": {
+   "questions": 38,
+   "new": 36,
+   "previous": 36,
+   "plain": 30,
+   "plain-reranked": 38,
+   "plain-reranked-parts": 37
+  },
+  "single-session-assistant": {
+   "questions": 44,
+   "new": 44,
+   "previous": 44,
+   "plain": 44,
+   "plain-reranked": 44,
+   "plain-reranked-parts": 44
+  },
+  "single-session-preference": {
+   "questions": 30,
+   "new": 29,
+   "previous": 29,
+   "plain": 25,
+   "plain-reranked": 29,
+   "plain-reranked-parts": 29
+  },
+  "single-session-user": {
+   "questions": 42,
+   "new": 42,
+   "previous": 42,
+   "plain": 39,
+   "plain-reranked": 42,
+   "plain-reranked-parts": 42
+  },
+  "temporal-reasoning": {
+   "questions": 42,
+   "new": 37,
+   "previous": 37,
+   "plain": 32,
+   "plain-reranked": 39,
+   "plain-reranked-parts": 38
+  }
+ },
+ "judge_check": {
+  "sample": 257,
+  "wrong": 107,
+  "right": 150,
+  "per_cell_right": {
+   "gbrain|claude-opus-5-6": 25,
+   "gbrain|gemini-4-neon": 25,
+   "gbrain|gpt-6.3-astra": 25,
+   "postgres|claude-opus-5-6": 25,
+   "postgres|gemini-4-neon": 25,
+   "postgres|gpt-6.3-astra": 25
+  },
+  "judges": {
+   "gemini:gemini-4-neon": {
+    "agree": 253,
+    "disagree": 4,
+    "agreement_pct": 98.4,
+    "wrong_now_right": 4,
+    "right_now_wrong": 0,
+    "flips": [
+     {
+      "question_id": "gpt4_31ff4165",
+      "side": "postgres",
+      "model": "gpt-6.3-astra",
+      "first_right": false,
+      "again_right": true
+     },
+     {
+      "question_id": "75832dbd",
+      "side": "gbrain",
+      "model": "gemini-4-neon",
+      "first_right": false,
+      "again_right": true
+     },
+     {
+      "question_id": "b46e15ed",
+      "side": "postgres",
+      "model": "gpt-6.3-astra",
+      "first_right": false,
+      "again_right": true
+     },
+     {
+      "question_id": "a89d7624",
+      "side": "gbrain",
+      "model": "gemini-4-neon",
+      "first_right": false,
+      "again_right": true
+     }
+    ],
+    "restated_wrong": {
+     "gbrain|claude-opus-5-6": 6,
+     "gbrain|gemini-4-neon": 12,
+     "gbrain|gpt-6.3-astra": 13,
+     "postgres|claude-opus-5-6": 21,
+     "postgres|gemini-4-neon": 27,
+     "postgres|gpt-6.3-astra": 24
+    },
+    "restated_wrong_total": 103,
+    "max_cell_move_points": 0.8
+   },
+   "anthropic:claude-opus-5-6": {
+    "agree": 255,
+    "disagree": 2,
+    "agreement_pct": 99.2,
+    "wrong_now_right": 2,
+    "right_now_wrong": 0,
+    "flips": [
+     {
+      "question_id": "75832dbd",
+      "side": "gbrain",
+      "model": "gemini-4-neon",
+      "first_right": false,
+      "again_right": true
+     },
+     {
+      "question_id": "a89d7624",
+      "side": "gbrain",
+      "model": "gemini-4-neon",
+      "first_right": false,
+      "again_right": true
+     }
+    ],
+    "restated_wrong": {
+     "gbrain|claude-opus-5-6": 6,
+     "gbrain|gemini-4-neon": 12,
+     "gbrain|gpt-6.3-astra": 13,
+     "postgres|claude-opus-5-6": 21,
+     "postgres|gemini-4-neon": 27,
+     "postgres|gpt-6.3-astra": 26
+    },
+    "restated_wrong_total": 105,
+    "max_cell_move_points": 0.8
+   }
+  },
+  "both_judges_agree": 255,
+  "all_three_agree": 253
+ },
+ "wrong_causes": {
+  "answers": 107,
+  "table": {
+   "not found": {
+    "gbrain|claude-opus-5-6": 4,
+    "gbrain|gemini-4-neon": 6,
+    "gbrain|gpt-6.3-astra": 6,
+    "postgres|claude-opus-5-6": 20,
+    "postgres|gemini-4-neon": 23,
+    "postgres|gpt-6.3-astra": 23,
+    "all": 82
+   },
+   "found but not used": {
+    "gbrain|claude-opus-5-6": 1,
+    "gbrain|gemini-4-neon": 3,
+    "gbrain|gpt-6.3-astra": 2,
+    "postgres|claude-opus-5-6": 1,
+    "postgres|gemini-4-neon": 3,
+    "postgres|gpt-6.3-astra": 0,
+    "all": 10
+   },
+   "wrong date": {
+    "gbrain|claude-opus-5-6": 0,
+    "gbrain|gemini-4-neon": 1,
+    "gbrain|gpt-6.3-astra": 2,
+    "postgres|claude-opus-5-6": 0,
+    "postgres|gemini-4-neon": 0,
+    "postgres|gpt-6.3-astra": 1,
+    "all": 4
+   },
+   "wrong person": {
+    "gbrain|claude-opus-5-6": 0,
+    "gbrain|gemini-4-neon": 0,
+    "gbrain|gpt-6.3-astra": 0,
+    "postgres|claude-opus-5-6": 0,
+    "postgres|gemini-4-neon": 0,
+    "postgres|gpt-6.3-astra": 0,
+    "all": 0
+   },
+   "judge wrong": {
+    "gbrain|claude-opus-5-6": 0,
+    "gbrain|gemini-4-neon": 0,
+    "gbrain|gpt-6.3-astra": 0,
+    "postgres|claude-opus-5-6": 0,
+    "postgres|gemini-4-neon": 0,
+    "postgres|gpt-6.3-astra": 1,
+    "all": 1
+   },
+   "other": {
+    "gbrain|claude-opus-5-6": 1,
+    "gbrain|gemini-4-neon": 4,
+    "gbrain|gpt-6.3-astra": 3,
+    "postgres|claude-opus-5-6": 0,
+    "postgres|gemini-4-neon": 1,
+    "postgres|gpt-6.3-astra": 1,
+    "all": 10
+   }
+  },
+  "sure": {
+   "sure": 104,
+   "unsure": 3
+  },
+  "not_found_types": {
+   "knowledge-update": 6,
+   "multi-session": 22,
+   "single-session-assistant": 0,
+   "single-session-preference": 17,
+   "single-session-user": 9,
+   "temporal-reasoning": 28
+  }
+ }
+}
